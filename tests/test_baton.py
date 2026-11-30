@@ -84,13 +84,14 @@ class BatonTest(unittest.TestCase):
                 ("/api/session?", {"data": [{
                     "id": "ses_test0001",
                     "title": "test",
-                    "time": {"created": 1, "updated": 2},
+                    "time": {"created": 1, "updated": 2, "viewed": 3},
                     "location": {"directory": directory},
                 }]}),
                 ("/api/session/active", {"data": {}}),
             ])
             listed = self.handler(directory).list_sessions({"limit": ["5"], "archived": ["all"]})
             self.assertEqual(listed["sessions"][0]["id"], "ses_test0001")
+            self.assertEqual(listed["sessions"][0]["viewed"], 3)
             self.assertFalse(listed["sessions"][0]["archived"])
 
             self.fake([

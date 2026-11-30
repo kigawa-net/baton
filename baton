@@ -26,7 +26,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -481,6 +481,7 @@ INDEX_HTML = r"""<!doctype html>
       <div class="actions">
         <button id="rename" class="secondary" disabled>名前変更</button>
         <button id="archive" class="secondary" disabled>アーカイブ</button>
+        <button id="link" class="secondary" disabled>リンク</button>
         <button id="remove" class="secondary danger" disabled>削除</button>
       </div>
     </header>
@@ -598,7 +599,7 @@ function renderSessions() {
 
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "remove", "send"];
+  const buttons = ["rename", "archive", "link", "remove", "send"];
   if (!session) {
     $("title").textContent = "セッションを選んでください";
     $("meta").textContent = "";
@@ -617,6 +618,7 @@ async function selectSession(id) {
   state.current = session;
   localStorage.setItem("baton-session", session.id);
   localStorage.setItem("baton-dir", session.directory || "");
+  history.replaceState(null, "", "?session=" + encodeURIComponent(session.id));
   if (session.directory) $("new-dir").value = session.directory;
   updateHeader();
   renderSessions();
@@ -626,6 +628,7 @@ async function selectSession(id) {
 function clearSelection() {
   state.current = null;
   localStorage.removeItem("baton-session");
+  history.replaceState(null, "", location.pathname);
   updateHeader();
   renderSessions();
   $("log").textContent = "";
@@ -769,6 +772,17 @@ async function loadShortcuts() {
   } catch (error) {}
 }
 
+async function copyLink() {
+  if (!state.current) return;
+  const url = location.origin + "/?session=" + encodeURIComponent(state.current.id);
+  try {
+    await navigator.clipboard.writeText(url);
+    setStatus("リンクをコピーしました: " + url);
+  } catch (error) {
+    prompt("この URL をコピーしてください", url);
+  }
+}
+
 $("token").value = token();
 $("new-dir").value = localStorage.getItem("baton-dir") || "";
 $("token").addEventListener("input", () => {
@@ -780,6 +794,7 @@ $("create").onclick = createSession;
 $("send").onclick = send;
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
+$("link").onclick = copyLink;
 $("remove").onclick = removeSession;
 $("search").addEventListener("input", () => {
   clearTimeout(state.searchTimer);
@@ -797,8 +812,17 @@ $("text").addEventListener("keydown", (event) => {
   await loadHealth();
   await loadShortcuts();
   await loadSessions(true);
-  const saved = localStorage.getItem("baton-session");
-  if (saved && state.sessions.some((s) => s.id === saved)) await selectSession(saved);
+  const params = new URLSearchParams(location.search);
+  const saved = params.get("session") || localStorage.getItem("baton-session");
+  if (saved && state.sessions.some((s) => s.id === saved)) {
+    await selectSession(saved);
+  } else if (state.sessions.length) {
+    // 端末の TUI で最後に見たセッションを引き継ぐ
+    const recent = [...state.sessions].sort((a, b) =>
+      ((b.viewed || 0) - (a.viewed || 0)) || ((b.updated || 0) - (a.updated || 0))
+    )[0];
+    if (recent) await selectSession(recent.id);
+  }
   setInterval(() => { if (!document.hidden) loadSessions(true); }, 15000);
 })();
 </script>
@@ -1007,6 +1031,7 @@ class Handler(BaseHTTPRequestHandler):
             "directory": location.get("directory"),
             "created": times.get("created"),
             "updated": times.get("updated"),
+            "viewed": times.get("viewed"),
             "archived": bool(times.get("archived")),
             "active": session.get("id") in active,
         }
