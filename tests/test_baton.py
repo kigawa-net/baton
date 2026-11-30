@@ -146,6 +146,14 @@ class BatonTest(unittest.TestCase):
             self.handler(directory).delete_session("ses_new0001")
             self.assertEqual(self.calls[-1][:2], ("DELETE", "/api/session/ses_new0001"))
 
+    def test_interrupt(self):
+        self.fake([("/api/session/ses_test0001/interrupt", {"data": {"interrupted": True}})])
+        result = self.handler("/tmp").interrupt_session("ses_test0001")
+        self.assertEqual(self.calls[-1][:2], ("POST", "/api/session/ses_test0001/interrupt"))
+        self.assertEqual(result, {"ok": True, "interrupted": True})
+        with self.assertRaises(baton.RelayError):
+            self.handler("/tmp").interrupt_session("bogus")
+
 
 if __name__ == "__main__":
     unittest.main()

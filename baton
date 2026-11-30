@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -811,6 +811,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="archive" class="secondary" disabled>アーカイブ</button>
         <button id="link" class="secondary" disabled>リンク</button>
         <button id="copyall" class="secondary" disabled>コピー</button>
+        <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
         <button id="remove" class="secondary danger" disabled>削除</button>
       </div>
     </header>
@@ -1001,12 +1002,14 @@ function updateHeader() {
     $("title").textContent = "セッションを選んでください";
     $("meta").textContent = "";
     for (const id of buttons) $(id).disabled = true;
+    $("stop").disabled = true;
     return;
   }
   $("title").textContent = session.title || session.id;
   $("meta").textContent = session.id + " · " + (session.directory || "?")
     + (session.active ? " · 実行中" : "");
   for (const id of buttons) $(id).disabled = false;
+  $("stop").disabled = !session.active;
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
 }
 
@@ -1454,6 +1457,19 @@ async function loadShortcuts() {
   } catch (error) {}
 }
 
+async function stopSession() {
+  if (!state.current) return;
+  if (!state.current.active && !confirm("実行中の表示ではありませんが、停止リクエストを送りますか？")) return;
+  try {
+    setStatus("停止中…");
+    const data = await api("/sessions/" + state.current.id + "/interrupt", {method: "POST"});
+    setStatus(data.interrupted ? "停止しました" : "実行中の操作はありませんでした");
+    await loadMessages();
+    await loadSessions(true);
+  } catch (error) {
+    fail(error);
+  }
+}
 async function copyLink() {
   if (!state.current) return;
   const url = location.origin + "/?session=" + encodeURIComponent(state.current.id);
@@ -1709,6 +1725,7 @@ $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
 $("copyall").onclick = copyAllMessages;
+$("stop").onclick = stopSession;
 $("remove").onclick = removeSession;
 $("sched-save").onclick = saveSchedule;
 $("sched-del").onclick = deleteSchedule;
@@ -1944,6 +1961,12 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
                 self.send_payload(200, self.run_schedule(parts[1]))
                 return
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "interrupt":
+                if not SESSION_RE.match(parts[1]):
+                    self.send_payload(404, {"error": f"not found: {path}"})
+                    return
+                self.send_payload(200, self.interrupt_session(parts[1]))
+                return
             self.send_payload(404, {"error": f"not found: {path}"})
         except Exception as error:  # noqa: BLE001
             self.send_error_json(error)
@@ -2049,6 +2072,13 @@ class Handler(BaseHTTPRequestHandler):
     def delete_session(self, session_id):
         oc_request("DELETE", f"/api/session/{session_id}")
         return {"ok": True}
+
+    def interrupt_session(self, session_id):
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError("sessionID の形式が不正です。", 400)
+        data = oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
+        interrupted = ((data or {}).get("data") or {}).get("interrupted", True)
+        return {"ok": True, "interrupted": bool(interrupted)}
 
     def list_schedules_route(self):
         with SCHED_LOCK:

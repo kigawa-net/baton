@@ -8,6 +8,7 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - ブラウザ用のチャット UI（セッションの作成・一覧・検索・名前変更・アーカイブ・削除）
 - 会話の Markdown（見出し・リスト・コードブロック・表・リンク）をレンダリング
 - 発言ごとのコピーと会話全体のコピー
+- 実行中の操作の停止（ヘッダーの「停止」ボタン。実行中のみ有効）
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
 
 OpenCode の共有サービス（`~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
@@ -150,6 +151,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `PATCH` | `/schedules/{id}` | 定期送信の更新 |
 | `DELETE` | `/schedules/{id}` | 定期送信の削除 |
 | `POST` | `/schedules/{id}/run` | 定期送信の今すぐ実行 |
+| `POST` | `/sessions/{id}/interrupt` | 実行中の操作を停止 |
 
 ## 定期送信（GUI）
 
