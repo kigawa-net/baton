@@ -1831,6 +1831,9 @@ class Handler(BaseHTTPRequestHandler):
                     "opencode": opencode_health(),
                 })
                 return
+            if path == "/favicon.ico":
+                self.send_payload(204, b"")
+                return
             if not self.authorized(parsed.query):
                 self.send_payload(401, {"error": "unauthorized"})
                 return
