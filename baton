@@ -26,7 +26,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -516,7 +516,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="log" class="log"></div>
 
     <div class="composer">
-      <textarea id="text" placeholder="プロンプト（Ctrl+Enter で送信）。先頭が /review なら定型プロンプトに展開"></textarea>
+      <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行。先頭が /review なら定型プロンプトに展開"></textarea>
       <div class="chips" id="chips"></div>
       <details>
         <summary>添付（ファイル・URL・クリップボード）</summary>
@@ -1016,7 +1016,8 @@ $("search").addEventListener("input", () => {
 });
 $("archived").addEventListener("change", () => loadSessions(true));
 $("text").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+  // IME の変換確定の Enter では送信しない。Shift+Enter は改行。
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     send();
   }
