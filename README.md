@@ -168,6 +168,13 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 - 選択中のセッションが実行中のときは、ヘッダーに「実行中」、ログ下部に「OpenCode が実行中…」を表示
 - 実行中のセッションへの送信は既定でキュー。すぐ割り込みたいときは送信欄の「割り込む（steer）」を選ぶ
 
+## 定期送信（GUI、v0.5.0）
+
+- サイドバーの「定期送信」から cron 形式で登録。プリセット（毎日 8:00、平日 7:00、毎時 0分、毎週月曜 9:00、15分ごと）あり
+- 送信先は「いまのセッション」「新規セッション」「セッションID指定」。有効/無効、編集・削除、「今すぐ実行」対応
+- Baton 本体が 30 秒ごとに照合して送信（Baton 起動中のみ）。保存先は `~/.config/baton/schedules.json`
+- API: `GET/POST /schedules`、`PATCH/DELETE /schedules/{id}`、`POST /schedules/{id}/run`
+
 ## ショートカット
 
 `~/.config/baton/shortcuts.json`
