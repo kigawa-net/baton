@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -728,6 +728,10 @@ INDEX_HTML = r"""<!doctype html>
   .msg.user { border-left:3px solid var(--accent); }
   .msg.assistant { border-left:3px solid var(--blue); }
   .msg .tag { font-size:10px; color:var(--muted); display:block; margin-bottom:3px; }
+  .msg .tagrow { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:3px; }
+  .msg .tagrow .tag { margin-bottom:0; }
+  .msg .copybtn { background:transparent; border:1px solid var(--line); border-radius:4px; color:var(--muted); font-size:10px; padding:1px 6px; width:auto; flex:none; }
+  .msg .copybtn:hover { color:var(--fg); }
   .md p { margin:0 0 .6em; }
   .md p:last-child { margin-bottom:0; }
   .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin:.8em 0 .4em; line-height:1.3; }
@@ -834,6 +838,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="rename" class="secondary" disabled>名前変更</button>
         <button id="archive" class="secondary" disabled>アーカイブ</button>
         <button id="link" class="secondary" disabled>リンク</button>
+        <button id="copyall" class="secondary" disabled>コピー</button>
         <button id="remove" class="secondary danger" disabled>削除</button>
       </div>
     </header>
@@ -896,7 +901,7 @@ INDEX_HTML = r"""<!doctype html>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { sessions: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "" };
+const state = { sessions: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [] };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -987,7 +992,7 @@ function renderSessions() {
 
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "link", "remove", "send"];
+  const buttons = ["rename", "archive", "link", "copyall", "remove", "send"];
   if (!session) {
     $("title").textContent = "セッションを選んでください";
     $("meta").textContent = "";
@@ -1018,6 +1023,7 @@ async function selectSession(id) {
 
 function clearSelection() {
   state.current = null;
+  state.lastMessages = [];
   state.hist = [];
   state.histIdx = 0;
   state.histDraft = "";
@@ -1216,18 +1222,74 @@ function histResetForSession(id, storage) {
 }
 // --- /input history ---
 
+// --- conversation copy (shared, testable) ---
+function formatConversation(messages) {
+  return (messages || [])
+    .map((m) => "## " + (m.role === "user" ? "あなた" : "OpenCode") + "\n\n" + (m.text || ""))
+    .join("\n\n---\n\n");
+}
+// --- /conversation copy ---
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (error) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+}
+
+async function copyMessage(text, button) {
+  const ok = await copyText(text || "");
+  if (!button) {
+    setStatus(ok ? "コピーしました" : "コピーできませんでした");
+    return;
+  }
+  const label = button.textContent;
+  button.textContent = ok ? "✓" : "×";
+  setTimeout(() => { button.textContent = label; }, 1200);
+  if (!ok) setStatus("コピーできませんでした");
+}
+
+async function copyAllMessages() {
+  if (!state.lastMessages || !state.lastMessages.length) {
+    setStatus("コピーする会話がありません");
+    return;
+  }
+  await copyMessage(formatConversation(state.lastMessages), null);
+}
+
 function renderMessages(messages) {
+  state.lastMessages = messages;
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   log.textContent = "";
   for (const message of messages) {
     const div = document.createElement("div");
     div.className = "msg " + message.role;
+    const head = document.createElement("div");
+    head.className = "tagrow";
     const tag = document.createElement("span");
     tag.className = "tag";
     tag.textContent = (message.role === "user" ? "あなた" : "OpenCode")
       + (message.files ? " · 添付 " + message.files + " 件" : "");
-    div.appendChild(tag);
+    head.appendChild(tag);
+    const copy = document.createElement("button");
+    copy.className = "copybtn";
+    copy.textContent = "コピー";
+    copy.title = "この発言をコピー";
+    copy.onclick = () => copyMessage(message.text || "", copy);
+    head.appendChild(copy);
+    div.appendChild(head);
     const body = document.createElement("div");
     body.className = "md";
     try {
@@ -1640,6 +1702,7 @@ $("send").onclick = send;
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
+$("copyall").onclick = copyAllMessages;
 $("remove").onclick = removeSession;
 $("sched-save").onclick = saveSchedule;
 $("sched-del").onclick = deleteSchedule;
