@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -710,9 +710,11 @@ INDEX_HTML = r"""<!doctype html>
   .sched.off { opacity:.55; }
   .sched .t { font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .sched .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .schedform { display:grid; gap:6px; }
-  .schedform input, .schedform textarea, .schedform select { font-size:12px; padding:6px 8px; }
-  .schedform textarea { min-height:56px; }
+  #sched-detail { border-top:1px solid var(--line); background:var(--panel); padding:10px 14px; display:grid; gap:6px; }
+  #sched-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+  #sched-detail h3 button { width:auto; }
+  #sched-detail textarea { min-height:56px; width:100%; }
+  #sched-detail .muted { font-size:12px; }
   .schedrow { display:flex; gap:6px; align-items:center; }
   .schedrow > * { flex:1; min-width:0; }
   .schedrow button { flex:1; }
@@ -790,37 +792,7 @@ INDEX_HTML = r"""<!doctype html>
     <details id="schedbox">
       <summary>定期送信 <span id="sched-count" class="muted"></span></summary>
       <div id="schedules"></div>
-      <div class="schedform">
-        <input id="sched-name" placeholder="名前（例: 朝会要約）">
-        <div class="schedrow">
-          <select id="sched-mode" title="種別">
-            <option value="repeat">繰り返し</option>
-            <option value="once">1回だけ</option>
-          </select>
-          <label class="check"><input id="sched-enabled" type="checkbox" checked> 有効</label>
-        </div>
-        <div class="schedrow" id="sched-cronrow">
-          <select id="sched-preset" title="プリセット">
-            <option value="">プリセット…</option>
-            <option value="0 8 * * *">毎日 8:00</option>
-            <option value="0 7 * * 1-5">平日 7:00</option>
-            <option value="0 * * * *">毎時 0分</option>
-            <option value="0 9 * * 1">毎週月曜 9:00</option>
-            <option value="*/15 * * * *">15分ごと</option>
-          </select>
-          <input id="sched-cron" placeholder="cron（分 時 日 月 曜）例: 0 8 * * *">
-        </div>
-        <input id="sched-runat" type="datetime-local" style="display:none">
-        <div id="sched-target-view" class="muted"></div>
-        <textarea id="sched-text" placeholder="送信する本文（/review も使えます）"></textarea>
-        <div class="schedrow">
-          <button id="sched-save" class="secondary">保存</button>
-          <button id="sched-run" class="secondary" disabled>今すぐ実行</button>
-          <button id="sched-del" class="secondary danger" disabled>削除</button>
-          <button id="sched-clear" class="secondary">新規</button>
-        </div>
-        <div id="sched-status" class="muted"></div>
-      </div>
+      <div class="muted">詳細・編集はチャット側に表示されます。新規は送信欄の「🕐 予約」から。</div>
     </details>
 
     <div class="tokenbox">
@@ -844,6 +816,38 @@ INDEX_HTML = r"""<!doctype html>
     </header>
 
     <div id="log" class="log"></div>
+
+    <div id="sched-detail" style="display:none">
+      <h3><span>定期送信の詳細</span><button id="sched-close" class="secondary">閉じる</button></h3>
+      <input id="sched-name" placeholder="名前（例: 朝会要約）">
+      <div class="schedrow">
+        <select id="sched-mode" title="種別">
+          <option value="repeat">繰り返し</option>
+          <option value="once">1回だけ</option>
+        </select>
+        <label class="check"><input id="sched-enabled" type="checkbox" checked> 有効</label>
+      </div>
+      <div class="schedrow" id="sched-cronrow">
+        <select id="sched-preset" title="プリセット">
+          <option value="">プリセット…</option>
+          <option value="0 8 * * *">毎日 8:00</option>
+          <option value="0 7 * * 1-5">平日 7:00</option>
+          <option value="0 * * * *">毎時 0分</option>
+          <option value="0 9 * * 1">毎週月曜 9:00</option>
+          <option value="*/15 * * * *">15分ごと</option>
+        </select>
+        <input id="sched-cron" placeholder="cron（分 時 日 月 曜）例: 0 8 * * *">
+      </div>
+      <input id="sched-runat" type="datetime-local" style="display:none">
+      <div id="sched-target-view" class="muted"></div>
+      <textarea id="sched-text" placeholder="送信する本文（/review も使えます）"></textarea>
+      <div class="schedrow">
+        <button id="sched-save" class="secondary">保存</button>
+        <button id="sched-run" class="secondary" disabled>今すぐ実行</button>
+        <button id="sched-del" class="secondary danger" disabled>削除</button>
+      </div>
+      <div id="sched-status" class="muted"></div>
+    </div>
 
     <div class="composer">
       <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。先頭が /review なら定型プロンプトに展開"></textarea>
@@ -1574,6 +1578,7 @@ function editSchedule(id) {
   syncSchedMode();
   $("sched-run").disabled = false;
   $("sched-del").disabled = false;
+  $("sched-detail").style.display = "";
   renderSchedules();
 }
 function clearSchedForm() {
@@ -1590,6 +1595,7 @@ function clearSchedForm() {
   $("sched-del").disabled = true;
   schedStatus("");
   syncSchedMode();
+  $("sched-detail").style.display = "none";
   renderSchedules();
 }
 function syncSchedMode() {
@@ -1625,7 +1631,7 @@ async function deleteSchedule() {
   try {
     await api("/schedules/" + schedState.editing, {method: "DELETE"});
     clearSchedForm();
-    schedStatus("削除しました");
+    setStatus("定期送信を削除しました");
     await loadSchedules();
   } catch (error) {
     schedStatus("失敗: " + error.message);
@@ -1707,7 +1713,7 @@ $("remove").onclick = removeSession;
 $("sched-save").onclick = saveSchedule;
 $("sched-del").onclick = deleteSchedule;
 $("sched-run").onclick = runScheduleNow;
-$("sched-clear").onclick = clearSchedForm;
+$("sched-close").onclick = clearSchedForm;
 $("sched-preset").addEventListener("change", () => {
   if ($("sched-preset").value) $("sched-cron").value = $("sched-preset").value;
 });
