@@ -14,19 +14,24 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
-VERSION = "0.4.4"
+VERSION = "0.5.0"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -39,6 +44,9 @@ WORKSPACE = HOME / "dev"
 MAX_ATTACH_BYTES = 20 * 1024 * 1024  # OpenCode API の上限
 MAX_BODY_BYTES = 2 * 1024 * 1024
 SESSION_RE = re.compile(r"^ses[0-9A-Za-z_-]+$")
+SCHEDULES_FILE = CONFIG_DIR / "schedules.json"
+SCHED_ID_RE = re.compile(r"^sch[0-9A-Za-z_-]+$")
+SCHED_LOCK = threading.Lock()
 
 DEFAULT_SHORTCUTS = {
     "review": {
@@ -369,6 +377,217 @@ def int_param(query, name, default, minimum, maximum):
     return min(max(value, minimum), maximum)
 
 
+# ------------------------------------------------------------------ 定期送信
+
+CRON_RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+
+
+def cron_parse_field(field, minimum, maximum):
+    values = set()
+    for part in str(field).split(","):
+        part = part.strip()
+        if not part:
+            raise RelayError(f"cron の形式が不正です: {field!r}", 400)
+        step = 1
+        if "/" in part:
+            part, _, step_s = part.partition("/")
+            try:
+                step = int(step_s)
+            except ValueError:
+                raise RelayError(f"cron の形式が不正です: {field!r}", 400)
+            if step < 1:
+                raise RelayError(f"cron の形式が不正です: {field!r}", 400)
+        if part in ("*", ""):
+            start, end = minimum, maximum
+        elif "-" in part:
+            start_s, _, end_s = part.partition("-")
+            try:
+                start, end = int(start_s), int(end_s)
+            except ValueError:
+                raise RelayError(f"cron の形式が不正です: {field!r}", 400)
+        else:
+            try:
+                start = end = int(part)
+            except ValueError:
+                raise RelayError(f"cron の形式が不正です: {field!r}", 400)
+        if start < minimum or end > maximum or start > end:
+            raise RelayError(f"cron の範囲が不正です: {field!r}", 400)
+        for value in range(start, end + 1, step):
+            values.add(value)
+    if not values:
+        raise RelayError(f"cron の形式が不正です: {field!r}", 400)
+    return values
+
+
+def cron_parse(expr):
+    parts = str(expr or "").split()
+    if len(parts) != 5:
+        raise RelayError("cron は「分 時 日 月 曜日」の5フィールドで指定してください（例: 0 8 * * *）。", 400)
+    return [cron_parse_field(part, minimum, maximum) for part, (minimum, maximum) in zip(parts, CRON_RANGES)]
+
+
+def cron_matches(parsed, moment):
+    minute, hour, day, month, weekday = parsed
+    dow = (moment.isoweekday() % 7)  # 日曜=0
+    return (
+        moment.minute in minute
+        and moment.hour in hour
+        and moment.day in day
+        and moment.month in month
+        and (dow in weekday or (7 in weekday and dow == 0))
+    )
+
+
+def cron_next(expr, start=None):
+    parsed = cron_parse(expr)
+    moment = (start or datetime.datetime.now().astimezone()).replace(second=0, microsecond=0)
+    moment = moment + datetime.timedelta(minutes=1)
+    for _ in range(366 * 24 * 60):
+        if cron_matches(parsed, moment):
+            return moment
+        moment = moment + datetime.timedelta(minutes=1)
+    raise RelayError("cron の次回実行を1年以内に見つけられません。", 400)
+
+
+def load_schedules():
+    if not SCHEDULES_FILE.exists():
+        return []
+    try:
+        data = json.loads(SCHEDULES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RelayError(f"{SCHEDULES_FILE.name} を読めません: {error}", 500)
+    if not isinstance(data, list):
+        raise RelayError(f"{SCHEDULES_FILE.name} は配列にしてください。", 500)
+    return [item for item in data if isinstance(item, dict)]
+
+
+def save_schedules(items):
+    SCHEDULES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(items, ensure_ascii=False, indent=2) + "\n"
+    temporary = SCHEDULES_FILE.with_suffix(".tmp")
+    temporary.write_text(raw, encoding="utf-8")
+    os.replace(temporary, SCHEDULES_FILE)
+
+
+def validate_schedule(body, partial=False):
+    data = {}
+    if not partial or "name" in body:
+        name = body.get("name") or ""
+        if not isinstance(name, str) or not name.strip():
+            raise RelayError("name を指定してください。", 400)
+        data["name"] = name.strip()[:80]
+    if not partial or "cron" in body:
+        cron = body.get("cron") or ""
+        if not isinstance(cron, str):
+            raise RelayError("cron は文字列で指定してください。", 400)
+        cron_parse(cron.strip())
+        data["cron"] = cron.strip()
+    if not partial or "text" in body:
+        text = body.get("text") or ""
+        if not isinstance(text, str) or not text.strip():
+            raise RelayError("text を指定してください。", 400)
+        if len(text) > 20000:
+            raise RelayError("text が長すぎます（20000文字まで）。", 400)
+        data["text"] = text
+    for key in ("directory", "sessionID", "title", "delivery", "agent", "model"):
+        if key in body:
+            data[key] = body[key]
+    if "newSession" in body:
+        data["newSession"] = bool(body["newSession"])
+    if "enabled" in body:
+        data["enabled"] = bool(body["enabled"])
+    if "directory" in data and data["directory"]:
+        data["directory"] = validate_directory(data["directory"])
+    if "sessionID" in data and data["sessionID"]:
+        if not isinstance(data["sessionID"], str) or not SESSION_RE.match(data["sessionID"]):
+            raise RelayError("sessionID の形式が不正です。", 400)
+    if "delivery" in data and data["delivery"] not in (None, "", "steer", "queue"):
+        raise RelayError('delivery は "steer" か "queue" にしてください。', 400)
+    if data.get("sessionID") and data.get("newSession"):
+        raise RelayError("sessionID と newSession は同時に指定できません。", 400)
+    return data
+
+
+def describe_schedule(item):
+    try:
+        nxt = cron_next(item.get("cron", ""), datetime.datetime.now().astimezone())
+        next_run = nxt.isoformat(timespec="minutes")
+    except RelayError:
+        next_run = None
+    return {
+        "id": item.get("id"),
+        "name": item.get("name") or "",
+        "cron": item.get("cron") or "",
+        "text": item.get("text") or "",
+        "directory": item.get("directory"),
+        "sessionID": item.get("sessionID"),
+        "newSession": bool(item.get("newSession")),
+        "title": item.get("title"),
+        "delivery": item.get("delivery"),
+        "enabled": bool(item.get("enabled", True)),
+        "lastRun": item.get("lastRun"),
+        "lastStatus": item.get("lastStatus"),
+        "nextRun": next_run,
+        "createdAt": item.get("createdAt"),
+        "updatedAt": item.get("updatedAt"),
+    }
+
+
+def execute_prompt(body, default_directory):
+    """HTTP 認証を介さずにプロンプト送信を実行する（定期実行用）。"""
+    merged = dict(body or {})
+    if "directory" not in merged or not merged.get("directory"):
+        merged["directory"] = default_directory
+    handler = object.__new__(Handler)
+    handler.server = SimpleNamespace(directory=default_directory)
+    return handler.prompt(merged)
+
+
+def scheduler_loop(default_directory):
+    while True:
+        try:
+            now = datetime.datetime.now().astimezone().replace(second=0, microsecond=0)
+            stamp = now.strftime("%Y-%m-%dT%H:%M")
+            with SCHED_LOCK:
+                items = load_schedules()
+                changed = False
+                for item in items:
+                    if not item.get("enabled", True):
+                        continue
+                    try:
+                        parsed = cron_parse(item.get("cron", ""))
+                    except RelayError:
+                        continue
+                    if not cron_matches(parsed, now):
+                        continue
+                    if item.get("lastRun") == stamp:
+                        continue
+                    try:
+                        result = execute_prompt({
+                            "text": item.get("text") or "",
+                            "directory": item.get("directory") or default_directory,
+                            "sessionID": item.get("sessionID"),
+                            "newSession": bool(item.get("newSession")),
+                            "title": item.get("title"),
+                            "delivery": item.get("delivery"),
+                        }, default_directory)
+                        item["lastStatus"] = {
+                            "ok": True,
+                            "at": stamp,
+                            "sessionID": result.get("sessionID"),
+                        }
+                    except Exception as error:  # noqa: BLE001
+                        item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
+                    item["lastRun"] = stamp
+                    item["updatedAt"] = stamp
+                    changed = True
+                if changed:
+                    save_schedules(items)
+        except Exception as error:  # noqa: BLE001
+            print(f"baton scheduler: {error}", file=sys.stderr)
+        time.sleep(30)
+
+
 # ---------------------------------------------------------------------- 設定
 
 
@@ -427,6 +646,20 @@ INDEX_HTML = r"""<!doctype html>
   .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .session.archived { opacity:.55; }
   .empty { color:var(--muted); font-size:12px; padding:8px; }
+  #schedbox { border-top:1px solid var(--line); padding:6px 12px 10px; max-height:44vh; overflow:auto; }
+  #schedbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:4px 0; }
+  #schedules { display:grid; gap:4px; margin:6px 0; }
+  .sched { text-align:left; background:transparent; border:1px solid var(--line); border-radius:6px; padding:6px 8px; color:var(--fg); width:100%; }
+  .sched.selected { background:#2f3828; }
+  .sched.off { opacity:.55; }
+  .sched .t { font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .sched .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .schedform { display:grid; gap:6px; }
+  .schedform input, .schedform textarea, .schedform select { font-size:12px; padding:6px 8px; }
+  .schedform textarea { min-height:56px; }
+  .schedrow { display:flex; gap:6px; align-items:center; }
+  .schedrow > * { flex:1; min-width:0; }
+  .schedrow button { flex:1; }
   .tokenbox { padding:8px 12px; border-top:1px solid var(--line); }
   main { display:flex; flex-direction:column; min-width:0; min-height:0; }
   header { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); }
@@ -493,6 +726,43 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div id="sessions" class="sessions"></div>
+
+    <details id="schedbox">
+      <summary>定期送信 <span id="sched-count" class="muted"></span></summary>
+      <div id="schedules"></div>
+      <div class="schedform">
+        <input id="sched-name" placeholder="名前（例: 朝会要約）">
+        <div class="schedrow">
+          <select id="sched-preset" title="プリセット">
+            <option value="">プリセット…</option>
+            <option value="0 8 * * *">毎日 8:00</option>
+            <option value="0 7 * * 1-5">平日 7:00</option>
+            <option value="0 * * * *">毎時 0分</option>
+            <option value="0 9 * * 1">毎週月曜 9:00</option>
+            <option value="*/15 * * * *">15分ごと</option>
+          </select>
+          <input id="sched-cron" placeholder="cron（分 時 日 月 曜）例: 0 8 * * *">
+        </div>
+        <div class="schedrow">
+          <select id="sched-target">
+            <option value="current">いまのセッション</option>
+            <option value="new">新規セッション</option>
+            <option value="id">セッションID指定</option>
+          </select>
+          <label class="check"><input id="sched-enabled" type="checkbox" checked> 有効</label>
+        </div>
+        <input id="sched-session" placeholder="ses_…（ID指定のとき）" style="display:none">
+        <input id="sched-dir" placeholder="ディレクトリ（新規のとき、空で既定）">
+        <textarea id="sched-text" placeholder="送信する本文（/review も使えます）"></textarea>
+        <div class="schedrow">
+          <button id="sched-save" class="secondary">保存</button>
+          <button id="sched-run" class="secondary" disabled>今すぐ実行</button>
+          <button id="sched-del" class="secondary danger" disabled>削除</button>
+          <button id="sched-clear" class="secondary">新規</button>
+        </div>
+        <div id="sched-status" class="muted"></div>
+      </div>
+    </details>
 
     <div class="tokenbox">
       <input id="token" type="password" autocomplete="off" placeholder="トークン（通常は空）">
@@ -1043,6 +1313,166 @@ async function copyLink() {
   }
 }
 
+// --- schedules (GUI) ---
+const schedState = { items: [], editing: null };
+function schedStatus(text) { $("sched-status").textContent = text || ""; }
+function fmtSchedTime(value) {
+  if (!value) return "";
+  const date = new Date(value.length === 16 ? value + ":00" : value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString("ja-JP", {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
+}
+async function loadSchedules() {
+  try {
+    const data = await api("/schedules");
+    schedState.items = data.schedules || [];
+    renderSchedules();
+  } catch (error) {
+    schedStatus("一覧の取得に失敗: " + error.message);
+  }
+}
+function renderSchedules() {
+  const box = $("schedules");
+  box.textContent = "";
+  $("sched-count").textContent = schedState.items.length ? "(" + schedState.items.length + ")" : "";
+  if (!schedState.items.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "定期送信はありません";
+    box.appendChild(empty);
+    return;
+  }
+  for (const item of schedState.items) {
+    const button = document.createElement("button");
+    button.className = "sched" + (schedState.editing === item.id ? " selected" : "") + (item.enabled ? "" : " off");
+    const title = document.createElement("div");
+    title.className = "t";
+    title.textContent = (item.enabled ? "" : "⏸ ") + item.name + " · " + item.cron;
+    const meta = document.createElement("div");
+    meta.className = "d";
+    const last = item.lastStatus
+      ? (item.lastStatus.ok ? "前回OK " : "前回NG ") + fmtSchedTime(item.lastStatus.at)
+      : "未実行";
+    meta.textContent = "次回 " + (fmtSchedTime(item.nextRun) || "?") + " · " + last;
+    button.appendChild(title);
+    button.appendChild(meta);
+    button.onclick = () => editSchedule(item.id);
+    box.appendChild(button);
+  }
+}
+function schedFormValue() {
+  const target = $("sched-target").value;
+  const body = {
+    name: $("sched-name").value.trim(),
+    cron: $("sched-cron").value.trim(),
+    text: $("sched-text").value,
+    enabled: $("sched-enabled").checked,
+  };
+  if (target === "id") {
+    body.sessionID = $("sched-session").value.trim();
+  } else if (target === "new") {
+    body.newSession = true;
+    const dir = $("sched-dir").value.trim();
+    if (dir) body.directory = dir;
+    const title = $("sched-name").value.trim();
+    if (title) body.title = title;
+  } else {
+    if (state.current) body.sessionID = state.current.id;
+    else body.newSession = true;
+  }
+  return body;
+}
+function editSchedule(id) {
+  const item = schedState.items.find((s) => s.id === id);
+  if (!item) return;
+  schedState.editing = id;
+  $("sched-name").value = item.name || "";
+  $("sched-cron").value = item.cron || "";
+  $("sched-preset").value = "";
+  $("sched-text").value = item.text || "";
+  $("sched-enabled").checked = !!item.enabled;
+  if (item.sessionID) {
+    $("sched-target").value = "id";
+    $("sched-session").value = item.sessionID;
+  } else if (item.newSession) {
+    $("sched-target").value = "new";
+    $("sched-session").value = "";
+  } else {
+    $("sched-target").value = "current";
+    $("sched-session").value = "";
+  }
+  $("sched-dir").value = item.directory || "";
+  $("sched-run").disabled = false;
+  $("sched-del").disabled = false;
+  renderSchedules();
+}
+function clearSchedForm() {
+  schedState.editing = null;
+  $("sched-name").value = "";
+  $("sched-cron").value = "";
+  $("sched-preset").value = "";
+  $("sched-target").value = "current";
+  $("sched-session").value = "";
+  $("sched-dir").value = "";
+  $("sched-text").value = "";
+  $("sched-enabled").checked = true;
+  $("sched-run").disabled = true;
+  $("sched-del").disabled = true;
+  schedStatus("");
+  renderSchedules();
+}
+async function saveSchedule() {
+  try {
+    const body = schedFormValue();
+    if (!body.name || !body.cron || !body.text.trim()) {
+      schedStatus("名前・cron・本文を入れてください");
+      return;
+    }
+    schedStatus("保存中…");
+    if (schedState.editing) {
+      await api("/schedules/" + schedState.editing, {method: "PATCH", body: JSON.stringify(body)});
+      schedStatus("保存しました");
+    } else {
+      const data = await api("/schedules", {method: "POST", body: JSON.stringify(body)});
+      schedState.editing = data.schedule.id;
+      schedStatus("作成しました");
+    }
+    await loadSchedules();
+  } catch (error) {
+    schedStatus("失敗: " + error.message);
+  }
+}
+async function deleteSchedule() {
+  if (!schedState.editing) return;
+  const item = schedState.items.find((s) => s.id === schedState.editing);
+  if (!item) return;
+  if (!confirm("定期送信「" + item.name + "」を削除しますか？")) return;
+  try {
+    await api("/schedules/" + schedState.editing, {method: "DELETE"});
+    clearSchedForm();
+    schedStatus("削除しました");
+    await loadSchedules();
+  } catch (error) {
+    schedStatus("失敗: " + error.message);
+  }
+}
+async function runScheduleNow() {
+  if (!schedState.editing) return;
+  try {
+    schedStatus("実行中…");
+    const data = await api("/schedules/" + schedState.editing + "/run", {method: "POST"});
+    schedStatus("送信しました: " + (data.sessionID || ""));
+    await loadSchedules();
+  } catch (error) {
+    schedStatus("失敗: " + error.message);
+  }
+}
+function syncSchedTarget() {
+  const target = $("sched-target").value;
+  $("sched-session").style.display = target === "id" ? "" : "none";
+  $("sched-dir").style.display = target === "new" ? "" : "none";
+}
+
 $("token").value = token();
 $("new-dir").value = localStorage.getItem("baton-dir") || "";
 $("token").addEventListener("input", () => {
@@ -1056,6 +1486,14 @@ $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
 $("remove").onclick = removeSession;
+$("sched-save").onclick = saveSchedule;
+$("sched-del").onclick = deleteSchedule;
+$("sched-run").onclick = runScheduleNow;
+$("sched-clear").onclick = clearSchedForm;
+$("sched-preset").addEventListener("change", () => {
+  if ($("sched-preset").value) $("sched-cron").value = $("sched-preset").value;
+});
+$("sched-target").addEventListener("change", syncSchedTarget);
 $("search").addEventListener("input", () => {
   clearTimeout(state.searchTimer);
   state.searchTimer = setTimeout(() => loadSessions(true), 300);
@@ -1093,6 +1531,8 @@ $("text").addEventListener("keydown", (event) => {
   await loadHealth();
   await loadShortcuts();
   await loadSessions(true);
+  await loadSchedules();
+  syncSchedTarget();
   const params = new URLSearchParams(location.search);
   const saved = params.get("session") || localStorage.getItem("baton-session");
   if (saved && state.sessions.some((s) => s.id === saved)) {
@@ -1232,6 +1672,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/messages":
                 self.send_payload(200, self.list_messages(query))
                 return
+            if path == "/schedules":
+                self.send_payload(200, self.list_schedules_route())
+                return
             self.send_payload(404, {"error": f"not found: {path}"})
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
@@ -1249,6 +1692,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/sessions":
                 self.send_payload(200, self.create_session_route(body))
+                return
+            if path == "/schedules":
+                self.send_payload(200, self.create_schedule(body))
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
+                self.send_payload(200, self.run_schedule(parts[1]))
                 return
             self.send_payload(404, {"error": f"not found: {path}"})
         except Exception as error:  # noqa: BLE001
@@ -1268,6 +1718,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(401, {"error": "unauthorized"})
                 return
             parts = path.strip("/").split("/")
+            if len(parts) == 2 and parts[0] == "schedules" and SCHED_ID_RE.match(parts[1]):
+                body = self.read_body() if method == "PATCH" else {}
+                if method == "DELETE":
+                    self.send_payload(200, self.delete_schedule(parts[1]))
+                else:
+                    self.send_payload(200, self.update_schedule(parts[1], body))
+                return
             if len(parts) != 2 or parts[0] != "sessions" or not SESSION_RE.match(parts[1]):
                 self.send_payload(404, {"error": f"not found: {path}"})
                 return
@@ -1348,6 +1805,89 @@ class Handler(BaseHTTPRequestHandler):
     def delete_session(self, session_id):
         oc_request("DELETE", f"/api/session/{session_id}")
         return {"ok": True}
+
+    def list_schedules_route(self):
+        with SCHED_LOCK:
+            items = load_schedules()
+        return {"schedules": [describe_schedule(item) for item in items]}
+
+    def create_schedule(self, body):
+        data = validate_schedule(body or {})
+        now = datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M")
+        item = {
+            "id": "sch_" + secrets.token_hex(8),
+            "enabled": True,
+            "lastRun": None,
+            "lastStatus": None,
+            "createdAt": now,
+            "updatedAt": now,
+            **data,
+        }
+        with SCHED_LOCK:
+            items = load_schedules()
+            items.append(item)
+            save_schedules(items)
+        return {"schedule": describe_schedule(item)}
+
+    def update_schedule(self, sched_id, body):
+        if not SCHED_ID_RE.match(sched_id):
+            raise RelayError("schedule id の形式が不正です。", 400)
+        data = validate_schedule(body or {}, partial=True)
+        if not data:
+            raise RelayError("更新内容を指定してください。", 400)
+        with SCHED_LOCK:
+            items = load_schedules()
+            for item in items:
+                if item.get("id") == sched_id:
+                    item.update(data)
+                    item["updatedAt"] = datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M")
+                    save_schedules(items)
+                    return {"schedule": describe_schedule(item)}
+        raise RelayError("スケジュールが見つかりません。", 404)
+
+    def delete_schedule(self, sched_id):
+        if not SCHED_ID_RE.match(sched_id):
+            raise RelayError("schedule id の形式が不正です。", 400)
+        with SCHED_LOCK:
+            items = load_schedules()
+            rest = [item for item in items if item.get("id") != sched_id]
+            if len(rest) == len(items):
+                raise RelayError("スケジュールが見つかりません。", 404)
+            save_schedules(rest)
+        return {"ok": True}
+
+    def run_schedule(self, sched_id):
+        if not SCHED_ID_RE.match(sched_id):
+            raise RelayError("schedule id の形式が不正です。", 400)
+        with SCHED_LOCK:
+            items = load_schedules()
+            item = next((entry for entry in items if entry.get("id") == sched_id), None)
+            if item is None:
+                raise RelayError("スケジュールが見つかりません。", 404)
+            snapshot = dict(item)
+        try:
+            result = execute_prompt({
+                "text": snapshot.get("text") or "",
+                "directory": snapshot.get("directory") or self.server.directory,
+                "sessionID": snapshot.get("sessionID"),
+                "newSession": bool(snapshot.get("newSession")),
+                "title": snapshot.get("title"),
+                "delivery": snapshot.get("delivery"),
+            }, self.server.directory)
+            status = {"ok": True, "at": datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M"), "sessionID": result.get("sessionID")}
+        except Exception as error:  # noqa: BLE001
+            status = {"ok": False, "at": datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M"), "error": str(error)[:300]}
+            raise RelayError(f"実行に失敗しました: {error}", 502)
+        finally:
+            with SCHED_LOCK:
+                current = load_schedules()
+                for entry in current:
+                    if entry.get("id") == sched_id:
+                        entry["lastStatus"] = status
+                        entry["updatedAt"] = status["at"]
+                        break
+                save_schedules(current)
+        return {"scheduleID": sched_id, "status": status, "sessionID": status.get("sessionID")}
 
     def list_messages(self, query):
         session_id = (query.get("sessionID") or [""])[0]
@@ -1489,6 +2029,8 @@ def main(argv):
     server.require_email = require_email
     server.cors = set(cors)
     server.directory = directory
+    scheduler = threading.Thread(target=scheduler_loop, args=(directory,), daemon=True)
+    scheduler.start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
     try:
         url, _, _ = read_service()

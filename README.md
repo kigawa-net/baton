@@ -144,6 +144,20 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
 | `DELETE` | `/sessions/{id}` | セッション削除 |
 | `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
+| `GET` | `/schedules` | 定期送信の一覧（次回実行つき） |
+| `POST` | `/schedules` | 定期送信の作成（`name`, `cron`, `text`, 送信先） |
+| `PATCH` | `/schedules/{id}` | 定期送信の更新 |
+| `DELETE` | `/schedules/{id}` | 定期送信の削除 |
+| `POST` | `/schedules/{id}/run` | 定期送信の今すぐ実行 |
+
+## 定期送信（GUI）
+
+サイドバーの「定期送信」から cron 形式で登録します。プリセット（毎日 8:00、平日 7:00、毎時 0分など）も選べます。
+
+- 送信先は「いまのセッション」「新規セッション」「セッションID指定」から選ぶ
+- 有効/無効の切り替え、一覧からの編集・削除、「今すぐ実行」に対応
+- Baton 本体が 30 秒ごとに時刻を照合して送信する（Baton の起動中のみ有効）
+- 保存先は `~/.config/baton/schedules.json`
 
 ## セッションの引き継ぎ
 
