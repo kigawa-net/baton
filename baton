@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -469,6 +469,17 @@ def save_schedules(items):
     os.replace(temporary, SCHEDULES_FILE)
 
 
+def parse_runat(value):
+    s = str(value or "").strip().replace("Z", "")
+    try:
+        moment = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        raise RelayError("runAt は YYYY-MM-DDTHH:MM 形式で指定してください。", 400)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.datetime.now().astimezone().tzinfo)
+    return moment.replace(second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M")
+
+
 def validate_schedule(body, partial=False):
     data = {}
     if not partial or "name" in body:
@@ -476,12 +487,27 @@ def validate_schedule(body, partial=False):
         if not isinstance(name, str) or not name.strip():
             raise RelayError("name を指定してください。", 400)
         data["name"] = name.strip()[:80]
-    if not partial or "cron" in body:
-        cron = body.get("cron") or ""
-        if not isinstance(cron, str):
-            raise RelayError("cron は文字列で指定してください。", 400)
-        cron_parse(cron.strip())
-        data["cron"] = cron.strip()
+    has_cron = "cron" in body and body.get("cron")
+    has_runat = "runAt" in body and body.get("runAt")
+    if not partial:
+        if bool(has_cron) == bool(has_runat):
+            raise RelayError("cron と runAt のどちらか一方を指定してください。", 400)
+    elif has_cron and has_runat:
+        raise RelayError("cron と runAt は同時に指定できません。", 400)
+    if "cron" in body:
+        if body.get("cron"):
+            cron = body.get("cron")
+            if not isinstance(cron, str):
+                raise RelayError("cron は文字列で指定してください。", 400)
+            cron_parse(cron.strip())
+            data["cron"] = cron.strip()
+        elif partial:
+            data["cron"] = None
+    if "runAt" in body:
+        if body.get("runAt"):
+            data["runAt"] = parse_runat(body.get("runAt"))
+        elif partial:
+            data["runAt"] = None
     if not partial or "text" in body:
         text = body.get("text") or ""
         if not isinstance(text, str) or not text.strip():
@@ -509,15 +535,24 @@ def validate_schedule(body, partial=False):
 
 
 def describe_schedule(item):
-    try:
-        nxt = cron_next(item.get("cron", ""), datetime.datetime.now().astimezone())
-        next_run = nxt.isoformat(timespec="minutes")
-    except RelayError:
+    runat = item.get("runAt")
+    cron = item.get("cron") or ""
+    if runat:
+        done = item.get("lastRun") == runat
+        next_run = None if done or not item.get("enabled", True) else runat
+    elif cron:
+        try:
+            nxt = cron_next(cron, datetime.datetime.now().astimezone())
+            next_run = nxt.isoformat(timespec="minutes")
+        except RelayError:
+            next_run = None
+    else:
         next_run = None
     return {
         "id": item.get("id"),
         "name": item.get("name") or "",
-        "cron": item.get("cron") or "",
+        "cron": cron,
+        "runAt": runat,
         "text": item.get("text") or "",
         "directory": item.get("directory"),
         "sessionID": item.get("sessionID"),
@@ -554,14 +589,32 @@ def scheduler_loop(default_directory):
                 for item in items:
                     if not item.get("enabled", True):
                         continue
-                    try:
-                        parsed = cron_parse(item.get("cron", ""))
-                    except RelayError:
-                        continue
-                    if not cron_matches(parsed, now):
-                        continue
-                    if item.get("lastRun") == stamp:
-                        continue
+                    runat = item.get("runAt")
+                    if runat:
+                        try:
+                            target = datetime.datetime.fromisoformat(runat)
+                        except ValueError:
+                            continue
+                        if target.tzinfo is None:
+                            target = target.replace(tzinfo=now.tzinfo)
+                        target = target.replace(second=0, microsecond=0)
+                        if now < target:
+                            continue
+                        if item.get("lastRun") == runat:
+                            continue
+                        fired_stamp = runat
+                        one_shot = True
+                    else:
+                        try:
+                            parsed = cron_parse(item.get("cron", ""))
+                        except RelayError:
+                            continue
+                        if not cron_matches(parsed, now):
+                            continue
+                        if item.get("lastRun") == stamp:
+                            continue
+                        fired_stamp = stamp
+                        one_shot = False
                     try:
                         result = execute_prompt({
                             "text": item.get("text") or "",
@@ -578,8 +631,11 @@ def scheduler_loop(default_directory):
                         }
                     except Exception as error:  # noqa: BLE001
                         item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
-                    item["lastRun"] = stamp
+                    item["lastRun"] = fired_stamp
                     item["updatedAt"] = stamp
+                    if one_shot:
+                        # 1回きりは実行後に無効化する（再発火しない）
+                        item["enabled"] = False
                     changed = True
                 if changed:
                     save_schedules(items)
@@ -733,6 +789,13 @@ INDEX_HTML = r"""<!doctype html>
       <div class="schedform">
         <input id="sched-name" placeholder="名前（例: 朝会要約）">
         <div class="schedrow">
+          <select id="sched-mode" title="種別">
+            <option value="repeat">繰り返し</option>
+            <option value="once">1回だけ</option>
+          </select>
+          <label class="check"><input id="sched-enabled" type="checkbox" checked> 有効</label>
+        </div>
+        <div class="schedrow" id="sched-cronrow">
           <select id="sched-preset" title="プリセット">
             <option value="">プリセット…</option>
             <option value="0 8 * * *">毎日 8:00</option>
@@ -743,16 +806,8 @@ INDEX_HTML = r"""<!doctype html>
           </select>
           <input id="sched-cron" placeholder="cron（分 時 日 月 曜）例: 0 8 * * *">
         </div>
-        <div class="schedrow">
-          <select id="sched-target">
-            <option value="current">いまのセッション</option>
-            <option value="new">新規セッション</option>
-            <option value="id">セッションID指定</option>
-          </select>
-          <label class="check"><input id="sched-enabled" type="checkbox" checked> 有効</label>
-        </div>
-        <input id="sched-session" placeholder="ses_…（ID指定のとき）" style="display:none">
-        <input id="sched-dir" placeholder="ディレクトリ（新規のとき、空で既定）">
+        <input id="sched-runat" type="datetime-local" style="display:none">
+        <div id="sched-target-view" class="muted"></div>
         <textarea id="sched-text" placeholder="送信する本文（/review も使えます）"></textarea>
         <div class="schedrow">
           <button id="sched-save" class="secondary">保存</button>
@@ -803,7 +858,38 @@ INDEX_HTML = r"""<!doctype html>
           <option value="queue">キュー</option>
           <option value="steer">割り込む</option>
         </select>
+        <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
         <button id="send" class="primary" disabled>送信</button>
+      </div>
+      <div id="reservebox" style="display:none">
+        <div class="schedrow">
+          <select id="reserve-mode" title="種別">
+            <option value="once">1回だけ</option>
+            <option value="repeat">繰り返し</option>
+          </select>
+          <select id="reserve-target" title="送信先">
+            <option value="current">いまのセッション</option>
+            <option value="new">新規セッション</option>
+          </select>
+        </div>
+        <div class="schedrow" id="reserve-once-row">
+          <input id="reserve-when" type="datetime-local" title="送信日時">
+        </div>
+        <div class="schedrow" id="reserve-repeat-row" style="display:none">
+          <select id="reserve-preset" title="プリセット">
+            <option value="">プリセット…</option>
+            <option value="0 8 * * *">毎日 8:00</option>
+            <option value="0 7 * * 1-5">平日 7:00</option>
+            <option value="0 * * * *">毎時 0分</option>
+            <option value="0 9 * * 1">毎週月曜 9:00</option>
+            <option value="*/15 * * * *">15分ごと</option>
+          </select>
+          <input id="reserve-cron" placeholder="cron（分 時 日 月 曜）">
+        </div>
+        <div class="schedrow">
+          <button id="reserve-save" class="secondary">この内容を予約する</button>
+        </div>
+        <div id="reserve-status" class="muted"></div>
       </div>
     </div>
   </main>
@@ -1347,7 +1433,7 @@ function renderSchedules() {
     button.className = "sched" + (schedState.editing === item.id ? " selected" : "") + (item.enabled ? "" : " off");
     const title = document.createElement("div");
     title.className = "t";
-    title.textContent = (item.enabled ? "" : "⏸ ") + item.name + " · " + item.cron;
+    title.textContent = (item.enabled ? "" : "⏸ ") + item.name + " · " + (item.runAt || item.cron || "");
     const meta = document.createElement("div");
     meta.className = "d";
     const last = item.lastStatus
@@ -1360,26 +1446,54 @@ function renderSchedules() {
     box.appendChild(button);
   }
 }
-function schedFormValue() {
-  const target = $("sched-target").value;
+// --- schedule helpers (shared, testable) ---
+function schedModeOf(item) { return item.runAt ? "once" : "repeat"; }
+function buildSchedBody(input) {
   const body = {
-    name: $("sched-name").value.trim(),
-    cron: $("sched-cron").value.trim(),
+    name: (input.name || "").trim(),
+    text: input.text || "",
+    enabled: input.enabled !== false,
+  };
+  if (input.mode === "once") {
+    body.runAt = (input.runAt || "").trim();
+    body.cron = "";
+  } else {
+    body.cron = (input.cron || "").trim();
+    body.runAt = "";
+  }
+  if (input.target === "id" && input.sessionID) {
+    body.sessionID = input.sessionID.trim();
+  } else if (input.target === "new" || !input.sessionID) {
+    body.newSession = true;
+    if (input.directory) body.directory = input.directory;
+    if (body.name) body.title = body.name;
+  } else {
+    body.sessionID = input.sessionID;
+  }
+  return body;
+}
+// --- /schedule helpers ---
+
+function schedTargetLabel(item) {
+  if (item.sessionID) return "送信先: " + item.sessionID;
+  return "送信先: 新規セッション" + (item.directory ? "（" + item.directory + "）" : "");
+}
+function schedFormValue() {
+  const mode = $("sched-mode").value;
+  const body = buildSchedBody({
+    name: $("sched-name").value,
+    mode,
+    runAt: mode === "once" ? $("sched-runat").value : "",
+    cron: mode === "once" ? "" : $("sched-cron").value,
     text: $("sched-text").value,
     enabled: $("sched-enabled").checked,
-  };
-  if (target === "id") {
-    body.sessionID = $("sched-session").value.trim();
-  } else if (target === "new") {
-    body.newSession = true;
-    const dir = $("sched-dir").value.trim();
-    if (dir) body.directory = dir;
-    const title = $("sched-name").value.trim();
-    if (title) body.title = title;
-  } else {
-    if (state.current) body.sessionID = state.current.id;
-    else body.newSession = true;
-  }
+    target: "keep",
+    sessionID: "",
+  });
+  delete body.sessionID;
+  delete body.newSession;
+  delete body.directory;
+  delete body.title;
   return body;
 }
 function editSchedule(id) {
@@ -1387,21 +1501,15 @@ function editSchedule(id) {
   if (!item) return;
   schedState.editing = id;
   $("sched-name").value = item.name || "";
+  const mode = schedModeOf(item);
+  $("sched-mode").value = mode;
   $("sched-cron").value = item.cron || "";
+  $("sched-runat").value = item.runAt || "";
   $("sched-preset").value = "";
   $("sched-text").value = item.text || "";
   $("sched-enabled").checked = !!item.enabled;
-  if (item.sessionID) {
-    $("sched-target").value = "id";
-    $("sched-session").value = item.sessionID;
-  } else if (item.newSession) {
-    $("sched-target").value = "new";
-    $("sched-session").value = "";
-  } else {
-    $("sched-target").value = "current";
-    $("sched-session").value = "";
-  }
-  $("sched-dir").value = item.directory || "";
+  $("sched-target-view").textContent = schedTargetLabel(item);
+  syncSchedMode();
   $("sched-run").disabled = false;
   $("sched-del").disabled = false;
   renderSchedules();
@@ -1409,23 +1517,29 @@ function editSchedule(id) {
 function clearSchedForm() {
   schedState.editing = null;
   $("sched-name").value = "";
+  $("sched-mode").value = "repeat";
   $("sched-cron").value = "";
+  $("sched-runat").value = "";
   $("sched-preset").value = "";
-  $("sched-target").value = "current";
-  $("sched-session").value = "";
-  $("sched-dir").value = "";
+  $("sched-target-view").textContent = "";
   $("sched-text").value = "";
   $("sched-enabled").checked = true;
   $("sched-run").disabled = true;
   $("sched-del").disabled = true;
   schedStatus("");
+  syncSchedMode();
   renderSchedules();
+}
+function syncSchedMode() {
+  const once = $("sched-mode").value === "once";
+  $("sched-runat").style.display = once ? "" : "none";
+  $("sched-cronrow").style.display = once ? "none" : "";
 }
 async function saveSchedule() {
   try {
     const body = schedFormValue();
-    if (!body.name || !body.cron || !body.text.trim()) {
-      schedStatus("名前・cron・本文を入れてください");
+    if (!body.name || !body.text.trim() || (!body.cron && !body.runAt)) {
+      schedStatus("名前・日時/cron・本文を入れてください");
       return;
     }
     schedStatus("保存中…");
@@ -1433,9 +1547,8 @@ async function saveSchedule() {
       await api("/schedules/" + schedState.editing, {method: "PATCH", body: JSON.stringify(body)});
       schedStatus("保存しました");
     } else {
-      const data = await api("/schedules", {method: "POST", body: JSON.stringify(body)});
-      schedState.editing = data.schedule.id;
-      schedStatus("作成しました");
+      schedStatus("送信欄の「🕐 予約」から登録してください（送信先が必要なため）");
+      return;
     }
     await loadSchedules();
   } catch (error) {
@@ -1467,12 +1580,6 @@ async function runScheduleNow() {
     schedStatus("失敗: " + error.message);
   }
 }
-function syncSchedTarget() {
-  const target = $("sched-target").value;
-  $("sched-session").style.display = target === "id" ? "" : "none";
-  $("sched-dir").style.display = target === "new" ? "" : "none";
-}
-
 $("token").value = token();
 $("new-dir").value = localStorage.getItem("baton-dir") || "";
 $("token").addEventListener("input", () => {
@@ -1480,6 +1587,54 @@ $("token").addEventListener("input", () => {
   loadShortcuts();
   loadSessions(true);
 });
+function reserveStatus(text) { $("reserve-status").textContent = text || ""; }
+function syncReserveMode() {
+  const once = $("reserve-mode").value === "once";
+  $("reserve-once-row").style.display = once ? "" : "none";
+  $("reserve-repeat-row").style.display = once ? "none" : "";
+}
+async function reserveFromComposer() {
+  try {
+    const text = $("text").value;
+    if (!text.trim()) {
+      reserveStatus("先に本文を入力してください");
+      return;
+    }
+    const mode = $("reserve-mode").value;
+    const target = $("reserve-target").value;
+    if (target === "current" && !state.current) {
+      reserveStatus("セッションを選んでください");
+      return;
+    }
+    const name = text.split("\n")[0].slice(0, 24) || "予約送信";
+    const body = buildSchedBody({
+      name,
+      mode,
+      runAt: $("reserve-when").value,
+      cron: $("reserve-cron").value.trim(),
+      text,
+      enabled: true,
+      target,
+      sessionID: target === "current" ? (state.current && state.current.id) : "",
+      directory: "",
+    });
+    if (mode === "once" && !body.runAt) {
+      reserveStatus("日時を指定してください");
+      return;
+    }
+    if (mode !== "once" && !body.cron) {
+      reserveStatus("cron を指定してください");
+      return;
+    }
+    reserveStatus("予約中…");
+    const data = await api("/schedules", {method: "POST", body: JSON.stringify(body)});
+    const when = data.schedule.runAt || data.schedule.cron;
+    reserveStatus("予約しました（" + when + "）");
+    await loadSchedules();
+  } catch (error) {
+    reserveStatus("失敗: " + error.message);
+  }
+}
 $("create").onclick = createSession;
 $("send").onclick = send;
 $("rename").onclick = renameSession;
@@ -1493,7 +1648,23 @@ $("sched-clear").onclick = clearSchedForm;
 $("sched-preset").addEventListener("change", () => {
   if ($("sched-preset").value) $("sched-cron").value = $("sched-preset").value;
 });
-$("sched-target").addEventListener("change", syncSchedTarget);
+$("sched-mode").addEventListener("change", syncSchedMode);
+$("reserve-mode").addEventListener("change", syncReserveMode);
+$("reserve-preset").addEventListener("change", () => {
+  if ($("reserve-preset").value) $("reserve-cron").value = $("reserve-preset").value;
+});
+$("reserve-toggle").onclick = () => {
+  const box = $("reservebox");
+  const show = box.style.display === "none";
+  box.style.display = show ? "" : "none";
+  if (show && !$("reserve-when").value) {
+    const soon = new Date(Date.now() + 60 * 60 * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    $("reserve-when").value = soon.getFullYear() + "-" + pad(soon.getMonth() + 1) + "-" + pad(soon.getDate())
+      + "T" + pad(soon.getHours()) + ":" + pad(soon.getMinutes());
+  }
+};
+$("reserve-save").onclick = reserveFromComposer;
 $("search").addEventListener("input", () => {
   clearTimeout(state.searchTimer);
   state.searchTimer = setTimeout(() => loadSessions(true), 300);
@@ -1532,7 +1703,8 @@ $("text").addEventListener("keydown", (event) => {
   await loadShortcuts();
   await loadSessions(true);
   await loadSchedules();
-  syncSchedTarget();
+  syncSchedMode();
+  syncReserveMode();
   const params = new URLSearchParams(location.search);
   const saved = params.get("session") || localStorage.getItem("baton-session");
   if (saved && state.sessions.some((s) => s.id === saved)) {
@@ -1839,7 +2011,13 @@ class Handler(BaseHTTPRequestHandler):
             items = load_schedules()
             for item in items:
                 if item.get("id") == sched_id:
-                    item.update(data)
+                    for key, value in data.items():
+                        if value is None and key in ("cron", "runAt"):
+                            item.pop(key, None)
+                        else:
+                            item[key] = value
+                    if bool(item.get("cron")) == bool(item.get("runAt")):
+                        raise RelayError("cron と runAt のどちらか一方を指定してください。", 400)
                     item["updatedAt"] = datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M")
                     save_schedules(items)
                     return {"schedule": describe_schedule(item)}
