@@ -172,7 +172,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 
 ## リバースプロキシ配下で公開する
 
-`code.kigawa.net` では、prod クラスタの oauth2-proxy（Keycloak）を経由して
+`baton.kigawa.net` では、prod クラスタの oauth2-proxy（Keycloak）を経由して
 main ホストの Baton に届けている。
 
 ```
