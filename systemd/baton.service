@@ -1,0 +1,12 @@
+[Unit]
+Description=Baton - OpenCode prompt relay
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/baton
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

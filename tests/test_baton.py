@@ -1,0 +1,121 @@
+import importlib.machinery
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+
+
+class BatonTest(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.original = baton.oc_request
+
+    def tearDown(self):
+        baton.oc_request = self.original
+
+    def fake(self, responses):
+        def call(method, path, body=None, timeout=120.0):
+            self.calls.append((method, path, body))
+            for prefix, response in responses:
+                if path.startswith(prefix):
+                    return response
+            raise AssertionError(f"unexpected request: {method} {path}")
+        baton.oc_request = call
+
+    def handler(self, directory):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory=directory)
+        return handler
+
+    def test_shortcut_expansion(self):
+        text, name = baton.expand_shortcut("/review 認証まわり", "/home/kigawa/dev")
+        self.assertEqual(name, "review")
+        self.assertIn("認証まわり", text)
+        self.assertNotIn("{{args}}", text)
+
+    def test_unknown_shortcut_is_passthrough(self):
+        self.assertEqual(baton.expand_shortcut("/nope hello", "/tmp"), ("/nope hello", None))
+
+    def test_attachments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "a.txt"
+            path.write_text("hello", encoding="utf-8")
+            files = baton.resolve_attachments(["a.txt"], directory)
+            self.assertEqual(files[0]["uri"], "file://" + str(path))
+            with self.assertRaises(baton.RelayError):
+                baton.resolve_attachments(["missing.txt"], directory)
+
+    def test_prompt_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "a.txt"
+            path.write_text("hello", encoding="utf-8")
+            self.fake([
+                ("/api/session/active", {"data": {}}),
+                ("/api/session?", {"data": [{
+                    "id": "ses_test0001",
+                    "title": "test",
+                    "time": {"updated": 1},
+                    "location": {"directory": directory},
+                }]}),
+                ("/api/session/ses_test0001/prompt", {"data": {"id": "msg_test0001"}}),
+            ])
+            result = self.handler(directory).prompt({
+                "text": "/review 追加",
+                "files": ["a.txt"],
+            })
+        self.assertEqual(result["sessionID"], "ses_test0001")
+        self.assertEqual(result["expanded"], "review")
+        method, req_path, body = self.calls[-1]
+        self.assertEqual((method, req_path), ("POST", "/api/session/ses_test0001/prompt"))
+        self.assertIn("追加", body["text"])
+        self.assertEqual(body["files"][0]["uri"], "file://" + str(path))
+
+    def test_session_crud(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.fake([
+                ("/api/session?", {"data": [{
+                    "id": "ses_test0001",
+                    "title": "test",
+                    "time": {"created": 1, "updated": 2},
+                    "location": {"directory": directory},
+                }]}),
+                ("/api/session/active", {"data": {}}),
+            ])
+            listed = self.handler(directory).list_sessions({"limit": ["5"], "archived": ["all"]})
+            self.assertEqual(listed["sessions"][0]["id"], "ses_test0001")
+            self.assertFalse(listed["sessions"][0]["archived"])
+
+            self.fake([
+                ("/api/session", {"data": {
+                    "id": "ses_new0001",
+                    "title": "new",
+                    "time": {"created": 1, "updated": 2},
+                    "location": {"directory": directory},
+                }}),
+            ])
+            created = self.handler(directory).create_session_route({
+                "title": "new",
+                "directory": directory,
+            })
+            self.assertEqual(created["session"]["id"], "ses_new0001")
+            self.assertEqual(self.calls[-1][2]["location"], {"directory": directory})
+
+            self.fake([("/api/session/ses_new0001", None)])
+            self.handler(directory).update_session("ses_new0001", {"title": "renamed"})
+            self.assertEqual(self.calls[-1][2], {"title": "renamed"})
+
+            self.fake([("/api/session/ses_new0001", None)])
+            self.handler(directory).delete_session("ses_new0001")
+            self.assertEqual(self.calls[-1][:2], ("DELETE", "/api/session/ses_new0001"))
+
+
+if __name__ == "__main__":
+    unittest.main()

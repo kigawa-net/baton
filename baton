@@ -1,0 +1,1201 @@
+#!/usr/bin/env python3
+"""baton — OpenCode のセッションにプロンプトを送る小さな HTTP サーバー。
+
+できること:
+  - 別端末（スマホ・LAN・Tailscale）やスクリプトから、起動中のセッションへプロンプトを送る
+  - /review のような定型プロンプトをショートカットとして展開する
+  - ローカルのファイル・ディレクトリ・URL・クリップボードの中身を添付する
+
+OpenCode の共有サービス（~/.local/state/opencode/service.json）を Basic 認証で叩く。
+依存は Python 3 の標準ライブラリだけ。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hmac
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "0.2.0"
+HOME = Path.home()
+SERVICE_FILE = HOME / ".local/state/opencode/service.json"
+CONFIG_DIR = HOME / ".config/baton"
+CONFIG_FILE = CONFIG_DIR / "baton.json"
+SHORTCUTS_FILE = CONFIG_DIR / "shortcuts.json"
+# 旧名 opencode-promptd からの移行用。新パスが無いときだけ読む。
+LEGACY_CONFIG_FILE = HOME / ".config/opencode/promptd.json"
+LEGACY_SHORTCUTS_FILE = HOME / ".config/opencode/prompt-shortcuts.json"
+WORKSPACE = HOME / "dev"
+MAX_ATTACH_BYTES = 20 * 1024 * 1024  # OpenCode API の上限
+MAX_BODY_BYTES = 2 * 1024 * 1024
+SESSION_RE = re.compile(r"^ses[0-9A-Za-z_-]+$")
+
+DEFAULT_SHORTCUTS = {
+    "review": {
+        "description": "現在の変更をレビューする",
+        "text": (
+            "現在の作業ツリーの変更をレビューしてください。\n\n"
+            "- バグ、後退、セキュリティ問題を優先して指摘する\n"
+            "- 指摘にはファイルと行番号を添える\n"
+            "- まだ修正はしない\n"
+            "{{args}}"
+        ),
+    },
+    "commit": {
+        "description": "変更をコミットする",
+        "text": (
+            "現在の変更を確認し、意味のある単位でコミットしてください。"
+            "コミットメッセージは変更内容を要約した日本語にしてください。\n"
+            "{{args}}"
+        ),
+    },
+    "test": {
+        "description": "テストを実行して結果をまとめる",
+        "text": (
+            "このリポジトリのテストを実行し、失敗があれば原因を調べて報告してください。"
+            "修正はまだしないでください。\n"
+            "{{args}}"
+        ),
+    },
+    "explain": {
+        "description": "対象のコードを説明する",
+        "text": "次のコードの目的・処理の流れ・注意点を簡潔に説明してください。\n{{args}}",
+    },
+}
+
+
+class RelayError(Exception):
+    def __init__(self, message: str, status: int = 502):
+        super().__init__(message)
+        self.status = status
+
+
+# ---------------------------------------------------------------- OpenCode API
+
+
+def read_service():
+    """OpenCode の URL とパスワードを返す。
+
+    OPENCODE_URL と OPENCODE_PASSWORD を両方設定したときだけ、その接続先を使う。
+    片方だけのときは service.json を使う（OPENCODE_SERVER_PASSWORD が環境に残っていても
+    共有サービスのパスワードを優先するため）。
+    """
+    env_url = os.environ.get("OPENCODE_URL", "").rstrip("/")
+    env_pw = os.environ.get("OPENCODE_PASSWORD") or os.environ.get("OPENCODE_SERVER_PASSWORD") or ""
+    username = os.environ.get("OPENCODE_USERNAME") or "opencode"
+
+    if env_url:
+        if not env_pw:
+            raise RelayError("OPENCODE_URL を指定するときは OPENCODE_PASSWORD も設定してください。", 500)
+        return env_url, username, env_pw
+
+    try:
+        info = json.loads(SERVICE_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise RelayError(
+            "OpenCode の service.json が見つかりません。先に opencode を起動してください。", 503
+        )
+    except (OSError, ValueError) as error:
+        raise RelayError(f"service.json を読めません: {error}", 503)
+
+    url = str(info.get("url") or "").rstrip("/")
+    password = str(info.get("password") or "")
+    if not url:
+        raise RelayError("service.json に url がありません。opencode を再起動してください。", 503)
+    return url, username, password
+
+
+def auth_header(username: str, password: str) -> str:
+    raw = f"{username}:{password}".encode("utf-8")
+    return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
+    """OpenCode の HTTP API を呼ぶ。"""
+    url, username, password = read_service()
+    data = None
+    headers = {
+        "Accept": "application/json",
+        "Authorization": auth_header(username, password),
+        "User-Agent": f"baton/{VERSION}",
+    }
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    request = urllib.request.Request(url + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as error:
+        raw = error.read()
+        detail = raw.decode("utf-8", "replace")
+        try:
+            parsed = json.loads(raw)
+            detail = parsed.get("message") or parsed.get("_tag") or detail
+        except (ValueError, AttributeError):
+            pass
+        status = error.code if 400 <= error.code < 500 else 502
+        raise RelayError(f"OpenCode {method} {path} が {error.code} を返しました: {detail}", status)
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as error:
+        reason = getattr(error, "reason", error)
+        raise RelayError(f"OpenCode に接続できません（{url}）: {reason}", 503)
+
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RelayError("OpenCode の応答が JSON ではありません。", 502)
+
+
+def opencode_health():
+    try:
+        data = oc_request("GET", "/api/info", timeout=5)
+        return {"ok": True, "version": (data or {}).get("version")}
+    except RelayError as error:
+        return {"ok": False, "error": str(error)}
+
+
+# ------------------------------------------------------------------ ショートカット
+
+
+def load_shortcuts():
+    shortcuts = {name: dict(value) for name, value in DEFAULT_SHORTCUTS.items()}
+    path = SHORTCUTS_FILE if SHORTCUTS_FILE.exists() else LEGACY_SHORTCUTS_FILE
+    if not path.exists():
+        return shortcuts
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RelayError(f"{path.name} を読めません: {error}", 500)
+    if not isinstance(raw, dict):
+        raise RelayError(f"{path.name} は {{名前: 文字列 or {{text, description}}}} の形にしてください。", 500)
+    for name, value in raw.items():
+        if isinstance(value, str):
+            shortcuts[str(name)] = {"description": "", "text": value}
+        elif isinstance(value, dict) and isinstance(value.get("text"), str):
+            shortcuts[str(name)] = {
+                "description": str(value.get("description") or ""),
+                "text": value["text"],
+            }
+    return shortcuts
+
+
+def expand_shortcut(text: str, directory: str):
+    """先頭が /名前 なら定型プロンプトに展開する。"""
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return text, None
+    name, _, rest = stripped[1:].partition(" ")
+    name = name.strip()
+    if not name:
+        return text, None
+    shortcuts = load_shortcuts()
+    if name not in shortcuts:
+        return text, None
+
+    rest = rest.strip()
+    template = shortcuts[name]["text"]
+    if "{{args}}" in template:
+        expanded = template.replace("{{args}}", rest)
+    elif rest:
+        expanded = template.rstrip() + "\n\n" + rest
+    else:
+        expanded = template
+    expanded = expanded.replace("{{directory}}", directory).strip()
+    return expanded, name
+
+
+# ---------------------------------------------------------------------- 添付
+
+
+def fetch_remote(url: str):
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"baton/{VERSION}"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            data = response.read(MAX_ATTACH_BYTES + 1)
+            mime = response.headers.get_content_type() or "application/octet-stream"
+    except urllib.error.HTTPError as error:
+        raise RelayError(f"URL を取得できません（{error.code}）: {url}", 400)
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as error:
+        raise RelayError(f"URL を取得できません: {url}（{error}）", 400)
+    if len(data) > MAX_ATTACH_BYTES:
+        raise RelayError(f"URL の内容が 20MB を超えています: {url}", 400)
+
+    name = Path(urllib.parse.urlparse(url).path).name or "download"
+    encoded = base64.b64encode(data).decode("ascii")
+    return {"uri": f"data:{mime};base64,{encoded}", "name": name, "description": url}
+
+
+def resolve_attachments(items, directory: str):
+    files = []
+    for raw in items or []:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        item = raw.strip()
+        if item.startswith(("http://", "https://")):
+            files.append(fetch_remote(item))
+            continue
+        if item.startswith(("file:", "data:", "media:")):
+            files.append({"uri": item})
+            continue
+
+        path = Path(item).expanduser()
+        if not path.is_absolute():
+            path = Path(directory) / path
+        try:
+            path = path.resolve()
+        except OSError as error:
+            raise RelayError(f"パスを解決できません: {item}（{error}）", 400)
+        if not path.exists():
+            raise RelayError(f"ファイルが見つかりません: {item}", 400)
+        uri = "file://" + urllib.parse.quote(str(path), safe="/")
+        files.append({"uri": uri, "name": path.name})
+    return files
+
+
+def clipboard_text():
+    commands = [
+        ["wl-paste", "--no-newline"],
+        ["xclip", "-o", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--output"],
+        ["pbpaste"],
+    ]
+    for command in commands:
+        try:
+            result = subprocess.run(command, capture_output=True, timeout=5)
+        except (FileNotFoundError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0 and result.stdout:
+            return result.stdout.decode("utf-8", "replace")
+    raise RelayError(
+        "クリップボードを読めませんでした（wl-paste / xclip / xsel / pbpaste のどれも使えないか、空です）。",
+        400,
+    )
+
+
+# -------------------------------------------------------------------- セッション
+
+
+def create_session(directory, title=None, agent=None, model=None):
+    body = {}
+    if title:
+        body["title"] = title
+    if directory:
+        body["location"] = {"directory": directory}
+    if agent:
+        body["agent"] = agent
+    if model:
+        body["model"] = parse_model(model)
+    data = oc_request("POST", "/api/session", body)
+    session = (data or {}).get("data") or {}
+    if not session.get("id"):
+        raise RelayError("セッションを作成できませんでした。", 502)
+    return session
+
+
+def parse_model(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and "/" in value:
+        provider, _, model = value.partition("/")
+        return {"providerID": provider, "id": model}
+    raise RelayError('model は "provider/model" の形式で指定してください。', 400)
+
+
+def choose_session(directory, session_id=None, new_session=False, title=None, agent=None, model=None):
+    if session_id:
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError(f"sessionID の形式が不正です: {session_id}", 400)
+        return session_id, "given"
+    if new_session:
+        return create_session(directory, title, agent, model)["id"], "new"
+
+    try:
+        active = set(((oc_request("GET", "/api/session/active", timeout=10) or {}).get("data") or {}).keys())
+    except RelayError:
+        active = set()
+
+    params = {"limit": "50", "order": "desc", "archived": "false"}
+    if directory:
+        params["directory"] = directory
+    try:
+        listing = ((oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=15) or {}).get("data") or [])
+    except RelayError:
+        listing = []
+
+    for session in listing:
+        if session.get("id") in active:
+            return session["id"], "active"
+    if listing:
+        return listing[0]["id"], "recent"
+    return create_session(directory, title, agent, model)["id"], "new"
+
+
+def validate_directory(value):
+    if not value:
+        return None
+    path = Path(str(value)).expanduser()
+    if not path.is_absolute():
+        raise RelayError("directory は絶対パスで指定してください。", 400)
+    try:
+        path = path.resolve()
+    except OSError as error:
+        raise RelayError(f"directory を解決できません: {error}", 400)
+    if not path.is_dir():
+        raise RelayError(f"directory が存在しません: {path}", 400)
+    return str(path)
+
+
+def int_param(query, name, default, minimum, maximum):
+    raw = (query.get(name) or [str(default)])[0]
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise RelayError(f"{name} は整数で指定してください。", 400)
+    return min(max(value, minimum), maximum)
+
+
+# ---------------------------------------------------------------------- 設定
+
+
+def load_config():
+    path = CONFIG_FILE if CONFIG_FILE.exists() else LEGACY_CONFIG_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RelayError(f"{path.name} を読めません: {error}", 500)
+    return data if isinstance(data, dict) else {}
+
+
+# ---------------------------------------------------------------------- ハンドラ
+
+
+INDEX_HTML = r"""<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baton</title>
+<style>
+  :root { color-scheme: dark; --bg:#1b1f1a; --panel:#20261c; --fg:#d8d3c4; --muted:#8f9488; --line:#39402f; --accent:#a7c080; --blue:#7a9eb1; --danger:#e67e80; --input:#242a20; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.55 system-ui, "Noto Sans JP", sans-serif; }
+  .app { display:grid; grid-template-columns:320px minmax(0,1fr); height:100vh; }
+  aside { border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; background:var(--panel); }
+  .brand { padding:12px; font-weight:700; color:var(--accent); display:flex; justify-content:space-between; align-items:center; }
+  .brand .online { color:var(--accent); }
+  .brand .offline { color:var(--danger); }
+  .newbox { padding:0 12px 10px; display:grid; gap:6px; }
+  input, textarea, select, button { background:var(--input); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 9px; font:inherit; }
+  textarea { resize:vertical; }
+  button { cursor:pointer; }
+  button.primary { background:var(--accent); color:#1b1f1a; border:0; font-weight:600; }
+  button.secondary { background:var(--input); width:auto; padding:5px 9px; font-size:12px; }
+  button.danger { color:var(--danger); }
+  button:disabled { opacity:.45; cursor:default; }
+  .filter { padding:0 12px 8px; display:flex; gap:6px; align-items:center; }
+  .filter input { flex:1; min-width:0; }
+  .check { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap; }
+  .sessions { flex:1; overflow:auto; min-height:0; padding:0 6px 8px; }
+  .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:7px 8px; margin:2px 0; color:var(--fg); }
+  .session:hover { background:var(--input); }
+  .session.selected { background:#2f3828; outline:1px solid var(--line); }
+  .session .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .session.archived { opacity:.55; }
+  .empty { color:var(--muted); font-size:12px; padding:8px; }
+  .tokenbox { padding:8px 12px; border-top:1px solid var(--line); }
+  main { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  header { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); }
+  .titles { min-width:0; }
+  #title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #meta { font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .log { flex:1; overflow:auto; min-height:0; padding:14px; }
+  .msg { margin:0 0 10px; padding:9px 11px; border-radius:8px; background:var(--panel); white-space:pre-wrap; word-break:break-word; }
+  .msg.user { border-left:3px solid var(--accent); }
+  .msg.assistant { border-left:3px solid var(--blue); }
+  .msg .tag { font-size:10px; color:var(--muted); display:block; margin-bottom:3px; }
+  .composer { border-top:1px solid var(--line); padding:10px 14px; display:grid; gap:6px; }
+  .composer > textarea { min-height:76px; }
+  .chips { display:flex; flex-wrap:wrap; gap:5px; }
+  .chips button { width:auto; padding:2px 7px; font-size:11px; }
+  .composer details { font-size:12px; color:var(--muted); }
+  .composer details textarea { min-height:44px; width:100%; margin:3px 0 6px; }
+  .sendrow { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  #status { font-size:12px; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .muted { color:var(--muted); }
+  @media (max-width:760px) {
+    .app { grid-template-columns:1fr; grid-template-rows:42vh 58vh; }
+    aside { border-right:0; border-bottom:1px solid var(--line); }
+    .actions button { padding:4px 6px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand"><span>Baton</span><span id="health" class="muted">…</span></div>
+
+    <div class="newbox">
+      <input id="new-title" placeholder="新しいセッション名（任意）">
+      <input id="new-dir" placeholder="ディレクトリ（例: /home/kigawa/dev/repo）">
+      <button id="create" class="primary">＋ セッションを作成</button>
+    </div>
+
+    <div class="filter">
+      <input id="search" type="text" placeholder="タイトルで検索">
+      <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
+    </div>
+
+    <div id="sessions" class="sessions"></div>
+
+    <div class="tokenbox">
+      <input id="token" type="password" autocomplete="off" placeholder="トークン（通常は空）">
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <div class="titles">
+        <div id="title">セッションを選んでください</div>
+        <div id="meta" class="muted"></div>
+      </div>
+      <div class="actions">
+        <button id="rename" class="secondary" disabled>名前変更</button>
+        <button id="archive" class="secondary" disabled>アーカイブ</button>
+        <button id="remove" class="secondary danger" disabled>削除</button>
+      </div>
+    </header>
+
+    <div id="log" class="log"></div>
+
+    <div class="composer">
+      <textarea id="text" placeholder="プロンプト（Ctrl+Enter で送信）。先頭が /review なら定型プロンプトに展開"></textarea>
+      <div class="chips" id="chips"></div>
+      <details>
+        <summary>添付（ファイル・URL・クリップボード）</summary>
+        <label>ファイル（1行1件。絶対パスか、セッションのディレクトリからの相対パス）</label>
+        <textarea id="files" placeholder="/tmp/screenshot.png"></textarea>
+        <label>URL（1行1件。内容を取得して添付）</label>
+        <textarea id="urls" placeholder="https://example.com/article"></textarea>
+        <label class="check"><input id="clip" type="checkbox"> サーバーのクリップボードを本文末尾に足す</label>
+      </details>
+      <div class="sendrow">
+        <span id="status" class="muted"></span>
+        <button id="send" class="primary" disabled>送信</button>
+      </div>
+    </div>
+  </main>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { sessions: [], current: null, poll: null, searchTimer: null };
+
+function token() { return localStorage.getItem("baton-token") || ""; }
+function setStatus(text) { $("status").textContent = text || ""; }
+function fail(error) { setStatus("失敗: " + (error && error.message ? error.message : error)); }
+
+async function api(path, options) {
+  options = options || {};
+  options.headers = Object.assign({"Content-Type": "application/json"}, options.headers || {});
+  if (token()) options.headers["X-Prompt-Token"] = token();
+  const response = await fetch(path, options);
+  const data = await response.json().catch(() => ({error: response.statusText}));
+  if (!response.ok) throw new Error(data.error || response.statusText);
+  return data;
+}
+function lines(value) { return value.split("\n").map((s) => s.trim()).filter(Boolean); }
+function shortDir(dir) {
+  if (!dir) return "?";
+  const parts = dir.split("/").filter(Boolean);
+  return parts.slice(-2).join("/");
+}
+function fmtTime(ms) {
+  if (!ms) return "";
+  const minutes = (Date.now() - ms) / 60000;
+  if (minutes < 60) return Math.max(0, Math.round(minutes)) + "分前";
+  if (minutes < 60 * 24) return Math.round(minutes / 60) + "時間前";
+  return new Date(ms).toLocaleDateString("ja-JP");
+}
+
+async function loadHealth() {
+  try {
+    const data = await api("/health");
+    const ok = data.opencode && data.opencode.ok;
+    $("health").textContent = ok ? "online" : "offline";
+    $("health").className = ok ? "online" : "offline";
+    if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || data.directory || "";
+  } catch (error) {
+    $("health").textContent = "offline";
+    $("health").className = "offline";
+  }
+}
+
+async function loadSessions(quiet) {
+  try {
+    const params = new URLSearchParams({limit: "50"});
+    const query = $("search").value.trim();
+    if (query) params.set("search", query);
+    params.set("archived", $("archived").checked ? "all" : "false");
+    const data = await api("/sessions?" + params.toString());
+    state.sessions = data.sessions || [];
+    renderSessions();
+    if (state.current) {
+      const fresh = state.sessions.find((s) => s.id === state.current.id);
+      if (fresh) { state.current = fresh; updateHeader(); }
+    }
+  } catch (error) {
+    if (!quiet) fail(error);
+  }
+}
+
+function renderSessions() {
+  const box = $("sessions");
+  box.textContent = "";
+  if (!state.sessions.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "セッションがありません";
+    box.appendChild(empty);
+    return;
+  }
+  for (const session of state.sessions) {
+    const item = document.createElement("button");
+    item.className = "session"
+      + (state.current && state.current.id === session.id ? " selected" : "")
+      + (session.archived ? " archived" : "");
+    const title = document.createElement("div");
+    title.className = "t";
+    title.textContent = (session.active ? "● " : "") + (session.title || session.id);
+    const meta = document.createElement("div");
+    meta.className = "d";
+    meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
+      + (session.archived ? " · アーカイブ" : "");
+    item.appendChild(title);
+    item.appendChild(meta);
+    item.onclick = () => selectSession(session.id);
+    box.appendChild(item);
+  }
+}
+
+function updateHeader() {
+  const session = state.current;
+  const buttons = ["rename", "archive", "remove", "send"];
+  if (!session) {
+    $("title").textContent = "セッションを選んでください";
+    $("meta").textContent = "";
+    for (const id of buttons) $(id).disabled = true;
+    return;
+  }
+  $("title").textContent = session.title || session.id;
+  $("meta").textContent = session.id + " · " + (session.directory || "?");
+  for (const id of buttons) $(id).disabled = false;
+  $("archive").textContent = session.archived ? "復元" : "アーカイブ";
+}
+
+async function selectSession(id) {
+  const session = state.sessions.find((s) => s.id === id);
+  if (!session) return;
+  state.current = session;
+  localStorage.setItem("baton-session", session.id);
+  localStorage.setItem("baton-dir", session.directory || "");
+  if (session.directory) $("new-dir").value = session.directory;
+  updateHeader();
+  renderSessions();
+  try { await loadMessages(); } catch (error) { fail(error); }
+}
+
+function clearSelection() {
+  state.current = null;
+  localStorage.removeItem("baton-session");
+  updateHeader();
+  renderSessions();
+  $("log").textContent = "";
+}
+
+async function loadMessages() {
+  if (!state.current) return;
+  const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=100");
+  renderMessages(data.messages || []);
+}
+
+function renderMessages(messages) {
+  const log = $("log");
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  log.textContent = "";
+  for (const message of messages) {
+    const div = document.createElement("div");
+    div.className = "msg " + message.role;
+    const tag = document.createElement("span");
+    tag.className = "tag";
+    tag.textContent = (message.role === "user" ? "あなた" : "OpenCode")
+      + (message.files ? " · 添付 " + message.files + " 件" : "");
+    div.appendChild(tag);
+    div.appendChild(document.createTextNode(message.text || ""));
+    log.appendChild(div);
+  }
+  if (atBottom || !messages.length) log.scrollTop = log.scrollHeight;
+}
+
+async function createSession() {
+  try {
+    const body = {};
+    const title = $("new-title").value.trim();
+    const directory = $("new-dir").value.trim();
+    if (title) body.title = title;
+    if (directory) body.directory = directory;
+    setStatus("セッションを作成中…");
+    const data = await api("/sessions", {method: "POST", body: JSON.stringify(body)});
+    $("new-title").value = "";
+    $("search").value = "";
+    if (body.directory) localStorage.setItem("baton-dir", body.directory);
+    setStatus("作成しました: " + (data.session.title || data.session.id));
+    await loadSessions(true);
+    await selectSession(data.session.id);
+  } catch (error) { fail(error); }
+}
+
+async function renameSession() {
+  if (!state.current) return;
+  const id = state.current.id;
+  const title = prompt("新しいタイトル", state.current.title || "");
+  if (title === null) return;
+  try {
+    await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({title})});
+    setStatus("名前を変更しました");
+    await loadSessions(true);
+    await selectSession(id);
+  } catch (error) { fail(error); }
+}
+
+async function toggleArchive() {
+  if (!state.current) return;
+  const id = state.current.id;
+  const archived = !state.current.archived;
+  try {
+    await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({archived})});
+    setStatus(archived ? "アーカイブしました" : "復元しました");
+    await loadSessions(true);
+    if (state.sessions.some((s) => s.id === id)) await selectSession(id);
+    else clearSelection();
+  } catch (error) { fail(error); }
+}
+
+async function removeSession() {
+  if (!state.current) return;
+  const session = state.current;
+  if (!confirm("セッション「" + (session.title || session.id) + "」を削除しますか？")) return;
+  try {
+    await api("/sessions/" + session.id, {method: "DELETE"});
+    clearSelection();
+    setStatus("削除しました");
+    await loadSessions(true);
+  } catch (error) { fail(error); }
+}
+
+async function send() {
+  if (!state.current) return;
+  const text = $("text").value;
+  const files = lines($("files").value);
+  const urls = lines($("urls").value);
+  const clipboard = $("clip").checked;
+  if (!text.trim() && !files.length && !urls.length && !clipboard) return;
+  $("send").disabled = true;
+  setStatus("送信中…");
+  try {
+    const data = await api("/prompt", {
+      method: "POST",
+      body: JSON.stringify({text, sessionID: state.current.id, files, urls, clipboard}),
+    });
+    $("text").value = "";
+    setStatus("送信しました" + (data.expanded ? "（/" + data.expanded + " を展開）" : ""));
+    await loadMessages();
+    startPolling();
+  } catch (error) {
+    fail(error);
+  } finally {
+    $("send").disabled = false;
+  }
+}
+
+function startPolling() {
+  if (state.poll) clearInterval(state.poll);
+  const deadline = Date.now() + 120000;
+  state.poll = setInterval(async () => {
+    if (Date.now() > deadline || !state.current) {
+      clearInterval(state.poll);
+      state.poll = null;
+      return;
+    }
+    try { await loadMessages(); } catch (error) {}
+  }, 3000);
+}
+
+async function loadShortcuts() {
+  try {
+    const data = await api("/shortcuts");
+    const box = $("chips");
+    box.textContent = "";
+    for (const [name, info] of Object.entries(data.shortcuts || {})) {
+      const button = document.createElement("button");
+      button.className = "secondary";
+      button.textContent = "/" + name;
+      button.title = info.description || "";
+      button.onclick = () => {
+        const textarea = $("text");
+        textarea.value = "/" + name + " " + textarea.value.replace(/^\/\S+\s*/, "");
+        textarea.focus();
+      };
+      box.appendChild(button);
+    }
+  } catch (error) {}
+}
+
+$("token").value = token();
+$("new-dir").value = localStorage.getItem("baton-dir") || "";
+$("token").addEventListener("input", () => {
+  localStorage.setItem("baton-token", $("token").value.trim());
+  loadShortcuts();
+  loadSessions(true);
+});
+$("create").onclick = createSession;
+$("send").onclick = send;
+$("rename").onclick = renameSession;
+$("archive").onclick = toggleArchive;
+$("remove").onclick = removeSession;
+$("search").addEventListener("input", () => {
+  clearTimeout(state.searchTimer);
+  state.searchTimer = setTimeout(() => loadSessions(true), 300);
+});
+$("archived").addEventListener("change", () => loadSessions(true));
+$("text").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    send();
+  }
+});
+
+(async function init() {
+  await loadHealth();
+  await loadShortcuts();
+  await loadSessions(true);
+  const saved = localStorage.getItem("baton-session");
+  if (saved && state.sessions.some((s) => s.id === saved)) await selectSession(saved);
+  setInterval(() => { if (!document.hidden) loadSessions(true); }, 15000);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = f"baton/{VERSION}"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+
+    # ------------------------------------------------------------- helpers
+
+    def send_payload(self, status, payload, content_type="application/json; charset=utf-8"):
+        if isinstance(payload, (dict, list)):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        elif isinstance(payload, bytes):
+            raw = payload
+        else:
+            raw = str(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        origin = self.headers.get("Origin")
+        allowed = self.server.cors
+        if origin and ("*" in allowed or origin in allowed):
+            self.send_header("Access-Control-Allow-Origin", origin if origin in allowed else "*")
+            self.send_header("Vary", "Origin")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(raw)
+
+    def send_error_json(self, error):
+        status = error.status if isinstance(error, RelayError) else 500
+        self.send_payload(status, {"error": str(error)})
+
+    def authorized(self, query):
+        token = self.server.token
+        email = self.server.require_email
+        if not token and not email:
+            return True
+        supplied = self.headers.get("X-Prompt-Token") or ""
+        authorization = self.headers.get("Authorization") or ""
+        if authorization.lower().startswith("bearer "):
+            supplied = authorization[7:]
+        if not supplied:
+            supplied = urllib.parse.parse_qs(query).get("token", [""])[0]
+        if token and not hmac.compare_digest(str(supplied).encode("utf-8"), str(token).encode("utf-8")):
+            return False
+        if email:
+            # oauth2-proxy の --set-xauthrequest が付けるヘッダー。
+            supplied_email = (self.headers.get("X-Auth-Request-Email") or "").strip().lower()
+            if supplied_email != email.lower():
+                return False
+        return True
+
+    def read_body(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise RelayError("Content-Length が不正です。", 400)
+        if length > MAX_BODY_BYTES:
+            raise RelayError("リクエストが大きすぎます（2MB まで）。", 413)
+        raw = self.rfile.read(length) if length else b""
+        if not raw:
+            return {}
+        content_type = (self.headers.get("Content-Type") or "").lower()
+        if content_type.startswith("text/plain"):
+            return {"text": raw.decode("utf-8", "replace")}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise RelayError("JSON が不正です。", 400)
+        if not isinstance(data, dict):
+            raise RelayError("JSON はオブジェクトにしてください。", 400)
+        return data
+
+    # --------------------------------------------------------------- routes
+
+    def do_OPTIONS(self):
+        origin = self.headers.get("Origin")
+        allowed = self.server.cors
+        if origin and ("*" in allowed or origin in allowed):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", origin if origin in allowed else "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Prompt-Token, Authorization")
+            self.send_header("Vary", "Origin")
+            self.end_headers()
+            return
+        self.send_response(403)
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            if path == "/":
+                self.send_payload(200, INDEX_HTML, "text/html; charset=utf-8")
+                return
+            if path == "/health":
+                self.send_payload(200, {
+                    "ok": True,
+                    "version": VERSION,
+                    "directory": self.server.directory,
+                    "opencode": opencode_health(),
+                })
+                return
+            if not self.authorized(parsed.query):
+                self.send_payload(401, {"error": "unauthorized"})
+                return
+
+            if path == "/shortcuts":
+                self.send_payload(200, {"shortcuts": load_shortcuts()})
+                return
+            if path == "/sessions":
+                self.send_payload(200, self.list_sessions(query))
+                return
+            if path == "/messages":
+                self.send_payload(200, self.list_messages(query))
+                return
+            self.send_payload(404, {"error": f"not found: {path}"})
+        except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
+            self.send_error_json(error)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        try:
+            if not self.authorized(parsed.query):
+                self.send_payload(401, {"error": "unauthorized"})
+                return
+            body = self.read_body()
+            if path == "/prompt":
+                self.send_payload(200, self.prompt(body))
+                return
+            if path == "/sessions":
+                self.send_payload(200, self.create_session_route(body))
+                return
+            self.send_payload(404, {"error": f"not found: {path}"})
+        except Exception as error:  # noqa: BLE001
+            self.send_error_json(error)
+
+    def do_PATCH(self):
+        self.mutate_session("PATCH")
+
+    def do_DELETE(self):
+        self.mutate_session("DELETE")
+
+    def mutate_session(self, method):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        try:
+            if not self.authorized(parsed.query):
+                self.send_payload(401, {"error": "unauthorized"})
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) != 2 or parts[0] != "sessions" or not SESSION_RE.match(parts[1]):
+                self.send_payload(404, {"error": f"not found: {path}"})
+                return
+            session_id = parts[1]
+            if method == "DELETE":
+                self.send_payload(200, self.delete_session(session_id))
+            else:
+                self.send_payload(200, self.update_session(session_id, self.read_body()))
+        except Exception as error:  # noqa: BLE001
+            self.send_error_json(error)
+
+    # ----------------------------------------------------------- operations
+
+    def list_sessions(self, query):
+        limit = int_param(query, "limit", 50, 1, 50)
+        directory = query.get("directory", [None])[0]
+        directory = validate_directory(directory) if directory else None
+        search = (query.get("search") or [""])[0].strip()
+        archived = (query.get("archived") or ["false"])[0]
+
+        params = {"limit": str(limit), "order": "desc"}
+        if directory:
+            params["directory"] = directory
+        if search:
+            params["search"] = search
+        if archived in ("true", "false"):
+            params["archived"] = archived
+
+        data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
+        sessions = (data or {}).get("data") or []
+        try:
+            active = set(((oc_request("GET", "/api/session/active", timeout=10) or {}).get("data") or {}).keys())
+        except RelayError:
+            active = set()
+        return {"sessions": [self.simplify_session(session, active) for session in sessions]}
+
+    def simplify_session(self, session, active):
+        location = session.get("location") or {}
+        times = session.get("time") or {}
+        return {
+            "id": session.get("id"),
+            "title": session.get("title") or "",
+            "directory": location.get("directory"),
+            "created": times.get("created"),
+            "updated": times.get("updated"),
+            "archived": bool(times.get("archived")),
+            "active": session.get("id") in active,
+        }
+
+    def create_session_route(self, body):
+        directory = validate_directory(body.get("directory") or self.server.directory)
+        title = body.get("title")
+        if title is not None and not isinstance(title, str):
+            raise RelayError("title は文字列で指定してください。", 400)
+        session = create_session(
+            directory,
+            title=(title or None),
+            agent=body.get("agent"),
+            model=body.get("model"),
+        )
+        return {"session": self.simplify_session(session, set())}
+
+    def update_session(self, session_id, body):
+        payload = {}
+        if "title" in body:
+            title = body["title"]
+            if title is not None and not isinstance(title, str):
+                raise RelayError("title は文字列で指定してください。", 400)
+            payload["title"] = title
+        if "archived" in body:
+            payload["archived"] = bool(body["archived"])
+        if not payload:
+            raise RelayError("title か archived を指定してください。", 400)
+        oc_request("PATCH", f"/api/session/{session_id}", payload)
+        return {"ok": True}
+
+    def delete_session(self, session_id):
+        oc_request("DELETE", f"/api/session/{session_id}")
+        return {"ok": True}
+
+    def list_messages(self, query):
+        session_id = (query.get("sessionID") or [""])[0]
+        if not SESSION_RE.match(session_id):
+            raise RelayError("sessionID が不正です。", 400)
+        limit = int_param(query, "limit", 20, 1, 100)
+        params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?" + params, timeout=30
+        )
+        messages = list((data or {}).get("data") or [])
+        messages.reverse()
+        result = []
+        for message in messages:
+            kind = message.get("type")
+            if kind == "user":
+                payload = message.get("payload") or {}
+                result.append({
+                    "role": "user",
+                    "id": message.get("id"),
+                    "text": payload.get("text") or "",
+                    "files": len(payload.get("files") or []),
+                })
+            elif kind == "assistant":
+                text = "\n".join(
+                    part.get("text") or ""
+                    for part in message.get("content") or []
+                    if part.get("type") == "text"
+                )
+                if text.strip():
+                    result.append({"role": "assistant", "id": message.get("id"), "text": text})
+        return {"sessionID": session_id, "messages": result}
+
+    def prompt(self, body):
+        directory = validate_directory(body.get("directory") or self.server.directory)
+        text = body.get("text") or body.get("prompt") or ""
+        if not isinstance(text, str):
+            raise RelayError("text は文字列で指定してください。", 400)
+
+        if body.get("clipboard"):
+            clip = clipboard_text()
+            text = (text.rstrip() + "\n\n" + clip).strip() if text.strip() else clip
+        if not text.strip() and not (body.get("files") or body.get("urls")):
+            raise RelayError("text か files/urls のどれかを指定してください。", 400)
+
+        text, expanded = expand_shortcut(text, directory or str(Path.cwd()))
+
+        items = []
+        if body.get("files"):
+            if not isinstance(body["files"], list):
+                raise RelayError("files は配列で指定してください。", 400)
+            items.extend(body["files"])
+        if body.get("urls"):
+            if not isinstance(body["urls"], list):
+                raise RelayError("urls は配列で指定してください。", 400)
+            items.extend(body["urls"])
+        files = resolve_attachments(items, directory or str(Path.cwd()))
+        if not text.strip() and files:
+            text = "添付ファイルを確認してください。"
+
+        session_id, how = choose_session(
+            directory,
+            session_id=body.get("sessionID"),
+            new_session=bool(body.get("newSession")),
+            title=body.get("title"),
+            agent=body.get("agent"),
+            model=body.get("model"),
+        )
+
+        payload = {"text": text}
+        if files:
+            payload["files"] = files
+        if body.get("id"):
+            payload["id"] = body["id"]
+        if body.get("delivery") in ("steer", "queue"):
+            payload["delivery"] = body["delivery"]
+        if body.get("resume") is not None:
+            payload["resume"] = bool(body["resume"])
+        if isinstance(body.get("metadata"), dict):
+            payload["metadata"] = body["metadata"]
+        if isinstance(body.get("skills"), list):
+            payload["skills"] = body["skills"]
+
+        data = oc_request("POST", f"/api/session/{session_id}/prompt", payload)
+        item = (data or {}).get("data") or {}
+        return {
+            "sessionID": session_id,
+            "how": how,
+            "expanded": expanded,
+            "itemID": item.get("id"),
+            "files": len(files),
+            "textLength": len(text),
+        }
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="baton",
+        description="OpenCode のセッションにプロンプトを送る小さな HTTP サーバー。",
+    )
+    parser.add_argument("--host", help="待ち受けアドレス（既定: baton.json か 127.0.0.1）")
+    parser.add_argument("--port", type=int, help="待ち受けポート（既定: baton.json か 8788）")
+    parser.add_argument("--token", help="API トークン（外部公開時は必須）")
+    parser.add_argument("--cors", action="append", default=[], metavar="ORIGIN", help="許可する CORS オリジン（複数可）")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    args = parser.parse_args(argv)
+
+    config = load_config()
+    host = args.host or config.get("host") or "127.0.0.1"
+    port = args.port if args.port is not None else int(config.get("port") or 8788)
+    token = args.token or os.environ.get("BATON_TOKEN") or os.environ.get("PROMPTD_TOKEN") or config.get("token") or ""
+    require_email = str(config.get("require_email") or "").strip()
+    configured_cors = config.get("cors") or []
+    if isinstance(configured_cors, str):
+        configured_cors = [configured_cors]
+    cors = args.cors or [str(value) for value in configured_cors]
+    directory = config.get("directory") or str(WORKSPACE)
+
+    if host not in ("127.0.0.1", "localhost", "::1") and not (token or require_email):
+        print(
+            "エラー: ループバック以外に公開するにはトークンか require_email が必要です。"
+            "--token か baton.json の token / require_email を設定してください。",
+            file=sys.stderr,
+        )
+        return 2
+
+    directory = validate_directory(directory)
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    server.token = token
+    server.require_email = require_email
+    server.cors = set(cors)
+    server.directory = directory
+    print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
+    try:
+        url, _, _ = read_service()
+        print(f"OpenCode: {url}", file=sys.stderr)
+    except RelayError as error:
+        print(f"警告: {error}", file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n停止しました。", file=sys.stderr)
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except RelayError as error:
+        print(f"エラー: {error}", file=sys.stderr)
+        sys.exit(error.status if 0 < error.status < 126 else 1)
+    except OSError as error:
+        print(f"エラー: {error}", file=sys.stderr)
+        sys.exit(1)

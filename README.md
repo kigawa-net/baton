@@ -1,0 +1,184 @@
+# Baton
+
+OpenCode のセッションに、別の端末やスクリプトからプロンプトを送るための小さな HTTP サーバー。
+
+- スマホ・LAN・Tailscale・リバースプロキシ越しにプロンプトを送れる
+- `/review` のような定型プロンプトをショートカットとして展開する
+- ローカルのファイル・ディレクトリ、URL の内容、サーバーのクリップボードを添付する
+- ブラウザ用のチャット UI（セッションの作成・一覧・検索・名前変更・アーカイブ・削除）
+
+OpenCode の共有サービス（`~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
+追加の依存は Python 3 の標準ライブラリしか使いません。
+
+## インストール
+
+```bash
+git clone https://github.com/kigawa-net/baton.git
+cd baton
+./install.sh
+```
+
+`install.sh` は次を行います。
+
+- `baton` を `~/.local/bin/baton` に置く
+- `~/.config/baton/` に設定とショートカットのサンプルを置く（既存ファイルは上書きしない）
+- `~/.config/systemd/user/baton.service` を置く
+
+起動:
+
+```bash
+opencode                     # 先に OpenCode を起動しておく
+systemctl --user daemon-reload
+systemctl --user enable --now baton
+journalctl --user -u baton -f
+```
+
+手動で動かす場合:
+
+```bash
+baton                        # 127.0.0.1:8788
+baton --host 192.168.1.242 --port 8788
+python3 baton --help
+```
+
+## 設定
+
+`~/.config/baton/baton.json`
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8788,
+  "directory": "/home/kigawa/dev",
+  "token": "",
+  "require_email": "",
+  "cors": []
+}
+```
+
+| フィールド | 内容 |
+| --- | --- |
+| `host` | 待ち受けアドレス。ループバック以外にするなら `token` か `require_email` が必須 |
+| `port` | 待ち受けポート（既定 8788） |
+| `directory` | 送信先の既定ディレクトリ（セッション作成時にも使う） |
+| `token` | API トークン。`X-Prompt-Token` か `Authorization: Bearer` で送る |
+| `require_email` | oauth2-proxy の `X-Auth-Request-Email` を検査する（リバースプロキシ配下用） |
+| `cors` | 許可する CORS オリジン（配列） |
+
+- コマンドラインの `--host` / `--port` / `--token` / `--cors` が設定より優先
+- 環境変数 `BATON_TOKEN` / `PROMPTD_TOKEN` でもトークンを指定できる
+- `OPENCODE_URL` と `OPENCODE_PASSWORD` を**両方**設定したときだけ、その接続先を使う
+  （片方だけのときは `service.json`。`OPENCODE_SERVER_PASSWORD` が環境に残っていても、
+  共有サービスのパスワードを優先する）
+- 旧 `opencode-promptd` の `~/.config/opencode/promptd.json` と
+  `prompt-shortcuts.json` も、新パスが無いときだけ読む
+
+## API
+
+認証が必要なときは `X-Prompt-Token: <token>`（または `Authorization: Bearer <token>`）。
+
+### POST /prompt
+
+```bash
+curl -s http://127.0.0.1:8788/prompt \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"/review 認証まわりを重点的に","directory":"/home/kigawa/dev/kigawa-net/infra"}'
+```
+
+| フィールド | 内容 |
+| --- | --- |
+| `text` | 本文。先頭が `/名前` ならショートカットを展開 |
+| `directory` | 送信先の作業ディレクトリ（絶対パス） |
+| `sessionID` | 送信先セッションを固定 |
+| `newSession` | `true` で新しいセッションを作る |
+| `files` | パス・`file:` / `data:` / `media:` URI の配列 |
+| `urls` | http(s) URL の配列。内容を取得して添付 |
+| `clipboard` | `true` でサーバーのクリップボードを本文末尾に追加 |
+| `delivery` | `steer` か `queue` |
+| `resume` | `false` でエージェントを起動せず受信箱に入れる |
+| `model` | `"provider/model"` 形式（新規セッション時） |
+| `agent` | エージェント名（新規セッション時） |
+
+ファイル添付の例:
+
+```bash
+curl -s http://127.0.0.1:8788/prompt \
+  -d '{"text":"この画像のレイアウトを直して","files":["/tmp/screenshot.png"]}'
+
+curl -s http://127.0.0.1:8788/prompt \
+  -d '{"text":"この記事を要約して","urls":["https://example.com/article"]}'
+
+curl -s http://127.0.0.1:8788/prompt \
+  -d '{"text":"クリップボードのエラーを調べて","clipboard":true}'
+```
+
+### セッション管理
+
+```bash
+# 作成（directory を省略すると設定の既定ディレクトリ）
+curl -s http://127.0.0.1:8788/sessions \
+  -d '{"title":"レビュー用","directory":"/home/kigawa/dev/kigawa-net/infra"}'
+
+# 一覧（directory を省略すると全ディレクトリの最近 50 件）
+curl -s 'http://127.0.0.1:8788/sessions?limit=20&archived=all&search=infra'
+
+# 名前変更 / アーカイブ / 復元
+curl -s -X PATCH http://127.0.0.1:8788/sessions/ses_xxx -d '{"title":"新しい名前"}'
+curl -s -X PATCH http://127.0.0.1:8788/sessions/ses_xxx -d '{"archived":true}'
+
+# 削除（子セッションも削除される）
+curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
+```
+
+### その他
+
+| メソッド | パス | 内容 |
+| --- | --- | --- |
+| `GET` | `/` | ブラウザ用チャット UI |
+| `GET` | `/health` | 稼働状況と OpenCode への接続状態（認証不要） |
+| `GET` | `/shortcuts` | ショートカット一覧 |
+| `GET` | `/sessions` | セッション一覧（`directory`, `limit`, `search`, `archived=false\|true\|all`） |
+| `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`） |
+| `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
+| `DELETE` | `/sessions/{id}` | セッション削除 |
+| `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
+
+## ショートカット
+
+`~/.config/baton/shortcuts.json`
+
+```json
+{
+  "review": {
+    "description": "現在の変更をレビューする",
+    "text": "現在の作業ツリーの変更をレビューしてください。\n{{args}}"
+  }
+}
+```
+
+- `{{args}}` は `/review 追加の指示` の後ろに置き換わる
+- `{{directory}}` は送信先ディレクトリに置き換わる
+- ファイルに書いた名前は組み込みの同名ショートカットを上書きする
+
+## リバースプロキシ配下で公開する
+
+`code.kigawa.net` では、prod クラスタの oauth2-proxy（Keycloak）を経由して
+main ホストの Baton に届けている。
+
+```
+ブラウザ → Cloudflare → HAProxy Ingress → oauth2-proxy
+  → http://192.168.1.242:8788 (Baton)
+```
+
+- oauth2-proxy は `--set-xauthrequest` を有効にし、Baton 側は `require_email` で
+  `X-Auth-Request-Email` を検査する
+- ufw で 8788 に届けるのはリバースプロキシの送信元だけにする
+- 直接公開する場合も `token` を必ず設定する
+
+## 開発
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+依存はありません。Python 3.10 以降を想定しています。
