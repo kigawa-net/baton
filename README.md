@@ -63,7 +63,7 @@ python3 baton --help
 | `port` | 待ち受けポート（既定 8788） |
 | `directory` | 送信先の既定ディレクトリ（セッション作成時にも使う） |
 | `token` | API トークン。`X-Prompt-Token` か `Authorization: Bearer` で送る |
-| `require_email` | oauth2-proxy の `X-Auth-Request-Email` を検査する（リバースプロキシ配下用） |
+| `require_email` | oauth2-proxy の `X-Auth-Request-Email` または `X-Forwarded-Email` を検査する（リバースプロキシ配下用） |
 | `cors` | 許可する CORS オリジン（配列） |
 
 - コマンドラインの `--host` / `--port` / `--token` / `--cors` が設定より優先
@@ -180,8 +180,9 @@ main ホストの Baton に届けている。
   → http://192.168.1.242:8788 (Baton)
 ```
 
-- oauth2-proxy は `--set-xauthrequest` を有効にし、Baton 側は `require_email` で
-  `X-Auth-Request-Email` を検査する
+- oauth2-proxy は `--set-xauthrequest`（`X-Auth-Request-Email`）と
+  `--pass-user-headers`（既定で `X-Forwarded-Email`）を有効にし、Baton 側は `require_email` で
+  どちらかのヘッダーを検査する
 - ufw で 8788 に届けるのはリバースプロキシの送信元だけにする
 - 直接公開する場合も `token` を必ず設定する
 

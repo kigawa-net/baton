@@ -35,6 +35,14 @@ class BatonTest(unittest.TestCase):
         handler.server = SimpleNamespace(directory=directory)
         return handler
 
+    def test_request_email(self):
+        self.assertEqual(baton.request_email({"X-Auth-Request-Email": "A@B"}), "a@b")
+        self.assertEqual(
+            baton.request_email({"X-Forwarded-Email": " account@kigawa.net "}),
+            "account@kigawa.net",
+        )
+        self.assertEqual(baton.request_email({}), "")
+
     def test_shortcut_expansion(self):
         text, name = baton.expand_shortcut("/review 認証まわり", "/home/kigawa/dev")
         self.assertEqual(name, "review")

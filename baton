@@ -26,7 +26,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -381,6 +381,12 @@ def load_config():
     except (OSError, ValueError) as error:
         raise RelayError(f"{path.name} を読めません: {error}", 500)
     return data if isinstance(data, dict) else {}
+
+
+def request_email(headers):
+    """oauth2-proxy が付ける認証済みメール。proxy モードでは X-Forwarded-Email になる。"""
+    value = headers.get("X-Auth-Request-Email") or headers.get("X-Forwarded-Email") or ""
+    return str(value).strip().lower()
 
 
 # ---------------------------------------------------------------------- ハンドラ
@@ -877,9 +883,9 @@ class Handler(BaseHTTPRequestHandler):
         if token and not hmac.compare_digest(str(supplied).encode("utf-8"), str(token).encode("utf-8")):
             return False
         if email:
-            # oauth2-proxy の --set-xauthrequest が付けるヘッダー。
-            supplied_email = (self.headers.get("X-Auth-Request-Email") or "").strip().lower()
-            if supplied_email != email.lower():
+            # oauth2-proxy が付けるヘッダー。--set-xauthrequest は X-Auth-Request-Email、
+            # 通常の proxy モードは --pass-user-headers で X-Forwarded-Email を付ける。
+            if request_email(self.headers) != email.lower():
                 return False
         return True
 
