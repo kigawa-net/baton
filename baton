@@ -26,7 +26,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.4.3"
+VERSION = "0.4.4"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -516,7 +516,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="log" class="log"></div>
 
     <div class="composer">
-      <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行。先頭が /review なら定型プロンプトに展開"></textarea>
+      <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。先頭が /review なら定型プロンプトに展開"></textarea>
       <div class="chips" id="chips"></div>
       <details>
         <summary>添付（ファイル・URL・クリップボード）</summary>
@@ -540,7 +540,7 @@ INDEX_HTML = r"""<!doctype html>
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { sessions: [], current: null, poll: null, searchTimer: null };
+const state = { sessions: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "" };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -653,6 +653,8 @@ async function selectSession(id) {
   localStorage.setItem("baton-dir", session.directory || "");
   history.replaceState(null, "", "?session=" + encodeURIComponent(session.id));
   if (session.directory) $("new-dir").value = session.directory;
+  histResetForSession(session.id, localStorage);
+  $("text").value = "";
   updateHeader();
   renderSessions();
   try { await loadMessages(); } catch (error) { fail(error); }
@@ -660,6 +662,9 @@ async function selectSession(id) {
 
 function clearSelection() {
   state.current = null;
+  state.hist = [];
+  state.histIdx = 0;
+  state.histDraft = "";
   localStorage.removeItem("baton-session");
   history.replaceState(null, "", location.pathname);
   updateHeader();
@@ -820,6 +825,41 @@ function renderMarkdown(source) {
 }
 // --- /markdown renderer ---
 
+// --- input history (per session) ---
+function histKey(id) { return "baton-history-" + id; }
+function histLoad(id, storage) {
+  try {
+    const raw = storage.getItem(histKey(id));
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((s) => typeof s === "string") : [];
+  } catch (error) { return []; }
+}
+function histSave(id, arr, storage) {
+  try { storage.setItem(histKey(id), JSON.stringify(arr.slice(-100))); } catch (error) {}
+}
+function histPush(hist, text) {
+  const t = String(text || "");
+  if (!t.trim()) return hist;
+  if (hist.length && hist[hist.length - 1] === t) return hist;
+  return hist.concat([t]).slice(-100);
+}
+// idx: 0..hist.length (hist.length = draft/new). dir: -1=up, +1=down
+function histNavigate(hist, idx, dir, draft) {
+  if (!hist.length) return {idx: hist.length, value: draft};
+  let next = idx + dir;
+  if (next < 0) next = 0;
+  if (next > hist.length) next = hist.length;
+  if (next === hist.length) return {idx: next, value: draft};
+  return {idx: next, value: hist[next]};
+}
+function histResetForSession(id, storage) {
+  state.hist = histLoad(id, storage || localStorage);
+  state.histIdx = state.hist.length;
+  state.histDraft = "";
+}
+// --- /input history ---
+
 function renderMessages(messages) {
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -932,6 +972,12 @@ async function send() {
       body: JSON.stringify(payload),
     });
     $("text").value = "";
+    if (state.current) {
+      state.hist = histPush(state.hist, text);
+      histSave(state.current.id, state.hist, localStorage);
+      state.histIdx = state.hist.length;
+      state.histDraft = "";
+    }
     if (state.current.active && !delivery) {
       setStatus("送信しました。実行中のため、返答は現在の実行が終わってから出ます（すぐ割り込むなら「割り込む」）");
     } else if (state.current.active && delivery === "steer") {
@@ -1015,11 +1061,31 @@ $("search").addEventListener("input", () => {
   state.searchTimer = setTimeout(() => loadSessions(true), 300);
 });
 $("archived").addEventListener("change", () => loadSessions(true));
+$("text").addEventListener("input", () => {
+  if (state.histIdx === state.hist.length) state.histDraft = $("text").value;
+});
 $("text").addEventListener("keydown", (event) => {
   // IME の変換確定の Enter では送信しない。Shift+Enter は改行。
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     send();
+    return;
+  }
+  if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !event.isComposing) {
+    const ta = $("text");
+    const dir = event.key === "ArrowUp" ? -1 : 1;
+    // 複数行編集中はカーソル移動を優先し、履歴は呼び出さない
+    const before = ta.value.slice(0, ta.selectionStart);
+    const after = ta.value.slice(ta.selectionEnd);
+    if (dir < 0 && before.includes("\n")) return;
+    if (dir > 0 && after.includes("\n")) return;
+    if (!state.current || !state.hist.length) return;
+    event.preventDefault();
+    if (state.histIdx === state.hist.length && dir < 0) state.histDraft = ta.value;
+    const nav = histNavigate(state.hist, state.histIdx, dir, state.histDraft);
+    state.histIdx = nav.idx;
+    ta.value = nav.value;
+    ta.selectionStart = ta.selectionEnd = ta.value.length;
   }
 });
 
