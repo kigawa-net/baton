@@ -152,6 +152,26 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `DELETE` | `/schedules/{id}` | 定期送信の削除 |
 | `POST` | `/schedules/{id}/run` | 定期送信の今すぐ実行 |
 | `POST` | `/sessions/{id}/interrupt` | 実行中の操作を停止 |
+| `POST` | `/update/check` | 更新チェック（更新があればインストールして再起動） |
+
+## 自動アップデート（v0.7.0）
+
+Baton は `main` ブランチの更新を定期的に取り込んで自分を更新します。
+
+- 既定で 60 分ごとに `git pull --ff-only origin main` し、変化があれば `~/.local/bin/baton` に配置して再起動する
+- 設定（`~/.config/baton/baton.json`）:
+
+```json
+{
+  "auto_update": true,
+  "update_interval_minutes": 60,
+  "repo": "/home/kigawa/dev/baton"
+}
+```
+
+- `auto_update: false` で無効化、`update_interval_minutes` で間隔を変更（分）
+- サイドバーのトークン欄にバージョンと自動更新の状態が出る。「更新チェック」で手動実行もできる
+- リポジトリが無い・`git pull` が失敗した場合はスキップしてログに残す（通常運転は続く）
 
 ## 定期送信（GUI）
 

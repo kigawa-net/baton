@@ -4,5 +4,8 @@
   "directory": "/home/kigawa/dev",
   "token": "",
   "require_email": "",
-  "cors": []
+  "cors": [],
+  "auto_update": true,
+  "update_interval_minutes": 60,
+  "repo": "/home/kigawa/dev/kigawa-net/baton"
 }

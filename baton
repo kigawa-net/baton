@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -31,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.6.3"
+VERSION = "0.7.0"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -644,6 +645,142 @@ def scheduler_loop(default_directory):
         time.sleep(30)
 
 
+# ------------------------------------------------------------------ 自動アップデート
+
+UPDATE_STATE = {
+    "auto": True,
+    "interval": 60,
+    "repo": str(HOME / "dev/kigawa-net/baton"),
+    "lastCheck": None,
+    "lastResult": None,
+}
+
+
+def installed_path():
+    argv0 = sys.argv[0] if sys.argv else ""
+    path = Path(argv0).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    return path
+
+
+def file_sha256(path):
+    digest = __import__("hashlib").sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def files_differ(a, b):
+    try:
+        return file_sha256(Path(a)) != file_sha256(Path(b))
+    except OSError:
+        return True
+
+
+def read_version(path):
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r'^VERSION\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def should_check_update(last_check, interval_min, now=None):
+    if not interval_min or interval_min <= 0:
+        return False
+    if last_check is None:
+        return True
+    moment = now or datetime.datetime.now().astimezone()
+    if last_check.tzinfo is None:
+        last_check = last_check.replace(tzinfo=moment.tzinfo)
+    return (moment - last_check).total_seconds() >= interval_min * 60
+
+
+def update_status():
+    last = UPDATE_STATE["lastCheck"]
+    return {
+        "auto": UPDATE_STATE["auto"],
+        "intervalMinutes": UPDATE_STATE["interval"],
+        "repo": UPDATE_STATE["repo"],
+        "lastCheck": last.strftime("%Y-%m-%dT%H:%M") if last else None,
+        "lastResult": UPDATE_STATE["lastResult"],
+        "version": VERSION,
+    }
+
+
+def delayed_restart(delay=5):
+    target = str(installed_path())
+    args = [sys.executable, target] + list(sys.argv[1:])
+
+    def _run():
+        time.sleep(delay)
+        print("baton: restarting for update", file=sys.stderr)
+        os.execv(sys.executable, args)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def run_update_check(reason="auto"):
+    now = datetime.datetime.now().astimezone()
+    UPDATE_STATE["lastCheck"] = now
+    repo = Path(UPDATE_STATE["repo"]).expanduser()
+    src = repo / "baton"
+    if not src.is_file() or not (repo / ".git").exists():
+        result = "skip: リポジトリが無いため確認しません"
+        UPDATE_STATE["lastResult"] = result
+        return {"updated": False, "result": result}
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "pull", "--ff-only", "origin", "main"],
+            capture_output=True, text=True, timeout=180,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        result = f"git pull を実行できません: {error}"[:300]
+        UPDATE_STATE["lastResult"] = result
+        return {"updated": False, "result": result}
+    if proc.returncode != 0:
+        tail = (proc.stdout + proc.stderr).strip().splitlines()
+        result = "git pull 失敗: " + (" / ".join(tail[-2:]) if tail else f"exit {proc.returncode}")[:300]
+        UPDATE_STATE["lastResult"] = result
+        return {"updated": False, "result": result}
+    dst = installed_path()
+    try:
+        old_version = read_version(dst)
+    except OSError:
+        old_version = None
+    if not files_differ(src, dst):
+        result = f"最新です（v{VERSION}）"
+        UPDATE_STATE["lastResult"] = result
+        return {"updated": False, "result": result, "version": VERSION}
+    new_version = read_version(src) or "?"
+    try:
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+    except OSError as error:
+        result = f"インストールに失敗: {error}"[:300]
+        UPDATE_STATE["lastResult"] = result
+        return {"updated": False, "result": result}
+    result = f"更新しました（v{old_version or '?'} → v{new_version}）。再起動します"
+    UPDATE_STATE["lastResult"] = result
+    return {"updated": True, "result": result, "version": new_version, "reason": reason}
+
+
+def update_loop():
+    while True:
+        try:
+            if UPDATE_STATE["auto"] and should_check_update(UPDATE_STATE["lastCheck"], UPDATE_STATE["interval"]):
+                res = run_update_check(reason="auto")
+                print(f"baton update: {res.get('result')}", file=sys.stderr)
+                if res.get("updated"):
+                    delayed_restart(5)
+        except Exception as error:  # noqa: BLE001
+            print(f"baton update: {error}", file=sys.stderr)
+        time.sleep(60)
+
+
 # ---------------------------------------------------------------------- 設定
 
 
@@ -718,7 +855,9 @@ INDEX_HTML = r"""<!doctype html>
   .schedrow { display:flex; gap:6px; align-items:center; }
   .schedrow > * { flex:1; min-width:0; }
   .schedrow button { flex:1; }
-  .tokenbox { padding:8px 12px; border-top:1px solid var(--line); }
+  .tokenbox { padding:8px 12px; border-top:1px solid var(--line); display:grid; gap:6px; }
+  .updrow { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; }
+  .updrow button { flex:none; }
   main { display:flex; flex-direction:column; min-width:0; min-height:0; }
   header { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); }
   .titles { min-width:0; }
@@ -797,6 +936,8 @@ INDEX_HTML = r"""<!doctype html>
 
     <div class="tokenbox">
       <input id="token" type="password" autocomplete="off" placeholder="トークン（通常は空）">
+      <div class="updrow muted"><span id="upd-ver"></span><button id="upd-check" class="secondary">更新チェック</button></div>
+      <div id="upd-status" class="muted"></div>
     </div>
   </aside>
 
@@ -941,6 +1082,8 @@ async function loadHealth() {
     const ok = data.opencode && data.opencode.ok;
     $("health").textContent = (ok ? "online" : "offline") + (data.version ? " · v" + data.version : "");
     $("health").className = ok ? "online" : "offline";
+    const upd = data.update || {};
+    $("upd-ver").textContent = "v" + (data.version || "?") + (upd.auto ? " · 自動更新ON" : "");
     if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || data.directory || "";
   } catch (error) {
     $("health").textContent = "offline";
@@ -1719,6 +1862,17 @@ async function reserveFromComposer() {
     reserveStatus("失敗: " + error.message);
   }
 }
+function updStatus(text) { $("upd-status").textContent = text || ""; }
+async function checkUpdate() {
+  try {
+    updStatus("確認中…");
+    const data = await api("/update/check", {method: "POST", body: "{}"});
+    updStatus(data.result + (data.restarting ? "（再起動します）" : ""));
+    if (data.restarting) setTimeout(() => loadHealth(), 8000);
+  } catch (error) {
+    updStatus("失敗: " + error.message);
+  }
+}
 $("create").onclick = createSession;
 $("send").onclick = send;
 $("rename").onclick = renameSession;
@@ -1728,6 +1882,7 @@ $("copyall").onclick = copyAllMessages;
 $("stop").onclick = stopSession;
 $("remove").onclick = removeSession;
 $("sched-save").onclick = saveSchedule;
+$("upd-check").onclick = checkUpdate;
 $("sched-del").onclick = deleteSchedule;
 $("sched-run").onclick = runScheduleNow;
 $("sched-close").onclick = clearSchedForm;
@@ -1915,6 +2070,7 @@ class Handler(BaseHTTPRequestHandler):
                     "version": VERSION,
                     "directory": self.server.directory,
                     "opencode": opencode_health(),
+                    "update": update_status(),
                 })
                 return
             if path == "/favicon.ico":
@@ -1966,6 +2122,16 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_payload(404, {"error": f"not found: {path}"})
                     return
                 self.send_payload(200, self.interrupt_session(parts[1]))
+                return
+            if path == "/update/check":
+                restart = True
+                if isinstance(body, dict) and "restart" in body:
+                    restart = bool(body["restart"])
+                res = run_update_check(reason="manual")
+                if res.get("updated") and restart:
+                    res["restarting"] = True
+                    delayed_restart(2)
+                self.send_payload(200, res)
                 return
             self.send_payload(404, {"error": f"not found: {path}"})
         except Exception as error:  # noqa: BLE001
@@ -2303,6 +2469,16 @@ def main(argv):
 
     directory = validate_directory(directory)
 
+    try:
+        update_interval = int(config.get("update_interval_minutes", 60) or 60)
+    except (TypeError, ValueError):
+        update_interval = 60
+    UPDATE_STATE.update({
+        "auto": bool(config.get("auto_update", True)),
+        "interval": update_interval,
+        "repo": str(config.get("repo") or (HOME / "dev/kigawa-net/baton")),
+    })
+
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
     server.token = token
@@ -2311,6 +2487,8 @@ def main(argv):
     server.directory = directory
     scheduler = threading.Thread(target=scheduler_loop, args=(directory,), daemon=True)
     scheduler.start()
+    updater = threading.Thread(target=update_loop, daemon=True)
+    updater.start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
     try:
         url, _, _ = read_service()
