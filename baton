@@ -26,7 +26,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -435,10 +435,26 @@ INDEX_HTML = r"""<!doctype html>
   #meta { font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .actions { display:flex; gap:6px; flex-wrap:wrap; }
   .log { flex:1; overflow:auto; min-height:0; padding:14px; }
-  .msg { margin:0 0 10px; padding:9px 11px; border-radius:8px; background:var(--panel); white-space:pre-wrap; word-break:break-word; }
+  .msg { margin:0 0 10px; padding:9px 11px; border-radius:8px; background:var(--panel); word-break:break-word; }
   .msg.user { border-left:3px solid var(--accent); }
   .msg.assistant { border-left:3px solid var(--blue); }
   .msg .tag { font-size:10px; color:var(--muted); display:block; margin-bottom:3px; }
+  .md p { margin:0 0 .6em; }
+  .md p:last-child { margin-bottom:0; }
+  .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin:.8em 0 .4em; line-height:1.3; }
+  .md h1 { font-size:1.3em; }
+  .md h2 { font-size:1.18em; }
+  .md h3 { font-size:1.08em; }
+  .md ul, .md ol { margin:.3em 0 .6em; padding-left:1.5em; }
+  .md li { margin:.15em 0; }
+  .md code { background:#151a12; padding:1px 4px; border-radius:4px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.92em; }
+  .md pre { background:#151a12; padding:10px; border-radius:6px; overflow:auto; margin:.5em 0; }
+  .md pre code { background:none; padding:0; }
+  .md blockquote { border-left:3px solid var(--line); margin:.4em 0; padding:.1em 0 .1em 10px; color:var(--muted); }
+  .md a { color:var(--blue); }
+  .md table { border-collapse:collapse; margin:.5em 0; display:block; overflow:auto; }
+  .md th, .md td { border:1px solid var(--line); padding:4px 8px; }
+  .md hr { border:0; border-top:1px solid var(--line); margin:.8em 0; }
   .composer { border-top:1px solid var(--line); padding:10px 14px; display:grid; gap:6px; }
   .composer > textarea { min-height:76px; }
   .chips { display:flex; flex-wrap:wrap; gap:5px; }
@@ -646,6 +662,153 @@ async function loadMessages() {
   renderMessages(data.messages || []);
 }
 
+// --- markdown renderer ---
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderInline(source) {
+  let text = escapeHtml(source);
+  const codes = [];
+  text = text.replace(/`([^`\n]+)`/g, (_, code) => {
+    codes.push(code);
+    return "\u0000C" + (codes.length - 1) + "\u0000";
+  });
+  const links = [];
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+    links.push({label, url});
+    return "\u0000L" + (links.length - 1) + "\u0000";
+  });
+  text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/(^|[^\w])__([^_]+)__(?=$|[^\w])/g, "$1<strong>$2</strong>");
+  text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  text = text.replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,!?:;])/g, "$1<em>$2</em>");
+  text = text.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+  text = text.replace(/\u0000L(\d+)\u0000/g, (_, index) => {
+    const link = links[Number(index)];
+    return '<a href="' + link.url + '" target="_blank" rel="noopener noreferrer">' + link.label + "</a>";
+  });
+  text = text.replace(/\u0000C(\d+)\u0000/g, (_, index) => "<code>" + codes[Number(index)] + "</code>");
+  return text;
+}
+
+function splitTableRow(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+function renderMarkdown(source) {
+  const lines = String(source || "").replace(/\r\n?/g, "\n").split("\n");
+  const html = [];
+  let paragraph = [];
+  let list = null;
+  let quote = false;
+  let i = 0;
+
+  const flushParagraph = () => {
+    if (paragraph.length) {
+      html.push("<p>" + paragraph.map(renderInline).join("<br>") + "</p>");
+      paragraph = [];
+    }
+  };
+  const closeList = () => {
+    if (list) { html.push("</" + list + ">"); list = null; }
+  };
+  const closeQuote = () => {
+    if (quote) { html.push("</blockquote>"); quote = false; }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const fence = line.match(/^\s*```([A-Za-z0-9_+-]*)\s*$/);
+    if (fence) {
+      flushParagraph(); closeList(); closeQuote();
+      const lang = fence[1];
+      const code = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) { code.push(lines[i]); i += 1; }
+      if (i < lines.length) i += 1;
+      html.push('<pre><code' + (lang ? ' class="language-' + lang + '"' : "") + ">"
+        + escapeHtml(code.join("\n")) + "</code></pre>");
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      flushParagraph(); closeList(); closeQuote();
+      const level = heading[1].length;
+      html.push("<h" + level + ">" + renderInline(heading[2]) + "</h" + level + ">");
+      i += 1;
+      continue;
+    }
+
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      flushParagraph(); closeList(); closeQuote();
+      html.push("<hr>");
+      i += 1;
+      continue;
+    }
+
+    const quoted = line.match(/^\s*>\s?(.*)$/);
+    if (quoted) {
+      flushParagraph(); closeList();
+      if (!quote) { html.push("<blockquote>"); quote = true; }
+      html.push("<p>" + renderInline(quoted[1]) + "</p>");
+      i += 1;
+      continue;
+    }
+    closeQuote();
+
+    const unordered = line.match(/^\s*[-*+]\s+(.*)$/);
+    const ordered = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if (unordered || ordered) {
+      flushParagraph();
+      const type = unordered ? "ul" : "ol";
+      if (list !== type) { closeList(); html.push("<" + type + ">"); list = type; }
+      html.push("<li>" + renderInline((unordered || ordered)[1]) + "</li>");
+      i += 1;
+      continue;
+    }
+    closeList();
+
+    if (line.includes("|") && i + 1 < lines.length
+        && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1])
+        && lines[i + 1].includes("-")) {
+      flushParagraph(); closeList(); closeQuote();
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      html.push("<table><thead><tr>" + headers.map((cell) => "<th>" + renderInline(cell) + "</th>").join("")
+        + "</tr></thead><tbody>"
+        + rows.map((row) => "<tr>" + row.map((cell) => "<td>" + renderInline(cell) + "</td>").join("") + "</tr>").join("")
+        + "</tbody></table>");
+      continue;
+    }
+
+    if (!line.trim()) {
+      flushParagraph(); closeList(); closeQuote();
+      i += 1;
+      continue;
+    }
+
+    paragraph.push(line);
+    i += 1;
+  }
+
+  flushParagraph(); closeList(); closeQuote();
+  return html.join("\n");
+}
+// --- /markdown renderer ---
+
 function renderMessages(messages) {
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -658,7 +821,10 @@ function renderMessages(messages) {
     tag.textContent = (message.role === "user" ? "あなた" : "OpenCode")
       + (message.files ? " · 添付 " + message.files + " 件" : "");
     div.appendChild(tag);
-    div.appendChild(document.createTextNode(message.text || ""));
+    const body = document.createElement("div");
+    body.className = "md";
+    body.innerHTML = renderMarkdown(message.text || "");
+    div.appendChild(body);
     log.appendChild(div);
   }
   if (atBottom || !messages.length) log.scrollTop = log.scrollHeight;
@@ -1088,12 +1254,19 @@ class Handler(BaseHTTPRequestHandler):
         for message in messages:
             kind = message.get("type")
             if kind == "user":
+                # OpenCode 2.x は本文を message.text に置く（payload.text ではない）。旧形式も受ける。
                 payload = message.get("payload") or {}
+                files = message.get("files")
+                if files is None:
+                    files = payload.get("files") or []
+                text = message.get("text")
+                if text is None:
+                    text = payload.get("text") or ""
                 result.append({
                     "role": "user",
                     "id": message.get("id"),
-                    "text": payload.get("text") or "",
-                    "files": len(payload.get("files") or []),
+                    "text": text,
+                    "files": len(files),
                 })
             elif kind == "assistant":
                 text = "\n".join(

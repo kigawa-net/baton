@@ -1,0 +1,44 @@
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+START = "// --- markdown renderer ---"
+END = "// --- /markdown renderer ---"
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class MarkdownTest(unittest.TestCase):
+    def test_renderer(self):
+        block = SOURCE[SOURCE.index(START) + len(START):SOURCE.index(END)]
+        script = block + r'''
+function check(name, actual, expected) {
+  if (!actual.includes(expected)) {
+    console.error(name + " failed: " + actual);
+    process.exit(1);
+  }
+}
+check("bold", renderMarkdown("**x**"), "<strong>x</strong>");
+check("escape", renderMarkdown("`<script>`"), "&lt;script&gt;");
+if (renderMarkdown("<img src=x onerror=1>").includes("<img")) {
+  console.error("raw HTML must be escaped");
+  process.exit(1);
+}
+check("code", renderMarkdown("```js\nconst x = 1 < 2;\n```"), '<pre><code class="language-js">');
+check("link", renderMarkdown("[a](https://e/x_y)"), 'href="https://e/x_y"');
+check("heading", renderMarkdown("# t"), "<h1>t</h1>");
+check("list", renderMarkdown("- a\n- b"), "<ul>");
+check("table", renderMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"), "<table>");
+check("quote", renderMarkdown("> q"), "<blockquote>");
+check("hr", renderMarkdown("---"), "<hr>");
+console.log("markdown OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("markdown OK", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

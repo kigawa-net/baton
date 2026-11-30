@@ -86,6 +86,27 @@ class BatonTest(unittest.TestCase):
         self.assertIn("追加", body["text"])
         self.assertEqual(body["files"][0]["uri"], "file://" + str(path))
 
+    def test_list_messages(self):
+        self.fake([("/api/session/ses_test0001/message", {"data": [
+            {"id": "m2", "type": "assistant", "content": [{"type": "text", "text": "reply"}]},
+            {"id": "m1", "type": "user", "text": "hello", "files": []},
+        ]})])
+        result = self.handler("/tmp").list_messages({"sessionID": ["ses_test0001"], "limit": ["10"]})
+        self.assertEqual([m["role"] for m in result["messages"]], ["user", "assistant"])
+        self.assertEqual(result["messages"][0]["text"], "hello")
+        self.assertEqual(result["messages"][1]["text"], "reply")
+
+    def test_list_messages(self):
+        self.fake([("/api/session/ses_test0001/message", {"data": [
+            {"id": "m2", "type": "assistant", "content": [{"type": "text", "text": "reply"}]},
+            {"id": "m1", "type": "user", "text": "hello", "files": [{"uri": "file:///tmp/a"}]},
+        ]})])
+        result = self.handler("/tmp").list_messages({"sessionID": ["ses_test0001"], "limit": ["10"]})
+        self.assertEqual(result["messages"][0]["role"], "user")
+        self.assertEqual(result["messages"][0]["text"], "hello")
+        self.assertEqual(result["messages"][0]["files"], 1)
+        self.assertEqual(result["messages"][1]["text"], "reply")
+
     def test_session_crud(self):
         with tempfile.TemporaryDirectory() as directory:
             self.fake([
