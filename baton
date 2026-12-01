@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -913,6 +913,11 @@ INDEX_HTML = r"""<!doctype html>
   .brand .online { color:var(--accent); }
   .brand .offline { color:var(--danger); }
   .newbox { padding:0 12px 10px; display:grid; gap:6px; }
+  dialog#create-dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px; width:min(420px, 90vw); display:grid; gap:8px; }
+  dialog#create-dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog#create-dialog h3 { margin:0; font-size:14px; }
+  dialog#create-dialog .schedrow { display:flex; gap:8px; justify-content:flex-end; }
+  dialog#create-dialog .schedrow button { flex:none; }
   input, textarea, select, button { background:var(--input); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:7px 9px; font:inherit; }
   textarea { resize:vertical; }
   button { cursor:pointer; }
@@ -1012,9 +1017,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="brand"><span>Baton</span><span id="health" class="muted">…</span></div>
 
     <div class="newbox">
-      <input id="new-title" placeholder="新しいセッション名（任意）">
-      <input id="new-dir" placeholder="ディレクトリ（例: /home/kigawa/dev/repo）">
-      <button id="create" class="primary">＋ セッションを作成</button>
+      <button id="open-create" class="primary">＋ セッションを作成</button>
     </div>
 
     <div class="filter">
@@ -1620,9 +1623,18 @@ async function createSession() {
     $("search").value = "";
     if (body.directory) localStorage.setItem("baton-dir", body.directory);
     setStatus("作成しました: " + (data.session.title || data.session.id));
+    document.getElementById("create-dialog").close();
     await loadSessions(true);
     await selectSession(data.session.id);
   } catch (error) { fail(error); }
+}
+
+function openCreateModal() {
+  if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || "";
+  $("new-title").value = "";
+  const dialog = document.getElementById("create-dialog");
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  setTimeout(() => $("new-title").focus(), 0);
 }
 
 async function renameSession() {
@@ -2122,6 +2134,19 @@ $("config-close").onclick = closeConfig;
 $("config-save").onclick = () => saveConfig(false);
 $("config-restart").onclick = () => saveConfig(true);
 $("create").onclick = createSession;
+$("open-create").onclick = openCreateModal;
+$("create-cancel").onclick = () => document.getElementById("create-dialog").close();
+document.getElementById("create-dialog").addEventListener("click", (event) => {
+  if (event.target.id === "create-dialog") event.target.close();
+});
+for (const id of ["new-title", "new-dir"]) {
+  $(id).addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      createSession();
+    }
+  });
+}
 $("send").onclick = send;
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
@@ -2211,6 +2236,15 @@ $("text").addEventListener("keydown", (event) => {
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
 })();
 </script>
+<dialog id="create-dialog">
+  <h3>新しいセッション</h3>
+  <input id="new-title" placeholder="名前（任意）">
+  <input id="new-dir" placeholder="ディレクトリ（例: /home/kigawa/dev/repo）">
+  <div class="schedrow">
+    <button id="create-cancel" class="secondary">キャンセル</button>
+    <button id="create" class="primary">作成</button>
+  </div>
+</dialog>
 </body>
 </html>
 """
