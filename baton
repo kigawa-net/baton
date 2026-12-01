@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.7.2"
+VERSION = "0.8.0"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -795,6 +795,98 @@ def load_config():
     return data if isinstance(data, dict) else {}
 
 
+CONFIG_WRITABLE_KEYS = (
+    "host", "port", "directory", "token", "require_email", "cors",
+    "auto_update", "update_interval_minutes", "repo",
+)
+
+
+def sanitize_config(data):
+    """画面表示用。token の値は返さない。"""
+    out = {}
+    for key in CONFIG_WRITABLE_KEYS:
+        if key not in data:
+            continue
+        if key == "token":
+            out["tokenSet"] = bool(data.get("token"))
+        else:
+            out[key] = data.get(key)
+    return out
+
+
+def validate_config_update(body):
+    if not isinstance(body, dict):
+        raise RelayError("JSON オブジェクトで指定してください。", 400)
+    unknown = [key for key in body if key not in CONFIG_WRITABLE_KEYS]
+    if unknown:
+        raise RelayError(f"更新できないキーです: {', '.join(unknown)}", 400)
+    data = {}
+    if "host" in body:
+        host = body["host"]
+        if not isinstance(host, str) or not host.strip():
+            raise RelayError("host は文字列で指定してください。", 400)
+        data["host"] = host.strip()
+    if "port" in body:
+        try:
+            port = int(body["port"])
+        except (TypeError, ValueError):
+            raise RelayError("port は 1〜65535 の整数で指定してください。", 400)
+        if not 1 <= port <= 65535:
+            raise RelayError("port は 1〜65535 の整数で指定してください。", 400)
+        data["port"] = port
+    if "directory" in body:
+        data["directory"] = validate_directory(body["directory"])
+    if "token" in body:
+        token = body["token"]
+        if token is not None and not isinstance(token, str):
+            raise RelayError("token は文字列で指定してください。", 400)
+        data["token"] = (token or "").strip()
+    if "require_email" in body:
+        email = body["require_email"] or ""
+        if email is not None and not isinstance(email, str):
+            raise RelayError("require_email は文字列で指定してください。", 400)
+        email = (email or "").strip()
+        if email and "@" not in email:
+            raise RelayError("require_email はメールアドレス形式で指定してください。", 400)
+        data["require_email"] = email
+    if "cors" in body:
+        cors = body["cors"]
+        if isinstance(cors, str):
+            cors = [item.strip() for item in cors.split(",") if item.strip()]
+        if not isinstance(cors, list) or any(not isinstance(item, str) for item in cors):
+            raise RelayError("cors は文字列の配列かカンマ区切りで指定してください。", 400)
+        data["cors"] = [item.strip() for item in cors if item.strip()]
+    if "auto_update" in body:
+        data["auto_update"] = bool(body["auto_update"])
+    if "update_interval_minutes" in body:
+        try:
+            interval = int(body["update_interval_minutes"])
+        except (TypeError, ValueError):
+            raise RelayError("update_interval_minutes は 5 以上の整数で指定してください。", 400)
+        if interval < 5:
+            raise RelayError("update_interval_minutes は 5 以上の整数で指定してください。", 400)
+        data["update_interval_minutes"] = interval
+    if "repo" in body:
+        repo = body["repo"] or ""
+        if not isinstance(repo, str) or not repo.strip():
+            raise RelayError("repo は絶対パスで指定してください。", 400)
+        repo = repo.strip()
+        if not Path(repo).is_absolute():
+            raise RelayError("repo は絶対パスで指定してください。", 400)
+        data["repo"] = repo
+    if not data:
+        raise RelayError("更新内容を指定してください。", 400)
+    return data
+
+
+def save_config_file(data):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    temporary = CONFIG_FILE.with_suffix(".tmp")
+    temporary.write_text(raw, encoding="utf-8")
+    os.replace(temporary, CONFIG_FILE)
+
+
 def request_email(headers):
     """oauth2-proxy が付ける認証済みメール。proxy モードでは X-Forwarded-Email になる。"""
     value = headers.get("X-Auth-Request-Email") or headers.get("X-Forwarded-Email") or ""
@@ -847,11 +939,13 @@ INDEX_HTML = r"""<!doctype html>
   .sched.off { opacity:.55; }
   .sched .t { font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .sched .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #sched-detail { border-top:1px solid var(--line); background:var(--panel); padding:10px 14px; display:grid; gap:6px; }
-  #sched-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
-  #sched-detail h3 button { width:auto; }
-  #sched-detail textarea { min-height:56px; width:100%; }
-  #sched-detail .muted { font-size:12px; }
+  #sched-detail, #config-detail { border-top:1px solid var(--line); background:var(--panel); padding:10px 14px; display:grid; gap:6px; }
+  #sched-detail h3, #config-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+  #sched-detail h3 button, #config-detail h3 button { width:auto; }
+  #sched-detail textarea, #config-detail textarea { min-height:56px; width:100%; }
+  #sched-detail .muted, #config-detail .muted { font-size:12px; }
+  #config-detail label { font-size:12px; color:var(--muted); }
+  #config-detail input[type=text], #config-detail input:not([type]), #config-detail input[type=password] { width:100%; }
   .schedrow { display:flex; gap:6px; align-items:center; }
   .schedrow > * { flex:1; min-width:0; }
   .schedrow button { flex:1; }
@@ -956,6 +1050,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="copyall" class="secondary" disabled>コピー</button>
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
         <button id="remove" class="secondary danger" disabled>削除</button>
+        <button id="settings" class="secondary" title="設定">⚙</button>
       </div>
     </header>
 
@@ -964,6 +1059,33 @@ INDEX_HTML = r"""<!doctype html>
     <div id="update-banner" style="display:none">
       <span id="update-msg">新しいバージョンがあります。再読み込みします…</span>
       <button id="update-now" class="secondary">今すぐ再読み込み</button>
+    </div>
+
+    <div id="config-detail" style="display:none">
+      <h3><span>設定</span><button id="config-close" class="secondary">閉じる</button></h3>
+      <label>待ち受けアドレス（変更は再起動後に反映）</label>
+      <input id="cfg-host" placeholder="127.0.0.1">
+      <label>待ち受けポート（変更は再起動後に反映）</label>
+      <input id="cfg-port" inputmode="numeric" placeholder="8788">
+      <label>既定ディレクトリ</label>
+      <input id="cfg-directory" placeholder="/home/kigawa/dev">
+      <label>API トークン（空のままなら変更しない）</label>
+      <input id="cfg-token" type="password" autocomplete="off" placeholder="未設定">
+      <label>認証メール（oauth2-proxy のメールヘッダーと照合）</label>
+      <input id="cfg-email" placeholder="account@example.com">
+      <label>CORS オリジン（カンマ区切り）</label>
+      <input id="cfg-cors" placeholder="https://example.com">
+      <label>自動アップデート用リポジトリ</label>
+      <input id="cfg-repo" placeholder="/home/kigawa/dev/kigawa-net/baton">
+      <div class="schedrow">
+        <label class="check"><input id="cfg-auto" type="checkbox"> 自動アップデート</label>
+        <label>間隔（分） <input id="cfg-interval" inputmode="numeric" placeholder="60"></label>
+      </div>
+      <div class="schedrow">
+        <button id="config-save" class="secondary">保存</button>
+        <button id="config-restart" class="secondary">保存して再起動</button>
+      </div>
+      <div id="config-status" class="muted"></div>
     </div>
 
     <div id="sched-detail" style="display:none">
@@ -1922,6 +2044,83 @@ async function checkUpdate() {
   }
 }
 $("update-now").onclick = () => location.reload();
+function configStatus(text) { $("config-status").textContent = text || ""; }
+async function openConfig() {
+  try {
+    configStatus("読み込み中…");
+    const data = await api("/config");
+    const config = data.config || {};
+    $("cfg-host").value = config.host || "";
+    $("cfg-port").value = config.port || "";
+    $("cfg-directory").value = config.directory || "";
+    $("cfg-token").value = "";
+    $("cfg-token").placeholder = config.tokenSet ? "設定済み（変更時のみ入力）" : "未設定";
+    $("cfg-email").value = config.require_email || "";
+    $("cfg-cors").value = (config.cors || []).join(", ");
+    $("cfg-repo").value = config.repo || "";
+    $("cfg-auto").checked = !!config.auto_update;
+    $("cfg-interval").value = config.update_interval_minutes || "";
+    configStatus("");
+  } catch (error) {
+    configStatus("読み込みに失敗: " + error.message);
+  }
+  $("config-detail").style.display = "";
+  $("sched-detail").style.display = "none";
+}
+function closeConfig() {
+  $("config-detail").style.display = "none";
+  configStatus("");
+}
+function collectConfig(restart) {
+  const body = {};
+  const put = (key, value) => { if (value !== "") body[key] = value; };
+  put("host", $("cfg-host").value.trim());
+  if ($("cfg-port").value.trim()) body.port = $("cfg-port").value.trim();
+  put("directory", $("cfg-directory").value.trim());
+  if ($("cfg-token").value) body.token = $("cfg-token").value;
+  put("require_email", $("cfg-email").value.trim());
+  if ($("cfg-cors").value.trim()) body.cors = $("cfg-cors").value.trim();
+  put("repo", $("cfg-repo").value.trim());
+  body.auto_update = $("cfg-auto").checked;
+  if ($("cfg-interval").value.trim()) body.update_interval_minutes = $("cfg-interval").value.trim();
+  return {body, restart};
+}
+async function saveConfig(restart) {
+  try {
+    const {body} = collectConfig(restart);
+    if (!Object.keys(body).length) {
+      configStatus("変更内容を入力してください");
+      return;
+    }
+    configStatus("保存中…");
+    const data = await api("/config", {method: "PATCH", body: JSON.stringify(body)});
+    $("cfg-token").value = "";
+    if (data.needsRestart && !restart) {
+      configStatus("保存しました。host/port の変更は再起動後に反映されます");
+    } else {
+      configStatus("保存しました");
+    }
+    if (restart) await restartServer();
+    else await loadHealth();
+  } catch (error) {
+    configStatus("失敗: " + error.message);
+  }
+}
+async function restartServer() {
+  try {
+    configStatus("再起動中…");
+    await api("/restart", {method: "POST", body: "{}"});
+    configStatus("再起動しました。数秒後に再読み込みします");
+    setTimeout(() => location.reload(), 5000);
+  } catch (error) {
+    configStatus("再起動リクエストに失敗（再起動中の可能性があります）: " + error.message);
+    setTimeout(() => location.reload(), 5000);
+  }
+}
+$("settings").onclick = openConfig;
+$("config-close").onclick = closeConfig;
+$("config-save").onclick = () => saveConfig(false);
+$("config-restart").onclick = () => saveConfig(true);
 $("create").onclick = createSession;
 $("send").onclick = send;
 $("rename").onclick = renameSession;
@@ -2148,6 +2347,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/schedules":
                 self.send_payload(200, self.list_schedules_route())
                 return
+            if path == "/config":
+                self.send_payload(200, self.get_config_route())
+                return
             self.send_payload(404, {"error": f"not found: {path}"})
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
@@ -2189,11 +2391,27 @@ class Handler(BaseHTTPRequestHandler):
                     delayed_restart(2)
                 self.send_payload(200, res)
                 return
+            if path == "/restart":
+                delayed_restart(2)
+                self.send_payload(200, {"ok": True, "restarting": True})
+                return
             self.send_payload(404, {"error": f"not found: {path}"})
         except Exception as error:  # noqa: BLE001
             self.send_error_json(error)
 
     def do_PATCH(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        try:
+            if not self.authorized(parsed.query):
+                self.send_payload(401, {"error": "unauthorized"})
+                return
+            if path == "/config":
+                self.send_payload(200, self.update_config(self.read_body()))
+                return
+        except Exception as error:  # noqa: BLE001
+            self.send_error_json(error)
+            return
         self.mutate_session("PATCH")
 
     def do_DELETE(self):
@@ -2357,6 +2575,36 @@ class Handler(BaseHTTPRequestHandler):
                 raise RelayError("スケジュールが見つかりません。", 404)
             save_schedules(rest)
         return {"ok": True}
+
+    def get_config_route(self):
+        return {"config": sanitize_config(load_config())}
+
+    def update_config(self, body):
+        data = validate_config_update(body or {})
+        current = load_config()
+        if not isinstance(current, dict):
+            current = {}
+        merged = dict(current)
+        merged.update(data)
+        save_config_file(merged)
+        needs_restart = False
+        if "directory" in data and data["directory"]:
+            self.server.directory = data["directory"]
+        if "token" in data:
+            self.server.token = data["token"]
+        if "require_email" in data:
+            self.server.require_email = data["require_email"]
+        if "cors" in data:
+            self.server.cors = set(data["cors"])
+        if "auto_update" in data:
+            UPDATE_STATE["auto"] = bool(data["auto_update"])
+        if "update_interval_minutes" in data:
+            UPDATE_STATE["interval"] = int(data["update_interval_minutes"])
+        if "repo" in data:
+            UPDATE_STATE["repo"] = str(data["repo"])
+        if "host" in data or "port" in data:
+            needs_restart = True
+        return {"config": sanitize_config(merged), "needsRestart": needs_restart}
 
     def run_schedule(self, sched_id):
         if not SCHED_ID_RE.match(sched_id):
