@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.10"
+VERSION = "0.10.11"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2131,6 +2131,15 @@ function renderSchedules() {
 }
 // --- schedule helpers (shared, testable) ---
 function schedModeOf(item) { return item.runAt ? "once" : "repeat"; }
+function schedTargetLabel(item, sessions) {
+  if (item.sessionID) {
+    const found = (sessions || []).find((s) => s.id === item.sessionID);
+    const title = found ? (found.title || found.id) : item.sessionID;
+    const where = found && found.directory ? "（" + found.directory + "）" : "";
+    return {kind: "session", id: item.sessionID, text: "送信先: " + title + where, found: !!found};
+  }
+  return {kind: "new", id: null, text: "送信先: 新規セッション" + (item.directory ? "（" + item.directory + "）" : ""), found: false};
+}
 function buildSchedBody(input) {
   const body = {
     name: (input.name || "").trim(),
@@ -2157,10 +2166,6 @@ function buildSchedBody(input) {
 }
 // --- /schedule helpers ---
 
-function schedTargetLabel(item) {
-  if (item.sessionID) return "送信先: " + item.sessionID;
-  return "送信先: 新規セッション" + (item.directory ? "（" + item.directory + "）" : "");
-}
 function schedFormValue() {
   const mode = $("sched-mode").value;
   const body = buildSchedBody({
@@ -2191,12 +2196,42 @@ function editSchedule(id) {
   $("sched-preset").value = "";
   $("sched-text").value = item.text || "";
   $("sched-enabled").checked = !!item.enabled;
-  $("sched-target-view").textContent = schedTargetLabel(item);
+  const target = schedTargetLabel(item, state.sessions);
+  const targetView = $("sched-target-view");
+  targetView.textContent = "";
+  if (target.kind === "session") {
+    const link = document.createElement("button");
+    link.className = "secondary";
+    link.textContent = "開く: " + target.text.replace(/^送信先: /, "");
+    link.title = target.found ? "このセッションを開く" : "一覧に無いため開けません（検索してください）";
+    link.disabled = !target.found;
+    link.onclick = () => gotoScheduleTarget(target.id);
+    const label = document.createElement("div");
+    label.textContent = target.text;
+    targetView.appendChild(label);
+    targetView.appendChild(link);
+  } else {
+    targetView.textContent = target.text;
+  }
   syncSchedMode();
   $("sched-run").disabled = false;
   $("sched-del").disabled = false;
   $("sched-detail").style.display = "";
   renderSchedules();
+}
+async function gotoScheduleTarget(sessionID) {
+  const pick = () => state.sessions.find((s) => s.id === sessionID);
+  if (!pick()) {
+    schedStatus("対象を探しています…");
+    try { await loadSessions(true); } catch (error) { fail(error); return; }
+  }
+  if (!pick()) {
+    schedStatus("一覧に無いため開けません（検索条件を確認してください）");
+    return;
+  }
+  clearSchedForm();
+  await selectSession(sessionID);
+  document.querySelector("main").scrollIntoView();
 }
 async function dropProject(dragId, targetId, after) {
   if (!dragId || dragId === targetId) { renderSessions(); return; }

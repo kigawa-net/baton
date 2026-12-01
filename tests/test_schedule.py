@@ -107,6 +107,9 @@ let b = buildSchedBody({name: "n", mode: "once", runAt: "2026-12-01T08:00", cron
 check("once", b, {name: "n", text: "hi", enabled: true, runAt: "2026-12-01T08:00", cron: "", sessionID: "ses_abc"});
 b = buildSchedBody({name: "n", mode: "repeat", runAt: "", cron: "0 8 * * *", text: "hi", enabled: true, target: "new", directory: "/tmp", sessionID: ""});
 check("new", b, {name: "n", text: "hi", enabled: true, cron: "0 8 * * *", runAt: "", newSession: true, directory: "/tmp", title: "n"});
+check("target-found", schedTargetLabel({sessionID: "ses_1"}, [{id: "ses_1", title: "T", directory: "/d"}]), {kind: "session", id: "ses_1", text: "送信先: T（/d）", found: true});
+check("target-missing", schedTargetLabel({sessionID: "ses_9"}, []), {kind: "session", id: "ses_9", text: "送信先: ses_9", found: false});
+check("target-new", schedTargetLabel({directory: "/tmp"}, []), {kind: "new", id: null, text: "送信先: 新規セッション（/tmp）", found: false});
 console.log("sched-helper OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
