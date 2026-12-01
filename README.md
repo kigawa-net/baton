@@ -141,20 +141,18 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `GET` | `/` | ブラウザ用チャット UI |
 | `GET` | `/health` | 稼働状況と OpenCode への接続状態（認証不要） |
 | `GET` | `/shortcuts` | ショートカット一覧 |
-| `GET` | `/projects` | プロジェクトの一覧（`order` 付き） |
-| `POST` | `/projects/order` | プロジェクトの並び順を保存（`ids`） |
+| `GET` | `/projects` | プロジェクトの一覧 |
 | `GET` | `/sessions` | セッション一覧（`directory`, `project`, `limit`, `search`, `archived=false\|true\|all`） |
 | `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`） |
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
 | `DELETE` | `/sessions/{id}` | セッション削除 |
 | `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
 
-## プロジェクト（v0.9.0、ツリー表示は v0.9.1、並び替えは v0.9.3）
+## プロジェクト（v0.9.0、ツリー表示は v0.9.1）
 
 サイドバーにプロジェクトごとのツリーで表示します。プロジェクト名の横の数がそのセッション数です。
 
 - ▶/▼ で畳む・開く（状態は記憶される）
-- ▲/▼ ボタンでプロジェクトの順番を入れ替え（`~/.config/baton/projects-order.json` に保存）
 - プロジェクト名を選ぶと、そのプロジェクトのセッションだけに絞り込む（「← すべてに戻る」で解除）
 - プロジェクトに属さないセッションは「その他」にまとまる
 - 「すべて」に戻すと全ディレクトリの最近のセッションに戻る
