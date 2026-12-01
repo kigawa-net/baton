@@ -141,11 +141,20 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `GET` | `/` | ブラウザ用チャット UI |
 | `GET` | `/health` | 稼働状況と OpenCode への接続状態（認証不要） |
 | `GET` | `/shortcuts` | ショートカット一覧 |
-| `GET` | `/sessions` | セッション一覧（`directory`, `limit`, `search`, `archived=false\|true\|all`） |
+| `GET` | `/projects` | プロジェクトの一覧 |
+| `GET` | `/sessions` | セッション一覧（`directory`, `project`, `limit`, `search`, `archived=false\|true\|all`） |
 | `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`） |
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
 | `DELETE` | `/sessions/{id}` | セッション削除 |
 | `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
+
+## プロジェクト（v0.9.0）
+
+サイドバーの「プロジェクト」から選ぶと、そのプロジェクトのセッションだけに絞り込めます。
+
+- 「すべて」に戻すと全ディレクトリの最近のセッションに戻る
+- 選択は記憶され、次回開いたときも同じプロジェクトで絞り込む
+- プロジェクト選択中に新規セッションを作ると、そのプロジェクトのディレクトリが既定になる
 | `GET` | `/schedules` | 定期送信の一覧（次回実行つき） |
 | `POST` | `/schedules` | 定期送信の作成（`name`, `cron` か `runAt`, `text`, 送信先） |
 | `PATCH` | `/schedules/{id}` | 定期送信の更新 |

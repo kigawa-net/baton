@@ -154,6 +154,32 @@ class BatonTest(unittest.TestCase):
         with self.assertRaises(baton.RelayError):
             self.handler("/tmp").interrupt_session("bogus")
 
+    def test_list_projects(self):
+        projects = [{
+            "id": "prj_1",
+            "name": "infra",
+            "canonical": "/home/kigawa/dev/kigawa-net/infra",
+            "time": {"created": 1, "updated": 2},
+        }]
+        self.fake([("/api/project", projects)])
+        result = self.handler("/tmp").list_projects_route()
+        self.assertEqual(result["projects"][0]["directory"], "/home/kigawa/dev/kigawa-net/infra")
+        self.assertEqual(result["projects"][0]["name"], "infra")
+        self.fake([("/api/project", {"data": projects})])
+        result = self.handler("/tmp").list_projects_route()
+        self.assertEqual(len(result["projects"]), 1)
+
+    def test_list_sessions_project_filter(self):
+        self.fake([
+            ("/api/session?", {"data": []}),
+            ("/api/session/active", {"data": {}}),
+        ])
+        self.handler("/tmp").list_sessions({"project": ["prj_1"], "limit": ["5"]})
+        method, path, _ = self.calls[0]
+        self.assertEqual(method, "GET")
+        self.assertIn("project=prj_1", path)
+        self.assertNotIn("directory=", path)
+
 
 if __name__ == "__main__":
     unittest.main()

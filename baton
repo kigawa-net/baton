@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -927,6 +927,14 @@ INDEX_HTML = r"""<!doctype html>
   button:disabled { opacity:.45; cursor:default; }
   .filter { padding:0 12px 8px; display:flex; gap:6px; align-items:center; }
   .filter input { flex:1; min-width:0; }
+  #projbox { padding:0 12px 8px; }
+  #projbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:2px 0; }
+  #projects { display:grid; gap:4px; margin-top:4px; max-height:24vh; overflow:auto; }
+  .proj { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:6px 8px; color:var(--fg); }
+  .proj:hover { background:var(--input); }
+  .proj.selected { background:#2f3828; outline:1px solid var(--line); }
+  .proj .t { font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .proj .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .check { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap; }
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 6px 8px; }
   .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:7px 8px; margin:2px 0; color:var(--fg); }
@@ -1024,6 +1032,11 @@ INDEX_HTML = r"""<!doctype html>
       <input id="search" type="text" placeholder="タイトルで検索">
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
     </div>
+
+    <details id="projbox" open>
+      <summary>プロジェクト <span id="proj-count" class="muted"></span></summary>
+      <div id="projects"></div>
+    </details>
 
     <div id="sessions" class="sessions"></div>
 
@@ -1189,7 +1202,7 @@ INDEX_HTML = r"""<!doctype html>
 <script>
 const CLIENT_VERSION = "__BATON_VERSION__";
 const $ = (id) => document.getElementById(id);
-const state = { sessions: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: false };
+const state = { sessions: [], projects: [], project: null, current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -1239,6 +1252,7 @@ async function loadSessions(quiet) {
     const query = $("search").value.trim();
     if (query) params.set("search", query);
     params.set("archived", $("archived").checked ? "all" : "false");
+    if (state.project) params.set("project", state.project.id);
     const data = await api("/sessions?" + params.toString());
     state.sessions = data.sessions || [];
     renderSessions();
@@ -1619,11 +1633,59 @@ function renderMessages(messages) {
   if (atBottom || !messages.length) log.scrollTop = log.scrollHeight;
 }
 
+async function loadProjects() {
+  try {
+    const data = await api("/projects");
+    state.projects = data.projects || [];
+    renderProjects();
+  } catch (error) {
+    state.projects = [];
+    renderProjects();
+  }
+}
+function renderProjects() {
+  const box = $("projects");
+  box.textContent = "";
+  $("proj-count").textContent = state.projects.length ? "(" + state.projects.length + ")" : "";
+  const all = document.createElement("button");
+  all.className = "proj" + (!state.project ? " selected" : "");
+  const allTitle = document.createElement("div");
+  allTitle.className = "t";
+  allTitle.textContent = "すべて";
+  all.appendChild(allTitle);
+  all.onclick = () => selectProject(null);
+  box.appendChild(all);
+  for (const project of state.projects) {
+    const item = document.createElement("button");
+    item.className = "proj" + (state.project && state.project.id === project.id ? " selected" : "");
+    const title = document.createElement("div");
+    title.className = "t";
+    title.textContent = project.name || project.id;
+    const meta = document.createElement("div");
+    meta.className = "d";
+    meta.textContent = shortDir(project.directory);
+    item.appendChild(title);
+    item.appendChild(meta);
+    item.title = project.directory || "";
+    item.onclick = () => selectProject(project.id);
+    box.appendChild(item);
+  }
+}
+async function selectProject(id) {
+  const project = id ? state.projects.find((p) => p.id === id) : null;
+  if (id && !project) return;
+  state.project = project || null;
+  if (project) localStorage.setItem("baton-project", project.id);
+  else localStorage.removeItem("baton-project");
+  renderProjects();
+  try { await loadSessions(true); } catch (error) { fail(error); }
+}
 async function createSession() {
   try {
     const body = {};
     const title = $("new-title").value.trim();
-    const directory = $("new-dir").value.trim();
+    let directory = $("new-dir").value.trim();
+    if (!directory && state.project && state.project.directory) directory = state.project.directory;
     if (title) body.title = title;
     if (directory) body.directory = directory;
     setStatus("セッションを作成中…");
@@ -2226,6 +2288,13 @@ $("text").addEventListener("keydown", (event) => {
   await loadHealth();
   await loadShortcuts();
   await loadSessions(true);
+  await loadProjects();
+  const savedProject = localStorage.getItem("baton-project");
+  if (savedProject && state.projects.some((p) => p.id === savedProject)) {
+    state.project = state.projects.find((p) => p.id === savedProject);
+    renderProjects();
+    await loadSessions(true);
+  }
   await loadSchedules();
   syncSchedMode();
   syncReserveMode();
@@ -2375,6 +2444,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/sessions":
                 self.send_payload(200, self.list_sessions(query))
                 return
+            if path == "/projects":
+                self.send_payload(200, self.list_projects_route())
+                return
             if path == "/messages":
                 self.send_payload(200, self.list_messages(query))
                 return
@@ -2485,9 +2557,12 @@ class Handler(BaseHTTPRequestHandler):
         directory = validate_directory(directory) if directory else None
         search = (query.get("search") or [""])[0].strip()
         archived = (query.get("archived") or ["false"])[0]
+        project = (query.get("project") or [""])[0].strip() or None
 
         params = {"limit": str(limit), "order": "desc"}
-        if directory:
+        if project:
+            params["project"] = project
+        elif directory:
             params["directory"] = directory
         if search:
             params["search"] = search
@@ -2508,6 +2583,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "id": session.get("id"),
             "title": session.get("title") or "",
+            "projectID": session.get("projectID"),
             "directory": location.get("directory"),
             "created": times.get("created"),
             "updated": times.get("updated"),
@@ -2515,6 +2591,28 @@ class Handler(BaseHTTPRequestHandler):
             "archived": bool(times.get("archived")),
             "active": session.get("id") in active,
         }
+
+    def list_projects_route(self):
+        try:
+            data = oc_request("GET", "/api/project", timeout=20)
+        except RelayError:
+            data = []
+        if isinstance(data, dict):
+            data = data.get("data", data)
+        projects = []
+        for item in data or []:
+            if not isinstance(item, dict):
+                continue
+            times = item.get("time") or {}
+            projects.append({
+                "id": item.get("id"),
+                "name": item.get("name") or "",
+                "directory": item.get("canonical"),
+                "vcs": item.get("vcs"),
+                "updated": times.get("updated"),
+            })
+        projects.sort(key=lambda p: p.get("updated") or 0, reverse=True)
+        return {"projects": projects}
 
     def create_session_route(self, body):
         directory = validate_directory(body.get("directory") or self.server.directory)
