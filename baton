@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1221,6 +1221,19 @@ function renderInline(source) {
     links.push({label, url});
     return "\u0000L" + (links.length - 1) + "\u0000";
   });
+  const bare = [];
+  text = text.replace(/(^|[\s(「『【〈《])((?:https?:\/\/)[^\s<"']+)/g, (_, prefix, url) => {
+    let clean = url;
+    let trail = "";
+    const trailing = clean.match(/[.,;:!?)\]」』】〉》]+$/);
+    if (trailing) {
+      trail = trailing[0];
+      clean = clean.slice(0, -trail.length);
+    }
+    if (!clean) return prefix + url;
+    bare.push(clean);
+    return prefix + "\u0000B" + (bare.length - 1) + "\u0000" + trail;
+  });
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/(^|[^\w])__([^_]+)__(?=$|[^\w])/g, "$1<strong>$2</strong>");
   text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
@@ -1229,6 +1242,10 @@ function renderInline(source) {
   text = text.replace(/\u0000L(\d+)\u0000/g, (_, index) => {
     const link = links[Number(index)];
     return '<a href="' + link.url + '" target="_blank" rel="noopener noreferrer">' + link.label + "</a>";
+  });
+  text = text.replace(/\u0000B(\d+)\u0000/g, (_, index) => {
+    const url = bare[Number(index)];
+    return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>";
   });
   text = text.replace(/\u0000C(\d+)\u0000/g, (_, index) => "<code>" + codes[Number(index)] + "</code>");
   return text;

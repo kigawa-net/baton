@@ -28,6 +28,11 @@ if (renderMarkdown("<img src=x onerror=1>").includes("<img")) {
 }
 check("code", renderMarkdown("```js\nconst x = 1 < 2;\n```"), '<pre><code class="language-js">');
 check("link", renderMarkdown("[a](https://e/x_y)"), 'href="https://e/x_y"');
+check("autolink", renderMarkdown("see https://example.com/x_y here"), 'href="https://example.com/x_y"');
+check("autolink-target", renderMarkdown("https://example.com/"), 'target="_blank"');
+check("autolink-trail", renderMarkdown("go https://example.com/a."), ">https://example.com/a</a>.");
+check("autolink-jp", renderMarkdown("「https://example.com/」"), ">https://example.com/</a>");
+check("autolink-code", renderMarkdown("`https://example.com/`").includes("https://example.com/</a>") ? "LINKED" : "plain", "plain");
 check("heading", renderMarkdown("# t"), "<h1>t</h1>");
 check("list", renderMarkdown("- a\n- b"), "<ul>");
 check("table", renderMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"), "<table>");
