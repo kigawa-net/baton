@@ -1660,10 +1660,10 @@ function renderProjects() {
     item.className = "proj" + (state.project && state.project.id === project.id ? " selected" : "");
     const title = document.createElement("div");
     title.className = "t";
-    title.textContent = project.name || project.id;
+    title.textContent = project.name || (project.directory || "").split("/").filter(Boolean).pop() || project.id;
     const meta = document.createElement("div");
     meta.className = "d";
-    meta.textContent = shortDir(project.directory);
+    meta.textContent = project.directory || "";
     item.appendChild(title);
     item.appendChild(meta);
     item.title = project.directory || "";
