@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.5"
+VERSION = "0.10.6"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -962,11 +962,9 @@ INDEX_HTML = r"""<!doctype html>
   #projects { display:grid; gap:4px; margin-top:4px; max-height:24vh; overflow:auto; }
   .treenode { display:flex; align-items:center; gap:6px; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:7px 8px; color:var(--fg); cursor:pointer; }
   .treenode:hover { background:var(--input); }
-  .treenode.selected { background:#2f3828; outline:1px solid var(--line); }
   .treenode .caret { color:var(--muted); font-size:10px; width:14px; flex:none; cursor:pointer; }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
-  .treeback { display:block; width:100%; text-align:left; background:transparent; border:1px dashed var(--line); border-radius:6px; padding:6px 8px; color:var(--muted); font-size:12px; margin-bottom:4px; cursor:pointer; }
   .proj { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:6px 8px; color:var(--fg); }
   .proj:hover { background:var(--input); }
   .proj.selected { background:#2f3828; outline:1px solid var(--line); }
@@ -1236,7 +1234,7 @@ INDEX_HTML = r"""<!doctype html>
 <script>
 const CLIENT_VERSION = "__BATON_VERSION__";
 const $ = (id) => document.getElementById(id);
-const state = { sessions: [], projects: [], project: null, current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: false, treeCollapsed: {} };
+const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: false, treeCollapsed: {} };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -1286,7 +1284,6 @@ async function loadSessions(quiet) {
     const query = $("search").value.trim();
     if (query) params.set("search", query);
     params.set("archived", $("archived").checked ? "all" : "false");
-    if (state.project) params.set("project", state.project.id);
     const data = await api("/sessions?" + params.toString());
     state.sessions = data.sessions || [];
     renderSessions();
@@ -1349,19 +1346,17 @@ function renderSessions() {
     box.appendChild(empty);
     return;
   }
-  if (state.project) {
-    const back = document.createElement("button");
-    back.className = "treeback";
-    back.textContent = "← すべてに戻る";
-    back.onclick = () => selectProject(null);
-    box.appendChild(back);
-  }
   const groups = groupSessions(state.sessions, state.projects);
   for (const group of groups) {
-    const collapsed = group.id !== "__other" && !!state.treeCollapsed[group.id] && !state.project;
+    const collapsed = group.id !== "__other" && !!state.treeCollapsed[group.id];
     const header = document.createElement("div");
-    header.className = "treenode" + (state.project && state.project.id === group.id ? " selected" : "");
+    header.className = "treenode";
     header.title = group.directory || "";
+    header.onclick = () => {
+      state.treeCollapsed[group.id] = !state.treeCollapsed[group.id];
+      try { localStorage.setItem("baton-tree", JSON.stringify(state.treeCollapsed)); } catch (error) {}
+      renderSessions();
+    };
     const caret = document.createElement("span");
     caret.className = "caret";
     caret.textContent = collapsed ? "▶" : "▼";
@@ -1376,9 +1371,6 @@ function renderSessions() {
     label.textContent = group.name + " (" + group.sessions.length + ")";
     header.appendChild(caret);
     header.appendChild(label);
-    if (group.id !== "__other") {
-      header.onclick = () => selectProject(state.project && state.project.id === group.id ? null : group.id);
-    }
     box.appendChild(header);
     if (collapsed) continue;
     const kids = document.createElement("div");
@@ -1752,20 +1744,11 @@ async function loadProjects() {
   }
   renderSessions();
 }
-async function selectProject(id) {
-  const project = id ? state.projects.find((p) => p.id === id) : null;
-  if (id && !project) return;
-  state.project = project || null;
-  if (project) localStorage.setItem("baton-project", project.id);
-  else localStorage.removeItem("baton-project");
-  try { await loadSessions(true); } catch (error) { fail(error); }
-}
 async function createSession() {
   try {
     const body = {};
     const title = $("new-title").value.trim();
     let directory = $("new-dir").value.trim();
-    if (!directory && state.project && state.project.directory) directory = state.project.directory;
     if (title) body.title = title;
     if (directory) body.directory = directory;
     setStatus("セッションを作成中…");
@@ -2370,11 +2353,6 @@ $("text").addEventListener("keydown", (event) => {
   await loadShortcuts();
   await loadSessions(true);
   await loadProjects();
-  const savedProject = localStorage.getItem("baton-project");
-  if (savedProject && state.projects.some((p) => p.id === savedProject)) {
-    state.project = state.projects.find((p) => p.id === savedProject);
-    await loadSessions(true);
-  }
   await loadSchedules();
   syncSchedMode();
   syncReserveMode();
