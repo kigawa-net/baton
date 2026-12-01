@@ -18,6 +18,32 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn('id="update-banner"', html)
         self.assertIn('id="update-now"', html)
 
+    def test_init_ids_before_script(self):
+        html = baton.index_html()
+        head = html.split("<script>")[0]
+        for element_id in [
+            "new-title", "new-dir", "create", "create-cancel", "create-dialog",
+            "token", "search", "archived", "sessions", "log", "text",
+            "send", "delivery", "status", "title", "meta",
+            "rename", "archive", "link", "copyall", "stop", "remove", "settings",
+            "update-banner", "update-now", "update-msg", "health", "chips",
+            "files", "urls", "clip",
+            "schedbox", "sched-count", "schedules",
+            "sched-detail", "sched-name", "sched-mode", "sched-enabled",
+            "sched-cronrow", "sched-preset", "sched-cron", "sched-runat",
+            "sched-target-view", "sched-text",
+            "sched-save", "sched-run", "sched-del", "sched-close", "sched-status",
+            "config-detail", "config-close",
+            "cfg-host", "cfg-port", "cfg-directory", "cfg-token", "cfg-email",
+            "cfg-cors", "cfg-repo", "cfg-auto", "cfg-interval",
+            "config-save", "config-restart", "config-status",
+            "reserve-toggle", "reservebox", "reserve-mode", "reserve-target",
+            "reserve-once-row", "reserve-when", "reserve-repeat-row",
+            "reserve-preset", "reserve-cron", "reserve-save", "reserve-status",
+            "upd-ver", "upd-check", "upd-status",
+        ]:
+            self.assertIn(f'id="{element_id}"', head, element_id)
+
 
 if __name__ == "__main__":
     unittest.main()

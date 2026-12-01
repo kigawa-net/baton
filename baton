@@ -1177,6 +1177,15 @@ INDEX_HTML = r"""<!doctype html>
     </div>
   </main>
 </div>
+<dialog id="create-dialog">
+  <h3>新しいセッション</h3>
+  <input id="new-title" placeholder="名前（任意）">
+  <input id="new-dir" placeholder="ディレクトリ（例: /home/kigawa/dev/repo）">
+  <div class="schedrow">
+    <button id="create-cancel" class="secondary">キャンセル</button>
+    <button id="create" class="primary">作成</button>
+  </div>
+</dialog>
 <script>
 const CLIENT_VERSION = "__BATON_VERSION__";
 const $ = (id) => document.getElementById(id);
@@ -2236,15 +2245,6 @@ $("text").addEventListener("keydown", (event) => {
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
 })();
 </script>
-<dialog id="create-dialog">
-  <h3>新しいセッション</h3>
-  <input id="new-title" placeholder="名前（任意）">
-  <input id="new-dir" placeholder="ディレクトリ（例: /home/kigawa/dev/repo）">
-  <div class="schedrow">
-    <button id="create-cancel" class="secondary">キャンセル</button>
-    <button id="create" class="primary">作成</button>
-  </div>
-</dialog>
 </body>
 </html>
 """
