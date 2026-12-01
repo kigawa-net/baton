@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -48,6 +48,7 @@ SESSION_RE = re.compile(r"^ses[0-9A-Za-z_-]+$")
 SCHEDULES_FILE = CONFIG_DIR / "schedules.json"
 SCHED_ID_RE = re.compile(r"^sch[0-9A-Za-z_-]+$")
 SCHED_LOCK = threading.Lock()
+ORDER_FILE = CONFIG_DIR / "projects-order.json"
 
 DEFAULT_SHORTCUTS = {
     "review": {
@@ -569,6 +570,46 @@ def describe_schedule(item):
     }
 
 
+def load_project_order():
+    try:
+        data = json.loads(ORDER_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(data, dict):
+        data = data.get("order", [])
+    return [item for item in data if isinstance(item, str)] if isinstance(data, list) else []
+
+
+def save_project_order(order):
+    order = [item for item in order if isinstance(item, str)]
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"order": order}, ensure_ascii=False, indent=2) + "\n"
+    temporary = ORDER_FILE.with_suffix(".tmp")
+    temporary.write_text(raw, encoding="utf-8")
+    os.replace(temporary, ORDER_FILE)
+    return order
+
+
+def apply_project_order(projects, order):
+    rank = {pid: index for index, pid in enumerate(order)}
+    known = [p for p in projects if p.get("id") in rank]
+    rest = [p for p in projects if p.get("id") not in rank]
+    known.sort(key=lambda p: rank[p.get("id")])
+    rest.sort(key=lambda p: p.get("updated") or 0, reverse=True)
+    return known + rest
+
+
+def describe_project(item):
+    times = item.get("time") or {}
+    return {
+        "id": item.get("id"),
+        "name": item.get("name") or "",
+        "directory": item.get("canonical"),
+        "vcs": item.get("vcs"),
+        "updated": times.get("updated"),
+    }
+
+
 def execute_prompt(body, default_directory):
     """HTTP 認証を介さずにプロンプト送信を実行する（定期実行用）。"""
     merged = dict(body or {})
@@ -935,6 +976,8 @@ INDEX_HTML = r"""<!doctype html>
   .treenode:hover { background:var(--input); }
   .treenode.selected { background:#2f3828; outline:1px solid var(--line); }
   .treenode .caret { color:var(--muted); font-size:10px; width:14px; flex:none; cursor:pointer; }
+  .treenode .mv { color:var(--muted); font-size:10px; padding:0 3px; flex:none; cursor:pointer; }
+  .treenode .mv:hover { color:var(--fg); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
   .treeback { display:block; width:100%; text-align:left; background:transparent; border:1px dashed var(--line); border-radius:6px; padding:6px 8px; color:var(--muted); font-size:12px; margin-bottom:4px; cursor:pointer; }
@@ -1343,6 +1386,20 @@ function renderSessions() {
     label.textContent = group.name + " (" + group.sessions.length + ")";
     header.appendChild(caret);
     header.appendChild(label);
+    if (group.id !== "__other") {
+      const up = document.createElement("span");
+      up.className = "mv";
+      up.textContent = "▲";
+      up.title = "上へ";
+      up.onclick = (event) => { event.stopPropagation(); moveProject(group.id, -1); };
+      const down = document.createElement("span");
+      down.className = "mv";
+      down.textContent = "▼";
+      down.title = "下へ";
+      down.onclick = (event) => { event.stopPropagation(); moveProject(group.id, 1); };
+      header.appendChild(up);
+      header.appendChild(down);
+    }
     if (group.id !== "__other") {
       header.onclick = () => selectProject(state.project && state.project.id === group.id ? null : group.id);
     }
@@ -2040,6 +2097,22 @@ function editSchedule(id) {
   $("sched-detail").style.display = "";
   renderSchedules();
 }
+async function moveProject(id, dir) {
+  const ids = state.projects.map((p) => p.id);
+  const i = ids.indexOf(id);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= ids.length) return;
+  const tmp = ids[i];
+  ids[i] = ids[j];
+  ids[j] = tmp;
+  try {
+    const data = await api("/projects/order", {method: "POST", body: JSON.stringify({ids})});
+    const rank = {};
+    (data.order || ids).forEach((pid, k) => { rank[pid] = k; });
+    state.projects.sort((a, b) => (rank[a.id] ?? 1e9) - (rank[b.id] ?? 1e9));
+    renderSessions();
+  } catch (error) { fail(error); }
+}
 function clearSchedForm() {
   schedState.editing = null;
   $("sched-name").value = "";
@@ -2524,6 +2597,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/schedules":
                 self.send_payload(200, self.create_schedule(body))
                 return
+            if path == "/projects/order":
+                self.send_payload(200, self.set_project_order(body))
+                return
             parts = path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
                 self.send_payload(200, self.run_schedule(parts[1]))
@@ -2650,16 +2726,17 @@ class Handler(BaseHTTPRequestHandler):
         for item in data or []:
             if not isinstance(item, dict):
                 continue
-            times = item.get("time") or {}
-            projects.append({
-                "id": item.get("id"),
-                "name": item.get("name") or "",
-                "directory": item.get("canonical"),
-                "vcs": item.get("vcs"),
-                "updated": times.get("updated"),
-            })
-        projects.sort(key=lambda p: p.get("updated") or 0, reverse=True)
-        return {"projects": projects}
+            projects.append(describe_project(item))
+        with SCHED_LOCK:
+            order = load_project_order()
+        return {"projects": apply_project_order(projects, order), "order": order}
+
+    def set_project_order(self, body):
+        if not isinstance(body, dict) or not isinstance(body.get("ids"), list):
+            raise RelayError("ids は配列で指定してください。", 400)
+        with SCHED_LOCK:
+            order = save_project_order(body["ids"])
+        return {"order": order}
 
     def create_session_route(self, body):
         directory = validate_directory(body.get("directory") or self.server.directory)
