@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.4"
+VERSION = "0.10.5"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -48,7 +48,6 @@ SESSION_RE = re.compile(r"^ses[0-9A-Za-z_-]+$")
 SCHEDULES_FILE = CONFIG_DIR / "schedules.json"
 SCHED_ID_RE = re.compile(r"^sch[0-9A-Za-z_-]+$")
 SCHED_LOCK = threading.Lock()
-ORDER_FILE = CONFIG_DIR / "projects-order.json"
 
 DEFAULT_SHORTCUTS = {
     "review": {
@@ -570,35 +569,6 @@ def describe_schedule(item):
     }
 
 
-def load_project_order():
-    try:
-        data = json.loads(ORDER_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if isinstance(data, dict):
-        data = data.get("order", [])
-    return [item for item in data if isinstance(item, str)] if isinstance(data, list) else []
-
-
-def save_project_order(order):
-    order = [item for item in order if isinstance(item, str)]
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps({"order": order}, ensure_ascii=False, indent=2) + "\n"
-    temporary = ORDER_FILE.with_suffix(".tmp")
-    temporary.write_text(raw, encoding="utf-8")
-    os.replace(temporary, ORDER_FILE)
-    return order
-
-
-def apply_project_order(projects, order):
-    rank = {pid: index for index, pid in enumerate(order)}
-    known = [p for p in projects if p.get("id") in rank]
-    rest = [p for p in projects if p.get("id") not in rank]
-    known.sort(key=lambda p: rank[p.get("id")])
-    rest.sort(key=lambda p: p.get("updated") or 0, reverse=True)
-    return known + rest
-
-
 def describe_project(item):
     times = item.get("time") or {}
     return {
@@ -994,8 +964,6 @@ INDEX_HTML = r"""<!doctype html>
   .treenode:hover { background:var(--input); }
   .treenode.selected { background:#2f3828; outline:1px solid var(--line); }
   .treenode .caret { color:var(--muted); font-size:10px; width:14px; flex:none; cursor:pointer; }
-  .treenode.dragging { opacity:.4; }
-  .treenode.dragover { outline:2px dashed var(--accent); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
   .treeback { display:block; width:100%; text-align:left; background:transparent; border:1px dashed var(--line); border-radius:6px; padding:6px 8px; color:var(--muted); font-size:12px; margin-bottom:4px; cursor:pointer; }
@@ -1339,11 +1307,9 @@ function lastSeg(path) {
 function projectKeyOf(session, byId) {
   return (session.projectID && byId[session.projectID]) ? session.projectID : "__other";
 }
-function groupSessions(sessions, projects, order) {
+function groupSessions(sessions, projects) {
   const byId = {};
   for (const p of projects || []) byId[p.id] = p;
-  const rank = {};
-  (order || []).forEach((pid, index) => { rank[pid] = index; });
   const groups = [];
   const index = {};
   for (const s of sessions || []) {
@@ -1360,11 +1326,6 @@ function groupSessions(sessions, projects, order) {
     }
     index[pid].sessions.push(s);
   }
-  groups.sort((a, b) => {
-    const ra = a.id in rank ? rank[a.id] : 1e9;
-    const rb = b.id in rank ? rank[b.id] : 1e9;
-    return ra - rb;
-  });
   return groups;
 }
 function loadTreeCollapsed(storage) {
@@ -1376,16 +1337,7 @@ function loadTreeCollapsed(storage) {
 }
 // --- /session tree ---
 
-// --- project order via drag & drop (shared, testable) ---
-function moveProjectOrder(ids, dragId, targetId, after) {
-  const list = (ids || []).filter((id) => id !== dragId);
-  let at = list.indexOf(targetId);
-  if (at < 0) return null;
-  if (after) at += 1;
-  list.splice(at, 0, dragId);
-  return list;
-}
-// --- /project order ---
+
 
 function renderSessions() {
   const box = $("sessions");
@@ -1404,37 +1356,12 @@ function renderSessions() {
     back.onclick = () => selectProject(null);
     box.appendChild(back);
   }
-  const groups = groupSessions(state.sessions, state.projects, state.projects.map((p) => p.id));
+  const groups = groupSessions(state.sessions, state.projects);
   for (const group of groups) {
     const collapsed = group.id !== "__other" && !!state.treeCollapsed[group.id] && !state.project;
     const header = document.createElement("div");
     header.className = "treenode" + (state.project && state.project.id === group.id ? " selected" : "");
     header.title = group.directory || "";
-    if (group.id !== "__other") {
-      header.draggable = true;
-      header.addEventListener("dragstart", (event) => {
-        event.dataTransfer.setData("text/plain", group.id);
-        event.dataTransfer.effectAllowed = "move";
-        header.classList.add("dragging");
-      });
-      header.addEventListener("dragend", () => {
-        header.classList.remove("dragging");
-        renderSessions();
-      });
-      header.addEventListener("dragover", (event) => {
-        event.preventDefault();
-        event.dataTransfer.dropEffect = "move";
-        header.classList.add("dragover");
-      });
-      header.addEventListener("dragleave", () => header.classList.remove("dragover"));
-      header.addEventListener("drop", (event) => {
-        event.preventDefault();
-        const dragId = event.dataTransfer.getData("text/plain");
-        const rect = header.getBoundingClientRect();
-        const after = (event.clientY - rect.top) > rect.height / 2;
-        dropProject(dragId, group.id, after);
-      });
-    }
     const caret = document.createElement("span");
     caret.className = "caret";
     caret.textContent = collapsed ? "▶" : "▼";
@@ -2146,22 +2073,6 @@ function editSchedule(id) {
   $("sched-detail").style.display = "";
   renderSchedules();
 }
-async function dropProject(dragId, targetId, after) {
-  if (!dragId || dragId === targetId) { renderSessions(); return; }
-  const ids = state.projects.map((p) => p.id);
-  if (!ids.includes(dragId) || !ids.includes(targetId)) { renderSessions(); return; }
-  const next = moveProjectOrder(ids, dragId, targetId, after);
-  if (!next) { renderSessions(); return; }
-  try {
-    const data = await api("/projects/order", {method: "POST", body: JSON.stringify({ids: next})});
-    const rank = {};
-    (data.order || next).forEach((pid, k) => { rank[pid] = k; });
-    state.projects.sort((a, b) => (rank[a.id] ?? 1e9) - (rank[b.id] ?? 1e9));
-  } catch (error) {
-    fail(error);
-  }
-  renderSessions();
-}
 function clearSchedForm() {
   schedState.editing = null;
   $("sched-name").value = "";
@@ -2646,9 +2557,6 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/schedules":
                 self.send_payload(200, self.create_schedule(body))
                 return
-            if path == "/projects/order":
-                self.send_payload(200, self.set_project_order(body))
-                return
             parts = path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
                 self.send_payload(200, self.run_schedule(parts[1]))
@@ -2776,16 +2684,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(item, dict):
                 continue
             projects.append(describe_project(item))
-        with SCHED_LOCK:
-            order = load_project_order()
-        return {"projects": apply_project_order(projects, order), "order": order}
-
-    def set_project_order(self, body):
-        if not isinstance(body, dict) or not isinstance(body.get("ids"), list):
-            raise RelayError("ids は配列で指定してください。", 400)
-        with SCHED_LOCK:
-            order = save_project_order(body["ids"])
-        return {"order": order}
+        projects.sort(key=lambda p: p.get("updated") or 0, reverse=True)
+        return {"projects": projects}
 
     def create_session_route(self, body):
         directory = validate_directory(body.get("directory") or self.server.directory)

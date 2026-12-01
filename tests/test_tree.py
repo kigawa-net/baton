@@ -38,8 +38,6 @@ const groups = groupSessions(sessions, projects);
 check("groups", groups.map((g) => g.id), ["p1", "p2", "__other"]);
 check("names", groups.map((g) => g.name), ["infra", "Web", "その他"]);
 check("members", groups[0].sessions.map((s) => s.id), ["s1", "s3"]);
-check("order", groupSessions(sessions, projects, ["p2", "p1"]).map((g) => g.id), ["p2", "p1", "__other"]);
-check("order-unknown-last", groupSessions(sessions, projects, []).map((g) => g.id), ["p1", "p2", "__other"]);
 check("empty", groupSessions([], projects), []);
 console.log("tree OK");
 '''
