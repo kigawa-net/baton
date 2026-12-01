@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -892,6 +892,8 @@ INDEX_HTML = r"""<!doctype html>
   .running { color:var(--muted); font-size:12px; padding:4px 2px; }
   .running::before { content:"●"; color:var(--accent); margin-right:6px; animation:pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
+  #update-banner { border-top:1px solid var(--line); background:#2f3828; padding:8px 14px; display:flex; gap:8px; align-items:center; font-size:13px; }
+  #update-banner button { flex:none; }
   .composer { border-top:1px solid var(--line); padding:10px 14px; display:grid; gap:6px; }
   .composer > textarea { min-height:76px; }
   .chips { display:flex; flex-wrap:wrap; gap:5px; }
@@ -958,6 +960,11 @@ INDEX_HTML = r"""<!doctype html>
     </header>
 
     <div id="log" class="log"></div>
+
+    <div id="update-banner" style="display:none">
+      <span id="update-msg">新しいバージョンがあります。再読み込みします…</span>
+      <button id="update-now" class="secondary">今すぐ再読み込み</button>
+    </div>
 
     <div id="sched-detail" style="display:none">
       <h3><span>定期送信の詳細</span><button id="sched-close" class="secondary">閉じる</button></h3>
@@ -1046,8 +1053,9 @@ INDEX_HTML = r"""<!doctype html>
   </main>
 </div>
 <script>
+const CLIENT_VERSION = "__BATON_VERSION__";
 const $ = (id) => document.getElementById(id);
-const state = { sessions: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [] };
+const state = { sessions: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -1166,6 +1174,7 @@ async function selectSession(id) {
   if (session.directory) $("new-dir").value = session.directory;
   histResetForSession(session.id, localStorage);
   $("text").value = "";
+  try { $("text").value = localStorage.getItem("baton-draft-" + session.id) || ""; } catch (error) {}
   updateHeader();
   renderSessions();
   try { await loadMessages(); } catch (error) { fail(error); }
@@ -1540,6 +1549,7 @@ async function send() {
       body: JSON.stringify(payload),
     });
     $("text").value = "";
+    clearDraft();
     if (state.current) {
       state.hist = histPush(state.hist, text);
       histSave(state.current.id, state.hist, localStorage);
@@ -1612,6 +1622,27 @@ async function stopSession() {
   } catch (error) {
     fail(error);
   }
+}
+function draftKey() { return "baton-draft-" + (state.current ? state.current.id : "none"); }
+function saveDraft() {
+  try {
+    const value = $("text").value;
+    if (value) localStorage.setItem(draftKey(), value);
+    else localStorage.removeItem(draftKey());
+  } catch (error) {}
+}
+function clearDraft() { try { localStorage.removeItem(draftKey()); } catch (error) {} }
+async function checkClientVersion() {
+  try {
+    const data = await api("/health");
+    const server = data.version;
+    if (server && server !== CLIENT_VERSION && !state.updateNotified) {
+      state.updateNotified = true;
+      $("update-msg").textContent = "新しいバージョン v" + server + " があります。3秒後に再読み込みします…";
+      $("update-banner").style.display = "";
+      setTimeout(() => location.reload(), 3000);
+    }
+  } catch (error) {}
 }
 async function copyLink() {
   if (!state.current) return;
@@ -1873,6 +1904,7 @@ async function checkUpdate() {
     updStatus("失敗: " + error.message);
   }
 }
+$("update-now").onclick = () => location.reload();
 $("create").onclick = createSession;
 $("send").onclick = send;
 $("rename").onclick = renameSession;
@@ -1913,6 +1945,7 @@ $("search").addEventListener("input", () => {
 $("archived").addEventListener("change", () => loadSessions(true));
 $("text").addEventListener("input", () => {
   if (state.histIdx === state.hist.length) state.histDraft = $("text").value;
+  saveDraft();
 });
 $("text").addEventListener("keydown", (event) => {
   // IME の変換確定の Enter では送信しない。Shift+Enter は改行。
@@ -1958,11 +1991,17 @@ $("text").addEventListener("keydown", (event) => {
     if (recent) await selectSession(recent.id);
   }
   setInterval(() => { if (!document.hidden) loadSessions(true); }, 15000);
+  checkClientVersion();
+  setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
 })();
 </script>
 </body>
 </html>
 """
+
+
+def index_html():
+    return INDEX_HTML.replace("__BATON_VERSION__", VERSION)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2062,7 +2101,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if path == "/":
-                self.send_payload(200, INDEX_HTML, "text/html; charset=utf-8")
+                self.send_payload(200, index_html(), "text/html; charset=utf-8")
                 return
             if path == "/health":
                 self.send_payload(200, {
