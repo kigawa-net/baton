@@ -55,12 +55,24 @@ class UpdateTest(unittest.TestCase):
         self.assertIn("v0.10.9", msg)
         self.assertIn("v0.10.10", msg)
 
+    def test_update_summary(self):
+        self.assertEqual(
+            baton.update_summary(False, "1.2.3", "1.2.3"),
+            "✓ 最新です（v1.2.3）",
+        )
+        self.assertEqual(
+            baton.update_summary(True, "1.2.3", "1.2.4"),
+            "更新しました（v1.2.3 → v1.2.4）",
+        )
+        self.assertIn("?", baton.update_summary(True, "1.2.3", None))
+
     def test_update_check_busy(self):
         self.assertTrue(baton.UPDATE_LOCK.acquire(blocking=False))
         try:
             result = baton.run_update_check(reason="test")
             self.assertFalse(result["updated"])
             self.assertIn("確認中", result["result"])
+            self.assertEqual(result["summary"], "確認中…")
         finally:
             baton.UPDATE_LOCK.release()
 

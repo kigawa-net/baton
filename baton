@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.12"
+VERSION = "0.10.13"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -695,6 +695,12 @@ UPDATE_STATE = {
     "lastCheck": None,
     "lastResult": None,
 }
+
+
+def set_update_result(result, summary=None):
+    UPDATE_STATE["lastResult"] = result
+    UPDATE_STATE["lastSummary"] = summary if summary is not None else result[:80]
+    return result
 UPDATE_LOCK = threading.Lock()
 
 
@@ -749,6 +755,7 @@ def update_status():
         "repo": UPDATE_STATE["repo"],
         "lastCheck": last.strftime("%Y-%m-%dT%H:%M") if last else None,
         "lastResult": UPDATE_STATE["lastResult"],
+        "lastSummary": UPDATE_STATE.get("lastSummary"),
         "version": VERSION,
     }
 
@@ -787,7 +794,8 @@ def update_message(updated, running_version, repo_version, files_match):
 
 def run_update_check(reason="auto"):
     if not UPDATE_LOCK.acquire(blocking=False):
-        return {"updated": False, "result": "確認中です（別のチェック実行中）。しばらくしてから試してください。"}
+        busy = "確認中です（別のチェック実行中）。しばらくしてから試してください。"
+        return {"updated": False, "result": busy, "summary": "確認中…"}
     try:
         return _do_update_check(reason)
     finally:
@@ -820,33 +828,41 @@ def _do_update_check(reason="auto"):
     src = repo / "baton"
     if not src.is_file() or not (repo / ".git").exists():
         result = "skip: リポジトリが無いため確認しません"
-        UPDATE_STATE["lastResult"] = result
-        return {"updated": False, "result": result}
+        return {"updated": False, "result": set_update_result(result)}
     ok, detail = git_pull_ff_only(repo)
     if not ok:
-        UPDATE_STATE["lastResult"] = detail
-        return {"updated": False, "result": detail}
+        return {"updated": False, "result": set_update_result(detail)}
     dst = installed_path()
     content_differs = files_differ(src, dst)
     repo_version = read_version(src)
     if not needs_update(repo_version, VERSION, content_differs):
         result = update_message(False, VERSION, repo_version, not content_differs)
-        UPDATE_STATE["lastResult"] = result
-        return {"updated": False, "result": result, "version": VERSION,
-                "repoVersion": repo_version, "runningVersion": VERSION}
+        summary = update_summary(False, VERSION, repo_version)
+        set_update_result(result, summary)
+        return {"updated": False, "result": result, "summary": summary,
+                "version": VERSION, "repoVersion": repo_version, "runningVersion": VERSION}
     new_label = repo_version or "?"
     try:
         shutil.copy2(src, dst)
         os.chmod(dst, 0o755)
     except OSError as error:
         result = f"インストールに失敗: {error}"[:300]
-        UPDATE_STATE["lastResult"] = result
-        return {"updated": False, "result": result, "version": VERSION,
-                "repoVersion": repo_version, "runningVersion": VERSION}
+        summary = "インストールに失敗"
+        set_update_result(result, summary)
+        return {"updated": False, "result": result, "summary": summary,
+                "version": VERSION, "repoVersion": repo_version, "runningVersion": VERSION}
     result = update_message(True, VERSION, new_label, content_differs)
-    UPDATE_STATE["lastResult"] = result
-    return {"updated": True, "result": result, "version": new_label,
+    summary = update_summary(True, VERSION, repo_version)
+    set_update_result(result, summary)
+    return {"updated": True, "result": result, "summary": summary,
+            "version": new_label,
             "repoVersion": repo_version, "runningVersion": VERSION, "reason": reason}
+
+
+def update_summary(updated, running_version, repo_version):
+    if updated:
+        return "更新しました（v%s → v%s）" % (running_version, repo_version or "?")
+    return "✓ 最新です（v%s）" % (running_version,)
 
 
 def update_loop():
@@ -1328,6 +1344,7 @@ async function loadHealth() {
     $("health").className = ok ? "online" : "offline";
     const upd = data.update || {};
     $("upd-ver").textContent = "v" + (data.version || "?") + (upd.auto ? " · 自動更新ON" : "");
+    if (upd.lastSummary) updStatus(upd.lastSummary, upd.lastResult || "");
     if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || data.directory || "";
   } catch (error) {
     $("health").textContent = "offline";
@@ -2378,12 +2395,17 @@ async function reserveFromComposer() {
     reserveStatus("失敗: " + error.message);
   }
 }
-function updStatus(text) { $("upd-status").textContent = text || ""; }
+function updStatus(text, title) {
+  const box = $("upd-status");
+  box.textContent = text || "";
+  if (title !== undefined) box.title = title;
+  else box.removeAttribute("title");
+}
 async function checkUpdate() {
   try {
     updStatus("確認中…");
     const data = await api("/update/check", {method: "POST", body: "{}"});
-    updStatus(data.result + (data.restarting ? "（再起動します）" : ""));
+    updStatus(data.summary || data.result, data.result);
     if (data.restarting) setTimeout(() => loadHealth(), 8000);
   } catch (error) {
     updStatus("失敗: " + error.message);
