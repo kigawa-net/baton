@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.14"
+VERSION = "0.10.15"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1309,8 +1309,12 @@ INDEX_HTML = r"""<!doctype html>
 </dialog>
 <script>
 const CLIENT_VERSION = "__BATON_VERSION__";
-const $ = (id) => document.getElementById(id);
-const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: false, treeCollapsed: {} };
+const __nullEl = new Proxy(function () {}, {
+  get: () => () => {},
+  set: () => true,
+});
+const $ = (id) => document.getElementById(id) || __nullEl;
+const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -1905,6 +1909,16 @@ function renderMessages(messages) {
     log.appendChild(running);
   }
   if (atBottom || !messages.length) log.scrollTop = log.scrollHeight;
+  if (!state.scrollRestored) {
+    state.scrollRestored = true;
+    try {
+      const top = sessionStorage.getItem("baton-logtop");
+      if (top !== null) {
+        log.scrollTop = parseInt(top, 10) || 0;
+        sessionStorage.removeItem("baton-logtop");
+      }
+    } catch (error) {}
+  }
 }
 
 async function loadProjects() {
@@ -2090,15 +2104,33 @@ function saveDraft() {
   } catch (error) {}
 }
 function clearDraft() { try { localStorage.removeItem(draftKey()); } catch (error) {} }
+// --- client update (shared, testable) ---
+function shouldAutoReload(serverVersion, clientVersion, notified, hasDraft, sessionActive) {
+  if (!serverVersion || serverVersion === clientVersion || notified === "done") return "none";
+  if (hasDraft || sessionActive) return "wait";
+  return "reload";
+}
+// --- /client update ---
+
 async function checkClientVersion() {
   try {
     const data = await api("/health");
     const server = data.version;
-    if (server && server !== CLIENT_VERSION && !state.updateNotified) {
-      state.updateNotified = true;
+    const hasDraft = ($("text").value || "").trim() !== "";
+    const active = !!(state.current && state.current.active);
+    const decision = shouldAutoReload(server, CLIENT_VERSION, state.updateNotified, hasDraft, active);
+    if (decision === "reload") {
+      state.updateNotified = "done";
       $("update-msg").textContent = "新しいバージョン v" + server + " があります。3秒後に再読み込みします…";
       $("update-banner").style.display = "";
-      setTimeout(() => location.reload(), 3000);
+      setTimeout(() => {
+        try { sessionStorage.setItem("baton-logtop", String($("log").scrollTop || 0)); } catch (error) {}
+        location.reload();
+      }, 3000);
+    } else if (decision === "wait" && !state.updateNotified) {
+      state.updateNotified = "waiting";
+      $("update-msg").textContent = "新しいバージョン v" + server + " があります。編集中・実行中のため待機中です…";
+      $("update-banner").style.display = "";
     }
   } catch (error) {}
 }
@@ -2416,7 +2448,11 @@ async function checkUpdate() {
     updStatus("失敗: " + error.message);
   }
 }
-$("update-now").onclick = () => location.reload();
+$("update-now").onclick = () => {
+  state.updateNotified = "done";
+  try { sessionStorage.setItem("baton-logtop", String($("log").scrollTop || 0)); } catch (error) {}
+  location.reload();
+};
 function configStatus(text) { $("config-status").textContent = text || ""; }
 async function openConfig() {
   try {
@@ -2581,14 +2617,15 @@ $("text").addEventListener("keydown", (event) => {
 });
 
 (async function init() {
-  state.treeCollapsed = loadTreeCollapsed(localStorage);
-  await loadHealth();
-  await loadShortcuts();
-  await loadSessions(true);
-  await loadProjects();
-  await loadSchedules();
-  syncSchedMode();
-  syncReserveMode();
+  const safe = async (fn) => { try { await fn(); } catch (error) { console.error(error); } };
+  await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
+  await safe(loadHealth);
+  await safe(loadShortcuts);
+  await safe(async () => loadSessions(true));
+  await safe(loadProjects);
+  await safe(loadSchedules);
+  await safe(async () => { syncSchedMode(); syncReserveMode(); });
+  await safe(async () => {
   const params = new URLSearchParams(location.search);
   const saved = params.get("session") || localStorage.getItem("baton-session");
   if (saved && state.sessions.some((s) => s.id === saved)) {
@@ -2600,6 +2637,7 @@ $("text").addEventListener("keydown", (event) => {
     )[0];
     if (recent) await selectSession(recent.id);
   }
+  });
   setInterval(() => { if (!document.hidden) loadSessions(true); }, 15000);
   checkClientVersion();
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
