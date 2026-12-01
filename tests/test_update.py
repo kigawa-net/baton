@@ -34,6 +34,15 @@ class UpdateTest(unittest.TestCase):
         before = now - datetime.timedelta(minutes=60)
         self.assertTrue(baton.should_check_update(before, 60, now))
 
+    def test_needs_update(self):
+        # 内容が同じでバージョンも同じなら更新不要
+        self.assertFalse(baton.needs_update("0.10.2", "0.10.2", False))
+        # 内容が違えばバージョンが同じでも更新する
+        self.assertTrue(baton.needs_update("0.10.2", "0.10.2", True))
+        # バージョンが違えば更新する（再インストールは冪等で再起動に収束する）
+        self.assertTrue(baton.needs_update("0.10.3", "0.10.2", False))
+        self.assertTrue(baton.needs_update("0.10.1", "0.10.2", False))
+
     def test_read_version(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "baton"

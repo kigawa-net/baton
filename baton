@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.1"
+VERSION = "0.10.2"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -764,6 +764,16 @@ def delayed_restart(delay=5):
     threading.Thread(target=_run, daemon=True).start()
 
 
+def needs_update(repo_version, running_version, content_differs):
+    """更新が必要かを判定する。実行中のバージョンも見ることで、
+    インストール済みだが再起動に失敗したままの状態を取りこぼさない。"""
+    if content_differs:
+        return True
+    if not repo_version:
+        return False
+    return repo_version != running_version
+
+
 def run_update_check(reason="auto"):
     now = datetime.datetime.now().astimezone()
     UPDATE_STATE["lastCheck"] = now
@@ -788,15 +798,13 @@ def run_update_check(reason="auto"):
         UPDATE_STATE["lastResult"] = result
         return {"updated": False, "result": result}
     dst = installed_path()
-    try:
-        old_version = read_version(dst)
-    except OSError:
-        old_version = None
-    if not files_differ(src, dst):
-        result = f"最新です（v{VERSION}）"
+    content_differs = files_differ(src, dst)
+    new_version = read_version(src)
+    if not needs_update(new_version, VERSION, content_differs):
+        result = f"最新です（実行中 v{VERSION}）"
         UPDATE_STATE["lastResult"] = result
         return {"updated": False, "result": result, "version": VERSION}
-    new_version = read_version(src) or "?"
+    new_label = new_version or "?"
     try:
         shutil.copy2(src, dst)
         os.chmod(dst, 0o755)
@@ -804,7 +812,7 @@ def run_update_check(reason="auto"):
         result = f"インストールに失敗: {error}"[:300]
         UPDATE_STATE["lastResult"] = result
         return {"updated": False, "result": result}
-    result = f"更新しました（v{old_version or '?'} → v{new_version}）。再起動します"
+    result = f"更新しました（実行中 v{VERSION} → v{new_label}）。再起動します"
     UPDATE_STATE["lastResult"] = result
     return {"updated": True, "result": result, "version": new_version, "reason": reason}
 
