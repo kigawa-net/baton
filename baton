@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.3"
+VERSION = "0.10.4"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -774,6 +774,13 @@ def needs_update(repo_version, running_version, content_differs):
     return repo_version != running_version
 
 
+def update_message(updated, running_version, repo_version, files_match):
+    files = "ファイル一致" if files_match else "ファイル差異あり"
+    if updated:
+        return f"更新しました（実行中 v{running_version} → リポジトリ v{repo_version or '?'}）。再起動します"
+    return f"最新です（実行中 v{running_version} / リポジトリ v{repo_version or '?'} / {files}）"
+
+
 def run_update_check(reason="auto"):
     now = datetime.datetime.now().astimezone()
     UPDATE_STATE["lastCheck"] = now
@@ -799,22 +806,25 @@ def run_update_check(reason="auto"):
         return {"updated": False, "result": result}
     dst = installed_path()
     content_differs = files_differ(src, dst)
-    new_version = read_version(src)
-    if not needs_update(new_version, VERSION, content_differs):
-        result = f"最新です（実行中 v{VERSION}）"
+    repo_version = read_version(src)
+    if not needs_update(repo_version, VERSION, content_differs):
+        result = update_message(False, VERSION, repo_version, not content_differs)
         UPDATE_STATE["lastResult"] = result
-        return {"updated": False, "result": result, "version": VERSION}
-    new_label = new_version or "?"
+        return {"updated": False, "result": result, "version": VERSION,
+                "repoVersion": repo_version, "runningVersion": VERSION}
+    new_label = repo_version or "?"
     try:
         shutil.copy2(src, dst)
         os.chmod(dst, 0o755)
     except OSError as error:
         result = f"インストールに失敗: {error}"[:300]
         UPDATE_STATE["lastResult"] = result
-        return {"updated": False, "result": result}
-    result = f"更新しました（実行中 v{VERSION} → v{new_label}）。再起動します"
+        return {"updated": False, "result": result, "version": VERSION,
+                "repoVersion": repo_version, "runningVersion": VERSION}
+    result = update_message(True, VERSION, new_label, content_differs)
     UPDATE_STATE["lastResult"] = result
-    return {"updated": True, "result": result, "version": new_version, "reason": reason}
+    return {"updated": True, "result": result, "version": new_label,
+            "repoVersion": repo_version, "runningVersion": VERSION, "reason": reason}
 
 
 def update_loop():

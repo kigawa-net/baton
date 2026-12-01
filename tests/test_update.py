@@ -36,12 +36,22 @@ class UpdateTest(unittest.TestCase):
 
     def test_needs_update(self):
         # 内容が同じでバージョンも同じなら更新不要
-        self.assertFalse(baton.needs_update("0.10.2", "0.10.2", False))
+        self.assertFalse(baton.needs_update("0.10.4", "0.10.4", False))
         # 内容が違えばバージョンが同じでも更新する
-        self.assertTrue(baton.needs_update("0.10.2", "0.10.2", True))
+        self.assertTrue(baton.needs_update("0.10.4", "0.10.4", True))
         # バージョンが違えば更新する（再インストールは冪等で再起動に収束する）
-        self.assertTrue(baton.needs_update("0.10.3", "0.10.2", False))
-        self.assertTrue(baton.needs_update("0.10.1", "0.10.2", False))
+        self.assertTrue(baton.needs_update("0.10.5", "0.10.4", False))
+        self.assertTrue(baton.needs_update("0.10.3", "0.10.4", False))
+
+    def test_update_message(self):
+        msg = baton.update_message(False, "0.10.4", "0.10.4", True)
+        self.assertIn("最新です", msg)
+        self.assertIn("v0.10.4", msg)
+        self.assertIn("ファイル一致", msg)
+        msg = baton.update_message(True, "0.10.4", "0.10.5", True)
+        self.assertIn("更新しました", msg)
+        self.assertIn("v0.10.4", msg)
+        self.assertIn("v0.10.5", msg)
 
     def test_read_version(self):
         with tempfile.TemporaryDirectory() as directory:
