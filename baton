@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.2"
+VERSION = "0.10.3"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1329,9 +1329,11 @@ function lastSeg(path) {
 function projectKeyOf(session, byId) {
   return (session.projectID && byId[session.projectID]) ? session.projectID : "__other";
 }
-function groupSessions(sessions, projects) {
+function groupSessions(sessions, projects, order) {
   const byId = {};
   for (const p of projects || []) byId[p.id] = p;
+  const rank = {};
+  (order || []).forEach((pid, index) => { rank[pid] = index; });
   const groups = [];
   const index = {};
   for (const s of sessions || []) {
@@ -1348,6 +1350,11 @@ function groupSessions(sessions, projects) {
     }
     index[pid].sessions.push(s);
   }
+  groups.sort((a, b) => {
+    const ra = a.id in rank ? rank[a.id] : 1e9;
+    const rb = b.id in rank ? rank[b.id] : 1e9;
+    return ra - rb;
+  });
   return groups;
 }
 function loadTreeCollapsed(storage) {
@@ -1387,7 +1394,7 @@ function renderSessions() {
     back.onclick = () => selectProject(null);
     box.appendChild(back);
   }
-  const groups = groupSessions(state.sessions, state.projects);
+  const groups = groupSessions(state.sessions, state.projects, state.projects.map((p) => p.id));
   for (const group of groups) {
     const collapsed = group.id !== "__other" && !!state.treeCollapsed[group.id] && !state.project;
     const header = document.createElement("div");
