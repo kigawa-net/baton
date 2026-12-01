@@ -44,14 +44,23 @@ class UpdateTest(unittest.TestCase):
         self.assertTrue(baton.needs_update("0.10.3", "0.10.4", False))
 
     def test_update_message(self):
-        msg = baton.update_message(False, "0.10.4", "0.10.4", True)
+        msg = baton.update_message(False, "0.10.9", "0.10.9", True)
         self.assertIn("最新です", msg)
-        self.assertIn("v0.10.4", msg)
+        self.assertIn("v0.10.9", msg)
         self.assertIn("ファイル一致", msg)
-        msg = baton.update_message(True, "0.10.4", "0.10.5", True)
+        msg = baton.update_message(True, "0.10.9", "0.10.10", True)
         self.assertIn("更新しました", msg)
-        self.assertIn("v0.10.4", msg)
-        self.assertIn("v0.10.5", msg)
+        self.assertIn("v0.10.9", msg)
+        self.assertIn("v0.10.10", msg)
+
+    def test_update_check_busy(self):
+        self.assertTrue(baton.UPDATE_LOCK.acquire(blocking=False))
+        try:
+            result = baton.run_update_check(reason="test")
+            self.assertFalse(result["updated"])
+            self.assertIn("確認中", result["result"])
+        finally:
+            baton.UPDATE_LOCK.release()
 
     def test_read_version(self):
         with tempfile.TemporaryDirectory() as directory:
