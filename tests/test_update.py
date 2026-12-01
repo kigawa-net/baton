@@ -1,6 +1,8 @@
 import datetime
 import importlib.machinery
 import importlib.util
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +81,26 @@ class UpdateTest(unittest.TestCase):
             self.assertIsNotNone(baton.UPDATE_STATE["lastCheck"])
         finally:
             baton.UPDATE_STATE.update(original)
+
+    def test_git_pull_ff_only_local(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"],
+                           check=True, capture_output=True)
+            (repo / "f").write_text("x", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(repo)],
+                           check=True, capture_output=True)
+            ok, detail = baton.git_pull_ff_only(repo)
+            self.assertTrue(ok, detail)
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.11"
+VERSION = "0.10.12"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -794,6 +794,25 @@ def run_update_check(reason="auto"):
         UPDATE_LOCK.release()
 
 
+GIT_TIMEOUT = 60
+
+
+def git_pull_ff_only(repo):
+    """git pull --ff-only origin main を実行する。対話プロンプトは出さない。"""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "pull", "--ff-only", "origin", "main"],
+            capture_output=True, text=True, timeout=GIT_TIMEOUT, env=env,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f"git pull を実行できません: {error}"[:300]
+    if proc.returncode != 0:
+        tail = (proc.stdout + proc.stderr).strip().splitlines()
+        return False, ("git pull 失敗: " + (" / ".join(tail[-2:]) if tail else f"exit {proc.returncode}"))[:300]
+    return True, "更新を確認しました"
+
+
 def _do_update_check(reason="auto"):
     now = datetime.datetime.now().astimezone()
     UPDATE_STATE["lastCheck"] = now
@@ -803,20 +822,10 @@ def _do_update_check(reason="auto"):
         result = "skip: リポジトリが無いため確認しません"
         UPDATE_STATE["lastResult"] = result
         return {"updated": False, "result": result}
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo), "pull", "--ff-only", "origin", "main"],
-            capture_output=True, text=True, timeout=180,
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        result = f"git pull を実行できません: {error}"[:300]
-        UPDATE_STATE["lastResult"] = result
-        return {"updated": False, "result": result}
-    if proc.returncode != 0:
-        tail = (proc.stdout + proc.stderr).strip().splitlines()
-        result = "git pull 失敗: " + (" / ".join(tail[-2:]) if tail else f"exit {proc.returncode}")[:300]
-        UPDATE_STATE["lastResult"] = result
-        return {"updated": False, "result": result}
+    ok, detail = git_pull_ff_only(repo)
+    if not ok:
+        UPDATE_STATE["lastResult"] = detail
+        return {"updated": False, "result": detail}
     dst = installed_path()
     content_differs = files_differ(src, dst)
     repo_version = read_version(src)
