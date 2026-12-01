@@ -141,7 +141,8 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `GET` | `/` | ブラウザ用チャット UI |
 | `GET` | `/health` | 稼働状況と OpenCode への接続状態（認証不要） |
 | `GET` | `/shortcuts` | ショートカット一覧 |
-| `GET` | `/projects` | プロジェクトの一覧（更新日時の新しい順） |
+| `GET` | `/projects` | プロジェクトの一覧（`order` 付き） |
+| `POST` | `/projects/order` | プロジェクトの並び順を保存（`ids`） |
 | `GET` | `/sessions` | セッション一覧（`directory`, `project`, `limit`, `search`, `archived=false\|true\|all`） |
 | `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`） |
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
@@ -151,7 +152,8 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 ## プロジェクト（v0.9.0、ツリー表示は v0.9.1）
 
 サイドバーにプロジェクトごとのツリーで表示します。プロジェクト名の横の数がそのセッション数です。更新日時の新しい順に並びます。
-- プロジェクト名のクリックで畳む・開く（状態は記憶される）
+- ▶/▼ またはプロジェクト名のクリックで畳む・開く（状態は記憶される）
+- プロジェクト名をドラッグして別のプロジェクト名の上/下にドロップすると順番を入れ替え（`~/.config/baton/projects-order.json` に保存）。未指定のものは更新日時の新しい順で後ろに並ぶ
 - プロジェクトに属さないセッションは「その他」にまとまる
 | `GET` | `/schedules` | 定期送信の一覧（次回実行つき） |
 | `POST` | `/schedules` | 定期送信の作成（`name`, `cron` か `runAt`, `text`, 送信先） |
