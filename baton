@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.9"
+VERSION = "0.10.10"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1009,6 +1009,7 @@ INDEX_HTML = r"""<!doctype html>
   .treenode.dragging { opacity:.4; }
   .treenode.dragover { outline:2px dashed var(--accent); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .treenode.unread .t { color:var(--accent); }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
   .proj { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:6px 8px; color:var(--fg); }
   .proj:hover { background:var(--input); }
@@ -1382,6 +1383,13 @@ function markSessionRead(session, storage) {
   saveReadState(readState, storage);
   return readState;
 }
+function countUnread(sessions, readState, currentId) {
+  let count = 0;
+  for (const session of sessions || []) {
+    if (isUnread(session, readState && readState[session.id], currentId && session.id === currentId)) count += 1;
+  }
+  return count;
+}
 // --- /unread ---
 
 // --- session tree (shared, testable) ---
@@ -1444,12 +1452,15 @@ function renderSessions() {
     return;
   }
   const readState = loadReadState(localStorage);
+  const currentId = state.current ? state.current.id : null;
   let hasUnread = false;
   const groups = groupSessions(state.sessions, state.projects, state.projects.map((p) => p.id));
   for (const group of groups) {
     const collapsed = group.id !== "__other" && !!state.treeCollapsed[group.id];
+    const unread = countUnread(group.sessions, readState, currentId);
+    if (unread > 0) hasUnread = true;
     const header = document.createElement("div");
-    header.className = "treenode";
+    header.className = "treenode" + (unread > 0 ? " unread" : "");
     header.title = group.directory || "";
     if (group.id !== "__other") {
       header.draggable = true;
@@ -1492,7 +1503,7 @@ function renderSessions() {
     };
     const label = document.createElement("span");
     label.className = "t";
-    label.textContent = group.name + " (" + group.sessions.length + ")";
+    label.textContent = group.name + " (" + group.sessions.length + ")" + (unread > 0 ? " ●" + unread : "");
     header.appendChild(caret);
     header.appendChild(label);
     box.appendChild(header);

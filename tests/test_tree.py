@@ -69,6 +69,8 @@ markSessionRead({id: "s1", updated: 200}, store);
 check("marked", loadReadState(store), {s1: 200});
 check("after-read", isUnread({id: "s1", updated: 200}, loadReadState(store)["s1"], false), false);
 check("after-bump", isUnread({id: "s1", updated: 300}, loadReadState(store)["s1"], false), true);
+check("count", countUnread([{id: "s1", updated: 300}, {id: "s2", updated: 100}, {id: "s3"}], {s1: 200, s2: 100}, null), 1);
+check("count-current", countUnread([{id: "s1", updated: 300}], {s1: 100}, "s1"), 0);
 console.log("unread OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
