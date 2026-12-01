@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.7"
+VERSION = "0.10.8"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1010,6 +1010,8 @@ INDEX_HTML = r"""<!doctype html>
   .session .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .session.archived { opacity:.55; }
+  .session.unread .t { font-weight:700; color:var(--fg); }
+  .session .dot { color:var(--accent); margin-right:4px; }
   .empty { color:var(--muted); font-size:12px; padding:8px; }
   #schedbox { border-top:1px solid var(--line); padding:6px 12px 10px; max-height:44vh; overflow:auto; }
   #schedbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:4px 0; }
@@ -1339,6 +1341,36 @@ function moveProjectOrder(ids, dragId, targetId, after) {
 }
 // --- /project order ---
 
+// --- unread (shared, testable) ---
+function isUnread(session, seenUpdated, isCurrent) {
+  if (isCurrent) return false;
+  if (session.archived) return false;
+  return (session.updated || 0) > (seenUpdated || 0);
+}
+function loadReadState(storage) {
+  try {
+    const raw = storage.getItem("baton-read");
+    const parsed = raw ? JSON.parse(raw) : {};
+    return (parsed && typeof parsed === "object") ? parsed : {};
+  } catch (error) { return {}; }
+}
+function saveReadState(readState, storage) {
+  try {
+    const keys = Object.keys(readState);
+    const trimmed = {};
+    for (const key of keys.slice(-300)) trimmed[key] = readState[key];
+    storage.setItem("baton-read", JSON.stringify(trimmed));
+  } catch (error) {}
+}
+function markSessionRead(session, storage) {
+  if (!session || !session.id) return {};
+  const readState = loadReadState(storage);
+  readState[session.id] = session.updated || Date.now();
+  saveReadState(readState, storage);
+  return readState;
+}
+// --- /unread ---
+
 // --- session tree (shared, testable) ---
 function lastSeg(path) {
   const parts = String(path || "").split("/").filter(Boolean);
@@ -1388,14 +1420,18 @@ function loadTreeCollapsed(storage) {
 
 function renderSessions() {
   const box = $("sessions");
+  const scrollTop = box.scrollTop;
   box.textContent = "";
   if (!state.sessions.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
     empty.textContent = "セッションがありません";
     box.appendChild(empty);
+    document.title = "Baton";
     return;
   }
+  const readState = loadReadState(localStorage);
+  let hasUnread = false;
   const groups = groupSessions(state.sessions, state.projects, state.projects.map((p) => p.id));
   for (const group of groups) {
     const collapsed = group.id !== "__other" && !!state.treeCollapsed[group.id];
@@ -1451,13 +1487,16 @@ function renderSessions() {
     const kids = document.createElement("div");
     kids.className = "tree-children";
     for (const session of group.sessions) {
+      const unread = isUnread(session, readState[session.id], state.current && state.current.id === session.id);
+      if (unread) hasUnread = true;
       const item = document.createElement("button");
       item.className = "session"
         + (state.current && state.current.id === session.id ? " selected" : "")
-        + (session.archived ? " archived" : "");
+        + (session.archived ? " archived" : "")
+        + (unread ? " unread" : "");
       const title = document.createElement("div");
       title.className = "t";
-      title.textContent = (session.active ? "● " : "") + (session.title || session.id);
+      title.textContent = (unread ? "● " : "") + (session.active ? "▶ " : "") + (session.title || session.id);
       const meta = document.createElement("div");
       meta.className = "d";
       meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
@@ -1469,6 +1508,8 @@ function renderSessions() {
     }
     box.appendChild(kids);
   }
+  document.title = hasUnread ? "(●) Baton" : "Baton";
+  box.scrollTop = scrollTop;
 }
 
 function updateHeader() {
@@ -1522,6 +1563,8 @@ async function loadMessages() {
   if (!state.current) return;
   const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=100");
   renderMessages(data.messages || []);
+  markSessionRead(state.current, localStorage);
+  renderSessions();
 }
 
 // --- markdown renderer ---

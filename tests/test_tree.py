@@ -5,14 +5,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
-START = "// --- session tree (shared, testable) ---"
-END = "// --- /session tree ---"
+TREE_START = "// --- session tree (shared, testable) ---"
+TREE_END = "// --- /session tree ---"
+UNREAD_START = "// --- unread (shared, testable) ---"
+UNREAD_END = "// --- /unread ---"
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
 class TreeTest(unittest.TestCase):
     def test_group(self):
-        block = SOURCE[SOURCE.index(START) + len(START):SOURCE.index(END)]
+        block = SOURCE[SOURCE.index(TREE_START) + len(TREE_START):SOURCE.index(TREE_END)]
         script = block + r'''
 function check(name, actual, expected) {
   const a = JSON.stringify(actual);
@@ -44,6 +46,34 @@ console.log("tree OK");
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("tree OK", result.stdout)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class UnreadTest(unittest.TestCase):
+    def test_unread(self):
+        block = SOURCE[SOURCE.index(UNREAD_START) + len(UNREAD_START):SOURCE.index(UNREAD_END)]
+        script = block + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+check("unread-new", isUnread({updated: 200}, 100, false), true);
+check("read", isUnread({updated: 100}, 100, false), false);
+check("current", isUnread({updated: 200}, 100, true), false);
+check("archived", isUnread({updated: 200, archived: true}, 100, false), false);
+check("no-updated", isUnread({}, undefined, false), false);
+const store = { _m: {}, getItem(k) { return this._m[k] ?? null; }, setItem(k, v) { this._m[k] = v; } };
+check("load-empty", loadReadState(store), {});
+markSessionRead({id: "s1", updated: 200}, store);
+check("marked", loadReadState(store), {s1: 200});
+check("after-read", isUnread({id: "s1", updated: 200}, loadReadState(store)["s1"], false), false);
+check("after-bump", isUnread({id: "s1", updated: 300}, loadReadState(store)["s1"], false), true);
+console.log("unread OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("unread OK", result.stdout)
 
 
 if __name__ == "__main__":
