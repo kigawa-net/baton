@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -913,7 +913,8 @@ INDEX_HTML = r"""<!doctype html>
   .brand .online { color:var(--accent); }
   .brand .offline { color:var(--danger); }
   .newbox { padding:0 12px 10px; display:grid; gap:6px; }
-  dialog#create-dialog { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px; width:min(420px, 90vw); display:grid; gap:8px; }
+  dialog#create-dialog:not([open]) { display:none; }
+  dialog#create-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px; width:min(420px, 90vw); display:grid; gap:8px; }
   dialog#create-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#create-dialog h3 { margin:0; font-size:14px; }
   dialog#create-dialog .schedrow { display:flex; gap:8px; justify-content:flex-end; }

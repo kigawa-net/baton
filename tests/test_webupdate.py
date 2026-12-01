@@ -44,6 +44,10 @@ class WebUpdateTest(unittest.TestCase):
         ]:
             self.assertIn(f'id="{element_id}"', head, element_id)
 
+    def test_dialog_hidden_when_closed(self):
+        html = baton.index_html()
+        self.assertIn("dialog#create-dialog:not([open])", html)
+
 
 if __name__ == "__main__":
     unittest.main()
