@@ -80,9 +80,10 @@ check("no-updated", isUnread({}, undefined, false), false);
 const store = { _m: {}, getItem(k) { return this._m[k] ?? null; }, setItem(k, v) { this._m[k] = v; } };
 check("load-empty", loadReadState(store), {});
 markSessionRead({id: "s1", updated: 200}, store);
-check("marked", loadReadState(store), {s1: 200});
-check("after-read", isUnread({id: "s1", updated: 200}, loadReadState(store)["s1"], false), false);
-check("after-bump", isUnread({id: "s1", updated: 300}, loadReadState(store)["s1"], false), true);
+const seen = loadReadState(store)["s1"];
+if (typeof seen !== "number" || !(seen >= 200)) { console.error("marked failed: got " + seen); process.exit(1); }
+check("after-read", isUnread({id: "s1", updated: 200}, seen, false), false);
+check("after-bump", isUnread({id: "s1", updated: Date.now() + 60000}, seen, false), true);
 check("count", countUnread([{id: "s1", updated: 300}, {id: "s2", updated: 100}, {id: "s3"}], {s1: 200, s2: 100}, null), 1);
 check("count-current", countUnread([{id: "s1", updated: 300}], {s1: 100}, "s1"), 0);
 console.log("unread OK");

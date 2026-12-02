@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.44"
+VERSION = "0.10.45"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2463,7 +2463,9 @@ function saveReadState(readState, storage) {
 function markSessionRead(session, storage) {
   if (!session || !session.id) return {};
   const readState = loadReadState(storage);
-  readState[session.id] = session.updated || Date.now();
+  // 一覧の updated ではなく「いま見た時刻」で既読化する。
+  // 一覧の更新が遅れていると古い時刻で上書きされ、見ているのに未読が消えないため。
+  readState[session.id] = Date.now();
   saveReadState(readState, storage);
   return readState;
 }
