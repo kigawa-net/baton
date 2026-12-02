@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.52"
+VERSION = "0.10.53"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2570,6 +2570,9 @@ function countUnread(sessions, readState, currentId) {
   }
   return count;
 }
+function hasPendingQuestion(messages) {
+  return (messages || []).some((m) => m && m.role === "question" && !!m.pending);
+}
 // --- /unread ---
 
 // --- session tree (shared, testable) ---
@@ -2850,7 +2853,8 @@ async function loadMessages() {
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
   }
   renderMessages(data.messages || []);
-  markSessionRead(state.current, localStorage);
+  // 未回答の質問がある間は既読にしない（回答を促すため未読のまま残す）。
+  if (!hasPendingQuestion(data.messages)) markSessionRead(state.current, localStorage);
   renderSessions();
   updateHeader();
 }
