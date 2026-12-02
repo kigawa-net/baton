@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.43"
+VERSION = "0.10.44"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2087,6 +2087,7 @@ INDEX_HTML = r"""<!doctype html>
   #filetext { flex:1; min-height:120px; margin:10px 14px 0; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; line-height:1.6; }
   #file-status { padding:8px 14px 12px; font-size:12px; }
   #reservebox .schedrow { display:flex; gap:6px; flex-wrap:wrap; }
+  #err-banner { padding:6px 14px; border-bottom:1px solid var(--danger); color:var(--danger); font-size:12px; }
   .muted { color:var(--muted); }
   @media (max-width:760px) {
     .app { grid-template-columns:1fr; grid-template-rows:42vh 58vh; }
@@ -2147,6 +2148,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
     </header>
 
+    <div id="err-banner" style="display:none"></div>
     <div id="log" class="log"></div>
 
     <div id="termbox" style="display:none">
@@ -2338,11 +2340,25 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null };
+const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
 function fail(error) { setStatus("失敗: " + (error && error.message ? error.message : error)); }
+
+// --- request errors (shared, testable) ---
+const ERR_BANNER_THRESHOLD = 2;
+function errBannerVisible(consecFails) {
+  return (consecFails || 0) >= ERR_BANNER_THRESHOLD;
+}
+// --- /request errors ---
+
+function showErrBanner(error) {
+  const el = $("err-banner");
+  el.textContent = "リクエストエラー: " + (error && error.message ? error.message : error) + "（自動で再試行します）";
+  el.style.display = "";
+}
+function hideErrBanner() { $("err-banner").style.display = "none"; }
 
 async function api(path, options) {
   options = options || {};
@@ -2351,10 +2367,18 @@ async function api(path, options) {
     options.headers["Content-Type"] = "application/json";
   }
   if (token()) options.headers["X-Prompt-Token"] = token();
-  const response = await fetch(path, options);
-  const data = await response.json().catch(() => ({error: response.statusText}));
-  if (!response.ok) throw new Error(data.error || response.statusText);
-  return data;
+  try {
+    const response = await fetch(path, options);
+    const data = await response.json().catch(() => ({error: response.statusText}));
+    if (!response.ok) throw new Error(data.error || response.statusText);
+    state.apiFails = 0;
+    hideErrBanner();
+    return data;
+  } catch (error) {
+    state.apiFails = (state.apiFails || 0) + 1;
+    if (errBannerVisible(state.apiFails)) showErrBanner(error);
+    throw error;
+  }
 }
 function lines(value) { return value.split("\n").map((s) => s.trim()).filter(Boolean); }
 function shortDir(dir) {
