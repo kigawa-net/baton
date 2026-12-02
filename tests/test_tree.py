@@ -51,10 +51,10 @@ check("flat-empty", visibleGroups([], projects, undefined, true)[0].sessions, []
 const flagOf = (s) => ({ unread: s.id === "s2" || s.id === "s4", active: s.id === "s3" || s.id === "s4" });
 check("sort-visible", sortSessionsVisible(
   [{id: "s1"}, {id: "s2"}, {id: "s3"}, {id: "s4"}], flagOf).map((s) => s.id),
-  ["s2", "s4", "s1", "s3"]);
+  ["s2", "s1", "s3", "s4"]);
 check("sort-stable", sortSessionsVisible([{id: "s1"}, {id: "s2"}], () => ({unread: false, active: false})).map((s) => s.id), ["s1", "s2"]);
 check("sort-empty", sortSessionsVisible([], flagOf), []);
-check("rank", [sessionRank(true, false), sessionRank(true, true), sessionRank(false, false), sessionRank(false, true)], [0, 1, 2, 3]);
+check("rank", [sessionRank(true, false), sessionRank(true, true), sessionRank(false, false), sessionRank(false, true)], [0, 2, 1, 2]);
 console.log("tree OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

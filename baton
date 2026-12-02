@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.29"
+VERSION = "0.10.30"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2205,9 +2205,9 @@ function visibleGroups(sessions, projects, order, flat) {
   return groupSessions(sessions, projects, order);
 }
 function sessionRank(isUnread, isActive) {
-  // 未読が上、処理中（実行中）は下。未読と処理中が重なったら未読を優先する。
-  // 未読・待機=0、未読・処理中=1、既読・待機=2、既読・処理中=3。
-  return (isUnread ? 0 : 2) + (isActive ? 1 : 0);
+  // 未読 → 既読 → 実行中の順。実行中は未読でも一番下。
+  if (isActive) return 2;
+  return isUnread ? 0 : 1;
 }
 function sortSessionsVisible(sessions, flagFn) {
   // 安定ソート。同ランク内は元の順序（更新日時の新しい順）を保つ。
