@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.28"
+VERSION = "0.10.29"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -389,6 +389,20 @@ def validate_directory(value):
 
 
 FILE_MAX_BYTES = 1 * 1024 * 1024
+
+
+def tool_is_live(part):
+    """実行中のツール呼び出しか。保留中の質問も含む。"""
+    if not isinstance(part, dict) or part.get("type") != "tool":
+        return False
+    state = part.get("state") or {}
+    return (state.get("status") or "") == "running" and not part.get("executed")
+
+
+def message_has_live_tool(message):
+    if not isinstance(message, dict):
+        return False
+    return any(tool_is_live(p) for p in (message.get("content") or []))
 
 
 def question_entry(part):
@@ -2037,7 +2051,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false };
+const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -2242,7 +2256,7 @@ function renderSessions() {
   let hasUnread = false;
   const flat = isFlatView();
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
-  const flagsOf = (s) => ({ unread: isNew(s), active: !!s.active });
+  const flagsOf = (s) => ({ unread: isNew(s), active: isActiveNow(s) });
   const groups = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), flat)
     .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
   for (const group of groups) {
@@ -2312,7 +2326,7 @@ function renderSessions() {
         + (unread ? " unread" : "");
       const title = document.createElement("div");
       title.className = "t";
-      title.textContent = (unread ? "● " : "") + (session.active ? "▶ " : "") + (session.title || session.id);
+      title.textContent = (unread ? "● " : "") + (isActiveNow(session) ? "▶ " : "") + (session.title || session.id);
       const meta = document.createElement("div");
       meta.className = "d";
       meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
@@ -2328,6 +2342,13 @@ function renderSessions() {
   box.scrollTop = scrollTop;
 }
 
+function isActiveNow(session) {
+  // 一覧の active 判定に加え、開いているセッションのメッセージ内に
+  // 実行中ツール（/active に載らない実行を含む）があれば実行中とみなす。
+  if (!session) return false;
+  if (session.active) return true;
+  return !!(state.current && state.current.id === session.id && state.messageRunning);
+}
 function updateHeader() {
   const session = state.current;
   const buttons = ["rename", "archive", "link", "copyall", "remove", "send"];
@@ -2338,11 +2359,12 @@ function updateHeader() {
     $("stop").disabled = true;
     return;
   }
+  const active = isActiveNow(session);
   $("title").textContent = session.title || session.id;
   $("meta").textContent = session.id + " · " + (session.directory || "?")
-    + (session.active ? " · 実行中" : "");
+    + (active ? " · 実行中" : "");
   for (const id of buttons) $(id).disabled = false;
-  $("stop").disabled = !session.active;
+  $("stop").disabled = !active;
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
 }
 
@@ -2350,6 +2372,7 @@ async function selectSession(id) {
   const session = state.sessions.find((s) => s.id === id);
   if (!session) return;
   state.current = session;
+  state.messageRunning = false;
   localStorage.setItem("baton-session", session.id);
   localStorage.setItem("baton-dir", session.directory || "");
   history.replaceState(null, "", "?session=" + encodeURIComponent(session.id));
@@ -2366,6 +2389,7 @@ async function selectSession(id) {
 
 function clearSelection() {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
+  state.messageRunning = false;
   state.current = null;
   state.lastMessages = [];
   state.hist = [];
@@ -2381,9 +2405,11 @@ function clearSelection() {
 async function loadMessages() {
   if (!state.current) return;
   const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=100");
+  if (data.sessionID === state.current.id) state.messageRunning = !!data.running;
   renderMessages(data.messages || []);
   markSessionRead(state.current, localStorage);
   renderSessions();
+  updateHeader();
 }
 
 // --- markdown renderer ---
@@ -2699,7 +2725,7 @@ function renderMessages(messages) {
     }
     log.appendChild(div);
   }
-  if (state.current && state.current.active) {
+  if (state.current && isActiveNow(state.current)) {
     const running = document.createElement("div");
     running.className = "running";
     running.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
@@ -2896,7 +2922,7 @@ async function loadShortcuts() {
 
 async function stopSession() {
   if (!state.current) return;
-  if (!state.current.active && !confirm("実行中の表示ではありませんが、停止リクエストを送りますか？")) return;
+  if (!isActiveNow(state.current) && !confirm("実行中の表示ではありませんが、停止リクエストを送りますか？")) return;
   try {
     setStatus("停止中…");
     const data = await api("/sessions/" + state.current.id + "/interrupt", {method: "POST"});
@@ -4254,6 +4280,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         messages = list((data or {}).get("data") or [])
         messages.reverse()
+        running = any(message_has_live_tool(m) for m in messages)
         result = []
         for message in messages:
             kind = message.get("type")
@@ -4284,7 +4311,7 @@ class Handler(BaseHTTPRequestHandler):
                     entry = question_entry(part)
                     if entry is not None:
                         result.append(entry)
-        return {"sessionID": session_id, "messages": result}
+        return {"sessionID": session_id, "messages": result, "running": running}
 
     def prompt(self, body):
         directory = validate_directory(body.get("directory") or self.server.directory)
