@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.26"
+VERSION = "0.10.27"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -378,6 +378,32 @@ def validate_directory(value):
 
 
 FILE_MAX_BYTES = 1 * 1024 * 1024
+
+
+def question_entry(part):
+    """OpenCode の question ツール呼び出しを表示用に整形する。質問でなければ None。"""
+    if not isinstance(part, dict):
+        return None
+    if part.get("type") != "tool" or part.get("name") != "question":
+        return None
+    state = part.get("state") or {}
+    questions = ((state.get("input") or {}).get("questions") or [])
+    if not questions:
+        return None
+    first = questions[0] or {}
+    options = [
+        {"label": (opt or {}).get("label") or "", "description": (opt or {}).get("description") or ""}
+        for opt in (first.get("options") or [])
+    ]
+    return {
+        "role": "question",
+        "id": part.get("id"),
+        "header": first.get("header") or "",
+        "text": first.get("question") or "",
+        "multiple": bool(first.get("multiple")),
+        "options": options,
+        "pending": (state.get("status") or "") == "running" and not part.get("executed"),
+    }
 
 
 def resolve_subpath(root, rel):
@@ -1720,6 +1746,9 @@ INDEX_HTML = r"""<!doctype html>
   .msg { margin:0 0 14px; padding:12px 14px; border-radius:8px; background:var(--panel); word-break:break-word; }
   .msg.user { border-left:3px solid var(--accent); }
   .msg.assistant { border-left:3px solid var(--blue); }
+  .msg.question { border-left:3px solid var(--danger); }
+  .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
+  .qopts button { width:auto; font-size:12px; }
   .msg .tag { font-size:10px; color:var(--muted); display:block; margin-bottom:5px; }
   .msg .tagrow { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:5px; }
   .msg .tagrow .tag { margin-bottom:0; }
@@ -2583,6 +2612,20 @@ async function copyMessage(text, button) {
   if (!ok) setStatus("コピーできませんでした");
 }
 
+async function answerQuestion(callID, label, button) {
+  if (!state.current) return;
+  try {
+    if (button) button.disabled = true;
+    setStatus("回答中…");
+    await api("/question/answer", {method: "POST", body: JSON.stringify({sessionID: state.current.id, callID, label})});
+    setStatus("回答しました");
+    await loadMessages();
+    await loadSessions(true);
+  } catch (error) {
+    fail(error);
+    if (button) button.disabled = false;
+  }
+}
 async function copyAllMessages() {
   if (!state.lastMessages || !state.lastMessages.length) {
     setStatus("コピーする会話がありません");
@@ -2603,8 +2646,10 @@ function renderMessages(messages) {
     head.className = "tagrow";
     const tag = document.createElement("span");
     tag.className = "tag";
-    tag.textContent = (message.role === "user" ? "あなた" : "OpenCode")
-      + (message.files ? " · 添付 " + message.files + " 件" : "");
+    tag.textContent = message.role === "question"
+      ? "OpenCode · 質問" + (message.header ? " · " + message.header : "")
+      : (message.role === "user" ? "あなた" : "OpenCode")
+        + (message.files ? " · 添付 " + message.files + " 件" : "");
     head.appendChild(tag);
     const copy = document.createElement("button");
     copy.className = "copybtn";
@@ -2621,6 +2666,26 @@ function renderMessages(messages) {
       body.textContent = message.text || "";
     }
     div.appendChild(body);
+    if (message.role === "question") {
+      if (message.pending && message.options && message.options.length) {
+        const opts = document.createElement("div");
+        opts.className = "qopts";
+        for (const opt of message.options) {
+          const b = document.createElement("button");
+          b.className = "secondary";
+          b.textContent = opt.label || "(無題)";
+          b.title = opt.description || "";
+          b.onclick = () => answerQuestion(message.id, opt.label, b);
+          opts.appendChild(b);
+        }
+        div.appendChild(opts);
+      } else if (!message.pending) {
+        const done = document.createElement("div");
+        done.className = "muted";
+        done.textContent = "回答済み";
+        div.appendChild(done);
+      }
+    }
     log.appendChild(div);
   }
   if (state.current && state.current.active) {
@@ -3802,6 +3867,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/prompt":
                 self.send_payload(200, self.prompt(body))
                 return
+            if path == "/question/answer":
+                self.send_payload(200, self.answer_question_route(body or {}))
+                return
             if path == "/sessions":
                 self.send_payload(200, self.create_session_route(body))
                 return
@@ -3992,6 +4060,32 @@ class Handler(BaseHTTPRequestHandler):
         interrupted = ((data or {}).get("data") or {}).get("interrupted", True)
         return {"ok": True, "interrupted": bool(interrupted)}
 
+    def answer_question_route(self, body):
+        """保留中の質問に回答する（選択肢の文面を steer で送る）。"""
+        session_id = (body or {}).get("sessionID") or ""
+        call_id = (body or {}).get("callID") or ""
+        label = ((body or {}).get("label") or "").strip()
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError("sessionID の形式が不正です。", 400)
+        if not call_id or not label:
+            raise RelayError("callID と label を指定してください。", 400)
+        view = self.list_messages({"sessionID": [session_id]})
+        entry = next(
+            (m for m in view.get("messages", [])
+             if m.get("role") == "question" and m.get("id") == call_id),
+            None,
+        )
+        if entry is None:
+            raise RelayError("質問が見つかりません。", 404)
+        if not entry.get("pending"):
+            raise RelayError("回答済みです。", 409)
+        result = self.prompt({
+            "text": label,
+            "sessionID": session_id,
+            "delivery": "steer",
+        })
+        return {"sessionID": result.get("sessionID") or session_id, "itemID": result.get("itemID")}
+
     def terminal_ws_route(self, query):
         """GET /terminal/ws を WebSocket に昇格し、PTY を中継する。"""
         try:
@@ -4175,6 +4269,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if text.strip():
                     result.append({"role": "assistant", "id": message.get("id"), "text": text})
+                for part in message.get("content") or []:
+                    entry = question_entry(part)
+                    if entry is not None:
+                        result.append(entry)
         return {"sessionID": session_id, "messages": result}
 
     def prompt(self, body):
