@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.62"
+VERSION = "0.10.63"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3363,18 +3363,36 @@ async function forkSession() {
     fail(error);
   }
 }
+function markQuestionAnswered(callID) {
+  // 送信成功を即座に反映する（サーバー側の反映待ちだと無反応に見えるため）。
+  // 次のポーリングで本物の状態に置き換わる。
+  let changed = false;
+  for (const m of state.lastMessages || []) {
+    if (m && m.role === "question" && m.id === callID && m.pending) {
+      m.pending = false;
+      changed = true;
+    }
+  }
+  if (changed) renderMessages(state.lastMessages);
+}
 async function answerQuestion(callID, label, button) {
   if (!state.current) return;
+  const box = button ? button.closest(".msg") : null;
+  const setBoxEnabled = (enabled) => {
+    if (box) box.querySelectorAll(".qopts button, .qfree button, .qfree input").forEach((el) => { el.disabled = !enabled; });
+    else if (button) button.disabled = !enabled;
+  };
   try {
-    if (button) button.disabled = true;
+    setBoxEnabled(false);
     setStatus("回答中…");
     await api("/question/answer", {method: "POST", body: JSON.stringify({sessionID: state.current.id, callID, label})});
     setStatus("回答しました");
+    markQuestionAnswered(callID);
     await loadMessages();
     await loadSessions(true);
   } catch (error) {
     fail(error);
-    if (button) button.disabled = false;
+    setBoxEnabled(true);
   }
 }
 async function runCommand(text) {
