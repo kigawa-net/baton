@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.23"
+VERSION = "0.10.24"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2831,9 +2831,11 @@ function saveDraft() {
 }
 function clearDraft() { try { localStorage.removeItem(draftKey()); } catch (error) {} }
 // --- client update (shared, testable) ---
-function shouldAutoReload(serverVersion, clientVersion, notified, hasDraft, sessionActive) {
+// 下書きは localStorage に保存済みで再読込後も復元されるため、
+// 実行中のセッションを開いていても再読込する。編集中（未送信の入力あり）のときだけ待つ。
+function shouldAutoReload(serverVersion, clientVersion, notified, hasDraft) {
   if (!serverVersion || serverVersion === clientVersion || notified === "done") return "none";
-  if (hasDraft || sessionActive) return "wait";
+  if (hasDraft) return "wait";
   return "reload";
 }
 // --- /client update ---
@@ -2843,8 +2845,7 @@ async function checkClientVersion() {
     const data = await api("/health");
     const server = data.version;
     const hasDraft = ($("text").value || "").trim() !== "";
-    const active = !!(state.current && state.current.active);
-    const decision = shouldAutoReload(server, CLIENT_VERSION, state.updateNotified, hasDraft, active);
+    const decision = shouldAutoReload(server, CLIENT_VERSION, state.updateNotified, hasDraft);
     if (decision === "reload") {
       state.updateNotified = "done";
       $("update-msg").textContent = "新しいバージョン v" + server + " があります。3秒後に再読み込みします…";
@@ -2855,7 +2856,7 @@ async function checkClientVersion() {
       }, 3000);
     } else if (decision === "wait" && !state.updateNotified) {
       state.updateNotified = "waiting";
-      $("update-msg").textContent = "新しいバージョン v" + server + " があります。編集中・実行中のため待機中です…";
+      $("update-msg").textContent = "新しいバージョン v" + server + " があります。編集中のため待機中です…（今すぐ再読み込みもできます）";
       $("update-banner").style.display = "";
     }
   } catch (error) {}

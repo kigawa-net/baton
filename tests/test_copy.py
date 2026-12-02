@@ -42,13 +42,13 @@ class ClientUpdateTest(unittest.TestCase):
 function check(name, actual, expected) {
   if (actual !== expected) { console.error(name + " failed: got " + actual + " want " + expected); process.exit(1); }
 }
-check("same", shouldAutoReload("1.0", "1.0", null, false, false), "none");
-check("no-server", shouldAutoReload("", "1.0", null, false, false), "none");
-check("done", shouldAutoReload("2.0", "1.0", "done", false, false), "none");
-check("reload", shouldAutoReload("2.0", "1.0", null, false, false), "reload");
-check("wait-draft", shouldAutoReload("2.0", "1.0", null, true, false), "wait");
-check("wait-active", shouldAutoReload("2.0", "1.0", null, false, true), "wait");
-check("waiting-then-idle", shouldAutoReload("2.0", "1.0", "waiting", false, false), "reload");
+check("same", shouldAutoReload("1.0", "1.0", null, false), "none");
+check("no-server", shouldAutoReload("", "1.0", null, false), "none");
+check("done", shouldAutoReload("2.0", "1.0", "done", false), "none");
+check("reload", shouldAutoReload("2.0", "1.0", null, false), "reload");
+check("wait-draft", shouldAutoReload("2.0", "1.0", null, true), "wait");
+check("reload-active", shouldAutoReload("2.0", "1.0", null, false), "reload");
+check("waiting-then-clear", shouldAutoReload("2.0", "1.0", "waiting", false), "reload");
 console.log("client-update OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
