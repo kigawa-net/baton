@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.38"
+VERSION = "0.10.39"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -388,7 +388,7 @@ def validate_directory(value):
     return str(path)
 
 
-FILE_MAX_BYTES = 10 * 1024 * 1024
+FILE_MAX_BYTES = 50 * 1024 * 1024
 
 
 def file_size_limit_text():
