@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.69"
+VERSION = "0.10.70"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2720,18 +2720,32 @@ function lastSeg(path) {
   const parts = String(path || "").split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1] : "";
 }
-function projectKeyOf(session, byId) {
-  return (session.projectID && byId[session.projectID]) ? session.projectID : "__other";
+function projectKeyOf(session, byId, repOf) {
+  const pid = (session.projectID && byId[session.projectID]) ? session.projectID : null;
+  if (!pid) return "__other";
+  return (repOf && repOf[pid]) || pid;
 }
 function groupSessions(sessions, projects, order) {
   const byId = {};
   for (const p of projects || []) byId[p.id] = p;
   const rank = {};
   (order || []).forEach((pid, index) => { rank[pid] = index; });
+  // 同一パスの重複プロジェクトは1つに束ねる。代表は order が先のもの。
+  const repOf = {};
+  const seenDir = {};
+  const consider = (pid) => {
+    const p = byId[pid];
+    if (!p) return;
+    const key = p.directory ? "d:" + p.directory : "id:" + pid;
+    if (key in seenDir) repOf[pid] = seenDir[key];
+    else { seenDir[key] = pid; repOf[pid] = pid; }
+  };
+  (order || []).forEach(consider);
+  for (const p of projects || []) if (!(p.id in repOf)) consider(p.id);
   const groups = [];
   const index = {};
   for (const s of sessions || []) {
-    const pid = projectKeyOf(s, byId);
+    const pid = projectKeyOf(s, byId, repOf);
     if (!index[pid]) {
       const p = byId[pid];
       index[pid] = {

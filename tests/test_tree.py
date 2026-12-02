@@ -41,6 +41,24 @@ check("groups", groups.map((g) => g.id), ["p1", "p2", "__other"]);
 check("names", groups.map((g) => g.name), ["infra", "Web", "その他"]);
 check("members", groups[0].sessions.map((s) => s.id), ["s1", "s3"]);
 check("empty", groupSessions([], projects), []);
+check("rep-2args", projectKeyOf({projectID: "p1"}, {p1: {}}), "p1");
+const dupProjects = [
+  {id: "p1", name: "", directory: "/home/kigawa/dev/infra"},
+  {id: "p9", name: "", directory: "/home/kigawa/dev/infra"},
+  {id: "p2", name: "Web", directory: "/home/kigawa/dev/site"},
+];
+const dupSessions = [
+  {id: "s1", projectID: "p1"},
+  {id: "s2", projectID: "p9"},
+  {id: "s3", projectID: "p2"},
+];
+const dupGroups = groupSessions(dupSessions, dupProjects, ["p9", "p1", "p2"]);
+check("dup-count", dupGroups.length, 2);
+check("dup-rep", dupGroups[0].id, "p9");
+check("dup-members", dupGroups[0].sessions.map((s) => s.id), ["s1", "s2"]);
+check("dup-single", dupGroups[1].sessions.map((s) => s.id), ["s3"]);
+const nodirGroups = groupSessions([{id: "s1", projectID: "p1"}], [{id: "p1", name: "N", directory: ""}]);
+check("nodir-id", nodirGroups.map((g) => g.id), ["p1"]);
 const flatGroups = visibleGroups(sessions, projects, undefined, true);
 check("flat-count", flatGroups.length, 1);
 check("flat-id", flatGroups[0].id, "__flat");
