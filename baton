@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.22"
+VERSION = "0.10.23"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2311,9 +2311,11 @@ async function selectSession(id) {
   updateHeader();
   renderSessions();
   try { await loadMessages(); } catch (error) { fail(error); }
+  startPolling();
 }
 
 function clearSelection() {
+  if (state.poll) { clearInterval(state.poll); state.poll = null; }
   state.current = null;
   state.lastMessages = [];
   state.hist = [];
@@ -2753,14 +2755,29 @@ async function send() {
   }
 }
 
+// --- polling (shared, testable) ---
+const POLL_INTERVAL_MS = 3000;
+const POLL_DEADLINE_MS = 60 * 60 * 1000;
+function pollExpired(startedAt, nowMs) {
+  return nowMs - startedAt > POLL_DEADLINE_MS;
+}
+// --- /polling ---
+
 function startPolling() {
   if (state.poll) clearInterval(state.poll);
-  const deadline = Date.now() + 10 * 60 * 1000;
+  const startedAt = Date.now();
   let ticks = 0;
   state.poll = setInterval(async () => {
-    if (Date.now() > deadline || !state.current) {
+    if (!state.current) {
       clearInterval(state.poll);
       state.poll = null;
+      return;
+    }
+    if (pollExpired(startedAt, Date.now())) {
+      // 長時間実行の見守り終わり。最後に状態を取り直して表示を確定させる。
+      clearInterval(state.poll);
+      state.poll = null;
+      try { await loadMessages(); await loadSessions(true); } catch (error) {}
       return;
     }
     ticks += 1;
@@ -2768,7 +2785,7 @@ function startPolling() {
       await loadMessages();
       if (ticks % 5 === 0) await loadSessions(true);
     } catch (error) {}
-  }, 3000);
+  }, POLL_INTERVAL_MS);
 }
 
 async function loadShortcuts() {
