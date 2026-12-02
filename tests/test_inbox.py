@@ -149,6 +149,38 @@ class ResendTest(unittest.TestCase):
         finally:
             baton.oc_request = orig
 
+    def test_resend_with_delivery(self):
+        orig = baton.oc_request
+        seen = {}
+
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/session/ses_1/inbox":
+                return {"data": [{"id": "msg_a", "type": "user",
+                                   "time": {"created": 1000},
+                                   "payload": {"text": "hi"}}]}
+            if path == "/api/session/ses_1/interrupt":
+                return {"data": {"interrupted": False}}
+            if path == "/api/session/ses_1/inbox/msg_a":
+                return None
+            if path == "/api/session/ses_1/prompt":
+                seen["delivery"] = (body or {}).get("delivery")
+                return {"data": {"id": "msg_new"}}
+            raise AssertionError("unexpected: " + path)
+        baton.oc_request = fake
+        try:
+            handler = object.__new__(baton.Handler)
+            handler.server = SimpleNamespace(directory="/tmp")
+            handler.resend_inbox_item("ses_1", "msg_a", "steer")
+        finally:
+            baton.oc_request = orig
+        self.assertEqual(seen["delivery"], "steer")
+
+    def test_resend_bad_delivery(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        with self.assertRaises(baton.RelayError):
+            handler.resend_inbox_item("ses_1", "msg_a", "bogus")
+
 
 if __name__ == "__main__":
     unittest.main()
