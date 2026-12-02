@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.30"
+VERSION = "0.10.31"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -403,6 +403,23 @@ def message_has_live_tool(message):
     if not isinstance(message, dict):
         return False
     return any(tool_is_live(p) for p in (message.get("content") or []))
+
+
+LIVE_CHECK_SECONDS = 300
+
+
+def session_has_live_work(session_id):
+    """未完了のツール実行があるか（質問への回答待ちは除く）。一覧用の軽量検査。"""
+    try:
+        params = urllib.parse.urlencode({"limit": "5", "order": "desc"})
+        data = oc_request("GET", f"/api/session/{session_id}/message?" + params, timeout=15)
+    except RelayError:
+        return False
+    for message in (data or {}).get("data") or []:
+        for part in (message.get("content") or []):
+            if tool_is_live(part) and part.get("name") != "question":
+                return True
+    return False
 
 
 def question_entry(part):
@@ -4019,11 +4036,26 @@ class Handler(BaseHTTPRequestHandler):
             active = set(((oc_request("GET", "/api/session/active", timeout=10) or {}).get("data") or {}).keys())
         except RelayError:
             active = set()
-        return {"sessions": [self.simplify_session(session, active) for session in sessions]}
+        now_ms = int(time.time() * 1000)
+        out = []
+        for session in sessions:
+            running = session_is_running(session, active)
+            if not running and not (session.get("time") or {}).get("archived"):
+                # 最近更新の停止中セッションだけ軽量検査する（sleep待機等の取りこぼし対策）。
+                updated = (session.get("time") or {}).get("updated") or 0
+                if (isinstance(updated, (int, float)) and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000
+                        and session_has_live_work(session.get("id"))):
+                    running = True
+            out.append(self.simplify_session(session, running))
+        return {"sessions": out}
 
     def simplify_session(self, session, active):
         location = session.get("location") or {}
         times = session.get("time") or {}
+        if isinstance(active, bool):
+            running = active
+        else:
+            running = session_is_running(session, active)
         return {
             "id": session.get("id"),
             "title": session.get("title") or "",
@@ -4033,7 +4065,7 @@ class Handler(BaseHTTPRequestHandler):
             "updated": times.get("updated"),
             "viewed": times.get("viewed"),
             "archived": bool(times.get("archived")),
-            "active": session_is_running(session, active),
+            "active": running,
         }
 
     def list_projects_route(self):

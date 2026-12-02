@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,6 +77,58 @@ class LiveToolTest(unittest.TestCase):
                 self.assertFalse(view["running"])
             finally:
                 baton.oc_request = orig
+
+
+class ListLiveTest(unittest.TestCase):
+    def handler(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        return handler
+
+    def run_list(self, sessions, messages):
+        paths = []
+
+        def fake_oc(method, path, body=None, timeout=120):
+            paths.append(path)
+            if path.startswith("/api/session?"):
+                return {"data": sessions}
+            if path == "/api/session/active":
+                return {"data": {}}
+            if "/message?" in path:
+                return {"data": messages}
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        orig = baton.oc_request
+        baton.oc_request = fake_oc
+        try:
+            result = self.handler().list_sessions({})
+        finally:
+            baton.oc_request = orig
+        return result["sessions"], paths
+
+    def test_recent_idle_with_live_tool(self):
+        now_ms = int(time.time() * 1000)
+        sessions = [{"id": "ses_1", "time": {"busy": 0, "idle": 0, "updated": now_ms - 60_000}}]
+        out, _ = self.run_list(sessions, [
+            {"type": "assistant", "id": "m1", "content": [tool_part()]}])
+        self.assertTrue(out[0]["active"])
+
+    def test_old_updated_skips_fetch(self):
+        now_ms = int(time.time() * 1000)
+        sessions = [{"id": "ses_1", "time": {"busy": 0, "idle": 0,
+                                             "updated": now_ms - 10 * 60_1000}}]
+        out, paths = self.run_list(sessions, [
+            {"type": "assistant", "id": "m1", "content": [tool_part()]}])
+        self.assertFalse(out[0]["active"])
+        self.assertFalse(any("/message?" in p for p in paths))
+
+    def test_pending_question_does_not_sink(self):
+        now_ms = int(time.time() * 1000)
+        sessions = [{"id": "ses_1", "time": {"busy": 0, "idle": 0, "updated": now_ms - 60_000}}]
+        q = dict(tool_part(), name="question")
+        out, _ = self.run_list(sessions, [
+            {"type": "assistant", "id": "m1", "content": [q]}])
+        self.assertFalse(out[0]["active"])
 
 
 if __name__ == "__main__":
