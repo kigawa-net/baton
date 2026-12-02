@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.51"
+VERSION = "0.10.52"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2318,7 +2318,7 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="composer" id="composerbox">
-      <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。先頭が /review なら定型プロンプトに展開"></textarea>
+      <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。画像の貼り付け可。先頭が /review なら定型プロンプトに展開"></textarea>
       <div class="chips" id="chips"></div>
       <details>
         <summary>添付（ファイル・URL・クリップボード）</summary>
@@ -4611,6 +4611,14 @@ $("text").addEventListener("drop", (event) => {
   event.preventDefault();
   if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
     uploadFiles(event.dataTransfer.files);
+  }
+});
+$("text").addEventListener("paste", (event) => {
+  const files = event.clipboardData && event.clipboardData.files;
+  if (files && files.length) {
+    // ファイルがあれば添付として扱う。テキストのみなら通常貼り付け。
+    event.preventDefault();
+    uploadFiles(files);
   }
 });
 $("file-new").onclick = createFile;
