@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.66"
+VERSION = "0.10.67"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3391,6 +3391,23 @@ async function forkSession() {
     fail(error);
   }
 }
+async function forkMessage(messageID, button) {
+  if (!state.current || !messageID) return;
+  if (!confirm("この発言から分岐しますか？")) return;
+  try {
+    if (button) button.disabled = true;
+    setStatus("フォーク中…");
+    const data = await api("/sessions/" + state.current.id + "/fork",
+      {method: "POST", body: JSON.stringify({before: messageID})});
+    setStatus(data.fresh ? "空だったため新規セッションを作成しました" : "フォークしました");
+    await loadSessions(true);
+    await selectSession(data.sessionID);
+  } catch (error) {
+    fail(error);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
 function markQuestionAnswered(callID, qindex) {
   // 送信成功を即座に反映する（サーバー側の反映待ちだと無反応に見えるため）。
   // 次のポーリングで本物の状態に置き換わる。
@@ -3554,6 +3571,14 @@ function renderMessages(messages) {
     copy.title = "この発言をコピー";
     copy.onclick = () => copyMessage(qgroup ? qgroup.map((q) => (q.header ? "【" + q.header + "】\n" : "") + (q.text || "")).join("\n\n") : message.text || "", copy);
     head.appendChild(copy);
+    if ((message.role === "user" || message.role === "assistant") && message.id) {
+      const fork = document.createElement("button");
+      fork.className = "copybtn";
+      fork.textContent = "分岐";
+      fork.title = "この発言から分岐（フォーク）";
+      fork.onclick = () => forkMessage(message.id, fork);
+      head.appendChild(fork);
+    }
     div.appendChild(head);
     if (qgroup) {
       for (const q of qgroup) {
@@ -3763,6 +3788,9 @@ async function send() {
     $("text").value = "";
     $("text").style.height = "auto";
     clearDraft();
+    $("files").value = "";
+    $("urls").value = "";
+    $("clip").checked = false;
     if (state.current) {
       state.hist = histPush(state.hist, text);
       histSave(state.current.id, state.hist, localStorage);
