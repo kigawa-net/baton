@@ -28,6 +28,7 @@ if (renderMarkdown("<img src=x onerror=1>").includes("<img")) {
 }
 check("code", renderMarkdown("```js\nconst x = 1 < 2;\n```"), '<pre><code class="language-js">');
 check("link", renderMarkdown("[a](https://e/x_y)"), 'href="https://e/x_y"');
+check("link-title", renderMarkdown('[a](https://e/x_y "ttl")'), '>a</a>');
 check("autolink", renderMarkdown("see https://example.com/x_y here"), 'href="https://example.com/x_y"');
 check("autolink-target", renderMarkdown("https://example.com/"), 'target="_blank"');
 check("autolink-trail", renderMarkdown("go https://example.com/a."), ">https://example.com/a</a>.");

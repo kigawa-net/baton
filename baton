@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.41"
+VERSION = "0.10.42"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -545,6 +545,39 @@ def session_has_live_work(session_id):
             if tool_is_live(part) and part.get("name") != "question":
                 return True
     return False
+
+
+def attachment_meta(f, index):
+    """添付ファイルの表示用情報。中身は含めない。"""
+    if not isinstance(f, dict):
+        return {"index": index, "name": "", "mime": "application/octet-stream", "size": 0}
+    data = f.get("data") or ""
+    try:
+        size = len(base64.b64decode(data, validate=True))
+    except Exception:
+        size = len(data) * 3 // 4
+    return {"index": index, "name": f.get("name") or f"file{index}",
+            "mime": f.get("mime") or "application/octet-stream", "size": size}
+
+
+def attachment_content(session_id, message_id, index):
+    """添付ファイルの中身を取り出す。戻り値は (bytes, mime, name)。"""
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    try:
+        idx = int(index)
+    except (TypeError, ValueError):
+        raise RelayError("index が不正です。", 400)
+    data = oc_request("GET", f"/api/session/{session_id}/message/{message_id}", timeout=30)
+    files = ((data or {}).get("data") or {}).get("files") or []
+    if not (0 <= idx < len(files)) or not isinstance(files[idx], dict):
+        raise RelayError("添付が見つかりません。", 404)
+    target = files[idx]
+    try:
+        raw = base64.b64decode(target.get("data") or "")
+    except Exception:
+        raise RelayError("添付を読めません。", 500)
+    return raw, target.get("mime") or "application/octet-stream", target.get("name") or f"file{idx}"
 
 
 def question_entry(part):
@@ -1953,6 +1986,11 @@ INDEX_HTML = r"""<!doctype html>
   .msg.question { border-left:3px solid var(--danger); }
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
   .qopts button { width:auto; font-size:12px; }
+  .attachs { display:grid; gap:8px; margin-top:8px; }
+  .attachs img { max-width:100%; max-height:40vh; border-radius:6px; cursor:zoom-in; }
+  .attachs video { max-width:100%; max-height:50vh; border-radius:6px; background:#000; }
+  .attachs audio { width:100%; }
+  .attachs .dl { font-size:12px; }
   .msg .tag { font-size:10px; color:var(--muted); display:block; margin-bottom:5px; }
   .msg .tagrow { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:5px; }
   .msg .tagrow .tag { margin-bottom:0; }
@@ -2062,6 +2100,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="archive" class="secondary" disabled>アーカイブ</button>
         <button id="link" class="secondary" disabled>リンク</button>
         <button id="copyall" class="secondary" disabled>コピー</button>
+        <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
         <button id="remove" class="secondary danger" disabled>削除</button>
         <button id="settings" class="secondary" title="設定">⚙</button>
@@ -2574,7 +2613,7 @@ function isActiveNow(session) {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "link", "copyall", "remove", "send"];
+  const buttons = ["rename", "archive", "link", "copyall", "fork", "remove", "send"];
   if (!session) {
     $("title").textContent = "セッションを選んでください";
     $("meta").textContent = "";
@@ -2653,7 +2692,7 @@ function renderInline(source) {
     return "\u0000C" + (codes.length - 1) + "\u0000";
   });
   const links = [];
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, label, url) => {
     links.push({label, url});
     return "\u0000L" + (links.length - 1) + "\u0000";
   });
@@ -2872,6 +2911,18 @@ async function copyMessage(text, button) {
   if (!ok) setStatus("コピーできませんでした");
 }
 
+async function forkSession() {
+  if (!state.current) return;
+  try {
+    setStatus("フォーク中…");
+    const data = await api("/sessions/" + state.current.id + "/fork", {method: "POST", body: "{}"});
+    setStatus("フォークしました");
+    await loadSessions(true);
+    await selectSession(data.sessionID);
+  } catch (error) {
+    fail(error);
+  }
+}
 async function answerQuestion(callID, label, button) {
   if (!state.current) return;
   try {
@@ -2964,7 +3015,55 @@ function renderMessages(messages) {
     } catch (error) {
       body.textContent = message.text || "";
     }
+function attachmentUrl(sid, mid, idx) {
+  let u = "/attachment?sessionID=" + encodeURIComponent(sid) + "&messageID=" + encodeURIComponent(mid) + "&index=" + idx;
+  const t = token();
+  if (t) u += "&token=" + encodeURIComponent(t);
+  return u;
+}
+function renderAttachments(box, message) {
+  if (message.role !== "user" || !message.attachments || !message.attachments.length) return;
+  const sid = state.current && state.current.id;
+  if (!sid) return;
+  const wrap = document.createElement("div");
+  wrap.className = "attachs";
+  for (const a of message.attachments) {
+    const url = attachmentUrl(sid, message.id, a.index);
+    const mime = a.mime || "";
+    if (mime.startsWith("image/")) {
+      const link = document.createElement("a");
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = a.name || "";
+      img.loading = "lazy";
+      link.appendChild(img);
+      wrap.appendChild(link);
+    } else if (mime.startsWith("video/")) {
+      const v = document.createElement("video");
+      v.controls = true;
+      v.preload = "metadata";
+      v.src = url;
+      wrap.appendChild(v);
+    } else if (mime.startsWith("audio/")) {
+      const au = document.createElement("audio");
+      au.controls = true;
+      au.src = url;
+      wrap.appendChild(au);
+    } else {
+      const link = document.createElement("a");
+      link.href = url + "&download=1";
+      link.className = "dl";
+      link.textContent = "📎 " + (a.name || "file") + " (" + fmtSize(a.size || 0) + ")";
+      wrap.appendChild(link);
+    }
+  }
+  box.appendChild(wrap);
+}
     div.appendChild(body);
+    renderAttachments(div, message);
     if (message.role === "question") {
       if (message.pending && message.options && message.options.length) {
         const opts = document.createElement("div");
@@ -4009,6 +4108,7 @@ $("send").onclick = send;
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
+$("fork").onclick = forkSession;
 $("copyall").onclick = copyAllMessages;
 $("stop").onclick = stopSession;
 $("remove").onclick = removeSession;
@@ -4308,6 +4408,22 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/messages":
                 self.send_payload(200, self.list_messages(query))
                 return
+            if path == "/attachment":
+                raw, mime, name = attachment_content(
+                    (query.get("sessionID") or [""])[0],
+                    (query.get("messageID") or [""])[0],
+                    (query.get("index") or ["0"])[0])
+                safe = re.sub(r"[^\x20-\x7e]", "_", name)[:100] or "file"
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(raw)))
+                disp = "attachment" if (query.get("download") or [""])[0] else "inline"
+                self.send_header("Content-Disposition", disp + '; filename="' + safe + '"')
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(raw)
+                return
             if path == "/files":
                 rel = (query.get("path") or [""])[0]
                 root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
@@ -4403,6 +4519,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_payload(404, {"error": f"not found: {path}"})
                     return
                 self.send_payload(200, self.interrupt_session(parts[1]))
+                return
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "fork":
+                if not SESSION_RE.match(parts[1]):
+                    self.send_payload(404, {"error": f"not found: {path}"})
+                    return
+                self.send_payload(200, self.fork_session(parts[1], (body or {}).get("before")))
                 return
             if path == "/update/check":
                 restart = True
@@ -4611,6 +4733,17 @@ class Handler(BaseHTTPRequestHandler):
         interrupted = ((data or {}).get("data") or {}).get("interrupted", True)
         return {"ok": True, "interrupted": bool(interrupted)}
 
+    def fork_session(self, session_id, before=None):
+        """セッションを分岐する。before を渡すとそのメッセージより前だけ複製。"""
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError("sessionID の形式が不正です。", 400)
+        payload = {"before": before} if before else {}
+        data = oc_request("POST", f"/api/session/{session_id}/fork", payload, timeout=60)
+        item = (data or {}).get("data") or {}
+        if not item.get("id"):
+            raise RelayError("フォークできませんでした。", 500)
+        return {"sessionID": item.get("id")}
+
     def answer_question_route(self, body):
         """保留中の質問に回答する（選択肢の文面を steer で送る）。"""
         session_id = (body or {}).get("sessionID") or ""
@@ -4813,6 +4946,7 @@ class Handler(BaseHTTPRequestHandler):
                     "id": message.get("id"),
                     "text": text,
                     "files": len(files),
+                    "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
                 })
             elif kind == "assistant":
                 text = "\n".join(
