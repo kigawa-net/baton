@@ -19,6 +19,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import mimetypes
 import os
 import pty
 import re
@@ -40,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.64"
+VERSION = "0.10.65"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -761,6 +762,25 @@ def read_text_file(root, rel):
         raise RelayError(f"読み込めません: {error}", 500)
     return {"path": norm, "size": len(data), "mtime": int(st.st_mtime),
             "text": data.decode("utf-8", "replace")}
+
+
+def read_raw_file(root, rel):
+    """バイナリも含めファイルの中身を返す。戻り値は (bytes, mime, name)。"""
+    target, norm = resolve_subpath(root, rel)
+    if not target.is_file():
+        raise RelayError("ファイルではありません。", 400)
+    try:
+        size = target.stat().st_size
+    except OSError as error:
+        raise RelayError(f"読み込めません: {error}", 500)
+    if size > FILE_MAX_BYTES:
+        raise RelayError(f"大きすぎます（{file_size_limit_text()}まで）。", 400)
+    try:
+        data = target.read_bytes()
+    except OSError as error:
+        raise RelayError(f"読み込めません: {error}", 500)
+    mime, _ = mimetypes.guess_type(target.name)
+    return data, mime or "application/octet-stream", target.name
 
 
 def write_text_file(root, rel, text):
@@ -2132,6 +2152,10 @@ INDEX_HTML = r"""<!doctype html>
   .qitem { display:grid; gap:6px; }
   .qitem + .qitem { border-top:1px solid var(--line); margin-top:10px; padding-top:10px; }
   .qitem .qhead { font-size:12px; font-weight:bold; }
+  #filepreview { display:grid; gap:8px; margin:8px 0; }
+  #filepreview video, #filepreview img { max-width:100%; max-height:50vh; border-radius:6px; background:#000; }
+  #filepreview audio { width:100%; }
+  #filepreview .dl { font-size:12px; }
   .attachs { display:grid; gap:8px; margin-top:8px; }
   .attachs img { max-width:100%; max-height:40vh; border-radius:6px; cursor:zoom-in; }
   .attachs video { max-width:100%; max-height:50vh; border-radius:6px; background:#000; }
@@ -2287,6 +2311,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="file-close" class="secondary">閉じる</button>
       </div>
       <div id="filelist"></div>
+      <div id="filepreview" style="display:none"></div>
       <textarea id="filetext" placeholder="ファイルを選ぶと内容が表示されます"></textarea>
       <div id="file-status" class="muted"></div>
     </div>
@@ -4433,20 +4458,97 @@ async function goUpDir() {
   fileUI.cwd = ".";
   fileUI.file = null;
   fileUI.expanded = {};
+  hideFilePreview();
   $("filetext").value = "";
   $("file-jump").value = fileUI.root;
   await renderFileTree();
 }
 async function goFilePath() {
-  // 入力欄のパスに直接移動する。存在しない場合はサーバーが 400 を返す。
+  // 入力欄のパスに直接移動する。ファイルが指定されたら親を開いてそのファイルを表示する。
   const raw = ($("file-jump").value || "").trim();
   if (!raw) return;
+  hideFilePreview();
+  $("filetext").value = "";
   fileUI.root = raw;
   fileUI.cwd = ".";
   fileUI.file = null;
   fileUI.expanded = {};
-  $("filetext").value = "";
-  await renderFileTree();
+  try {
+    const data = await fetchFileEntries(".");
+    fileUI.cwd = data.path;
+    renderFileKids($("filelist"), data.entries, data.path);
+    $("file-cwd").textContent = fileCwdLabel();
+    $("file-jump").value = fileUI.root;
+    fileStatus("");
+    return;
+  } catch (error) {
+    const slash = raw.replace(/\/+$/, "").lastIndexOf("/");
+    if (slash > 0 && /directory が存在しません|ファイルではありません/.test(error.message || "")) {
+      const parent = raw.slice(0, slash) || "/";
+      const rest = raw.slice(slash + 1);
+      try {
+        fileUI.root = parent;
+        fileUI.cwd = ".";
+        fileUI.file = null;
+        fileUI.expanded = {};
+        const data = await fetchFileEntries(".");
+        fileUI.cwd = data.path;
+        renderFileKids($("filelist"), data.entries, data.path);
+        $("file-cwd").textContent = fileCwdLabel();
+        $("file-jump").value = fileUI.root;
+        fileStatus("");
+        await openFile(rest);
+        return;
+      } catch (error2) {
+        fileStatus("失敗: " + error2.message);
+        return;
+      }
+    }
+    fileStatus("失敗: " + error.message);
+  }
+}
+function fileRawUrl(rel) {
+  let u = "/raw?path=" + encodeURIComponent(rel) + fileDirParam();
+  const t = token();
+  if (t) u += "&token=" + encodeURIComponent(t);
+  return u;
+}
+function hideFilePreview() {
+  $("filepreview").style.display = "none";
+  $("filepreview").textContent = "";
+  $("filetext").style.display = "";
+}
+function showFilePreview(rel) {
+  const box = $("filepreview");
+  box.textContent = "";
+  const url = fileRawUrl(rel);
+  const lower = (rel || "").toLowerCase();
+  const isVideo = /\.(mp4|webm|mov|m4v|ogv)$/.test(lower);
+  const isAudio = /\.(mp3|wav|ogg|m4a|opus|flac)$/.test(lower);
+  const isImage = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/.test(lower);
+  let el = null;
+  if (isVideo) {
+    el = document.createElement("video");
+    el.controls = true;
+    el.preload = "metadata";
+    el.src = url;
+  } else if (isAudio) {
+    el = document.createElement("audio");
+    el.controls = true;
+    el.src = url;
+  } else if (isImage) {
+    el = document.createElement("img");
+    el.src = url;
+    el.alt = rel;
+  }
+  if (el) box.appendChild(el);
+  const link = document.createElement("a");
+  link.href = url + "&download=1";
+  link.className = "dl";
+  link.textContent = "⬇ ダウンロード: " + rel;
+  box.appendChild(link);
+  $("filetext").style.display = "none";
+  box.style.display = "";
 }
 async function renderFileTree() {  // ルートを取得して描画し、展開中だったディレクトリを開き直す。
   fileStatus("読込中…");
@@ -4541,6 +4643,7 @@ function toggleFileDir(kidsEl, caretEl, rel) {
 async function openFile(rel, rowEl) {
   try {
     fileStatus("読込中…");
+    hideFilePreview();
     const data = await api("/file?path=" + encodeURIComponent(rel) + fileDirParam());
     if (data.root) fileUI.root = data.root;
     $("filetext").value = data.text;
@@ -4550,10 +4653,28 @@ async function openFile(rel, rowEl) {
     fileStatus(data.path + " · " + fmtSize(data.size) + " · "
       + (data.mtime ? new Date(data.mtime * 1000).toLocaleString("ja-JP") : ""));
   } catch (error) {
+    // バイナリや大きすぎるファイルはプレビュー表示に切り替える。
+    if (/バイナリ|大きすぎ/.test(error.message || "")) {
+      try {
+        showFilePreview(rel);
+        fileUI.file = rel;
+        document.querySelectorAll("#filelist .fnode.selected").forEach((el) => el.classList.remove("selected"));
+        if (rowEl) rowEl.classList.add("selected");
+        fileStatus(rel + "（プレビュー表示中。編集はできません）");
+        return;
+      } catch (error2) {
+        fileStatus("失敗: " + error2.message);
+        return;
+      }
+    }
     fileStatus("失敗: " + error.message);
   }
 }
 async function saveFile() {
+  if ($("filepreview").style.display !== "none") {
+    fileStatus("プレビュー中のファイルは保存できません");
+    return;
+  }
   if (!fileUI.file) {
     fileStatus("先にファイルを選んでください");
     return;
@@ -5180,6 +5301,20 @@ class Handler(BaseHTTPRequestHandler):
                 result = read_text_file(root, rel)
                 result["root"] = root
                 self.send_payload(200, result)
+                return
+            if path == "/raw":
+                rel = (query.get("path") or [""])[0]
+                root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
+                raw, mime, name = read_raw_file(root, rel)
+                safe = re.sub(r"[^\x20-\x7e]", "_", name)[:100] or "file"
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Disposition", 'inline; filename="' + safe + '"')
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(raw)
                 return
             if path == "/terminal/ws":
                 self.terminal_ws_route(parsed.query)

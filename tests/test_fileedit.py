@@ -114,6 +114,49 @@ class FileApiTest(unittest.TestCase):
         self.assertIn("MB", baton.file_size_limit_text())
 
 
+class RawFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        Path(self.root, "clip.mp4").write_bytes(b"\x00\x01\x02" * 100)
+        Path(self.root, "a.txt").write_text("hello", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_raw_binary_ok(self):
+        data, mime, name = baton.read_raw_file(self.root, "clip.mp4")
+        self.assertEqual(data, b"\x00\x01\x02" * 100)
+        self.assertEqual(mime, "video/mp4")
+        self.assertEqual(name, "clip.mp4")
+
+    def test_raw_text_mime(self):
+        _, mime, _ = baton.read_raw_file(self.root, "a.txt")
+        self.assertEqual(mime, "text/plain")
+
+    def test_raw_missing_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.read_raw_file(self.root, "nope.mp4")
+
+    def test_raw_dir_rejected(self):
+        os.makedirs(os.path.join(self.root, "sub"))
+        with self.assertRaises(baton.RelayError):
+            baton.read_raw_file(self.root, "sub")
+
+    def test_raw_escape_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.read_raw_file(self.root, "../evil.mp4")
+
+    def test_raw_big_rejected(self):
+        orig = baton.FILE_MAX_BYTES
+        baton.FILE_MAX_BYTES = 10
+        try:
+            with self.assertRaises(baton.RelayError):
+                baton.read_raw_file(self.root, "clip.mp4")
+        finally:
+            baton.FILE_MAX_BYTES = orig
+
+
 class FileOpsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -177,7 +220,8 @@ class HtmlTest(unittest.TestCase):
     def test_wiring(self):
         html = baton.index_html()
         for needle in ('id="files"', 'id="filebox"', 'id="filelist"', 'id="filetext"',
-                       'id="file-save"', '"/files?path="', '"/file?path="', '"/file"'):
+                       'id="filepreview"', 'id="file-save"', '"/files?path="', '"/file?path="',
+                       '"/raw?path="', '"/file"'):
             self.assertIn(needle, html)
 
 
