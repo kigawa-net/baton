@@ -45,6 +45,21 @@ class ErrorEntryTest(unittest.TestCase):
         self.assertIsNone(baton.error_entry({"type": "idle", "outcome": "succeeded"}))
         self.assertIsNone(baton.error_entry({"type": "idle", "outcome": "failed"}))
 
+    def test_aborted_is_not_failure(self):
+        aborted = {"type": "aborted", "message": "Step interrupted"}
+        self.assertIsNone(baton.error_entry(
+            {"type": "assistant", "id": "m", "finish": "error", "content": [],
+             "model": {"id": "hy4-flash"}, "error": dict(aborted)}))
+        self.assertIsNone(baton.error_entry(
+            {"type": "idle", "id": "m", "outcome": "failed", "error": dict(aborted)}))
+        # 本物の失敗はそのまま表示する。
+        real = {"type": "provider.quota", "message": "No balance", "status": 429}
+        entry = baton.error_entry(
+            {"type": "assistant", "id": "m", "finish": "error", "content": [],
+             "model": {"id": "hy4-flash"}, "error": dict(real)})
+        self.assertIsNotNone(entry)
+        self.assertIn("hy4-flash", entry["text"])
+
     def test_dedupe_adjacent(self):
         orig = baton.oc_request
         baton.oc_request = lambda method, path, body=None, timeout=120: {"data": [

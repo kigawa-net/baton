@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.67"
+VERSION = "0.10.68"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -582,6 +582,9 @@ def error_entry(message):
         return None
     err = message.get("error")
     if not isinstance(err, dict) or not err.get("message"):
+        return None
+    if (err.get("type") or "") == "aborted" or "interrupt" in str(err.get("message") or "").lower():
+        # 割り込みで殺されたステップは失敗ではない（停止・steer・再送の残骸）。
         return None
     kind = message.get("type")
     if kind == "assistant":
