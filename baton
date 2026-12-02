@@ -1837,9 +1837,16 @@ INDEX_HTML = r"""<!doctype html>
   #term { flex:1; min-height:0; background:#101410; padding:8px; overflow:hidden; }
   #term .xterm { height:100%; }
   #filebox { flex:1; min-height:0; display:flex; flex-direction:column; }
-  #filelist { display:flex; flex-wrap:wrap; gap:6px; padding:10px 14px; border-bottom:1px solid var(--line); max-height:30%; overflow:auto; }
-  #filelist button { width:auto; font-size:12px; padding:4px 10px; }
-  #filelist button.dir { border-style:dashed; }
+  #filelist { padding:6px 8px; border-bottom:1px solid var(--line); max-height:40%; overflow:auto; }
+  #filelist .empty { padding:6px 8px; }
+  .fnode { display:flex; align-items:center; gap:6px; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:5px 8px; color:var(--fg); cursor:pointer; font-size:12px; }
+  button.fnode:hover { background:var(--input); }
+  .fnode.selected { background:var(--input); outline:1px solid var(--line); }
+  .fnode .caret { color:var(--muted); font-size:10px; width:14px; flex:none; }
+  .fnode .t { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .fnode .s { color:var(--muted); font-size:11px; flex:none; }
+  .fnode .dir { color:var(--accent); }
+  .fkids { margin-left:12px; border-left:1px solid var(--line); padding-left:4px; }
   #filetext { flex:1; min-height:120px; margin:10px 14px 0; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; line-height:1.6; }
   #file-status { padding:8px 14px 12px; font-size:12px; }
   #reservebox .schedrow { display:flex; gap:6px; flex-wrap:wrap; }
@@ -1916,7 +1923,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="filebox" style="display:none">
       <div class="termbar">
         <span id="file-cwd" class="muted">.</span>
-        <button id="file-up" class="secondary">上へ</button>
+        <button id="file-collapse" class="secondary">全て閉じる</button>
         <button id="file-reload" class="secondary">再読込</button>
         <button id="file-save" class="secondary">保存</button>
         <button id="file-close" class="secondary">閉じる</button>
@@ -3527,8 +3534,7 @@ function fileDirParam() {
   return fileUI.root ? "&dir=" + encodeURIComponent(fileUI.root) : "";
 }
 function fileCwdLabel() {
-  const rel = fileUI.cwd || ".";
-  return fileUI.root ? shortDir(fileUI.root) + " / " + rel : rel;
+  return fileUI.root ? shortDir(fileUI.root) : "(既定ディレクトリ)";
 }
 function fmtSize(bytes) {
   if (bytes < 1024) return bytes + "B";
@@ -3537,57 +3543,111 @@ function fmtSize(bytes) {
 }
 function fileStatus(text) { $("file-status").textContent = text || ""; }
 function fileJoin(base, name) { return base === "." ? name : base + "/" + name; }
-function fileParent(rel) {
-  if (!rel || rel === ".") return ".";
-  const parts = rel.split("/");
-  parts.pop();
-  return parts.length ? parts.join("/") : ".";
+async function fetchFileEntries(rel) {
+  const data = await api("/files?path=" + encodeURIComponent(rel || ".") + fileDirParam());
+  if (data.root) fileUI.root = data.root;
+  return data;
 }
-async function loadFileList(rel, root) {
-  if (root !== undefined) {
-    fileUI.root = root || "";
-    fileUI.cwd = ".";
-    fileUI.file = null;
-  }
+async function renderFileTree() {
+  // ルートを取得して描画し、展開中だったディレクトリを開き直す。
+  fileStatus("読込中…");
   try {
-    fileStatus("読込中…");
-    const data = await api("/files?path=" + encodeURIComponent(rel || ".") + fileDirParam());
-    if (data.root) fileUI.root = data.root;
+    const data = await fetchFileEntries(".");
     fileUI.cwd = data.path;
-    $("file-cwd").textContent = fileCwdLabel();
     const box = $("filelist");
-    box.textContent = "";
-    if (!data.entries.length) {
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "空のディレクトリです";
-      box.appendChild(empty);
-    }
-    for (const entry of data.entries) {
-      const button = document.createElement("button");
-      button.className = "secondary" + (entry.dir ? " dir" : "");
-      button.textContent = (entry.dir ? "📁 " : "") + entry.name
-        + (entry.dir ? "" : " (" + fmtSize(entry.size) + ")");
-      button.title = entry.dir ? "開く" : "編集する";
-      const target = fileJoin(data.path, entry.name);
-      button.onclick = () => {
-        if (entry.dir) loadFileList(target);
-        else openFile(target);
-      };
-      box.appendChild(button);
-    }
-    fileStatus(data.entries.length + "件");
+    renderFileKids(box, data.entries, data.path);
+    $("file-cwd").textContent = fileCwdLabel();
+    fileStatus("");
   } catch (error) {
     fileStatus("失敗: " + error.message);
   }
 }
-async function openFile(rel) {
+function renderFileKids(box, entries, baseRel) {
+  box.textContent = "";
+  if (!entries.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "空のディレクトリです";
+    box.appendChild(empty);
+    return;
+  }
+  for (const entry of entries) {
+    const target = fileJoin(baseRel, entry.name);
+    if (entry.dir) {
+      const row = document.createElement("button");
+      row.className = "fnode";
+      const caret = document.createElement("span");
+      caret.className = "caret";
+      const kids = document.createElement("div");
+      kids.className = "fkids";
+      const open = !!fileUI.expanded[target];
+      caret.textContent = open ? "▼" : "▶";
+      if (!open) kids.style.display = "none";
+      const label = document.createElement("span");
+      label.className = "t dir";
+      label.textContent = "📁 " + entry.name;
+      row.appendChild(caret);
+      row.appendChild(label);
+      row.title = "開閉する";
+      row.onclick = () => toggleFileDir(kids, caret, target);
+      box.appendChild(row);
+      box.appendChild(kids);
+      if (open) fillFileKids(kids, target);
+    } else {
+      const row = document.createElement("button");
+      row.className = "fnode" + (fileUI.file === target ? " selected" : "");
+      const caret = document.createElement("span");
+      caret.className = "caret";
+      const label = document.createElement("span");
+      label.className = "t";
+      label.textContent = entry.name;
+      const size = document.createElement("span");
+      size.className = "s";
+      size.textContent = fmtSize(entry.size);
+      row.appendChild(caret);
+      row.appendChild(label);
+      row.appendChild(size);
+      row.title = "編集する";
+      row.onclick = () => openFile(target, row);
+      box.appendChild(row);
+    }
+  }
+}
+async function fillFileKids(kidsEl, rel) {
+  kidsEl.textContent = "読込中…";
+  try {
+    const data = await fetchFileEntries(rel);
+    renderFileKids(kidsEl, data.entries, data.path);
+  } catch (error) {
+    kidsEl.textContent = "";
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "失敗: " + error.message;
+    kidsEl.appendChild(empty);
+  }
+}
+function toggleFileDir(kidsEl, caretEl, rel) {
+  if (fileUI.expanded[rel]) {
+    delete fileUI.expanded[rel];
+    kidsEl.textContent = "";
+    kidsEl.style.display = "none";
+    caretEl.textContent = "▶";
+    return;
+  }
+  fileUI.expanded[rel] = true;
+  caretEl.textContent = "▼";
+  kidsEl.style.display = "";
+  fillFileKids(kidsEl, rel);
+}
+async function openFile(rel, rowEl) {
   try {
     fileStatus("読込中…");
     const data = await api("/file?path=" + encodeURIComponent(rel) + fileDirParam());
     if (data.root) fileUI.root = data.root;
     $("filetext").value = data.text;
     fileUI.file = data.path;
+    document.querySelectorAll("#filelist .fnode.selected").forEach((el) => el.classList.remove("selected"));
+    if (rowEl) rowEl.classList.add("selected");
     fileStatus(data.path + " · " + fmtSize(data.size) + " · "
       + (data.mtime ? new Date(data.mtime * 1000).toLocaleString("ja-JP") : ""));
   } catch (error) {
@@ -3603,7 +3663,7 @@ async function saveFile() {
     fileStatus("保存中…");
     const data = await api("/file", { method: "POST", body: JSON.stringify({ path: fileUI.file, text: $("filetext").value, dir: fileUI.root || undefined }) });
     fileStatus(data.path + " を保存しました（" + fmtSize(data.size) + "）");
-    loadFileList(fileUI.cwd);
+    await renderFileTree();
   } catch (error) {
     fileStatus("失敗: " + error.message);
   }
@@ -3614,7 +3674,12 @@ async function toggleFiles() {
   $("log").style.display = show ? "none" : "";
   $("composerbox").style.display = show ? "none" : "";
   $("termbox").style.display = "none";
-  if (show) loadFileList(".", state.current && state.current.directory ? state.current.directory : "");
+  if (show) {
+    fileUI.root = state.current && state.current.directory ? state.current.directory : "";
+    fileUI.expanded = {};
+    fileUI.file = null;
+    renderFileTree();
+  }
 }
 function closeFiles() {
   $("filebox").style.display = "none";
@@ -3678,8 +3743,8 @@ $("term-conn").onclick = () => {
   else if (termUI.term) connectTerm();
 };
 $("files").onclick = toggleFiles;
-$("file-up").onclick = () => loadFileList(fileParent(fileUI.cwd));
-$("file-reload").onclick = () => loadFileList(fileUI.cwd);
+$("file-collapse").onclick = () => { fileUI.expanded = {}; renderFileTree(); };
+$("file-reload").onclick = () => renderFileTree();
 $("file-save").onclick = saveFile;
 $("file-close").onclick = closeFiles;
 $("term-close").onclick = closeTerminal;
