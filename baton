@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.20"
+VERSION = "0.10.21"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2137,6 +2137,12 @@ function visibleGroups(sessions, projects, order, flat) {
   }
   return groupSessions(sessions, projects, order);
 }
+function sortUnreadFirst(sessions, isUnreadFn) {
+  // 未読を上に、既読は元の順序を保つ（sort は安定）。
+  const list = (sessions || []).slice();
+  list.sort((a, b) => (isUnreadFn(a) ? 0 : 1) - (isUnreadFn(b) ? 0 : 1));
+  return list;
+}
 function loadTreeCollapsed(storage) {
   try {
     const raw = storage.getItem("baton-tree");
@@ -2173,7 +2179,9 @@ function renderSessions() {
   const currentId = state.current ? state.current.id : null;
   let hasUnread = false;
   const flat = isFlatView();
-  const groups = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), flat);
+  const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
+  const groups = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), flat)
+    .map((group) => ({ ...group, sessions: sortUnreadFirst(group.sessions, isNew) }));
   for (const group of groups) {
     const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
