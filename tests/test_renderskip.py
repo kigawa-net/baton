@@ -33,6 +33,8 @@ const c = messagesSig(msgs, false);
 check("msame", messagesSig(msgs, false) === c, true);
 check("mactive", messagesSig(msgs, true) === c, false);
 check("mtext", messagesSig([{role: "user", id: "m1", text: "yo"}], false) === c, false);
+check("qpending", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: [{}, {}]}], false) !== messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: false, options: [{}, {}]}], false), true);
+check("qindex", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: []}], false) !== messagesSig([{role: "question", id: "q1", index: 1, text: "Q?", pending: true, options: []}], false), true);
 console.log("renderskip OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

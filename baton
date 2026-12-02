@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.55"
+VERSION = "0.10.56"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2698,7 +2698,8 @@ function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, 
   return parts.join("\n");
 }
 function messagesSig(messages, active) {
-  return (active ? "1" : "0") + "\n" + (messages || []).map((m) => [m.role, m.id, m.text || ""].join("|")).join("\n");
+  return (active ? "1" : "0") + "\n" + (messages || []).map(
+    (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length].join("|")).join("\n");
 }
 // --- /render skip ---
 
