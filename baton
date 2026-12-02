@@ -29,6 +29,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -39,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.40"
+VERSION = "0.10.41"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -393,6 +394,74 @@ FILE_MAX_BYTES = 50 * 1024 * 1024
 
 def file_size_limit_text():
     return f"{FILE_MAX_BYTES // (1024 * 1024)}MB"
+
+
+UPLOAD_MAX_BYTES = 50 * 1024 * 1024
+
+
+def upload_dir():
+    dest = Path(tempfile.gettempdir()) / "baton-uploads"
+    dest.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def parse_multipart(body, content_type):
+    """multipart/form-data からファイル項目を抜き出す。戻り値は [(filename, bytes)]。"""
+    match = re.search(r"boundary=([^;,\s]+)", content_type or "")
+    if not match:
+        raise RelayError("multipart ではありません。", 400)
+    boundary = b"--" + match.group(1).strip().strip('"').encode("ascii", "ignore")
+    if not boundary.strip(b"-") or len(body) > UPLOAD_MAX_BYTES + 65536:
+        raise RelayError("大きすぎます（50MBまで）。", 413)
+    files = []
+    for chunk in body.split(boundary):
+        part = chunk.strip(b"\r\n \t")
+        if not part or part == b"--":
+            continue
+        if part.endswith(b"--"):
+            part = part[:-2]
+        head, sep, content = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        disp = re.search(br'name="([^"]*)"(?:;\s*filename="([^"]*)")?', head)
+        if not disp or disp.group(2) is None:
+            continue
+        files.append((disp.group(2).decode("utf-8", "replace"), content))
+    return files
+
+
+def save_uploads(files):
+    """アップロードを一時保存する。24時間前のゴミもついでに掃除する。"""
+    if not files:
+        raise RelayError("ファイルがありません。", 400)
+    dest = upload_dir()
+    cutoff = time.time() - 24 * 3600
+    try:
+        for old in dest.iterdir():
+            try:
+                if old.stat().st_mtime < cutoff:
+                    if old.is_dir() and not old.is_symlink():
+                        shutil.rmtree(old)
+                    else:
+                        old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+    saved = []
+    total = 0
+    for filename, content in files:
+        total += len(content)
+        if total > UPLOAD_MAX_BYTES:
+            raise RelayError("大きすぎます（50MBまで）。", 413)
+        safe = re.sub(r"[^A-Za-z0-9._+-]+", "_", Path(filename).name)[:100] or "file"
+        target = dest / f"{secrets.token_hex(4)}_{safe}"
+        try:
+            target.write_bytes(content)
+        except OSError as error:
+            raise RelayError(f"保存できません: {error}", 500)
+        saved.append({"name": filename, "path": str(target), "size": len(content)})
+    return saved
 
 
 def move_path(root, src, dst):
@@ -2116,6 +2185,8 @@ INDEX_HTML = r"""<!doctype html>
           <option value="queue">キュー</option>
           <option value="steer">割り込む</option>
         </select>
+        <input id="picker" type="file" multiple style="display:none">
+        <button id="attach" class="secondary" title="ファイルを選択して添付">📎</button>
         <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
         <button id="send" class="primary" disabled>送信</button>
       </div>
@@ -2190,7 +2261,10 @@ function fail(error) { setStatus("失敗: " + (error && error.message ? error.me
 
 async function api(path, options) {
   options = options || {};
-  options.headers = Object.assign({"Content-Type": "application/json"}, options.headers || {});
+  options.headers = Object.assign({}, options.headers || {});
+  if (!(options.body instanceof FormData) && !options.headers["Content-Type"]) {
+    options.headers["Content-Type"] = "application/json";
+  }
   if (token()) options.headers["X-Prompt-Token"] = token();
   const response = await fetch(path, options);
   const data = await response.json().catch(() => ({error: response.statusText}));
@@ -3951,6 +4025,22 @@ $("reserve-mode").addEventListener("change", syncReserveMode);
 $("reserve-preset").addEventListener("change", () => {
   if ($("reserve-preset").value) $("reserve-cron").value = $("reserve-preset").value;
 });
+async function uploadFiles(fileList) {
+  const files = [...(fileList || [])];
+  if (!files.length) return;
+  setStatus("アップロード中…（" + files.length + "件）");
+  try {
+    const form = new FormData();
+    for (const f of files) form.append("file", f, f.name);
+    const data = await api("/upload", { method: "POST", body: form });
+    const paths = (data.files || []).map((f) => f.path);
+    const cur = $("files").value;
+    $("files").value = (cur && !cur.endsWith("\n") ? cur + "\n" : cur) + paths.join("\n") + "\n";
+    setStatus(paths.length + "件を添付しました");
+  } catch (error) {
+    fail(error);
+  }
+}
 $("reserve-toggle").onclick = () => {
   const box = $("reservebox");
   const show = box.style.display === "none";
@@ -3969,6 +4059,18 @@ $("term-conn").onclick = () => {
   else if (termUI.term) connectTerm();
 };
 $("files").onclick = toggleFiles;
+$("attach").onclick = () => $("picker").click();
+$("picker").addEventListener("change", (event) => {
+  uploadFiles(event.target.files);
+  event.target.value = "";
+});
+$("text").addEventListener("dragover", (event) => event.preventDefault());
+$("text").addEventListener("drop", (event) => {
+  event.preventDefault();
+  if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
+    uploadFiles(event.dataTransfer.files);
+  }
+});
 $("file-new").onclick = createFile;
 $("file-rename").onclick = renameFile;
 $("file-del").onclick = deleteFile;
@@ -4239,6 +4341,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self.authorized(parsed.query):
                 self.send_payload(401, {"error": "unauthorized"})
+                return
+            if path == "/upload":
+                ctype = self.headers.get("Content-Type") or ""
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    raise RelayError("Content-Length が不正です。", 400)
+                if length > UPLOAD_MAX_BYTES + 65536:
+                    raise RelayError("大きすぎます（50MBまで）。", 413)
+                raw = self.rfile.read(length) if length else b""
+                files = parse_multipart(raw, ctype)
+                self.send_payload(200, {"files": save_uploads(files)})
                 return
             body = self.read_body()
             if path == "/prompt":
