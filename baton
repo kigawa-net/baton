@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.37"
+VERSION = "0.10.38"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1859,7 +1859,7 @@ INDEX_HTML = r"""<!doctype html>
   @keyframes pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
   #update-banner { border-top:1px solid var(--line); background:#2f3828; padding:10px 16px; display:flex; gap:8px; align-items:center; font-size:13px; }
   #update-banner button { flex:none; }
-  .composer { border-top:1px solid var(--line); padding:12px 14px; display:grid; gap:8px; }
+  .composer { border-top:1px solid var(--line); padding:10px 14px 8px; display:grid; gap:6px; }
   .composer > textarea { min-height:56px; max-height:40vh; }
   .chips { display:flex; flex-wrap:wrap; gap:6px; }
   .chips:empty { display:none; }
@@ -1871,6 +1871,7 @@ INDEX_HTML = r"""<!doctype html>
   .sendrow button { width:auto; font-size:13px; padding:6px 14px; }
   .sendrow #status { margin-right:auto; }
   #status { font-size:12px; flex:1 1 100%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; order:-1; }
+  #status:empty { display:none; }
   #reservebox { display:grid; gap:6px; }
   #termbox { flex:1; min-height:0; display:flex; flex-direction:column; }
   .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); }
