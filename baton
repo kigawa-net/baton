@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.50"
+VERSION = "0.10.51"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2797,6 +2797,12 @@ function updateHeader() {
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
 }
 
+function focusComposer() {
+  try {
+    if ($("composerbox").style.display === "none") return;
+    $("text").focus({ preventScroll: true });
+  } catch (error) {}
+}
 async function selectSession(id) {
   const session = state.sessions.find((s) => s.id === id);
   if (!session) return;
@@ -2816,6 +2822,7 @@ async function selectSession(id) {
   syncComposerModel();
   try { await loadMessages(); } catch (error) { fail(error); }
   startPolling();
+  focusComposer();
 }
 
 function clearSelection() {
@@ -4171,6 +4178,7 @@ function closeTerminal() {
   $("termbox").style.display = "none";
   $("log").style.display = "";
   $("composerbox").style.display = "";
+  focusComposer();
 }
 let termResizeTimer = null;
 window.addEventListener("resize", () => {
@@ -4391,6 +4399,7 @@ function closeFiles() {
   $("log").style.display = "";
   $("composerbox").style.display = "";
   fileStatus("");
+  focusComposer();
 }
 $("settings").onclick = openConfig;
 $("config-close").onclick = closeConfig;
