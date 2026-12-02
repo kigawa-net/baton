@@ -262,6 +262,7 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - API: `POST /sessions/{id}/revert/stage {"messageID"}`・`POST /sessions/{id}/revert/commit`・`DELETE /sessions/{id}/revert`
 - API: `GET /sessions/{id}/inbox`・`DELETE /sessions/{id}/inbox/{itemID}`。会話取得にも件数（`inbox`）を含める
 - モデルのリクエスト失敗を赤帯で表示する（v0.10.48。失敗したモデル名つき）。空セッションのフォークは新規作成にフォールバック
+- 新バージョンがあれば無条件で自動再読込する（v0.10.49）。下書き・選択中セッションは復元される
 - API: `POST /sessions/{id}/fork {"before"?}`、`GET /attachment?sessionID=&messageID=&index=`、`GET /models`、`GET /sessions/{id}/model`、`POST /sessions/{id}/model {"providerID","id"}`
 - `[ラベル](URL "タイトル")` 形式のリンクもクリック可能にした
 

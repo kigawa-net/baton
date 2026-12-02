@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.48"
+VERSION = "0.10.49"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3630,11 +3630,10 @@ function healthLabel(online, serverVersion, clientVersion) {
   }
   return label;
 }
-// 下書きは localStorage に保存済みで再読込後も復元されるため、
-// 実行中のセッションを開いていても再読込する。編集中（未送信の入力あり）のときだけ待つ。
-function shouldAutoReload(serverVersion, clientVersion, notified, hasDraft) {
+// 下書き・スクロール位置・選択セッションは保存済みで再読込後も復元されるため、
+// 常に再読込する（待機していると古い画面のまま機能不足に見えるため）。
+function shouldAutoReload(serverVersion, clientVersion, notified) {
   if (!serverVersion || serverVersion === clientVersion || notified === "done") return "none";
-  if (hasDraft) return "wait";
   return "reload";
 }
 // --- /client update ---
@@ -3643,8 +3642,7 @@ async function checkClientVersion() {
   try {
     const data = await api("/health");
     const server = data.version;
-    const hasDraft = ($("text").value || "").trim() !== "";
-    const decision = shouldAutoReload(server, CLIENT_VERSION, state.updateNotified, hasDraft);
+    const decision = shouldAutoReload(server, CLIENT_VERSION, state.updateNotified);
     if (decision === "reload") {
       state.updateNotified = "done";
       $("update-msg").textContent = "新しいバージョン v" + server + " があります。3秒後に再読み込みします…";
@@ -3653,10 +3651,6 @@ async function checkClientVersion() {
         try { sessionStorage.setItem("baton-logtop", String($("log").scrollTop || 0)); } catch (error) {}
         location.reload();
       }, 3000);
-    } else if (decision === "wait" && !state.updateNotified) {
-      state.updateNotified = "waiting";
-      $("update-msg").textContent = "新しいバージョン v" + server + " があります。編集中のため待機中です…（今すぐ再読み込みもできます）";
-      $("update-banner").style.display = "";
     }
   } catch (error) {}
 }
