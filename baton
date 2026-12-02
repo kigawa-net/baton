@@ -32,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.15"
+VERSION = "0.10.16"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -531,6 +531,10 @@ def validate_schedule(body, partial=False):
             raise RelayError("sessionID の形式が不正です。", 400)
     if "delivery" in data and data["delivery"] not in (None, "", "steer", "queue"):
         raise RelayError('delivery は "steer" か "queue" にしてください。', 400)
+    if "onBusy" in body:
+        if body["onBusy"] not in ("queue", "steer", "skip"):
+            raise RelayError('onBusy は "queue" / "steer" / "skip" のいずれかにしてください。', 400)
+        data["onBusy"] = body["onBusy"]
     if data.get("sessionID") and data.get("newSession"):
         raise RelayError("sessionID と newSession は同時に指定できません。", 400)
     return data
@@ -561,6 +565,7 @@ def describe_schedule(item):
         "newSession": bool(item.get("newSession")),
         "title": item.get("title"),
         "delivery": item.get("delivery"),
+        "onBusy": item.get("onBusy") or "queue",
         "enabled": bool(item.get("enabled", True)),
         "lastRun": item.get("lastRun"),
         "lastStatus": item.get("lastStatus"),
@@ -620,6 +625,35 @@ def execute_prompt(body, default_directory):
     return handler.prompt(merged)
 
 
+def resolve_delivery(on_busy, is_active):
+    """定期実行の送信方法を決める。戻り値は (action, delivery)。
+    action は "send" か "skip"。"""
+    if on_busy not in ("queue", "steer", "skip"):
+        on_busy = "queue"
+    if is_active and on_busy == "skip":
+        return "skip", None
+    if is_active and on_busy == "steer":
+        return "send", "steer"
+    return "send", None
+
+
+def active_sessions():
+    try:
+        data = oc_request("GET", "/api/session/active", timeout=10)
+        return set(((data or {}).get("data") or {}).keys())
+    except RelayError:
+        return set()
+
+
+def inbox_count(session_id):
+    try:
+        data = oc_request("GET", "/api/session/" + session_id + "/inbox", timeout=15)
+        items = (data or {}).get("data") or []
+        return len(items) if isinstance(items, list) else None
+    except RelayError:
+        return None
+
+
 def scheduler_loop(default_directory):
     while True:
         try:
@@ -657,22 +691,37 @@ def scheduler_loop(default_directory):
                             continue
                         fired_stamp = stamp
                         one_shot = False
-                    try:
-                        result = execute_prompt({
-                            "text": item.get("text") or "",
-                            "directory": item.get("directory") or default_directory,
-                            "sessionID": item.get("sessionID"),
-                            "newSession": bool(item.get("newSession")),
-                            "title": item.get("title"),
-                            "delivery": item.get("delivery"),
-                        }, default_directory)
+                    session_id = item.get("sessionID")
+                    if session_id and not item.get("newSession"):
+                        is_active = session_id in active_sessions()
+                    else:
+                        is_active = False
+                    action, delivery = resolve_delivery(item.get("onBusy", "queue"), is_active)
+                    if action == "skip":
                         item["lastStatus"] = {
-                            "ok": True,
-                            "at": stamp,
-                            "sessionID": result.get("sessionID"),
+                            "ok": True, "skipped": True, "at": stamp,
+                            "sessionID": session_id,
+                            "reason": "実行中のためスキップ",
                         }
-                    except Exception as error:  # noqa: BLE001
-                        item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
+                    else:
+                        try:
+                            result = execute_prompt({
+                                "text": item.get("text") or "",
+                                "directory": item.get("directory") or default_directory,
+                                "sessionID": session_id,
+                                "newSession": bool(item.get("newSession")),
+                                "title": item.get("title"),
+                                "delivery": delivery or item.get("delivery"),
+                            }, default_directory)
+                            sent_id = result.get("sessionID") or session_id
+                            item["lastStatus"] = {
+                                "ok": True,
+                                "at": stamp,
+                                "sessionID": sent_id,
+                                "inbox": inbox_count(sent_id) if sent_id else None,
+                            }
+                        except Exception as error:  # noqa: BLE001
+                            item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
                     item["lastRun"] = fired_stamp
                     item["updatedAt"] = stamp
                     if one_shot:
@@ -1220,6 +1269,11 @@ INDEX_HTML = r"""<!doctype html>
           <option value="repeat">繰り返し</option>
           <option value="once">1回だけ</option>
         </select>
+        <select id="sched-onbusy" title="送信先が実行中のとき">
+          <option value="queue">実行中は待つ</option>
+          <option value="steer">実行中は割り込む</option>
+          <option value="skip">実行中は送らない</option>
+        </select>
         <label class="check"><input id="sched-enabled" type="checkbox" checked> 有効</label>
       </div>
       <div class="schedrow" id="sched-cronrow">
@@ -1274,6 +1328,11 @@ INDEX_HTML = r"""<!doctype html>
           <select id="reserve-target" title="送信先">
             <option value="current">いまのセッション</option>
             <option value="new">新規セッション</option>
+          </select>
+          <select id="reserve-onbusy" title="送信先が実行中のとき">
+            <option value="queue">実行中は待つ</option>
+            <option value="skip">実行中は送らない</option>
+            <option value="steer">実行中は割り込む</option>
           </select>
         </div>
         <div class="schedrow" id="reserve-once-row">
@@ -2182,9 +2241,15 @@ function renderSchedules() {
     title.textContent = (item.enabled ? "" : "⏸ ") + item.name + " · " + (item.runAt || item.cron || "");
     const meta = document.createElement("div");
     meta.className = "d";
-    const last = item.lastStatus
-      ? (item.lastStatus.ok ? "前回OK " : "前回NG ") + fmtSchedTime(item.lastStatus.at)
-      : "未実行";
+    let last;
+    if (!item.lastStatus) {
+      last = "未実行";
+    } else if (item.lastStatus.skipped) {
+      last = "スキップ（実行中のため） " + fmtSchedTime(item.lastStatus.at);
+    } else {
+      last = (item.lastStatus.ok ? "前回OK " : "前回NG ") + fmtSchedTime(item.lastStatus.at);
+      if (item.lastStatus.inbox > 0) last += " · 受信箱 " + item.lastStatus.inbox + "件";
+    }
     meta.textContent = "次回 " + (fmtSchedTime(item.nextRun) || "?") + " · " + last;
     button.appendChild(title);
     button.appendChild(meta);
@@ -2216,6 +2281,7 @@ function buildSchedBody(input) {
     body.cron = (input.cron || "").trim();
     body.runAt = "";
   }
+  if (input.onBusy) body.onBusy = input.onBusy;
   if (input.target === "id" && input.sessionID) {
     body.sessionID = input.sessionID.trim();
   } else if (input.target === "new" || !input.sessionID) {
@@ -2238,6 +2304,7 @@ function schedFormValue() {
     cron: mode === "once" ? "" : $("sched-cron").value,
     text: $("sched-text").value,
     enabled: $("sched-enabled").checked,
+    onBusy: $("sched-onbusy").value,
     target: "keep",
     sessionID: "",
   });
@@ -2259,6 +2326,7 @@ function editSchedule(id) {
   $("sched-preset").value = "";
   $("sched-text").value = item.text || "";
   $("sched-enabled").checked = !!item.enabled;
+  $("sched-onbusy").value = item.onBusy || "queue";
   const target = schedTargetLabel(item, state.sessions);
   const targetView = $("sched-target-view");
   targetView.textContent = "";
@@ -2320,6 +2388,7 @@ function clearSchedForm() {
   $("sched-target-view").textContent = "";
   $("sched-text").value = "";
   $("sched-enabled").checked = true;
+  $("sched-onbusy").value = "queue";
   $("sched-run").disabled = true;
   $("sched-del").disabled = true;
   schedStatus("");
@@ -2411,6 +2480,7 @@ async function reserveFromComposer() {
       cron: $("reserve-cron").value.trim(),
       text,
       enabled: true,
+      onBusy: $("reserve-onbusy").value,
       target,
       sessionID: target === "current" ? (state.current && state.current.id) : "",
       directory: "",

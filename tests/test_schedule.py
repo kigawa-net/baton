@@ -62,6 +62,21 @@ class ScheduleTest(unittest.TestCase):
         done = dict(item, lastRun="2030-01-01T08:00")
         self.assertIsNone(baton.describe_schedule(done)["nextRun"])
 
+    def test_on_busy(self):
+        self.assertEqual(baton.resolve_delivery("queue", True), ("send", None))
+        self.assertEqual(baton.resolve_delivery("queue", False), ("send", None))
+        self.assertEqual(baton.resolve_delivery("steer", True), ("send", "steer"))
+        self.assertEqual(baton.resolve_delivery("steer", False), ("send", None))
+        self.assertEqual(baton.resolve_delivery("skip", True), ("skip", None))
+        self.assertEqual(baton.resolve_delivery("skip", False), ("send", None))
+        self.assertEqual(baton.resolve_delivery("bogus", True), ("send", None))
+        self.assertEqual(
+            baton.validate_schedule({"name": "a", "cron": "0 8 * * *", "text": "x", "onBusy": "skip"})["onBusy"],
+            "skip",
+        )
+        with self.assertRaises(baton.RelayError):
+            baton.validate_schedule({"name": "a", "cron": "0 8 * * *", "text": "x", "onBusy": "nope"})
+
     def test_validate_schedule(self):
         good = baton.validate_schedule({"name": "朝会", "cron": "0 8 * * *", "text": "hello"})
         self.assertEqual(good["cron"], "0 8 * * *")
@@ -110,6 +125,8 @@ check("new", b, {name: "n", text: "hi", enabled: true, cron: "0 8 * * *", runAt:
 check("target-found", schedTargetLabel({sessionID: "ses_1"}, [{id: "ses_1", title: "T", directory: "/d"}]), {kind: "session", id: "ses_1", text: "送信先: T（/d）", found: true});
 check("target-missing", schedTargetLabel({sessionID: "ses_9"}, []), {kind: "session", id: "ses_9", text: "送信先: ses_9", found: false});
 check("target-new", schedTargetLabel({directory: "/tmp"}, []), {kind: "new", id: null, text: "送信先: 新規セッション（/tmp）", found: false});
+b = buildSchedBody({name: "n", mode: "repeat", runAt: "", cron: "0 * * * *", text: "x", enabled: true, onBusy: "skip", target: "current", sessionID: "ses_1", directory: ""});
+check("onbusy", b.onBusy, "skip");
 console.log("sched-helper OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
