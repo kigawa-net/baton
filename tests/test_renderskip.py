@@ -1,0 +1,44 @@
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+RENDER_START = "// --- render skip (shared, testable) ---"
+RENDER_END = "// --- /render skip ---"
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class RenderSkipTest(unittest.TestCase):
+    def test_sigs(self):
+        block = SOURCE[SOURCE.index(RENDER_START) + len(RENDER_START):SOURCE.index(RENDER_END)]
+        script = block + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+const sessions = [{id: "s1", updated: 100, active: false, title: "T", archived: false, projectID: "p1", directory: "/d"}];
+const projects = [{id: "p1", name: "P", directory: "/d"}];
+const a = sessionsSig("s1", false, {}, sessions, projects, {});
+const b = sessionsSig("s1", false, {}, sessions, projects, {});
+check("stable", a === b, true);
+check("current", sessionsSig("s9", false, {}, sessions, projects, {}) === a, false);
+check("flat", sessionsSig("s1", true, {}, sessions, projects, {}) === a, false);
+check("active", sessionsSig("s1", false, {}, [{id: "s1", updated: 100, active: true}], projects, {}) === a, false);
+check("read", sessionsSig("s1", false, {}, sessions, projects, {s1: 200}) === a, false);
+const msgs = [{role: "user", id: "m1", text: "hi"}];
+const c = messagesSig(msgs, false);
+check("msame", messagesSig(msgs, false) === c, true);
+check("mactive", messagesSig(msgs, true) === c, false);
+check("mtext", messagesSig([{role: "user", id: "m1", text: "yo"}], false) === c, false);
+console.log("renderskip OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("renderskip OK", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

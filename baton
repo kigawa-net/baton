@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.34"
+VERSION = "0.10.35"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2077,7 +2077,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false };
+const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -2265,7 +2265,28 @@ function setFlatView(flat) {
 
 
 
+// --- render skip (shared, testable) ---
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning) {
+  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0"];
+  const ckeys = Object.keys(collapsed || {}).sort();
+  parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
+  parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory].join("|")).join(","));
+  parts.push((projects || []).map((p) => [p.id, p.name, p.directory].join("|")).join(","));
+  parts.push(JSON.stringify(readState || {}));
+  return parts.join("\n");
+}
+function messagesSig(messages, active) {
+  return (active ? "1" : "0") + "\n" + (messages || []).map((m) => [m.role, m.id, m.text || ""].join("|")).join("\n");
+}
+// --- /render skip ---
+
 function renderSessions() {
+  const readState = loadReadState(localStorage);
+  const currentId = state.current ? state.current.id : null;
+  const flat = isFlatView();
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning);
+  if (sig === state.sessionsSig) return;
+  state.sessionsSig = sig;
   const box = $("sessions");
   const scrollTop = box.scrollTop;
   box.textContent = "";
@@ -2277,10 +2298,7 @@ function renderSessions() {
     document.title = "Baton";
     return;
   }
-  const readState = loadReadState(localStorage);
-  const currentId = state.current ? state.current.id : null;
   let hasUnread = false;
-  const flat = isFlatView();
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s), active: isActiveNow(s) });
   const groups = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), flat)
@@ -2699,6 +2717,10 @@ async function copyAllMessages() {
 
 function renderMessages(messages) {
   state.lastMessages = messages;
+  const active = !!(state.current && isActiveNow(state.current));
+  const sig = messagesSig(messages, active);
+  if (sig === state.messagesSig) return;
+  state.messagesSig = sig;
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   log.textContent = "";
