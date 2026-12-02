@@ -49,6 +49,9 @@ check("reload", shouldAutoReload("2.0", "1.0", null, false), "reload");
 check("wait-draft", shouldAutoReload("2.0", "1.0", null, true), "wait");
 check("reload-active", shouldAutoReload("2.0", "1.0", null, false), "reload");
 check("waiting-then-clear", shouldAutoReload("2.0", "1.0", "waiting", false), "reload");
+check("label-same", healthLabel(true, "1.0", "1.0"), "online · v1.0");
+check("label-stale", healthLabel(true, "2.0", "1.0"), "online · v2.0 (tab v1.0)");
+check("label-offline", healthLabel(false, "", "1.0"), "offline");
 console.log("client-update OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

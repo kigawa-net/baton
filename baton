@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.25"
+VERSION = "0.10.26"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2030,7 +2030,7 @@ async function loadHealth() {
   try {
     const data = await api("/health");
     const ok = data.opencode && data.opencode.ok;
-    $("health").textContent = (ok ? "online" : "offline") + (data.version ? " · v" + data.version : "");
+    $("health").textContent = healthLabel(ok, data.version, CLIENT_VERSION);
     $("health").className = ok ? "online" : "offline";
     const upd = data.update || {};
     $("upd-ver").textContent = "v" + (data.version || "?") + (upd.auto ? " · 自動更新ON" : "");
@@ -2841,6 +2841,15 @@ function saveDraft() {
 }
 function clearDraft() { try { localStorage.removeItem(draftKey()); } catch (error) {} }
 // --- client update (shared, testable) ---
+function healthLabel(online, serverVersion, clientVersion) {
+  // サーバーとタブの版が違うと更新待ち。版の不一致はそのまま表示する。
+  let label = (online ? "online" : "offline");
+  if (serverVersion) label += " · v" + serverVersion;
+  if (serverVersion && clientVersion && serverVersion !== clientVersion) {
+    label += " (tab v" + clientVersion + ")";
+  }
+  return label;
+}
 // 下書きは localStorage に保存済みで再読込後も復元されるため、
 // 実行中のセッションを開いていても再読込する。編集中（未送信の入力あり）のときだけ待つ。
 function shouldAutoReload(serverVersion, clientVersion, notified, hasDraft) {
