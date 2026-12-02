@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.57"
+VERSION = "0.10.58"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2463,12 +2463,13 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </dialog>
 <dialog id="rewind-dialog">
-  <h3>巻き戻し先の選択</h3>
+  <h3>巻き戻し・分岐先の選択</h3>
   <div id="rewind-list"></div>
   <div id="rewind-confirm" style="display:none">
     <div id="rewind-files" class="muted"></div>
     <div class="schedrow">
       <button id="rewind-cancel" class="secondary">やめる</button>
+      <button id="rewind-fork" class="secondary" title="この発言から先を別セッションに分岐">ここから分岐</button>
       <button id="rewind-commit" class="secondary danger">ここまで戻す</button>
     </div>
   </div>
@@ -2971,10 +2972,12 @@ async function openInbox() {
   }
 }
 let rewindStaged = null;
+let rewindSelected = null;
 async function openRewind() {
   if (!state.current) return;
   try {
     rewindStaged = null;
+    rewindSelected = null;
     $("rewind-confirm").style.display = "none";
     const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=100");
     const box = $("rewind-list");
@@ -2999,7 +3002,7 @@ async function openRewind() {
       label.title = m.text || "";
       row.appendChild(radio);
       row.appendChild(label);
-      row.onclick = () => { radio.checked = true; stageRewind(m.id); };
+      row.onclick = () => { radio.checked = true; rewindSelected = m.id; stageRewind(m.id); };
       box.appendChild(row);
     }
     document.getElementById("rewind-dialog").showModal();
@@ -3020,6 +3023,22 @@ async function stageRewind(messageID) {
       : "ファイルの変更はありません";
     $("rewind-confirm").style.display = "";
     setStatus("");
+  } catch (error) {
+    fail(error);
+  }
+}
+async function forkFromHere() {
+  if (!state.current || !rewindSelected) return;
+  try {
+    await cancelRewind();
+    setStatus("フォーク中…");
+    const data = await api("/sessions/" + state.current.id + "/fork",
+      { method: "POST", body: JSON.stringify({ before: rewindSelected }) });
+    document.getElementById("rewind-dialog").close();
+    rewindSelected = null;
+    setStatus(data.fresh ? "空だったため新規セッションを作成しました" : "フォークしました");
+    await loadSessions(true);
+    await selectSession(data.sessionID);
   } catch (error) {
     fail(error);
   }
@@ -4719,6 +4738,7 @@ $("rewind").onclick = openRewind;
 $("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
 $("rewind-cancel").onclick = cancelRewind;
 $("rewind-commit").onclick = commitRewind;
+$("rewind-fork").onclick = forkFromHere;
 document.getElementById("rewind-dialog").addEventListener("click", (event) => {
   if (event.target.id === "rewind-dialog") { cancelRewind(); event.target.close(); }
 });

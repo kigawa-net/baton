@@ -105,6 +105,23 @@ class ForkTest(unittest.TestCase):
         with self.assertRaises(baton.RelayError):
             handler.fork_session("bad id", None)
 
+    def test_fork_before(self):
+        orig = baton.oc_request
+        calls = []
+
+        def fake(method, path, body=None, timeout=120):
+            calls.append((method, path, body))
+            return {"data": {"id": "ses_9"}}
+        baton.oc_request = fake
+        try:
+            handler = object.__new__(baton.Handler)
+            handler.server = SimpleNamespace(directory="/tmp")
+            out = handler.fork_session("ses_1", "msg_5")
+        finally:
+            baton.oc_request = orig
+        self.assertEqual(out, {"sessionID": "ses_9"})
+        self.assertEqual(calls[0], ("POST", "/api/session/ses_1/fork", {"before": "msg_5"}))
+
 
 if __name__ == "__main__":
     unittest.main()
