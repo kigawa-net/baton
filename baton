@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.27"
+VERSION = "0.10.28"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -360,6 +360,17 @@ def choose_session(directory, session_id=None, new_session=False, title=None, ag
     if listing:
         return listing[0]["id"], "recent"
     return create_session(directory, title, agent, model)["id"], "new"
+
+
+def session_is_running(session, active_ids):
+    """実行中かどうか。/active 集合に入っていない実行も拾うため、
+    最終 idle より後に run が始まっている（busy > idle）場合も実行中とみなす。"""
+    if session.get("id") in active_ids:
+        return True
+    times = session.get("time") or {}
+    busy = times.get("busy") or 0
+    idle = times.get("idle") or 0
+    return isinstance(busy, (int, float)) and isinstance(idle, (int, float)) and busy > idle
 
 
 def validate_directory(value):
@@ -3996,7 +4007,7 @@ class Handler(BaseHTTPRequestHandler):
             "updated": times.get("updated"),
             "viewed": times.get("viewed"),
             "archived": bool(times.get("archived")),
-            "active": session.get("id") in active,
+            "active": session_is_running(session, active),
         }
 
     def list_projects_route(self):
