@@ -41,6 +41,13 @@ check("groups", groups.map((g) => g.id), ["p1", "p2", "__other"]);
 check("names", groups.map((g) => g.name), ["infra", "Web", "その他"]);
 check("members", groups[0].sessions.map((s) => s.id), ["s1", "s3"]);
 check("empty", groupSessions([], projects), []);
+const flatGroups = visibleGroups(sessions, projects, undefined, true);
+check("flat-count", flatGroups.length, 1);
+check("flat-id", flatGroups[0].id, "__flat");
+check("flat-members", flatGroups[0].sessions.map((s) => s.id), ["s1", "s2", "s3", "s4"]);
+const grouped = visibleGroups(sessions, projects, undefined, false);
+check("grouped-count", grouped.length, 3);
+check("flat-empty", visibleGroups([], projects, undefined, true)[0].sessions, []);
 console.log("tree OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.19"
+VERSION = "0.10.20"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1779,6 +1779,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="filter">
       <input id="search" type="text" placeholder="タイトルで検索">
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
+      <label class="check"><input id="flat" type="checkbox"> フラット</label>
     </div>
 
     <div id="sessions" class="sessions"></div>
@@ -2130,12 +2131,27 @@ function groupSessions(sessions, projects, order) {
   });
   return groups;
 }
+function visibleGroups(sessions, projects, order, flat) {
+  if (flat) {
+    return [{ id: "__flat", name: "", directory: "", sessions: (sessions || []).slice() }];
+  }
+  return groupSessions(sessions, projects, order);
+}
 function loadTreeCollapsed(storage) {
   try {
     const raw = storage.getItem("baton-tree");
     const parsed = raw ? JSON.parse(raw) : {};
     return (parsed && typeof parsed === "object") ? parsed : {};
   } catch (error) { return {}; }
+}
+function isFlatView() {
+  try { return localStorage.getItem("baton-flat") === "1"; } catch (error) { return false; }
+}
+function setFlatView(flat) {
+  try {
+    if (flat) localStorage.setItem("baton-flat", "1");
+    else localStorage.removeItem("baton-flat");
+  } catch (error) {}
 }
 // --- /session tree ---
 
@@ -2156,11 +2172,13 @@ function renderSessions() {
   const readState = loadReadState(localStorage);
   const currentId = state.current ? state.current.id : null;
   let hasUnread = false;
-  const groups = groupSessions(state.sessions, state.projects, state.projects.map((p) => p.id));
+  const flat = isFlatView();
+  const groups = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), flat);
   for (const group of groups) {
-    const collapsed = group.id !== "__other" && !!state.treeCollapsed[group.id];
+    const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
     if (unread > 0) hasUnread = true;
+    if (!flat) {
     const header = document.createElement("div");
     header.className = "treenode" + (unread > 0 ? " unread" : "");
     header.title = group.directory || "";
@@ -2209,6 +2227,7 @@ function renderSessions() {
     header.appendChild(caret);
     header.appendChild(label);
     box.appendChild(header);
+    } // if (!flat)
     if (collapsed) continue;
     const kids = document.createElement("div");
     kids.className = "tree-children";
@@ -3469,6 +3488,10 @@ $("search").addEventListener("input", () => {
   state.searchTimer = setTimeout(() => loadSessions(true), 300);
 });
 $("archived").addEventListener("change", () => loadSessions(true));
+$("flat").addEventListener("change", () => {
+  setFlatView($("flat").checked);
+  renderSessions();
+});
 function autogrow() {
   const ta = $("text");
   ta.style.height = "auto";
@@ -3507,6 +3530,7 @@ $("text").addEventListener("keydown", (event) => {
 (async function init() {
   const safe = async (fn) => { try { await fn(); } catch (error) { console.error(error); } };
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
+  await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(loadHealth);
   await safe(loadShortcuts);
   await safe(async () => loadSessions(true));
