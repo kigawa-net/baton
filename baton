@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.63"
+VERSION = "0.10.64"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2129,6 +2129,9 @@ INDEX_HTML = r"""<!doctype html>
   .qfree { display:flex; gap:6px; margin-top:6px; }
   .qfree input { flex:1; min-width:0; font-size:12px; padding:4px 8px; }
   .qfree button { width:auto; font-size:12px; flex:none; }
+  .qitem { display:grid; gap:6px; }
+  .qitem + .qitem { border-top:1px solid var(--line); margin-top:10px; padding-top:10px; }
+  .qitem .qhead { font-size:12px; font-weight:bold; }
   .attachs { display:grid; gap:8px; margin-top:8px; }
   .attachs img { max-width:100%; max-height:40vh; border-radius:6px; cursor:zoom-in; }
   .attachs video { max-width:100%; max-height:50vh; border-radius:6px; background:#000; }
@@ -3363,21 +3366,24 @@ async function forkSession() {
     fail(error);
   }
 }
-function markQuestionAnswered(callID) {
+function markQuestionAnswered(callID, qindex) {
   // 送信成功を即座に反映する（サーバー側の反映待ちだと無反応に見えるため）。
   // 次のポーリングで本物の状態に置き換わる。
+  // 同じ callID に複数質問がある場合、回答した1件だけを閉じる。
   let changed = false;
   for (const m of state.lastMessages || []) {
     if (m && m.role === "question" && m.id === callID && m.pending) {
+      if (qindex !== undefined && qindex !== null && m.index !== qindex) continue;
       m.pending = false;
       changed = true;
     }
   }
   if (changed) renderMessages(state.lastMessages);
 }
-async function answerQuestion(callID, label, button) {
+async function answerQuestion(callID, label, button, qindex) {
   if (!state.current) return;
-  const box = button ? button.closest(".msg") : null;
+  const item = button ? button.closest(".qitem") : null;
+  const box = item || (button ? button.closest(".msg") : null);
   const setBoxEnabled = (enabled) => {
     if (box) box.querySelectorAll(".qopts button, .qfree button, .qfree input").forEach((el) => { el.disabled = !enabled; });
     else if (button) button.disabled = !enabled;
@@ -3387,7 +3393,7 @@ async function answerQuestion(callID, label, button) {
     setStatus("回答中…");
     await api("/question/answer", {method: "POST", body: JSON.stringify({sessionID: state.current.id, callID, label})});
     setStatus("回答しました");
-    markQuestionAnswered(callID);
+    markQuestionAnswered(callID, qindex);
     await loadMessages();
     await loadSessions(true);
   } catch (error) {
@@ -3438,6 +3444,49 @@ async function copyAllMessages() {
   await copyMessage(formatConversation(state.lastMessages), null);
 }
 
+function appendQuestionUI(box, qmsg) {
+  if (qmsg.pending) {
+    if (qmsg.options && qmsg.options.length) {
+      const opts = document.createElement("div");
+      opts.className = "qopts";
+      for (const opt of qmsg.options) {
+        const b = document.createElement("button");
+        b.className = "secondary";
+        b.textContent = opt.label || "(無題)";
+        b.title = opt.description || "";
+        b.onclick = () => answerQuestion(qmsg.id, opt.label, b, qmsg.index);
+        opts.appendChild(b);
+      }
+      box.appendChild(opts);
+    }
+    const free = document.createElement("div");
+    free.className = "qfree";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.placeholder = "自由に入力して回答";
+    const sendBtn = document.createElement("button");
+    sendBtn.className = "secondary";
+    sendBtn.textContent = "送信";
+    sendBtn.onclick = () => {
+      if (input.value.trim()) answerQuestion(qmsg.id, input.value.trim(), sendBtn, qmsg.index);
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        if (input.value.trim()) answerQuestion(qmsg.id, input.value.trim(), sendBtn, qmsg.index);
+      }
+    });
+    free.appendChild(input);
+    free.appendChild(sendBtn);
+    box.appendChild(free);
+  } else {
+    const done = document.createElement("div");
+    done.className = "muted";
+    done.textContent = "回答済み";
+    box.appendChild(done);
+  }
+}
+
 function renderMessages(messages) {
   state.lastMessages = messages;
   const active = !!(state.current && isActiveNow(state.current));
@@ -3447,7 +3496,19 @@ function renderMessages(messages) {
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   log.textContent = "";
-  for (const message of messages) {
+  for (let mi = 0; mi < (messages || []).length; mi++) {
+    const message = messages[mi];
+    // 同じ質問ツール呼び出しの複数質問は1枚にまとめる。
+    let qgroup = null;
+    if (message && message.role === "question" && message.id) {
+      qgroup = [message];
+      while (mi + qgroup.length < messages.length) {
+        const nx = messages[mi + qgroup.length];
+        if (!nx || nx.role !== "question" || nx.id !== message.id) break;
+        qgroup.push(nx);
+      }
+      if (qgroup.length < 2) qgroup = null;
+    }
     const div = document.createElement("div");
     div.className = "msg " + message.role;
     const head = document.createElement("div");
@@ -3455,7 +3516,8 @@ function renderMessages(messages) {
     const tag = document.createElement("span");
     tag.className = "tag";
     tag.textContent = message.role === "question"
-      ? "OpenCode · 質問" + (message.header ? " · " + message.header : "")
+      ? (qgroup ? "OpenCode · 質問 · " + qgroup.length + "件"
+        : "OpenCode · 質問" + (message.header ? " · " + message.header : ""))
       : message.role === "error"
       ? "OpenCode · エラー"
       : (message.role === "user" ? "あなた" : "OpenCode")
@@ -3465,9 +3527,34 @@ function renderMessages(messages) {
     copy.className = "copybtn";
     copy.textContent = "コピー";
     copy.title = "この発言をコピー";
-    copy.onclick = () => copyMessage(message.text || "", copy);
+    copy.onclick = () => copyMessage(qgroup ? qgroup.map((q) => (q.header ? "【" + q.header + "】\n" : "") + (q.text || "")).join("\n\n") : message.text || "", copy);
     head.appendChild(copy);
     div.appendChild(head);
+    if (qgroup) {
+      for (const q of qgroup) {
+        const item = document.createElement("div");
+        item.className = "qitem";
+        if (q.header) {
+          const qh = document.createElement("div");
+          qh.className = "qhead";
+          qh.textContent = q.header;
+          item.appendChild(qh);
+        }
+        const qb = document.createElement("div");
+        qb.className = "md";
+        try {
+          qb.innerHTML = renderMarkdown(q.text || "");
+        } catch (error) {
+          qb.textContent = q.text || "";
+        }
+        item.appendChild(qb);
+        appendQuestionUI(item, q);
+        div.appendChild(item);
+      }
+      log.appendChild(div);
+      mi += qgroup.length - 1;
+      continue;
+    }
     const body = document.createElement("div");
     body.className = "md";
     try {
@@ -3524,48 +3611,7 @@ function renderAttachments(box, message) {
 }
     div.appendChild(body);
     renderAttachments(div, message);
-    if (message.role === "question") {
-      if (message.pending) {
-        if (message.options && message.options.length) {
-          const opts = document.createElement("div");
-          opts.className = "qopts";
-          for (const opt of message.options) {
-            const b = document.createElement("button");
-            b.className = "secondary";
-            b.textContent = opt.label || "(無題)";
-            b.title = opt.description || "";
-            b.onclick = () => answerQuestion(message.id, opt.label, b);
-            opts.appendChild(b);
-          }
-          div.appendChild(opts);
-        }
-        const free = document.createElement("div");
-        free.className = "qfree";
-        const input = document.createElement("input");
-        input.type = "text";
-        input.placeholder = "自由に入力して回答";
-        const sendBtn = document.createElement("button");
-        sendBtn.className = "secondary";
-        sendBtn.textContent = "送信";
-        sendBtn.onclick = () => {
-          if (input.value.trim()) answerQuestion(message.id, input.value.trim(), sendBtn);
-        };
-        input.addEventListener("keydown", (event) => {
-          if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
-            event.preventDefault();
-            if (input.value.trim()) answerQuestion(message.id, input.value.trim(), sendBtn);
-          }
-        });
-        free.appendChild(input);
-        free.appendChild(sendBtn);
-        div.appendChild(free);
-      } else {
-        const done = document.createElement("div");
-        done.className = "muted";
-        done.textContent = "回答済み";
-        div.appendChild(done);
-      }
-    }
+    if (message.role === "question") appendQuestionUI(div, message);
     log.appendChild(div);
   }
   if (state.current && isActiveNow(state.current)) {
