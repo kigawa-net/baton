@@ -54,7 +54,7 @@ check("sort-visible", sortSessionsVisible(
   ["s2", "s1", "s3", "s4"]);
 check("sort-stable", sortSessionsVisible([{id: "s1"}, {id: "s2"}], () => ({unread: false, active: false})).map((s) => s.id), ["s1", "s2"]);
 check("sort-empty", sortSessionsVisible([], flagOf), []);
-check("rank", [sessionRank(true, false), sessionRank(true, true), sessionRank(false, false), sessionRank(false, true)], [0, 2, 1, 2]);
+check("rank", [sessionRank(false, true, false), sessionRank(false, true, true), sessionRank(false, false, false), sessionRank(false, false, true), sessionRank(true, false, false), sessionRank(true, true, true)], [1, 3, 2, 3, 0, 0]);
 console.log("tree OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

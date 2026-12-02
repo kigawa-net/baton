@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.68"
+VERSION = "0.10.69"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2524,7 +2524,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0 };
+const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -2615,6 +2615,7 @@ async function loadSessions(quiet) {
     const data = await api("/sessions?" + params.toString());
     state.sessions = data.sessions || [];
     renderSessions();
+    refreshPendingQ();
     if (state.current) {
       const fresh = state.sessions.find((s) => s.id === state.current.id);
       if (fresh) { state.current = fresh; updateHeader(); }
@@ -2675,6 +2676,43 @@ function countUnread(sessions, readState, currentId) {
 function hasPendingQuestion(messages) {
   return (messages || []).some((m) => m && m.role === "question" && !!m.pending);
 }
+const PENDINGQ_TTL_MS = 90 * 1000;
+function isPendingQ(sessionId) {
+  const entry = state.pendingQ[sessionId];
+  return !!(entry && entry.pending && Date.now() - entry.at < PENDINGQ_TTL_MS);
+}
+function setPendingQ(sessionId, pending) {
+  const entry = state.pendingQ[sessionId];
+  if (entry && entry.pending === !!pending) {
+    entry.at = Date.now();
+    return false;
+  }
+  state.pendingQ[sessionId] = {pending: !!pending, at: Date.now()};
+  state.pendingQVer += 1;
+  return true;
+}
+function pendingQStale(sessionId) {
+  const entry = state.pendingQ[sessionId];
+  return !entry || Date.now() - entry.at >= PENDINGQ_TTL_MS;
+}
+async function refreshPendingQ() {
+  // 実行中＋未読だけ調べる（選択肢つきを実行中でも一番上に置くため）。重いので上限あり。
+  const readState = loadReadState(localStorage);
+  const currentId = state.current ? state.current.id : null;
+  let checked = 0;
+  for (const s of state.sessions || []) {
+    if (checked >= 10) break;
+    if (!s || s.archived || s.id === currentId) continue;
+    if (!isActiveNow(s)) continue;
+    if (!isUnread(s, readState[s.id], false)) continue;
+    if (!pendingQStale(s.id)) continue;
+    checked += 1;
+    try {
+      const data = await api("/messages?sessionID=" + encodeURIComponent(s.id) + "&limit=15");
+      if (setPendingQ(s.id, hasPendingQuestion(data.messages))) renderSessions();
+    } catch (error) { /* 個別の失敗は無視（TTL切れで再試行） */ }
+  }
+}
 // --- /unread ---
 
 // --- session tree (shared, testable) ---
@@ -2719,10 +2757,12 @@ function visibleGroups(sessions, projects, order, flat) {
   }
   return groupSessions(sessions, projects, order);
 }
-function sessionRank(isUnread, isActive) {
-  // 未読 → 既読 → 実行中の順。実行中は未読でも一番下。
-  if (isActive) return 2;
-  return isUnread ? 0 : 1;
+// --- session sort (shared, testable) ---
+function sessionRank(isPending, isUnread, isActive) {
+  // 選択肢（未回答の質問）→ 未読 → 既読 → 実行中の順。選択肢つきは実行中でも一番上。
+  if (isPending) return 0;
+  if (isActive) return 3;
+  return isUnread ? 1 : 2;
 }
 function sortSessionsVisible(sessions, flagFn) {
   // 安定ソート。同ランク内は元の順序（更新日時の新しい順）を保つ。
@@ -2730,10 +2770,11 @@ function sortSessionsVisible(sessions, flagFn) {
   list.sort((a, b) => {
     const fa = flagFn(a);
     const fb = flagFn(b);
-    return sessionRank(fa.unread, fa.active) - sessionRank(fb.unread, fb.active);
+    return sessionRank(!!fa.pending, fa.unread, fa.active) - sessionRank(!!fb.pending, fb.unread, fb.active);
   });
   return list;
 }
+// --- /session sort ---
 function loadTreeCollapsed(storage) {
   try {
     const raw = storage.getItem("baton-tree");
@@ -2755,8 +2796,8 @@ function setFlatView(flat) {
 
 
 // --- render skip (shared, testable) ---
-function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning) {
-  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0"];
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer) {
+  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0)];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
   parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory].join("|")).join(","));
@@ -2774,7 +2815,7 @@ function renderSessions() {
   const readState = loadReadState(localStorage);
   const currentId = state.current ? state.current.id : null;
   const flat = isFlatView();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning);
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer);
   if (sig === state.sessionsSig) return;
   state.sessionsSig = sig;
   const box = $("sessions");
@@ -2790,7 +2831,7 @@ function renderSessions() {
   }
   let hasUnread = false;
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
-  const flagsOf = (s) => ({ unread: isNew(s), active: isActiveNow(s) });
+  const flagsOf = (s) => ({ unread: isNew(s), active: isActiveNow(s), pending: isPendingQ(s.id) });
   const groups = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), flat)
     .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
   for (const group of groups) {
@@ -2958,6 +2999,7 @@ async function loadMessages() {
   renderMessages(data.messages || []);
   // 未回答の質問がある間は既読にしない（回答を促すため未読のまま残す）。
   if (!hasPendingQuestion(data.messages)) markSessionRead(state.current, localStorage);
+  if (data.sessionID === state.current.id) setPendingQ(state.current.id, hasPendingQuestion(data.messages));
   renderSessions();
   updateHeader();
 }

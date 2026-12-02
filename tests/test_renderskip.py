@@ -7,6 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 RENDER_START = "// --- render skip (shared, testable) ---"
 RENDER_END = "// --- /render skip ---"
+SORT_START = "// --- session sort (shared, testable) ---"
+SORT_END = "// --- /session sort ---"
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
@@ -28,6 +30,8 @@ check("current", sessionsSig("s9", false, {}, sessions, projects, {}) === a, fal
 check("flat", sessionsSig("s1", true, {}, sessions, projects, {}) === a, false);
 check("active", sessionsSig("s1", false, {}, [{id: "s1", updated: 100, active: true}], projects, {}) === a, false);
 check("read", sessionsSig("s1", false, {}, sessions, projects, {s1: 200}) === a, false);
+check("pendingver", sessionsSig("s1", false, {}, sessions, projects, {}, false, 1) === a, false);
+check("pendingver-stable", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0) === a, true);
 const msgs = [{role: "user", id: "m1", text: "hi"}];
 const c = messagesSig(msgs, false);
 check("msame", messagesSig(msgs, false) === c, true);
@@ -40,6 +44,30 @@ console.log("renderskip OK");
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("renderskip OK", result.stdout)
+
+    def test_sort_ranks(self):
+        block = SOURCE[SOURCE.index(SORT_START) + len(SORT_START):SOURCE.index(SORT_END)]
+        script = block + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+check("pending-top", sessionRank(true, false, false), 0);
+check("pending-active-top", sessionRank(true, true, true), 0);
+check("unread", sessionRank(false, true, false), 1);
+check("read", sessionRank(false, false, false), 2);
+check("active-bottom", sessionRank(false, false, true), 3);
+check("active-unread-bottom", sessionRank(false, true, true), 3);
+const sessions = [{id: "read"}, {id: "active"}, {id: "pending"}, {id: "unread"}];
+const flags = {read: {}, unread: {unread: true}, active: {active: true}, pending: {pending: true, unread: true, active: true}};
+const sorted = sortSessionsVisible(sessions, (s) => flags[s.id]).map((s) => s.id);
+check("order", sorted, ["pending", "unread", "read", "active"]);
+console.log("sortrank OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("sortrank OK", result.stdout)
 
 
 if __name__ == "__main__":
