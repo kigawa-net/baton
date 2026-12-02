@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.56"
+VERSION = "0.10.57"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -308,6 +308,20 @@ def clipboard_text():
 # -------------------------------------------------------------------- セッション
 
 
+def default_model():
+    """新規セッションの既定モデル。未設定・不正なら None（= OpenCode 既定）。"""
+    try:
+        raw = (load_config().get("default_model") or "").strip()
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        return parse_model(raw)
+    except RelayError:
+        return None
+
+
 def create_session(directory, title=None, agent=None, model=None):
     body = {}
     if title:
@@ -316,8 +330,10 @@ def create_session(directory, title=None, agent=None, model=None):
         body["location"] = {"directory": directory}
     if agent:
         body["agent"] = agent
-    if model:
-        body["model"] = parse_model(model)
+    resolved = model if isinstance(model, dict) else (parse_model(model) if model else None)
+    resolved = resolved or default_model()
+    if resolved:
+        body["model"] = resolved
     data = oc_request("POST", "/api/session", body)
     session = (data or {}).get("data") or {}
     if not session.get("id"):
@@ -1877,7 +1893,7 @@ def load_config():
 
 CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
-    "auto_update", "update_interval_minutes", "repo",
+    "auto_update", "update_interval_minutes", "repo", "default_model",
 )
 
 
@@ -1954,6 +1970,14 @@ def validate_config_update(body):
         if not Path(repo).is_absolute():
             raise RelayError("repo は絶対パスで指定してください。", 400)
         data["repo"] = repo
+    if "default_model" in body:
+        model = body["default_model"] or ""
+        if not isinstance(model, str):
+            raise RelayError("default_model は文字列で指定してください。", 400)
+        model = model.strip()
+        if model:
+            parse_model(model)  # 形式チェック（"provider/id"）
+        data["default_model"] = model
     if not data:
         raise RelayError("更新内容を指定してください。", 400)
     return data
@@ -2282,6 +2306,8 @@ INDEX_HTML = r"""<!doctype html>
       <input id="cfg-cors" placeholder="https://example.com">
       <label>自動アップデート用リポジトリ</label>
       <input id="cfg-repo" placeholder="/home/kigawa/dev/kigawa-net/baton">
+      <label>既定モデル（新規セッション用。例: opencode/claude-sonnet。空ならOpenCode既定）</label>
+      <input id="cfg-model" placeholder="例: opencode/claude-sonnet">
       <div class="schedrow">
         <label class="check"><input id="cfg-auto" type="checkbox"> 自動アップデート</label>
         <label>間隔（分） <input id="cfg-interval" inputmode="numeric" placeholder="60"></label>
@@ -4071,6 +4097,7 @@ async function openConfig() {
     $("cfg-email").value = config.require_email || "";
     $("cfg-cors").value = (config.cors || []).join(", ");
     $("cfg-repo").value = config.repo || "";
+    $("cfg-model").value = config.default_model || "";
     $("cfg-auto").checked = !!config.auto_update;
     $("cfg-interval").value = config.update_interval_minutes || "";
     configStatus("");
@@ -4094,6 +4121,7 @@ function collectConfig(restart) {
   put("require_email", $("cfg-email").value.trim());
   if ($("cfg-cors").value.trim()) body.cors = $("cfg-cors").value.trim();
   put("repo", $("cfg-repo").value.trim());
+  body["default_model"] = $("cfg-model").value.trim();
   body.auto_update = $("cfg-auto").checked;
   if ($("cfg-interval").value.trim()) body.update_interval_minutes = $("cfg-interval").value.trim();
   return {body, restart};

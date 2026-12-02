@@ -59,6 +59,57 @@ class ConfigTest(unittest.TestCase):
         self.assertNotIn("token", out)
         self.assertEqual(baton.sanitize_config({}), {})
 
+    def test_default_model_value(self):
+        self.assertEqual(
+            baton.validate_config_update({"default_model": "opencode/claude-sonnet"}),
+            {"default_model": "opencode/claude-sonnet"})
+        self.assertEqual(baton.validate_config_update({"default_model": ""}), {"default_model": ""})
+        with self.assertRaises(baton.RelayError):
+            baton.validate_config_update({"default_model": "noslash"})
+        with self.assertRaises(baton.RelayError):
+            baton.validate_config_update({"default_model": 123})
+
+    def test_default_model_resolution(self):
+        orig = baton.load_config
+        try:
+            baton.load_config = lambda: {"default_model": "opencode/claude-sonnet"}
+            self.assertEqual(baton.default_model(),
+                             {"providerID": "opencode", "id": "claude-sonnet"})
+            baton.load_config = lambda: {"default_model": "badvalue"}
+            self.assertIsNone(baton.default_model())
+            baton.load_config = lambda: {}
+            self.assertIsNone(baton.default_model())
+            baton.load_config = lambda: {"default_model": "  "}
+            self.assertIsNone(baton.default_model())
+        finally:
+            baton.load_config = orig
+
+    def test_create_session_uses_default(self):
+        orig_oc = baton.oc_request
+        orig_cfg = baton.load_config
+        calls = []
+        try:
+            baton.load_config = lambda: {"default_model": "opencode/claude-sonnet"}
+            def fake(method, path, body=None, timeout=120):
+                calls.append(body)
+                return {"data": {"id": "ses_new"}}
+            baton.oc_request = fake
+            with tempfile.TemporaryDirectory() as tmp:
+                out = baton.create_session(tmp, "T", None, None)
+            self.assertEqual(out["id"], "ses_new")
+            self.assertEqual(calls[0]["model"], {"providerID": "opencode", "id": "claude-sonnet"})
+            # 明示指定が優先される。
+            def fake2(method, path, body=None, timeout=120):
+                calls.append(body)
+                return {"data": {"id": "ses_new2"}}
+            baton.oc_request = fake2
+            with tempfile.TemporaryDirectory() as tmp:
+                baton.create_session(tmp, "T", None, "p1/m1")
+            self.assertEqual(calls[1]["model"], {"providerID": "p1", "id": "m1"})
+        finally:
+            baton.oc_request = orig_oc
+            baton.load_config = orig_cfg
+
 
 if __name__ == "__main__":
     unittest.main()
