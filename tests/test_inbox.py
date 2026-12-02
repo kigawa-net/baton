@@ -1,0 +1,98 @@
+import importlib.machinery
+import importlib.util
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+
+
+def make_handler():
+    handler = object.__new__(baton.Handler)
+    handler.server = SimpleNamespace(directory="/tmp")
+    return handler
+
+
+class InboxTest(unittest.TestCase):
+    def test_list_mapping(self):
+        orig = baton.oc_request
+        baton.oc_request = lambda method, path, body=None, timeout=120: {"data": [
+            {"id": "msg_1", "type": "user", "delivery": "steer",
+             "time": {"created": 1000}, "payload": {"text": "hi"}},
+            {"id": "msg_2", "type": "user",
+             "time": {"created": 2000}, "payload": {}},
+            "broken",
+        ]}
+        try:
+            out = baton.session_inbox("ses_1")
+        finally:
+            baton.oc_request = orig
+        self.assertEqual(out["sessionID"], "ses_1")
+        self.assertEqual(len(out["inbox"]), 2)
+        self.assertEqual(out["inbox"][0]["delivery"], "steer")
+        self.assertEqual(out["inbox"][0]["created"], 1000)
+        self.assertEqual(out["inbox"][1]["text"], "")
+
+    def test_list_bad_session(self):
+        with self.assertRaises(baton.RelayError):
+            baton.session_inbox("bad id")
+
+    def test_delete(self):
+        orig = baton.oc_request
+        calls = []
+
+        def fake(method, path, body=None, timeout=120):
+            calls.append((method, path))
+            return None
+        baton.oc_request = fake
+        try:
+            out = baton.delete_inbox_item("ses_1", "msg_abc-123")
+        finally:
+            baton.oc_request = orig
+        self.assertTrue(out["ok"])
+        self.assertEqual(calls, [("DELETE", "/api/session/ses_1/inbox/msg_abc-123")])
+
+    def test_delete_bad_id(self):
+        with self.assertRaises(baton.RelayError):
+            baton.delete_inbox_item("ses_1", "../x")
+        with self.assertRaises(baton.RelayError):
+            baton.delete_inbox_item("ses_1", "")
+
+    def test_messages_include_inbox_count(self):
+        orig = baton.oc_request
+
+        def fake(method, path, body=None, timeout=120):
+            if path.startswith("/api/session/ses_1/message"):
+                return {"data": []}
+            if path == "/api/session/ses_1/inbox":
+                return {"data": [{"id": "m1"}]}
+            raise AssertionError("unexpected: " + path)
+        baton.oc_request = fake
+        try:
+            out = make_handler().list_messages({"sessionID": ["ses_1"], "limit": ["10"]})
+        finally:
+            baton.oc_request = orig
+        self.assertEqual(out["inbox"], 1)
+
+    def test_messages_survive_inbox_failure(self):
+        orig = baton.oc_request
+
+        def fake(method, path, body=None, timeout=120):
+            if path.startswith("/api/session/ses_1/message"):
+                return {"data": [{"type": "user", "id": "u1", "text": "hi"}]}
+            raise baton.RelayError("down", 503)
+        baton.oc_request = fake
+        try:
+            out = make_handler().list_messages({"sessionID": ["ses_1"], "limit": ["10"]})
+        finally:
+            baton.oc_request = orig
+        self.assertIsNone(out["inbox"])
+        self.assertEqual(len(out["messages"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

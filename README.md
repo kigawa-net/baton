@@ -257,6 +257,8 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - 添付ファイルをチャットに表示する（v0.10.42）。画像はサムネイル（クリックで原寸）、動画・音声は再生プレイヤー、それ以外はダウンロードリンク
 - ヘッダーの「フォーク」でセッションを分岐する（v0.10.42）。履歴を引き継いで別セッションとして続行
 - ヘッダーの「モデル」で使うモデルを変更する（v0.10.43）。プロバイダ別の選択肢から選び、以降の応答に適用
+- ヘッダーの「待機」ボタンで送信待ち（受信箱）の一覧・取り消しができる（v0.10.46）。バッジに件数表示
+- API: `GET /sessions/{id}/inbox`・`DELETE /sessions/{id}/inbox/{itemID}`。会話取得にも件数（`inbox`）を含める
 - API: `POST /sessions/{id}/fork {"before"?}`、`GET /attachment?sessionID=&messageID=&index=`、`GET /models`、`GET /sessions/{id}/model`、`POST /sessions/{id}/model {"providerID","id"}`
 - `[ラベル](URL "タイトル")` 形式のリンクもクリック可能にした
 
