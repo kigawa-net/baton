@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.49"
+VERSION = "0.10.50"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2132,7 +2132,7 @@ INDEX_HTML = r"""<!doctype html>
   .composer details { font-size:12px; color:var(--muted); }
   .composer details textarea { min-height:44px; width:100%; margin:3px 0 6px; }
   .sendrow { display:flex; justify-content:flex-end; align-items:center; gap:8px; flex-wrap:wrap; }
-  .sendrow select { width:auto; font-size:12px; padding:4px 6px; }
+  .sendrow select { width:auto; font-size:12px; padding:4px 6px; max-width:200px; }
   .sendrow button { width:auto; font-size:13px; padding:6px 14px; }
   .sendrow #status { margin-right:auto; }
   #status { font-size:12px; flex:1 1 100%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; order:-1; }
@@ -2330,6 +2330,7 @@ INDEX_HTML = r"""<!doctype html>
       </details>
       <div class="sendrow">
         <span id="status" class="muted"></span>
+        <select id="model-sel" title="使うモデル"><option>モデル</option></select>
         <select id="delivery" title="実行中のセッションへの送り方">
           <option value="">自動</option>
           <option value="queue">キュー</option>
@@ -2812,6 +2813,7 @@ async function selectSession(id) {
   autogrow();
   updateHeader();
   renderSessions();
+  syncComposerModel();
   try { await loadMessages(); } catch (error) { fail(error); }
   startPolling();
 }
@@ -2820,6 +2822,7 @@ function clearSelection() {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
   state.messageRunning = false;
   state.current = null;
+  state.inboxCount = 0;
   state.lastMessages = [];
   state.hist = [];
   state.histIdx = 0;
@@ -2828,6 +2831,7 @@ function clearSelection() {
   history.replaceState(null, "", location.pathname);
   updateHeader();
   renderSessions();
+  syncComposerModel();
   $("log").textContent = "";
 }
 
@@ -4423,6 +4427,67 @@ async function loadModels() {
 }
 function modelLabel(m) { return (m.name || m.id) + " [" + m.providerID + "]"; }
 function modelKey(m) { return m.providerID + "/" + m.id; }
+function fillModelSelect(select, models, cur) {
+  select.textContent = "";
+  let lastProv = null;
+  let group = null;
+  for (const m of models) {
+    if (m.providerID !== lastProv) {
+      group = document.createElement("optgroup");
+      group.label = m.providerID;
+      select.appendChild(group);
+      lastProv = m.providerID;
+    }
+    const opt = document.createElement("option");
+    opt.value = modelKey(m);
+    opt.textContent = m.name || m.id;
+    if (cur && cur.providerID === m.providerID && cur.id === m.id) opt.selected = true;
+    group.appendChild(opt);
+  }
+}
+async function currentModel() {
+  if (!state.current) return null;
+  try {
+    const data = await api("/sessions/" + state.current.id + "/model");
+    return data.model || null;
+  } catch (error) {
+    return null;
+  }
+}
+async function syncComposerModel() {
+  const sel = $("model-sel");
+  if (!state.current) {
+    sel.textContent = "";
+    const opt = document.createElement("option");
+    opt.textContent = "モデル";
+    sel.appendChild(opt);
+    return;
+  }
+  try {
+    const models = await loadModels();
+    const cur = await currentModel();
+    fillModelSelect(sel, models, cur || {});
+    if (!sel.value && sel.options.length) sel.selectedIndex = 0;
+  } catch (error) {
+    /* 一覧の取得失敗は送信欄に影響させない */
+  }
+}
+async function changeComposerModel() {
+  if (!state.current) return;
+  const value = $("model-sel").value || "";
+  const slash = value.indexOf("/");
+  if (slash < 0) return;
+  try {
+    setStatus("モデルを変更中…");
+    await api("/sessions/" + state.current.id + "/model",
+      { method: "POST", body: JSON.stringify({ providerID: value.slice(0, slash), id: value.slice(slash + 1) }) });
+    setStatus("モデルを変更しました");
+    await loadSessions(true);
+  } catch (error) {
+    fail(error);
+    await syncComposerModel();
+  }
+}
 async function openModelDialog() {
   if (!state.current) return;
   try {
@@ -4430,23 +4495,7 @@ async function openModelDialog() {
     const [models, current] = await Promise.all([loadModels(), api("/sessions/" + state.current.id + "/model")]);
     const cur = current.model || {};
     $("model-current").textContent = cur.id ? ("現在: " + cur.providerID + "/" + cur.id) : "現在: 不明";
-    const select = $("model-select");
-    select.textContent = "";
-    let lastProv = null;
-    let group = null;
-    for (const m of models) {
-      if (m.providerID !== lastProv) {
-        group = document.createElement("optgroup");
-        group.label = m.providerID;
-        select.appendChild(group);
-        lastProv = m.providerID;
-      }
-      const opt = document.createElement("option");
-      opt.value = modelKey(m);
-      opt.textContent = m.name || m.id;
-      if (cur.providerID === m.providerID && cur.id === m.id) opt.selected = true;
-      group.appendChild(opt);
-    }
+    fillModelSelect($("model-select"), models, cur);
     setStatus("");
     document.getElementById("model-dialog").showModal();
   } catch (error) {
@@ -4467,6 +4516,7 @@ async function saveModel() {
       { method: "POST", body: JSON.stringify({ providerID: value.slice(0, slash), id: value.slice(slash + 1) }) });
     document.getElementById("model-dialog").close();
     setStatus("モデルを変更しました");
+    await syncComposerModel();
     await loadSessions(true);
   } catch (error) {
     fail(error);
@@ -4524,6 +4574,7 @@ $("term-conn").onclick = () => {
 };
 $("files").onclick = toggleFiles;
 $("model").onclick = openModelDialog;
+$("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
 $("rewind").onclick = openRewind;
 $("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
