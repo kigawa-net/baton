@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.42"
+VERSION = "0.10.43"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -545,6 +545,38 @@ def session_has_live_work(session_id):
             if tool_is_live(part) and part.get("name") != "question":
                 return True
     return False
+
+
+def list_models():
+    """利用可能なモデル一覧。[{providerID, id, name}]。"""
+    data = oc_request("GET", "/api/model", timeout=30)
+    out = []
+    for m in (data or {}).get("data") or []:
+        if not isinstance(m, dict) or not m.get("id") or not m.get("providerID"):
+            continue
+        out.append({"providerID": m.get("providerID"), "id": m.get("id"),
+                    "name": m.get("name") or m.get("id")})
+    return {"models": out}
+
+
+def session_model(session_id):
+    data = oc_request("GET", f"/api/session/{session_id}", timeout=20)
+    info = (data or {}).get("data") or {}
+    model = info.get("model") or {}
+    return {"sessionID": session_id, "agent": info.get("agent"),
+            "model": {"providerID": model.get("providerID"), "id": model.get("id"),
+                      "variant": model.get("variant")} if model.get("id") else None}
+
+
+def switch_session_model(session_id, provider_id, model_id):
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    if not provider_id or not model_id:
+        raise RelayError("providerID と id を指定してください。", 400)
+    oc_request("POST", f"/api/session/{session_id}/model",
+               {"model": {"providerID": provider_id, "id": model_id}}, timeout=30)
+    return {"sessionID": session_id,
+            "model": {"providerID": provider_id, "id": model_id}}
 
 
 def attachment_meta(f, index):
@@ -1914,6 +1946,11 @@ INDEX_HTML = r"""<!doctype html>
   dialog#create-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#exec-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#create-dialog h3 { margin:0; font-size:14px; }
+  dialog#model-dialog:not([open]) { display:none; }
+  dialog#model-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
+  dialog#model-dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog#model-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  dialog#model-dialog .muted { font-size:12px; }
   dialog#create-dialog .schedrow { display:flex; gap:8px; justify-content:flex-end; }
   dialog#create-dialog .schedrow button { flex:none; }
   input, textarea, select, button { background:var(--input); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font:inherit; }
@@ -2101,6 +2138,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="link" class="secondary" disabled>リンク</button>
         <button id="copyall" class="secondary" disabled>コピー</button>
         <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
+        <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
         <button id="remove" class="secondary danger" disabled>削除</button>
         <button id="settings" class="secondary" title="設定">⚙</button>
@@ -2283,6 +2321,14 @@ INDEX_HTML = r"""<!doctype html>
   <div class="schedrow">
     <button id="exec-copy" class="secondary">コピー</button>
     <button id="exec-close" class="secondary">閉じる</button>
+  </div>
+</dialog>
+<dialog id="model-dialog">
+  <h3>モデルの変更 <span id="model-current" class="muted"></span></h3>
+  <select id="model-select" title="モデル"></select>
+  <div class="schedrow">
+    <button id="model-cancel" class="secondary">キャンセル</button>
+    <button id="model-save" class="primary">変更する</button>
   </div>
 </dialog>
 <script>
@@ -2613,7 +2659,7 @@ function isActiveNow(session) {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "link", "copyall", "fork", "remove", "send"];
+  const buttons = ["rename", "archive", "link", "copyall", "fork", "model", "remove", "send"];
   if (!session) {
     $("title").textContent = "セッションを選んでください";
     $("meta").textContent = "";
@@ -4108,6 +4154,63 @@ $("send").onclick = send;
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
+// --- model switch ---
+let modelCache = null;
+async function loadModels() {
+  if (!modelCache) modelCache = await api("/models");
+  return modelCache.models || [];
+}
+function modelLabel(m) { return (m.name || m.id) + " [" + m.providerID + "]"; }
+function modelKey(m) { return m.providerID + "/" + m.id; }
+async function openModelDialog() {
+  if (!state.current) return;
+  try {
+    setStatus("読込中…");
+    const [models, current] = await Promise.all([loadModels(), api("/sessions/" + state.current.id + "/model")]);
+    const cur = current.model || {};
+    $("model-current").textContent = cur.id ? ("現在: " + cur.providerID + "/" + cur.id) : "現在: 不明";
+    const select = $("model-select");
+    select.textContent = "";
+    let lastProv = null;
+    let group = null;
+    for (const m of models) {
+      if (m.providerID !== lastProv) {
+        group = document.createElement("optgroup");
+        group.label = m.providerID;
+        select.appendChild(group);
+        lastProv = m.providerID;
+      }
+      const opt = document.createElement("option");
+      opt.value = modelKey(m);
+      opt.textContent = m.name || m.id;
+      if (cur.providerID === m.providerID && cur.id === m.id) opt.selected = true;
+      group.appendChild(opt);
+    }
+    setStatus("");
+    document.getElementById("model-dialog").showModal();
+  } catch (error) {
+    fail(error);
+  }
+}
+async function saveModel() {
+  if (!state.current) return;
+  const value = $("model-select").value || "";
+  const slash = value.indexOf("/");
+  if (slash < 0) {
+    fail(new Error("モデルを選んでください"));
+    return;
+  }
+  try {
+    setStatus("モデルを変更中…");
+    await api("/sessions/" + state.current.id + "/model",
+      { method: "POST", body: JSON.stringify({ providerID: value.slice(0, slash), id: value.slice(slash + 1) }) });
+    document.getElementById("model-dialog").close();
+    setStatus("モデルを変更しました");
+    await loadSessions(true);
+  } catch (error) {
+    fail(error);
+  }
+}
 $("fork").onclick = forkSession;
 $("copyall").onclick = copyAllMessages;
 $("stop").onclick = stopSession;
@@ -4159,6 +4262,12 @@ $("term-conn").onclick = () => {
   else if (termUI.term) connectTerm();
 };
 $("files").onclick = toggleFiles;
+$("model").onclick = openModelDialog;
+$("model-cancel").onclick = () => document.getElementById("model-dialog").close();
+$("model-save").onclick = saveModel;
+document.getElementById("model-dialog").addEventListener("click", (event) => {
+  if (event.target.id === "model-dialog") event.target.close();
+});
 $("attach").onclick = () => $("picker").click();
 $("picker").addEventListener("change", (event) => {
   uploadFiles(event.target.files);
@@ -4402,6 +4511,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/sessions":
                 self.send_payload(200, self.list_sessions(query))
                 return
+            if path == "/models":
+                self.send_payload(200, list_models())
+                return
             if path == "/projects":
                 self.send_payload(200, self.list_projects_route())
                 return
@@ -4446,6 +4558,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/config":
                 self.send_payload(200, self.get_config_route())
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
+                if not SESSION_RE.match(parts[1]):
+                    self.send_payload(404, {"error": f"not found: {path}"})
+                    return
+                self.send_payload(200, session_model(parts[1]))
                 return
             self.send_payload(404, {"error": f"not found: {path}"})
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
@@ -4525,6 +4644,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_payload(404, {"error": f"not found: {path}"})
                     return
                 self.send_payload(200, self.fork_session(parts[1], (body or {}).get("before")))
+                return
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
+                if not SESSION_RE.match(parts[1]):
+                    self.send_payload(404, {"error": f"not found: {path}"})
+                    return
+                self.send_payload(200, self.switch_session_model(parts[1], body or {}))
                 return
             if path == "/update/check":
                 restart = True
@@ -4743,6 +4868,9 @@ class Handler(BaseHTTPRequestHandler):
         if not item.get("id"):
             raise RelayError("フォークできませんでした。", 500)
         return {"sessionID": item.get("id")}
+
+    def switch_session_model(self, session_id, body):
+        return switch_session_model(session_id, (body or {}).get("providerID"), (body or {}).get("id"))
 
     def answer_question_route(self, body):
         """保留中の質問に回答する（選択肢の文面を steer で送る）。"""
