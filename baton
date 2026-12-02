@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.21"
+VERSION = "0.10.22"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1230,84 +1230,97 @@ def inbox_count(session_id):
 
 
 def scheduler_loop(default_directory):
+    # 初回は即時照合する。再起動が cron の発火時刻に重なっても取りこぼさない。
+    # lastRun ガードがあるため二重発火はしない。
+    first = True
     while True:
+        if not first:
+            time.sleep(30)
+        first = False
         try:
-            now = datetime.datetime.now().astimezone().replace(second=0, microsecond=0)
-            stamp = now.strftime("%Y-%m-%dT%H:%M")
-            with SCHED_LOCK:
-                items = load_schedules()
-                changed = False
-                for item in items:
-                    if not item.get("enabled", True):
-                        continue
-                    runat = item.get("runAt")
-                    if runat:
-                        try:
-                            target = datetime.datetime.fromisoformat(runat)
-                        except ValueError:
-                            continue
-                        if target.tzinfo is None:
-                            target = target.replace(tzinfo=now.tzinfo)
-                        target = target.replace(second=0, microsecond=0)
-                        if now < target:
-                            continue
-                        if item.get("lastRun") == runat:
-                            continue
-                        fired_stamp = runat
-                        one_shot = True
-                    else:
-                        try:
-                            parsed = cron_parse(item.get("cron", ""))
-                        except RelayError:
-                            continue
-                        if not cron_matches(parsed, now):
-                            continue
-                        if item.get("lastRun") == stamp:
-                            continue
-                        fired_stamp = stamp
-                        one_shot = False
-                    session_id = item.get("sessionID")
-                    if session_id and not item.get("newSession"):
-                        is_active = session_id in active_sessions()
-                    else:
-                        is_active = False
-                    action, delivery = resolve_delivery(item.get("onBusy", "queue"), is_active)
-                    if action == "skip":
-                        item["lastStatus"] = {
-                            "ok": True, "skipped": True, "at": stamp,
-                            "sessionID": session_id,
-                            "reason": "実行中のためスキップ",
-                        }
-                    else:
-                        try:
-                            result = execute_prompt({
-                                "text": item.get("text") or "",
-                                "directory": item.get("directory") or default_directory,
-                                "sessionID": session_id,
-                                "newSession": bool(item.get("newSession")),
-                                "title": item.get("title"),
-                                "delivery": delivery or item.get("delivery"),
-                            }, default_directory)
-                            sent_id = result.get("sessionID") or session_id
-                            item["lastStatus"] = {
-                                "ok": True,
-                                "at": stamp,
-                                "sessionID": sent_id,
-                                "inbox": inbox_count(sent_id) if sent_id else None,
-                            }
-                        except Exception as error:  # noqa: BLE001
-                            item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
-                    item["lastRun"] = fired_stamp
-                    item["updatedAt"] = stamp
-                    if one_shot:
-                        # 1回きりは実行後に無効化する（再発火しない）
-                        item["enabled"] = False
-                    changed = True
-                if changed:
-                    save_schedules(items)
+            scheduler_tick(default_directory)
         except Exception as error:  # noqa: BLE001
             print(f"baton scheduler: {error}", file=sys.stderr)
-        time.sleep(30)
+
+
+def scheduler_tick(default_directory, now=None):
+    """定期送信を1回照合する。発火件数を返す（テスト用に now を注入可）。"""
+    now = now or datetime.datetime.now().astimezone().replace(second=0, microsecond=0)
+    stamp = now.strftime("%Y-%m-%dT%H:%M")
+    fired = 0
+    with SCHED_LOCK:
+        items = load_schedules()
+        changed = False
+        for item in items:
+            if not item.get("enabled", True):
+                continue
+            runat = item.get("runAt")
+            if runat:
+                try:
+                    target = datetime.datetime.fromisoformat(runat)
+                except ValueError:
+                    continue
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=now.tzinfo)
+                target = target.replace(second=0, microsecond=0)
+                if now < target:
+                    continue
+                if item.get("lastRun") == runat:
+                    continue
+                fired_stamp = runat
+                one_shot = True
+            else:
+                try:
+                    parsed = cron_parse(item.get("cron", ""))
+                except RelayError:
+                    continue
+                if not cron_matches(parsed, now):
+                    continue
+                if item.get("lastRun") == stamp:
+                    continue
+                fired_stamp = stamp
+                one_shot = False
+            session_id = item.get("sessionID")
+            if session_id and not item.get("newSession"):
+                is_active = session_id in active_sessions()
+            else:
+                is_active = False
+            action, delivery = resolve_delivery(item.get("onBusy", "queue"), is_active)
+            if action == "skip":
+                item["lastStatus"] = {
+                    "ok": True, "skipped": True, "at": stamp,
+                    "sessionID": session_id,
+                    "reason": "実行中のためスキップ",
+                }
+            else:
+                try:
+                    result = execute_prompt({
+                        "text": item.get("text") or "",
+                        "directory": item.get("directory") or default_directory,
+                        "sessionID": session_id,
+                        "newSession": bool(item.get("newSession")),
+                        "title": item.get("title"),
+                        "delivery": delivery or item.get("delivery"),
+                    }, default_directory)
+                    sent_id = result.get("sessionID") or session_id
+                    item["lastStatus"] = {
+                        "ok": True,
+                        "at": stamp,
+                        "sessionID": sent_id,
+                        "inbox": inbox_count(sent_id) if sent_id else None,
+                    }
+                except Exception as error:  # noqa: BLE001
+                    item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
+            item["lastRun"] = fired_stamp
+            fired += 1
+            item["updatedAt"] = stamp
+            if one_shot:
+                # 1回きりは実行後に無効化する（再発火しない）
+                item["enabled"] = False
+            changed = True
+        if changed:
+            save_schedules(items)
+    return fired
 
 
 # ------------------------------------------------------------------ 自動アップデート
