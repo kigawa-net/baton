@@ -104,6 +104,15 @@ class FileApiTest(unittest.TestCase):
         with self.assertRaises(baton.RelayError):
             baton.write_text_file(self.root, "big.txt", "x" * (baton.FILE_MAX_BYTES + 1))
 
+    def test_medium_file_roundtrip(self):
+        text = "あいう" * 700000
+        res = baton.write_text_file(self.root, "mid.txt", text)
+        self.assertEqual(res["size"], len(text.encode("utf-8")))
+        self.assertEqual(baton.read_text_file(self.root, "mid.txt")["text"], text)
+
+    def test_limit_text(self):
+        self.assertIn("MB", baton.file_size_limit_text())
+
 
 class HtmlTest(unittest.TestCase):
     def test_wiring(self):

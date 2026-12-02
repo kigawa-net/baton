@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.36"
+VERSION = "0.10.37"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -388,7 +388,11 @@ def validate_directory(value):
     return str(path)
 
 
-FILE_MAX_BYTES = 1 * 1024 * 1024
+FILE_MAX_BYTES = 10 * 1024 * 1024
+
+
+def file_size_limit_text():
+    return f"{FILE_MAX_BYTES // (1024 * 1024)}MB"
 SESSION_MAX_PAGES = 10
 
 
@@ -492,7 +496,7 @@ def read_text_file(root, rel):
     except OSError as error:
         raise RelayError(f"読み込めません: {error}", 500)
     if len(data) > FILE_MAX_BYTES:
-        raise RelayError("大きすぎます（1MBまで）。", 400)
+        raise RelayError(f"大きすぎます（{file_size_limit_text()}まで）。", 400)
     if b"\x00" in data:
         raise RelayError("バイナリファイルは編集できません。", 400)
     try:
@@ -508,7 +512,7 @@ def write_text_file(root, rel, text):
         raise RelayError("text は文字列で指定してください。", 400)
     raw = text.encode("utf-8")
     if len(raw) > FILE_MAX_BYTES:
-        raise RelayError("大きすぎます（1MBまで）。", 400)
+        raise RelayError(f"大きすぎます（{file_size_limit_text()}まで）。", 400)
     if not (rel or "").strip() or (rel or "").strip() == ".":
         raise RelayError("ファイルのパスを指定してください。", 400)
     target, norm = resolve_subpath(root, rel)
