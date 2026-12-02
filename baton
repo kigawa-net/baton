@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.39"
+VERSION = "0.10.40"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -393,6 +393,57 @@ FILE_MAX_BYTES = 50 * 1024 * 1024
 
 def file_size_limit_text():
     return f"{FILE_MAX_BYTES // (1024 * 1024)}MB"
+
+
+def move_path(root, src, dst):
+    """ファイル/ディレクトリの名前変更・移動。既存の宛先への上書きは拒否。"""
+    if not (src or "").strip() or (src or "").strip() == ".":
+        raise RelayError("移動元のパスを指定してください。", 400)
+    if not (dst or "").strip() or (dst or "").strip() == ".":
+        raise RelayError("移動先のパスを指定してください。", 400)
+    target, src_norm = resolve_subpath(root, src)
+    dest, dst_norm = resolve_subpath(root, dst)
+    if not target.exists():
+        raise RelayError("移動元が見つかりません。", 404)
+    if dest.exists():
+        raise RelayError("移動先が既に存在します。", 409)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(target, dest)
+    except OSError as error:
+        raise RelayError(f"移動できません: {error}", 500)
+    return {"from": src_norm, "path": dst_norm}
+
+
+def delete_path(root, rel):
+    """ファイルまたは空ディレクトリの削除。"""
+    if not (rel or "").strip() or (rel or "").strip() == ".":
+        raise RelayError("削除するパスを指定してください。", 400)
+    target, norm = resolve_subpath(root, rel)
+    if not target.exists():
+        raise RelayError("見つかりません。", 404)
+    try:
+        if target.is_dir():
+            target.rmdir()
+        else:
+            target.unlink()
+    except OSError as error:
+        raise RelayError(f"削除できません（空でない可能性）: {error}", 400)
+    return {"path": norm}
+
+
+def make_dirs(root, rel):
+    """ディレクトリの作成（親も含む）。"""
+    if not (rel or "").strip() or (rel or "").strip() == ".":
+        raise RelayError("作成するパスを指定してください。", 400)
+    target, norm = resolve_subpath(root, rel)
+    if target.exists():
+        raise RelayError("既に存在します。", 409)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise RelayError(f"作成できません: {error}", 500)
+    return {"path": norm}
 SESSION_MAX_PAGES = 10
 
 
@@ -1874,7 +1925,7 @@ INDEX_HTML = r"""<!doctype html>
   #status:empty { display:none; }
   #reservebox { display:grid; gap:6px; }
   #termbox { flex:1; min-height:0; display:flex; flex-direction:column; }
-  .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); }
+  .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .termbar #term-status { margin-right:auto; }
   #term { flex:1; min-height:0; background:#101410; padding:8px; overflow:hidden; }
   #term .xterm { height:100%; }
@@ -1965,6 +2016,9 @@ INDEX_HTML = r"""<!doctype html>
     <div id="filebox" style="display:none">
       <div class="termbar">
         <span id="file-cwd" class="muted">.</span>
+        <button id="file-new" class="secondary">新規</button>
+        <button id="file-rename" class="secondary">改名</button>
+        <button id="file-del" class="secondary danger">削除</button>
         <button id="file-collapse" class="secondary">全て閉じる</button>
         <button id="file-reload" class="secondary">再読込</button>
         <button id="file-save" class="secondary">保存</button>
@@ -3780,6 +3834,61 @@ async function saveFile() {
     fileStatus("失敗: " + error.message);
   }
 }
+async function createFile() {
+  const name = prompt("新しい名前（相対パス可。末尾 / でディレクトリ作成。例: docs/memo.md）:", "");
+  if (!name || !name.trim()) return;
+  const rel = name.trim();
+  try {
+    if (rel.endsWith("/")) {
+      fileStatus("作成中…");
+      await api("/file/mkdir", { method: "POST", body: JSON.stringify({ path: rel, dir: fileUI.root || undefined }) });
+      fileStatus(rel + " を作成しました");
+      await renderFileTree();
+      return;
+    }
+    fileStatus("作成中…");
+    const data = await api("/file", { method: "POST", body: JSON.stringify({ path: rel, text: "", dir: fileUI.root || undefined }) });
+    if (data.root) fileUI.root = data.root;
+    await renderFileTree();
+    await openFile(data.path);
+  } catch (error) {
+    fileStatus("失敗: " + error.message);
+  }
+}
+async function renameFile() {
+  if (!fileUI.file) {
+    fileStatus("先にファイルを選んでください");
+    return;
+  }
+  const name = prompt("新しい名前（相対パス可）:", fileUI.file);
+  if (!name || !name.trim() || name.trim() === fileUI.file) return;
+  try {
+    fileStatus("変更中…");
+    const data = await api("/file/move", { method: "POST", body: JSON.stringify({ from: fileUI.file, to: name.trim(), dir: fileUI.root || undefined }) });
+    fileUI.file = data.path;
+    fileStatus(data.from + " → " + data.path);
+    await renderFileTree();
+  } catch (error) {
+    fileStatus("失敗: " + error.message);
+  }
+}
+async function deleteFile() {
+  if (!fileUI.file) {
+    fileStatus("先にファイルを選んでください");
+    return;
+  }
+  if (!confirm("削除しますか？\n" + fileUI.file)) return;
+  try {
+    fileStatus("削除中…");
+    await api("/file?path=" + encodeURIComponent(fileUI.file) + fileDirParam(), { method: "DELETE" });
+    fileStatus(fileUI.file + " を削除しました");
+    fileUI.file = null;
+    $("filetext").value = "";
+    await renderFileTree();
+  } catch (error) {
+    fileStatus("失敗: " + error.message);
+  }
+}
 async function toggleFiles() {
   const show = $("filebox").style.display === "none";
   $("filebox").style.display = show ? "" : "none";
@@ -3860,6 +3969,9 @@ $("term-conn").onclick = () => {
   else if (termUI.term) connectTerm();
 };
 $("files").onclick = toggleFiles;
+$("file-new").onclick = createFile;
+$("file-rename").onclick = renameFile;
+$("file-del").onclick = deleteFile;
 $("file-collapse").onclick = () => { fileUI.expanded = {}; renderFileTree(); };
 $("file-reload").onclick = () => renderFileTree();
 $("file-save").onclick = saveFile;
@@ -4151,6 +4263,18 @@ class Handler(BaseHTTPRequestHandler):
                 result["root"] = root
                 self.send_payload(200, result)
                 return
+            if path == "/file/move":
+                root = validate_directory((body or {}).get("dir")) or self.server.directory
+                result = move_path(root, (body or {}).get("from"), (body or {}).get("to"))
+                result["root"] = root
+                self.send_payload(200, result)
+                return
+            if path == "/file/mkdir":
+                root = validate_directory((body or {}).get("dir")) or self.server.directory
+                result = make_dirs(root, (body or {}).get("path"))
+                result["root"] = root
+                self.send_payload(200, result)
+                return
             if path == "/exec":
                 directory = (body or {}).get("directory") or (body or {}).get("dir")
                 self.send_payload(200, run_command(
@@ -4201,6 +4325,22 @@ class Handler(BaseHTTPRequestHandler):
         self.mutate_session("PATCH")
 
     def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = urllib.parse.parse_qs(parsed.query)
+        try:
+            if not self.authorized(parsed.query):
+                self.send_payload(401, {"error": "unauthorized"})
+                return
+            if path == "/file":
+                root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
+                result = delete_path(root, (query.get("path") or [""])[0])
+                result["root"] = root
+                self.send_payload(200, result)
+                return
+        except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
+            self.send_error_json(error)
+            return
         self.mutate_session("DELETE")
 
     def mutate_session(self, method):

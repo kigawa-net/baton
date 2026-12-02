@@ -114,6 +114,65 @@ class FileApiTest(unittest.TestCase):
         self.assertIn("MB", baton.file_size_limit_text())
 
 
+class FileOpsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.root, "docs"))
+        Path(self.root, "docs", "a.txt").write_text("hello", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_move_roundtrip(self):
+        res = baton.move_path(self.root, "docs/a.txt", "docs/b.txt")
+        self.assertEqual(res, {"from": "docs/a.txt", "path": "docs/b.txt"})
+        self.assertEqual(baton.read_text_file(self.root, "docs/b.txt")["text"], "hello")
+        with self.assertRaises(baton.RelayError):
+            baton.read_text_file(self.root, "docs/a.txt")
+
+    def test_move_dest_exists_rejected(self):
+        Path(self.root, "docs", "b.txt").write_text("x", encoding="utf-8")
+        with self.assertRaises(baton.RelayError) as ctx:
+            baton.move_path(self.root, "docs/a.txt", "docs/b.txt")
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_move_escape_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.move_path(self.root, "docs/a.txt", "../evil.txt")
+        with self.assertRaises(baton.RelayError):
+            baton.move_path(self.root, "../evil.txt", "docs/a.txt")
+
+    def test_delete_file(self):
+        self.assertEqual(baton.delete_path(self.root, "docs/a.txt")["path"], "docs/a.txt")
+        with self.assertRaises(baton.RelayError):
+            baton.read_text_file(self.root, "docs/a.txt")
+
+    def test_delete_missing_rejected(self):
+        with self.assertRaises(baton.RelayError) as ctx:
+            baton.delete_path(self.root, "nope.txt")
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_delete_nonempty_dir_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.delete_path(self.root, "docs")
+
+    def test_delete_empty_dir(self):
+        os.makedirs(os.path.join(self.root, "empty"))
+        self.assertEqual(baton.delete_path(self.root, "empty")["path"], "empty")
+
+    def test_mkdir(self):
+        self.assertEqual(baton.make_dirs(self.root, "new/sub")["path"], "new/sub")
+        self.assertTrue(Path(self.root, "new", "sub").is_dir())
+        with self.assertRaises(baton.RelayError) as ctx:
+            baton.make_dirs(self.root, "new/sub")
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_mkdir_escape_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.make_dirs(self.root, "../evil")
+
+
 class HtmlTest(unittest.TestCase):
     def test_wiring(self):
         html = baton.index_html()
