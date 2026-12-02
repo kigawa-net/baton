@@ -48,10 +48,13 @@ check("flat-members", flatGroups[0].sessions.map((s) => s.id), ["s1", "s2", "s3"
 const grouped = visibleGroups(sessions, projects, undefined, false);
 check("grouped-count", grouped.length, 3);
 check("flat-empty", visibleGroups([], projects, undefined, true)[0].sessions, []);
-const stubUnread = (s) => s.id === "s2" || s.id === "s4";
-check("sort-unread", sortUnreadFirst([{id: "s1"}, {id: "s2"}, {id: "s3"}, {id: "s4"}], stubUnread).map((s) => s.id), ["s2", "s4", "s1", "s3"]);
-check("sort-stable", sortUnreadFirst([{id: "s1"}, {id: "s2"}], () => true).map((s) => s.id), ["s1", "s2"]);
-check("sort-empty", sortUnreadFirst([], stubUnread), []);
+const flagOf = (s) => ({ unread: s.id === "s2" || s.id === "s4", active: s.id === "s3" || s.id === "s4" });
+check("sort-visible", sortSessionsVisible(
+  [{id: "s1"}, {id: "s2"}, {id: "s3"}, {id: "s4"}], flagOf).map((s) => s.id),
+  ["s2", "s4", "s1", "s3"]);
+check("sort-stable", sortSessionsVisible([{id: "s1"}, {id: "s2"}], () => ({unread: false, active: false})).map((s) => s.id), ["s1", "s2"]);
+check("sort-empty", sortSessionsVisible([], flagOf), []);
+check("rank", [sessionRank(true, false), sessionRank(true, true), sessionRank(false, false), sessionRank(false, true)], [0, 1, 2, 3]);
 console.log("tree OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

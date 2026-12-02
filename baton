@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.24"
+VERSION = "0.10.25"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2150,10 +2150,19 @@ function visibleGroups(sessions, projects, order, flat) {
   }
   return groupSessions(sessions, projects, order);
 }
-function sortUnreadFirst(sessions, isUnreadFn) {
-  // 未読を上に、既読は元の順序を保つ（sort は安定）。
+function sessionRank(isUnread, isActive) {
+  // 未読が上、処理中（実行中）は下。未読と処理中が重なったら未読を優先する。
+  // 未読・待機=0、未読・処理中=1、既読・待機=2、既読・処理中=3。
+  return (isUnread ? 0 : 2) + (isActive ? 1 : 0);
+}
+function sortSessionsVisible(sessions, flagFn) {
+  // 安定ソート。同ランク内は元の順序（更新日時の新しい順）を保つ。
   const list = (sessions || []).slice();
-  list.sort((a, b) => (isUnreadFn(a) ? 0 : 1) - (isUnreadFn(b) ? 0 : 1));
+  list.sort((a, b) => {
+    const fa = flagFn(a);
+    const fb = flagFn(b);
+    return sessionRank(fa.unread, fa.active) - sessionRank(fb.unread, fb.active);
+  });
   return list;
 }
 function loadTreeCollapsed(storage) {
@@ -2193,8 +2202,9 @@ function renderSessions() {
   let hasUnread = false;
   const flat = isFlatView();
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
+  const flagsOf = (s) => ({ unread: isNew(s), active: !!s.active });
   const groups = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), flat)
-    .map((group) => ({ ...group, sessions: sortUnreadFirst(group.sessions, isNew) }));
+    .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
   for (const group of groups) {
     const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
