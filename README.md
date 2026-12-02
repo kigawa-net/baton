@@ -260,7 +260,9 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - ヘッダーの「待機」ボタンで送信待ち（受信箱）の一覧・取り消しができる（v0.10.46）。バッジに件数表示
 - チャット欄の「巻き戻し」ボタンで会話を途中の発言まで戻せる（v0.10.47）。戻るファイル一覧を確認してから確定
 - API: `POST /sessions/{id}/revert/stage {"messageID"}`・`POST /sessions/{id}/revert/commit`・`DELETE /sessions/{id}/revert`
-- API: `GET /sessions/{id}/inbox`・`DELETE /sessions/{id}/inbox/{itemID}`。会話取得にも件数（`inbox`）を含める- API: `POST /sessions/{id}/fork {"before"?}`、`GET /attachment?sessionID=&messageID=&index=`、`GET /models`、`GET /sessions/{id}/model`、`POST /sessions/{id}/model {"providerID","id"}`
+- API: `GET /sessions/{id}/inbox`・`DELETE /sessions/{id}/inbox/{itemID}`。会話取得にも件数（`inbox`）を含める
+- モデルのリクエスト失敗を赤帯で表示する（v0.10.48。失敗したモデル名つき）。空セッションのフォークは新規作成にフォールバック
+- API: `POST /sessions/{id}/fork {"before"?}`、`GET /attachment?sessionID=&messageID=&index=`、`GET /models`、`GET /sessions/{id}/model`、`POST /sessions/{id}/model {"providerID","id"}`
 - `[ラベル](URL "タイトル")` 形式のリンクもクリック可能にした
 
 ## ショートカット

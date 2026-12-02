@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.47"
+VERSION = "0.10.48"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -557,6 +557,29 @@ def message_has_live_tool(message):
     if not isinstance(message, dict):
         return False
     return any(tool_is_live(p) for p in (message.get("content") or []))
+
+
+def error_entry(message):
+    """失敗した応答を表示用に整形する。該当しなければ None。"""
+    if not isinstance(message, dict):
+        return None
+    err = message.get("error")
+    if not isinstance(err, dict) or not err.get("message"):
+        return None
+    kind = message.get("type")
+    if kind == "assistant":
+        # 正常終了 (stop) と継続中 (tool-calls) 以外で、詳細があれば失敗表示する。
+        if (message.get("finish") or "") in ("stop", "tool-calls"):
+            return None
+    elif kind == "idle" and (message.get("outcome") or "") == "failed":
+        pass
+    else:
+        return None
+    model = message.get("model") or {}
+    who = "（{}）".format(model.get("id")) if isinstance(model, dict) and model.get("id") else ""
+    prefix = "[{}] ".format(err.get("status")) if err.get("status") else ""
+    return {"role": "error", "id": message.get("id"), "detail": err.get("message"),
+            "text": "{}リクエストが失敗しました{}: {}".format(prefix, who, err.get("message"))}
 
 
 LIVE_CHECK_SECONDS = 300
@@ -2067,6 +2090,7 @@ INDEX_HTML = r"""<!doctype html>
   .msg.user { border-left:3px solid var(--accent); }
   .msg.assistant { border-left:3px solid var(--blue); }
   .msg.question { border-left:3px solid var(--danger); }
+  .msg.error { border-left:3px solid var(--danger); background:#2a1f22; }
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
   .qopts button { width:auto; font-size:12px; }
   .attachs { display:grid; gap:8px; margin-top:8px; }
@@ -3203,7 +3227,7 @@ async function forkSession() {
   try {
     setStatus("フォーク中…");
     const data = await api("/sessions/" + state.current.id + "/fork", {method: "POST", body: "{}"});
-    setStatus("フォークしました");
+    setStatus(data.fresh ? "空だったため新規セッションを作成しました" : "フォークしました");
     await loadSessions(true);
     await selectSession(data.sessionID);
   } catch (error) {
@@ -3285,6 +3309,8 @@ function renderMessages(messages) {
     tag.className = "tag";
     tag.textContent = message.role === "question"
       ? "OpenCode · 質問" + (message.header ? " · " + message.header : "")
+      : message.role === "error"
+      ? "OpenCode · エラー"
       : (message.role === "user" ? "あなた" : "OpenCode")
         + (message.files ? " · 添付 " + message.files + " 件" : "");
     head.appendChild(tag);
@@ -5140,11 +5166,21 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True, "interrupted": bool(interrupted)}
 
     def fork_session(self, session_id, before=None):
-        """セッションを分岐する。before を渡すとそのメッセージより前だけ複製。"""
+        """セッションを分岐する。before を渡すとそのメッセージより前だけ複製。
+        空セッションはフォーク不可のため、同条件の新規作成にフォールバックする。"""
         if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
             raise RelayError("sessionID の形式が不正です。", 400)
         payload = {"before": before} if before else {}
-        data = oc_request("POST", f"/api/session/{session_id}/fork", payload, timeout=60)
+        try:
+            data = oc_request("POST", f"/api/session/{session_id}/fork", payload, timeout=60)
+        except RelayError as error:
+            if "empty session" not in str(error).lower():
+                raise
+            info = (oc_request("GET", f"/api/session/{session_id}", timeout=20) or {}).get("data") or {}
+            location = info.get("location") or {}
+            title = info.get("title") or ""
+            created = create_session(location.get("directory"), (title + " (fork)") if title else None)
+            return {"sessionID": created["id"], "fresh": True}
         item = (data or {}).get("data") or {}
         if not item.get("id"):
             raise RelayError("フォークできませんでした。", 500)
@@ -5396,6 +5432,16 @@ class Handler(BaseHTTPRequestHandler):
                     entry = question_entry(part)
                     if entry is not None:
                         result.append(entry)
+                entry = error_entry(message)
+                if entry is not None:
+                    result.append(entry)
+            elif kind == "idle":
+                # 直前が同じ失敗の表示なら重複表示しない（detail で判定）。
+                entry = error_entry(message)
+                if entry is not None and not (
+                        result and result[-1].get("role") == "error"
+                        and result[-1].get("detail") == entry.get("detail")):
+                    result.append(entry)
         try:
             inbox = session_inbox(session_id)["inbox"]
             inbox_count = len(inbox)
