@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.59"
+VERSION = "0.10.60"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2176,6 +2176,7 @@ INDEX_HTML = r"""<!doctype html>
   #reservebox { display:grid; gap:6px; }
   #termbox { flex:1; min-height:0; display:flex; flex-direction:column; }
   .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .termbar #file-jump { flex:1 1 160px; min-width:120px; font-size:12px; padding:4px 8px; }
   .termbar #term-status { margin-right:auto; }
   #term { flex:1; min-height:0; background:#101410; padding:8px; overflow:hidden; }
   #term .xterm { height:100%; }
@@ -2272,6 +2273,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="filebox" style="display:none">
       <div class="termbar">
         <span id="file-cwd" class="muted">.</span>
+        <input id="file-jump" placeholder="/path/to/dir" title="パスを直接指定して移動（Enterで移動）">
         <button id="file-up" class="secondary" title="親ディレクトリへ">上へ</button>
         <button id="file-new" class="secondary">新規</button>
         <button id="file-rename" class="secondary">改名</button>
@@ -4338,6 +4340,18 @@ async function goUpDir() {
   fileUI.file = null;
   fileUI.expanded = {};
   $("filetext").value = "";
+  $("file-jump").value = fileUI.root;
+  await renderFileTree();
+}
+async function goFilePath() {
+  // 入力欄のパスに直接移動する。存在しない場合はサーバーが 400 を返す。
+  const raw = ($("file-jump").value || "").trim();
+  if (!raw) return;
+  fileUI.root = raw;
+  fileUI.cwd = ".";
+  fileUI.file = null;
+  fileUI.expanded = {};
+  $("filetext").value = "";
   await renderFileTree();
 }
 async function renderFileTree() {  // ルートを取得して描画し、展開中だったディレクトリを開き直す。
@@ -4524,6 +4538,7 @@ async function toggleFiles() {
     fileUI.root = state.current && state.current.directory ? state.current.directory : "";
     fileUI.expanded = {};
     fileUI.file = null;
+    $("file-jump").value = fileUI.root;
     renderFileTree();
   }
 }
@@ -4749,6 +4764,12 @@ $("term-conn").onclick = () => {
   else if (termUI.term) connectTerm();
 };
 $("files").onclick = toggleFiles;
+$("file-jump").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    goFilePath();
+  }
+});
 $("file-up").onclick = goUpDir;
 $("model").onclick = openModelDialog;
 $("model-sel").addEventListener("change", changeComposerModel);
