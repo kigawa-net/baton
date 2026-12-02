@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.70"
+VERSION = "0.10.71"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2109,6 +2109,7 @@ INDEX_HTML = r"""<!doctype html>
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
   .session .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .schedbadge { font-size:10px; color:var(--accent); border:1px solid var(--line); border-radius:4px; padding:0 4px; margin-left:5px; }
   .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .session.archived { opacity:.55; }
   .session.unread .t { font-weight:700; color:var(--fg); }
@@ -2814,7 +2815,9 @@ function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, 
   const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0)];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
-  parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory].join("|")).join(","));
+  parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory,
+    (s.scheduled && (s.scheduled.nextRun || s.scheduled.cron)) || "", String(s.scheduleCount || 0),
+    (s.scheduled && s.scheduled.lastStatus && s.scheduled.lastStatus.at) || ""].join("|")).join(","));
   parts.push((projects || []).map((p) => [p.id, p.name, p.directory].join("|")).join(","));
   parts.push(JSON.stringify(readState || {}));
   return parts.join("\n");
@@ -2916,10 +2919,21 @@ function renderSessions() {
       const title = document.createElement("div");
       title.className = "t";
       title.textContent = (unread ? "● " : "") + (isActiveNow(session) ? "▶ " : "") + (session.title || session.id);
+      if (isScheduledNow(session)) {
+        const badge = document.createElement("span");
+        badge.className = "schedbadge";
+        badge.textContent = "🕐 " + (session.scheduleCount > 1 ? session.scheduleCount + "件" : "予約");
+        badge.title = "バックグラウンドで予約送信が設定されています（定期送信パネルで確認・解除）";
+        title.appendChild(badge);
+      }
       const meta = document.createElement("div");
       meta.className = "d";
       meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
         + (session.archived ? " · アーカイブ" : "");
+      if (session.scheduled) {
+        const next = fmtSchedTime(session.scheduled.nextRun);
+        if (next) meta.textContent += " · 次回 " + next;
+      }
       item.appendChild(title);
       item.appendChild(meta);
       item.onclick = () => selectSession(session.id);
@@ -2931,6 +2945,9 @@ function renderSessions() {
   box.scrollTop = scrollTop;
 }
 
+function isScheduledNow(session) {
+  return !!(session && session.scheduleCount > 0 && session.scheduled);
+}
 function isActiveNow(session) {
   // 一覧の active 判定に加え、開いているセッションのメッセージ内に
   // 実行中ツール（/active に載らない実行を含む）があれば実行中とみなす。
@@ -5660,6 +5677,15 @@ class Handler(BaseHTTPRequestHandler):
         except RelayError:
             active = set()
         now_ms = int(time.time() * 1000)
+        with SCHED_LOCK:
+            scheduled = load_schedules()
+        sched_by_session = {}
+        for item in scheduled:
+            if not item.get("enabled", True):
+                continue
+            sid = item.get("sessionID")
+            if sid:
+                sched_by_session.setdefault(sid, []).append(item)
         out = []
         for session in sessions:
             running = session_is_running(session, active)
@@ -5669,10 +5695,10 @@ class Handler(BaseHTTPRequestHandler):
                 if (isinstance(updated, (int, float)) and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000
                         and session_has_live_work(session.get("id"))):
                     running = True
-            out.append(self.simplify_session(session, running))
+            out.append(self.simplify_session(session, running, sched_by_session.get(session.get("id"))))
         return {"sessions": out}
 
-    def simplify_session(self, session, active):
+    def simplify_session(self, session, active, schedules=None):
         location = session.get("location") or {}
         times = session.get("time") or {}
         if isinstance(active, bool):
@@ -5689,6 +5715,8 @@ class Handler(BaseHTTPRequestHandler):
             "viewed": times.get("viewed"),
             "archived": bool(times.get("archived")),
             "active": running,
+            "scheduled": (describe_schedule(schedules[0]) if schedules else None),
+            "scheduleCount": len(schedules or []),
         }
 
     def list_projects_route(self):

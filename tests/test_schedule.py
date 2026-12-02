@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
@@ -61,6 +62,18 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(baton.describe_schedule(item)["nextRun"], "2030-01-01T08:00")
         done = dict(item, lastRun="2030-01-01T08:00")
         self.assertIsNone(baton.describe_schedule(done)["nextRun"])
+
+    def test_session_scheduled_marker(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        item = {"id": "sch_1", "name": "n", "runAt": "2030-01-01T08:00",
+                "enabled": True, "lastRun": None, "sessionID": "ses_1"}
+        plain = handler.simplify_session({"id": "ses_1", "title": "T"}, False)
+        self.assertIsNone(plain.get("scheduled"))
+        self.assertEqual(plain.get("scheduleCount", 0), 0)
+        marked = handler.simplify_session({"id": "ses_1", "title": "T"}, False, [item])
+        self.assertEqual(marked["scheduleCount"], 1)
+        self.assertEqual(marked["scheduled"]["nextRun"], "2030-01-01T08:00")
 
     def test_on_busy(self):
         self.assertEqual(baton.resolve_delivery("queue", True), ("send", None))
