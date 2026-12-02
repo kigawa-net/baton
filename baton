@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.60"
+VERSION = "0.10.61"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2954,11 +2954,17 @@ async function openInbox() {
       meta.className = "m";
       const label = document.createElement("span");
       label.textContent = fmtInboxTime(item.created) + " · " + deliveryLabel(item.delivery);
+      const resend = document.createElement("button");
+      resend.className = "secondary";
+      resend.textContent = "再送";
+      resend.title = "取り消して新規送信し直す";
+      resend.onclick = () => resendInboxItem(item.id, resend);
       const cancel = document.createElement("button");
       cancel.className = "secondary danger";
       cancel.textContent = "取消";
       cancel.onclick = () => cancelInboxItem(item.id, cancel);
       meta.appendChild(label);
+      meta.appendChild(resend);
       meta.appendChild(cancel);
       const text = document.createElement("div");
       text.className = "t";
@@ -3077,6 +3083,22 @@ async function cancelInboxItem(itemID, button) {
     await api("/sessions/" + state.current.id + "/inbox/" + encodeURIComponent(itemID), {method: "DELETE"});
     setStatus("取り消しました");
     await openInbox();
+    await loadSessions(true);
+  } catch (error) {
+    fail(error);
+    if (button) button.disabled = false;
+  }
+}
+async function resendInboxItem(itemID, button) {
+  if (!state.current) return;
+  if (!confirm("取り消して新規送信し直しますか？\n（実行中の可能性がある場合は先に割り込みます）")) return;
+  try {
+    if (button) button.disabled = true;
+    setStatus("再送中…");
+    const data = await api("/sessions/" + state.current.id + "/inbox/resend", {method: "POST", body: JSON.stringify({itemID})});
+    setStatus("再送しました");
+    await openInbox();
+    await loadMessages();
     await loadSessions(true);
   } catch (error) {
     fail(error);
@@ -5200,6 +5222,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.send_payload(200, self.move_session(parts[1], (body or {}).get("directory")))
                 return
+            if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "inbox" and parts[3] == "resend":
+                if not SESSION_RE.match(parts[1]):
+                    self.send_payload(404, {"error": f"not found: {path}"})
+                    return
+                self.send_payload(200, self.resend_inbox_item(parts[1], (body or {}).get("itemID")))
+                return
             if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "revert" and parts[3] in ("stage", "commit"):
                 if not SESSION_RE.match(parts[1]):
                     self.send_payload(404, {"error": f"not found: {path}"})
@@ -5459,6 +5487,26 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("移動先ディレクトリを指定してください。", 400)
         oc_request("POST", f"/api/session/{session_id}/move", {"directory": target}, timeout=60)
         return {"sessionID": session_id, "directory": target}
+
+    def resend_inbox_item(self, session_id, item_id):
+        """詰まった送信待ちを取り消して新規送信し直す。
+        ゾンビ実行中セッション対策に割り込みを試みる（失敗しても続行）。"""
+        view = session_inbox(session_id)
+        item = next((m for m in view.get("inbox", []) if m.get("id") == item_id), None)
+        if item is None:
+            raise RelayError("送信待ちが見つかりません。", 404)
+        text = (item.get("text") or "").strip()
+        if not text:
+            raise RelayError("本文が空のため再送できません。", 400)
+        if not isinstance(item_id, str) or not re.match(r"^[A-Za-z0-9_-]+$", item_id):
+            raise RelayError("itemID の形式が不正です。", 400)
+        try:
+            oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
+        except RelayError:
+            pass
+        delete_inbox_item(session_id, item_id)
+        result = self.prompt({"text": text, "sessionID": session_id})
+        return {"sessionID": result.get("sessionID") or session_id, "itemID": result.get("itemID")}
 
     def switch_session_model(self, session_id, body):
         return switch_session_model(session_id, (body or {}).get("providerID"), (body or {}).get("id"))

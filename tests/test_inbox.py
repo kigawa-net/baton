@@ -94,5 +94,61 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(len(out["messages"]), 1)
 
 
+class ResendTest(unittest.TestCase):
+    def test_resend_flow(self):
+        orig = baton.oc_request
+        calls = []
+
+        def fake(method, path, body=None, timeout=120):
+            calls.append((method, path))
+            if path == "/api/session/ses_1/inbox":
+                return {"data": [{"id": "msg_a", "type": "user",
+                                   "time": {"created": 1000},
+                                   "payload": {"text": "hello again"}}]}
+            if path == "/api/session/ses_1/interrupt":
+                return {"data": {"interrupted": False}}
+            if path == "/api/session/ses_1/inbox/msg_a":
+                return None
+            if path == "/api/session/ses_1/prompt":
+                self.assertEqual(body["text"], "hello again")
+                self.assertNotIn("delivery", body)
+                return {"data": {"id": "msg_new"}}
+            raise AssertionError("unexpected: " + path)
+        baton.oc_request = fake
+        try:
+            handler = object.__new__(baton.Handler)
+            handler.server = SimpleNamespace(directory="/tmp")
+            out = handler.resend_inbox_item("ses_1", "msg_a")
+        finally:
+            baton.oc_request = orig
+        self.assertEqual(out["sessionID"], "ses_1")
+        self.assertEqual(out["itemID"], "msg_new")
+        self.assertIn(("POST", "/api/session/ses_1/interrupt", None), [(c[0], c[1], c[2] if len(c) > 2 else None) for c in calls])
+
+    def test_resend_missing(self):
+        orig = baton.oc_request
+        baton.oc_request = lambda method, path, body=None, timeout=120: {"data": []}
+        try:
+            handler = object.__new__(baton.Handler)
+            handler.server = SimpleNamespace(directory="/tmp")
+            with self.assertRaises(baton.RelayError) as ctx:
+                handler.resend_inbox_item("ses_1", "msg_nope")
+            self.assertEqual(ctx.exception.status, 404)
+        finally:
+            baton.oc_request = orig
+
+    def test_resend_empty_text(self):
+        orig = baton.oc_request
+        baton.oc_request = lambda method, path, body=None, timeout=120: {"data": [
+            {"id": "msg_a", "type": "user", "time": {"created": 1000}, "payload": {"text": "  "}}]}
+        try:
+            handler = object.__new__(baton.Handler)
+            handler.server = SimpleNamespace(directory="/tmp")
+            with self.assertRaises(baton.RelayError):
+                handler.resend_inbox_item("ses_1", "msg_a")
+        finally:
+            baton.oc_request = orig
+
+
 if __name__ == "__main__":
     unittest.main()
