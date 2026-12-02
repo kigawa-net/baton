@@ -1,0 +1,105 @@
+import importlib.machinery
+import importlib.util
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+
+
+class SubpathTest(unittest.TestCase):
+    def test_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, norm = baton.resolve_subpath(tmp, "")
+            self.assertEqual(norm, ".")
+            self.assertEqual(target, Path(tmp).resolve())
+
+    def test_inside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target, norm = baton.resolve_subpath(tmp, "a/b.txt")
+            self.assertEqual(norm, "a/b.txt")
+            self.assertEqual(target, Path(tmp).resolve() / "a/b.txt")
+
+    def test_escape_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in ("../x", "a/../../x", "/etc/passwd", ".."):
+                with self.assertRaises(baton.RelayError, msg=rel):
+                    baton.resolve_subpath(tmp, rel)
+
+    def test_absolute_inside_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inner = str(Path(tmp).resolve() / "sub/file.txt")
+            target, norm = baton.resolve_subpath(tmp, inner)
+            self.assertEqual(norm, "sub/file.txt")
+
+
+class FileApiTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.root, "docs"))
+        Path(self.root, "docs", "a.txt").write_text("hello", encoding="utf-8")
+        Path(self.root, "top.md").write_text("# t", encoding="utf-8")
+        Path(self.root, "bin.dat").write_bytes(b"\x00\x01\x02")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_list(self):
+        data = baton.list_files(self.root, ".")
+        names = [(e["name"], e["dir"]) for e in data["entries"]]
+        # ディレクトリ優先。
+        self.assertEqual(names[0], ("docs", True))
+        self.assertIn(("a.txt", False), [(e["name"], e["dir"]) for e in baton.list_files(self.root, "docs")["entries"]])
+
+    def test_list_file_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.list_files(self.root, "top.md")
+
+    def test_read(self):
+        data = baton.read_text_file(self.root, "docs/a.txt")
+        self.assertEqual(data["text"], "hello")
+        self.assertEqual(data["size"], 5)
+        self.assertGreater(data["mtime"], 0)
+
+    def test_read_binary_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.read_text_file(self.root, "bin.dat")
+
+    def test_read_missing_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.read_text_file(self.root, "nope.txt")
+
+    def test_write_roundtrip(self):
+        res = baton.write_text_file(self.root, "new/n.txt", "あいう")
+        self.assertEqual(res["path"], "new/n.txt")
+        self.assertEqual(baton.read_text_file(self.root, "new/n.txt")["text"], "あいう")
+
+    def test_write_dir_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.write_text_file(self.root, "docs", "x")
+
+    def test_write_escape_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.write_text_file(self.root, "../evil.txt", "x")
+
+    def test_write_big_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.write_text_file(self.root, "big.txt", "x" * (baton.FILE_MAX_BYTES + 1))
+
+
+class HtmlTest(unittest.TestCase):
+    def test_wiring(self):
+        html = baton.index_html()
+        for needle in ('id="files"', 'id="filebox"', 'id="filelist"', 'id="filetext"',
+                       'id="file-save"', '"/files?path="', '"/file?path="', '"/file"'):
+            self.assertIn(needle, html)
+
+
+if __name__ == "__main__":
+    unittest.main()

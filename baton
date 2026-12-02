@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.18"
+VERSION = "0.10.19"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -375,6 +375,82 @@ def validate_directory(value):
     if not path.is_dir():
         raise RelayError(f"directory が存在しません: {path}", 400)
     return str(path)
+
+
+FILE_MAX_BYTES = 1 * 1024 * 1024
+
+
+def resolve_subpath(root, rel):
+    """既定ディレクトリ配下のパスに解決する。脱出は拒否。戻り値は (絶対Path, 表示用相対パス)。"""
+    base = Path(validate_directory(root)).resolve()
+    rel = (rel or "").strip()
+    if not rel or rel == ".":
+        return base, "."
+    target = (base / rel).resolve()
+    if target != base and base not in target.parents:
+        raise RelayError("既定ディレクトリ配下のパスを指定してください。", 400)
+    return target, str(target.relative_to(base))
+
+
+def list_files(root, rel):
+    target, norm = resolve_subpath(root, rel)
+    if not target.is_dir():
+        raise RelayError("ディレクトリではありません。", 400)
+    try:
+        items = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError as error:
+        raise RelayError(f"一覧を取得できません: {error}", 500)
+    entries = []
+    for item in items:
+        try:
+            if item.is_dir():
+                entries.append({"name": item.name, "dir": True})
+            elif item.is_file():
+                st = item.stat()
+                entries.append({"name": item.name, "dir": False,
+                                "size": st.st_size, "mtime": int(st.st_mtime)})
+        except OSError:
+            continue
+    return {"path": norm, "entries": entries}
+
+
+def read_text_file(root, rel):
+    target, norm = resolve_subpath(root, rel)
+    if not target.is_file():
+        raise RelayError("ファイルではありません。", 400)
+    try:
+        data = target.read_bytes()
+    except OSError as error:
+        raise RelayError(f"読み込めません: {error}", 500)
+    if len(data) > FILE_MAX_BYTES:
+        raise RelayError("大きすぎます（1MBまで）。", 400)
+    if b"\x00" in data:
+        raise RelayError("バイナリファイルは編集できません。", 400)
+    try:
+        st = target.stat()
+    except OSError as error:
+        raise RelayError(f"読み込めません: {error}", 500)
+    return {"path": norm, "size": len(data), "mtime": int(st.st_mtime),
+            "text": data.decode("utf-8", "replace")}
+
+
+def write_text_file(root, rel, text):
+    if not isinstance(text, str):
+        raise RelayError("text は文字列で指定してください。", 400)
+    raw = text.encode("utf-8")
+    if len(raw) > FILE_MAX_BYTES:
+        raise RelayError("大きすぎます（1MBまで）。", 400)
+    if not (rel or "").strip() or (rel or "").strip() == ".":
+        raise RelayError("ファイルのパスを指定してください。", 400)
+    target, norm = resolve_subpath(root, rel)
+    if target.is_dir():
+        raise RelayError("ディレクトリには書き込めません。", 400)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+    except OSError as error:
+        raise RelayError(f"書き込めません: {error}", 500)
+    return {"path": norm, "size": len(raw)}
 
 
 def int_param(query, name, default, minimum, maximum):
@@ -1675,6 +1751,12 @@ INDEX_HTML = r"""<!doctype html>
   .termbar #term-status { margin-right:auto; }
   #term { flex:1; min-height:0; background:#101410; padding:8px; overflow:hidden; }
   #term .xterm { height:100%; }
+  #filebox { flex:1; min-height:0; display:flex; flex-direction:column; }
+  #filelist { display:flex; flex-wrap:wrap; gap:6px; padding:10px 14px; border-bottom:1px solid var(--line); max-height:30%; overflow:auto; }
+  #filelist button { width:auto; font-size:12px; padding:4px 10px; }
+  #filelist button.dir { border-style:dashed; }
+  #filetext { flex:1; min-height:120px; margin:10px 14px 0; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; line-height:1.6; }
+  #file-status { padding:8px 14px 12px; font-size:12px; }
   #reservebox .schedrow { display:flex; gap:6px; flex-wrap:wrap; }
   .muted { color:var(--muted); }
   @media (max-width:760px) {
@@ -1729,6 +1811,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="remove" class="secondary danger" disabled>削除</button>
         <button id="settings" class="secondary" title="設定">⚙</button>
         <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
+        <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
       </div>
     </header>
 
@@ -1741,6 +1824,19 @@ INDEX_HTML = r"""<!doctype html>
         <button id="term-close" class="secondary">閉じる</button>
       </div>
       <div id="term"></div>
+    </div>
+
+    <div id="filebox" style="display:none">
+      <div class="termbar">
+        <span id="file-cwd" class="muted">.</span>
+        <button id="file-up" class="secondary">上へ</button>
+        <button id="file-reload" class="secondary">再読込</button>
+        <button id="file-save" class="secondary">保存</button>
+        <button id="file-close" class="secondary">閉じる</button>
+      </div>
+      <div id="filelist"></div>
+      <textarea id="filetext" placeholder="ファイルを選ぶと内容が表示されます"></textarea>
+      <div id="file-status" class="muted"></div>
     </div>
 
     <div id="update-banner" style="display:none">
@@ -3195,6 +3291,7 @@ async function toggleTerminal() {
   $("termbox").style.display = show ? "" : "none";
   $("log").style.display = show ? "none" : "";
   $("composerbox").style.display = show ? "none" : "";
+  $("filebox").style.display = "none";
   if (show) {
     try {
       await ensureTermLibs();
@@ -3219,6 +3316,93 @@ window.addEventListener("resize", () => {
   clearTimeout(termResizeTimer);
   termResizeTimer = setTimeout(sendTermResize, 150);
 });
+// --- ファイル編集 ---
+const fileUI = { cwd: ".", file: null };
+function fmtSize(bytes) {
+  if (bytes < 1024) return bytes + "B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + "KB";
+  return (bytes / 1024 / 1024).toFixed(1) + "MB";
+}
+function fileStatus(text) { $("file-status").textContent = text || ""; }
+function fileJoin(base, name) { return base === "." ? name : base + "/" + name; }
+function fileParent(rel) {
+  if (!rel || rel === ".") return ".";
+  const parts = rel.split("/");
+  parts.pop();
+  return parts.length ? parts.join("/") : ".";
+}
+async function loadFileList(rel) {
+  try {
+    fileStatus("読込中…");
+    const data = await api("/files?path=" + encodeURIComponent(rel || "."));
+    fileUI.cwd = data.path;
+    $("file-cwd").textContent = data.path;
+    const box = $("filelist");
+    box.textContent = "";
+    if (!data.entries.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "空のディレクトリです";
+      box.appendChild(empty);
+    }
+    for (const entry of data.entries) {
+      const button = document.createElement("button");
+      button.className = "secondary" + (entry.dir ? " dir" : "");
+      button.textContent = (entry.dir ? "📁 " : "") + entry.name
+        + (entry.dir ? "" : " (" + fmtSize(entry.size) + ")");
+      button.title = entry.dir ? "開く" : "編集する";
+      const target = fileJoin(data.path, entry.name);
+      button.onclick = () => {
+        if (entry.dir) loadFileList(target);
+        else openFile(target);
+      };
+      box.appendChild(button);
+    }
+    fileStatus(data.entries.length + "件");
+  } catch (error) {
+    fileStatus("失敗: " + error.message);
+  }
+}
+async function openFile(rel) {
+  try {
+    fileStatus("読込中…");
+    const data = await api("/file?path=" + encodeURIComponent(rel));
+    $("filetext").value = data.text;
+    fileUI.file = data.path;
+    fileStatus(data.path + " · " + fmtSize(data.size) + " · "
+      + (data.mtime ? new Date(data.mtime * 1000).toLocaleString("ja-JP") : ""));
+  } catch (error) {
+    fileStatus("失敗: " + error.message);
+  }
+}
+async function saveFile() {
+  if (!fileUI.file) {
+    fileStatus("先にファイルを選んでください");
+    return;
+  }
+  try {
+    fileStatus("保存中…");
+    const data = await api("/file", { method: "POST", body: JSON.stringify({ path: fileUI.file, text: $("filetext").value }) });
+    fileStatus(data.path + " を保存しました（" + fmtSize(data.size) + "）");
+    loadFileList(fileUI.cwd);
+  } catch (error) {
+    fileStatus("失敗: " + error.message);
+  }
+}
+async function toggleFiles() {
+  const show = $("filebox").style.display === "none";
+  $("filebox").style.display = show ? "" : "none";
+  $("log").style.display = show ? "none" : "";
+  $("composerbox").style.display = show ? "none" : "";
+  $("termbox").style.display = "none";
+  if (show) loadFileList(fileUI.cwd);
+}
+function closeFiles() {
+  $("filebox").style.display = "none";
+  $("log").style.display = "";
+  $("composerbox").style.display = "";
+  fileStatus("");
+}
 $("settings").onclick = openConfig;
 $("config-close").onclick = closeConfig;
 $("config-save").onclick = () => saveConfig(false);
@@ -3274,6 +3458,11 @@ $("term-conn").onclick = () => {
   if (termConnected()) disconnectTerm();
   else if (termUI.term) connectTerm();
 };
+$("files").onclick = toggleFiles;
+$("file-up").onclick = () => loadFileList(fileParent(fileUI.cwd));
+$("file-reload").onclick = () => loadFileList(fileUI.cwd);
+$("file-save").onclick = saveFile;
+$("file-close").onclick = closeFiles;
 $("term-close").onclick = closeTerminal;
 $("search").addEventListener("input", () => {
   clearTimeout(state.searchTimer);
@@ -3499,6 +3688,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/messages":
                 self.send_payload(200, self.list_messages(query))
                 return
+            if path == "/files":
+                rel = (query.get("path") or [""])[0]
+                self.send_payload(200, list_files(self.server.directory, rel))
+                return
+            if path == "/file" and self.command == "GET":
+                rel = (query.get("path") or [""])[0]
+                self.send_payload(200, read_text_file(self.server.directory, rel))
+                return
             if path == "/terminal/ws":
                 self.terminal_ws_route(parsed.query)
                 return
@@ -3531,6 +3728,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/projects/order":
                 self.send_payload(200, self.set_project_order(body))
+                return
+            if path == "/file":
+                self.send_payload(200, write_text_file(
+                    self.server.directory, body.get("path"), body.get("text")))
                 return
             parts = path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
