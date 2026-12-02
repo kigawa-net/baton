@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.54"
+VERSION = "0.10.55"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2006,6 +2006,12 @@ INDEX_HTML = r"""<!doctype html>
   dialog#model-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#model-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   dialog#model-dialog .muted { font-size:12px; }
+  dialog#move-dialog:not([open]) { display:none; }
+  dialog#move-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
+  dialog#move-dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog#move-dialog h3 { margin:0; font-size:14px; }
+  dialog#move-dialog label { font-size:12px; color:var(--muted); }
+  dialog#move-dialog input { width:100%; }
   dialog#inbox-dialog:not([open]) { display:none; }
   dialog#inbox-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
   dialog#inbox-dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -2096,6 +2102,9 @@ INDEX_HTML = r"""<!doctype html>
   .msg.error { border-left:3px solid var(--danger); background:#2a1f22; }
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
   .qopts button { width:auto; font-size:12px; }
+  .qfree { display:flex; gap:6px; margin-top:6px; }
+  .qfree input { flex:1; min-width:0; font-size:12px; padding:4px 8px; }
+  .qfree button { width:auto; font-size:12px; flex:none; }
   .attachs { display:grid; gap:8px; margin-top:8px; }
   .attachs img { max-width:100%; max-height:40vh; border-radius:6px; cursor:zoom-in; }
   .attachs video { max-width:100%; max-height:50vh; border-radius:6px; background:#000; }
@@ -2208,6 +2217,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="actions">
         <button id="rename" class="secondary" disabled>名前変更</button>
+        <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
         <button id="archive" class="secondary" disabled>アーカイブ</button>
         <button id="link" class="secondary" disabled>リンク</button>
         <button id="copyall" class="secondary" disabled>コピー</button>
@@ -2407,6 +2417,16 @@ INDEX_HTML = r"""<!doctype html>
   <div class="schedrow">
     <button id="model-cancel" class="secondary">キャンセル</button>
     <button id="model-save" class="primary">変更する</button>
+  </div>
+</dialog>
+<dialog id="move-dialog">
+  <h3>セッションの移動</h3>
+  <label>移動先ディレクトリ（プロジェクトが切り替わります）</label>
+  <input id="move-dir" list="move-dir-list" placeholder="/home/kigawa/dev/repo">
+  <datalist id="move-dir-list"></datalist>
+  <div class="schedrow">
+    <button id="move-cancel" class="secondary">キャンセル</button>
+    <button id="move-run" class="primary danger">移動する</button>
   </div>
 </dialog>
 <dialog id="inbox-dialog">
@@ -2797,7 +2817,7 @@ function isActiveNow(session) {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "link", "copyall", "fork", "model", "inbox", "remove", "send"];
+  const buttons = ["rename", "move", "archive", "link", "copyall", "fork", "model", "inbox", "remove", "send"];
   if (!session) {
     $("title").textContent = "セッションを選んでください";
     $("meta").textContent = "";
@@ -3408,19 +3428,41 @@ function renderAttachments(box, message) {
     div.appendChild(body);
     renderAttachments(div, message);
     if (message.role === "question") {
-      if (message.pending && message.options && message.options.length) {
-        const opts = document.createElement("div");
-        opts.className = "qopts";
-        for (const opt of message.options) {
-          const b = document.createElement("button");
-          b.className = "secondary";
-          b.textContent = opt.label || "(無題)";
-          b.title = opt.description || "";
-          b.onclick = () => answerQuestion(message.id, opt.label, b);
-          opts.appendChild(b);
+      if (message.pending) {
+        if (message.options && message.options.length) {
+          const opts = document.createElement("div");
+          opts.className = "qopts";
+          for (const opt of message.options) {
+            const b = document.createElement("button");
+            b.className = "secondary";
+            b.textContent = opt.label || "(無題)";
+            b.title = opt.description || "";
+            b.onclick = () => answerQuestion(message.id, opt.label, b);
+            opts.appendChild(b);
+          }
+          div.appendChild(opts);
         }
-        div.appendChild(opts);
-      } else if (!message.pending) {
+        const free = document.createElement("div");
+        free.className = "qfree";
+        const input = document.createElement("input");
+        input.type = "text";
+        input.placeholder = "自由に入力して回答";
+        const sendBtn = document.createElement("button");
+        sendBtn.className = "secondary";
+        sendBtn.textContent = "送信";
+        sendBtn.onclick = () => {
+          if (input.value.trim()) answerQuestion(message.id, input.value.trim(), sendBtn);
+        };
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+            event.preventDefault();
+            if (input.value.trim()) answerQuestion(message.id, input.value.trim(), sendBtn);
+          }
+        });
+        free.appendChild(input);
+        free.appendChild(sendBtn);
+        div.appendChild(free);
+      } else {
         const done = document.createElement("div");
         done.className = "muted";
         done.textContent = "回答済み";
@@ -4516,6 +4558,40 @@ async function changeComposerModel() {
     await syncComposerModel();
   }
 }
+async function openMoveDialog() {
+  if (!state.current) return;
+  const list = document.getElementById("move-dir-list");
+  list.textContent = "";
+  const seen = {};
+  for (const p of state.projects || []) {
+    if (p.directory && !seen[p.directory]) {
+      seen[p.directory] = true;
+      const opt = document.createElement("option");
+      opt.value = p.directory;
+      list.appendChild(opt);
+    }
+  }
+  $("move-dir").value = state.current.directory || "";
+  document.getElementById("move-dialog").showModal();
+}
+async function moveSession() {
+  if (!state.current) return;
+  const dir = ($("move-dir").value || "").trim();
+  if (!dir) {
+    fail(new Error("移動先ディレクトリを入力してください"));
+    return;
+  }
+  try {
+    setStatus("移動中…");
+    await api("/sessions/" + state.current.id + "/move", { method: "POST", body: JSON.stringify({ directory: dir }) });
+    document.getElementById("move-dialog").close();
+    setStatus("移動しました");
+    await loadSessions(true);
+    await loadProjects();
+  } catch (error) {
+    fail(error);
+  }
+}
 async function openModelDialog() {
   if (!state.current) return;
   try {
@@ -4604,6 +4680,12 @@ $("files").onclick = toggleFiles;
 $("model").onclick = openModelDialog;
 $("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
+$("move").onclick = openMoveDialog;
+$("move-cancel").onclick = () => document.getElementById("move-dialog").close();
+$("move-run").onclick = moveSession;
+document.getElementById("move-dialog").addEventListener("click", (event) => {
+  if (event.target.id === "move-dialog") event.target.close();
+});
 $("rewind").onclick = openRewind;
 $("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
 $("rewind-cancel").onclick = cancelRewind;
@@ -5017,6 +5099,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.send_payload(200, self.switch_session_model(parts[1], body or {}))
                 return
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "move":
+                if not SESSION_RE.match(parts[1]):
+                    self.send_payload(404, {"error": f"not found: {path}"})
+                    return
+                self.send_payload(200, self.move_session(parts[1], (body or {}).get("directory")))
+                return
             if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "revert" and parts[3] in ("stage", "commit"):
                 if not SESSION_RE.match(parts[1]):
                     self.send_payload(404, {"error": f"not found: {path}"})
@@ -5266,6 +5354,16 @@ class Handler(BaseHTTPRequestHandler):
         if not item.get("id"):
             raise RelayError("フォークできませんでした。", 500)
         return {"sessionID": item.get("id")}
+
+    def move_session(self, session_id, directory):
+        """セッションを別ディレクトリ（＝別プロジェクト）に移す。"""
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError("sessionID の形式が不正です。", 400)
+        target = validate_directory(directory)
+        if not target:
+            raise RelayError("移動先ディレクトリを指定してください。", 400)
+        oc_request("POST", f"/api/session/{session_id}/move", {"directory": target}, timeout=60)
+        return {"sessionID": session_id, "directory": target}
 
     def switch_session_model(self, session_id, body):
         return switch_session_model(session_id, (body or {}).get("providerID"), (body or {}).get("id"))

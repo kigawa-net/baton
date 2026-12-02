@@ -261,9 +261,12 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - ヘッダーの「モデル」で使うモデルを変更する（v0.10.43）。プロバイダ別の選択肢から選び、以降の応答に適用
 - 送信欄にもモデル選択を追加（v0.10.50）。選択中セッションの現在値を表示し、変更は即時反映
 - ヘッダーの「待機」ボタンで送信待ち（受信箱）の一覧・取り消しができる（v0.10.46）。バッジに件数表示
+- ヘッダーの「移動」でセッションを別ディレクトリ（＝別プロジェクト）に移せる（v0.10.55）。候補一覧つき
+- 質問には選択肢のほか自由入力でも回答できる（v0.10.55）
+- API: `POST /sessions/{id}/move {"directory"}`
 - チャット欄の「巻き戻し」ボタンで会話を途中の発言まで戻せる（v0.10.47）。戻るファイル一覧を確認してから確定
 - API: `POST /sessions/{id}/revert/stage {"messageID"}`・`POST /sessions/{id}/revert/commit`・`DELETE /sessions/{id}/revert`
-- API: `GET /sessions/{id}/inbox`・`DELETE /sessions/{id}/inbox/{itemID}`。会話取得にも件数（`inbox`）を含める
+- API: `GET /sessions/{id}/inbox`・`DELETE /sessions/{id}/inbox/{itemID}`・`POST /sessions/{id}/move {"directory"}`。会話取得にも件数（`inbox`）を含める
 - モデルのリクエスト失敗を赤帯で表示する（v0.10.48。失敗したモデル名つき）。空セッションのフォークは新規作成にフォールバック
 - 新バージョンがあれば無条件で自動再読込する（v0.10.49）。下書き・選択中セッションは復元される
 - API: `POST /sessions/{id}/fork {"before"?}`、`GET /attachment?sessionID=&messageID=&index=`、`GET /models`、`GET /sessions/{id}/model`、`POST /sessions/{id}/model {"providerID","id"}`
