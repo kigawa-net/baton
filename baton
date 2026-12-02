@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.31"
+VERSION = "0.10.32"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -389,6 +389,7 @@ def validate_directory(value):
 
 
 FILE_MAX_BYTES = 1 * 1024 * 1024
+SESSION_MAX_PAGES = 10
 
 
 def tool_is_live(part):
@@ -4031,7 +4032,16 @@ class Handler(BaseHTTPRequestHandler):
             params["archived"] = archived
 
         data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-        sessions = (data or {}).get("data") or []
+        sessions = list((data or {}).get("data") or [])
+        # 50件で切ると古い履歴が見えないため、カーソルを辿って全件取る（上限あり）。
+        cursor = (data.get("cursor") or {}).get("next")
+        for _ in range(SESSION_MAX_PAGES):
+            if not cursor:
+                break
+            params["cursor"] = cursor
+            data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
+            sessions.extend((data or {}).get("data") or [])
+            cursor = (data.get("cursor") or {}).get("next")
         try:
             active = set(((oc_request("GET", "/api/session/active", timeout=10) or {}).get("data") or {}).keys())
         except RelayError:
