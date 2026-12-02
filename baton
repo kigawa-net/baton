@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.35"
+VERSION = "0.10.36"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -520,6 +520,39 @@ def write_text_file(root, rel, text):
     except OSError as error:
         raise RelayError(f"書き込めません: {error}", 500)
     return {"path": norm, "size": len(raw)}
+
+
+EXEC_TIMEOUT = 120
+EXEC_MAX_BYTES = 64 * 1024
+
+
+def run_command(directory, command):
+    """シェルコマンドを1回だけ実行する（/run 用）。ターミナルと同じ権限。"""
+    target = validate_directory(directory)
+    command = (command or "").strip()
+    if not command:
+        raise RelayError("command を指定してください。", 400)
+    try:
+        proc = subprocess.run(
+            command, shell=True, capture_output=True, timeout=EXEC_TIMEOUT,
+            cwd=target, text=True, errors="replace",
+            env={**os.environ, "TERM": "dumb", "BATON_EXEC": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        raise RelayError(f"タイムアウトしました（{EXEC_TIMEOUT}秒）。", 504)
+    except OSError as error:
+        raise RelayError(f"実行できません: {error}", 500)
+    out_b = (proc.stdout or "").encode("utf-8")
+    err_b = (proc.stderr or "").encode("utf-8")
+    truncated = False
+    if len(out_b) + len(err_b) > EXEC_MAX_BYTES:
+        truncated = True
+        # stdout を優先し、残りを stderr に割り当てる。
+        out_b = out_b[:EXEC_MAX_BYTES]
+        err_b = err_b[:max(0, EXEC_MAX_BYTES - len(out_b))]
+    return {"command": command, "directory": target, "exit": proc.returncode,
+            "stdout": out_b.decode("utf-8", "replace"),
+            "stderr": err_b.decode("utf-8", "replace"), "truncated": truncated}
 
 
 def int_param(query, name, default, minimum, maximum):
@@ -1717,8 +1750,12 @@ INDEX_HTML = r"""<!doctype html>
   .brand .offline { color:var(--danger); }
   .newbox { padding:0 14px 12px; display:grid; gap:8px; }
   dialog#create-dialog:not([open]) { display:none; }
+  dialog#exec-dialog:not([open]) { display:none; }
   dialog#create-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
+  dialog#exec-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
+  dialog#exec-dialog pre { background:#181d18; padding:12px 14px; border-radius:6px; overflow:auto; margin:0; max-height:50vh; white-space:pre-wrap; word-break:break-word; font-size:13px; }
   dialog#create-dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog#exec-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#create-dialog h3 { margin:0; font-size:14px; }
   dialog#create-dialog .schedrow { display:flex; gap:8px; justify-content:flex-end; }
   dialog#create-dialog .schedrow button { flex:none; }
@@ -2068,6 +2105,15 @@ INDEX_HTML = r"""<!doctype html>
   <div class="schedrow">
     <button id="create-cancel" class="secondary">キャンセル</button>
     <button id="create" class="primary">作成</button>
+  </div>
+</dialog>
+<dialog id="exec-dialog">
+  <h3>コマンド実行結果 <span id="exec-exit" class="muted"></span></h3>
+  <div id="exec-cmd" class="muted"></div>
+  <pre id="exec-out"></pre>
+  <div class="schedrow">
+    <button id="exec-copy" class="secondary">コピー</button>
+    <button id="exec-close" class="secondary">閉じる</button>
   </div>
 </dialog>
 <script>
@@ -2707,6 +2753,41 @@ async function answerQuestion(callID, label, button) {
     if (button) button.disabled = false;
   }
 }
+async function runCommand(text) {
+  const command = text.replace(/^\s*\/run(\s+|$)/, "");
+  if (!command.trim()) {
+    setStatus("使い方: /run <コマンド>（選択中セッションのディレクトリで実行）");
+    return;
+  }
+  $("send").disabled = true;
+  setStatus("実行中…");
+  try {
+    const data = await api("/exec", { method: "POST", body: JSON.stringify({
+      command,
+      directory: state.current && state.current.directory ? state.current.directory : undefined,
+    }) });
+    $("text").value = "";
+    $("text").style.height = "auto";
+    clearDraft();
+    if (state.current) {
+      state.hist = histPush(state.hist, text);
+      histSave(state.current.id, state.hist, localStorage);
+      state.histIdx = state.hist.length;
+      state.histDraft = "";
+    }
+    $("exec-cmd").textContent = "$ " + data.command + "  （" + shortDir(data.directory) + ")";
+    $("exec-exit").textContent = "exit " + data.exit;
+    const out = (data.stdout || "") + (data.stderr ? "\n[stderr]\n" + data.stderr : "")
+      + (data.truncated ? "\n…（省略）" : "");
+    $("exec-out").textContent = out || "(出力なし)";
+    setStatus("実行しました（exit " + data.exit + "）");
+    document.getElementById("exec-dialog").showModal();
+  } catch (error) {
+    fail(error);
+  } finally {
+    $("send").disabled = false;
+  }
+}
 async function copyAllMessages() {
   if (!state.lastMessages || !state.lastMessages.length) {
     setStatus("コピーする会話がありません");
@@ -2872,6 +2953,10 @@ async function send() {
     return;
   }
   const text = $("text").value;
+  if (/^\s*\/run(\s|$)/.test(text)) {
+    await runCommand(text);
+    return;
+  }
   const files = lines($("files").value);
   const urls = lines($("urls").value);
   const clipboard = $("clip").checked;
@@ -3716,6 +3801,11 @@ $("config-restart").onclick = () => saveConfig(true);
 $("create").onclick = createSession;
 $("open-create").onclick = openCreateModal;
 $("create-cancel").onclick = () => document.getElementById("create-dialog").close();
+$("exec-close").onclick = () => document.getElementById("exec-dialog").close();
+$("exec-copy").onclick = () => copyText($("exec-out").textContent || "");
+document.getElementById("exec-dialog").addEventListener("click", (event) => {
+  if (event.target.id === "exec-dialog") event.target.close();
+});
 document.getElementById("create-dialog").addEventListener("click", (event) => {
   if (event.target.id === "create-dialog") event.target.close();
 });
@@ -4055,6 +4145,11 @@ class Handler(BaseHTTPRequestHandler):
                     root, body.get("path"), body.get("text"))
                 result["root"] = root
                 self.send_payload(200, result)
+                return
+            if path == "/exec":
+                directory = (body or {}).get("directory") or (body or {}).get("dir")
+                self.send_payload(200, run_command(
+                    directory or self.server.directory, (body or {}).get("command")))
                 return
             parts = path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
