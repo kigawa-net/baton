@@ -223,6 +223,13 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - Baton 本体が 30 秒ごとに照合して送信（Baton 起動中のみ）。保存先は `~/.config/baton/schedules.json`
 - API: `GET/POST /schedules`、`PATCH/DELETE /schedules/{id}`、`POST /schedules/{id}/run`
 
+## Web ターミナル（v0.10.18）
+
+- ヘッダーの「ターミナル」でサーバー上のシェルを開く（xterm.js 同梱、外部依存なし）
+- 1接続＝1 PTY（`bash -i`、作業ディレクトリは既定ディレクトリ）。最大4接続、超過は 1013 で拒否
+- 認証は API と同じ（トークン or メール）。ブラウザからは `?token=` で渡す
+- 通信は RFC 6455 の最小実装（stdlib のみ）。単発コマンドではなく対話式
+
 ## ショートカット
 
 `~/.config/baton/shortcuts.json`
