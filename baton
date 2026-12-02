@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.46"
+VERSION = "0.10.47"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1986,7 +1986,14 @@ INDEX_HTML = r"""<!doctype html>
   dialog#inbox-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   dialog#inbox-dialog .muted { font-size:12px; }
   #inbox-list { display:grid; gap:8px; max-height:50vh; overflow:auto; }
-  .inbox-item { border:1px solid var(--line); border-radius:6px; padding:8px 10px; display:grid; gap:4px; }
+  dialog#rewind-dialog:not([open]) { display:none; }
+  dialog#rewind-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
+  dialog#rewind-dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog#rewind-dialog h3 { margin:0; font-size:14px; }
+  #rewind-list { display:grid; gap:6px; max-height:50vh; overflow:auto; }
+  .rewind-item { display:flex; gap:8px; align-items:flex-start; text-align:left; background:transparent; border:1px solid var(--line); border-radius:6px; padding:8px 10px; color:var(--fg); cursor:pointer; font-size:12px; }
+  .rewind-item:hover { background:var(--input); }
+  .rewind-item .t { white-space:pre-wrap; word-break:break-word; }  .inbox-item { border:1px solid var(--line); border-radius:6px; padding:8px 10px; display:grid; gap:4px; }
   .inbox-item .t { font-size:12px; white-space:pre-wrap; word-break:break-word; max-height:12em; overflow:auto; background:var(--input); padding:6px 8px; border-radius:4px; }
   .inbox-item .m { font-size:11px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .inbox-item .m button { width:auto; font-size:11px; padding:2px 8px; }
@@ -2306,6 +2313,7 @@ INDEX_HTML = r"""<!doctype html>
         </select>
         <input id="picker" type="file" multiple style="display:none">
         <button id="attach" class="secondary" title="ファイルを選択して添付">📎</button>
+        <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
         <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
         <button id="send" class="primary" disabled>送信</button>
       </div>
@@ -2378,6 +2386,20 @@ INDEX_HTML = r"""<!doctype html>
   <div id="inbox-list"></div>
   <div class="schedrow">
     <button id="inbox-close" class="secondary">閉じる</button>
+  </div>
+</dialog>
+<dialog id="rewind-dialog">
+  <h3>巻き戻し先の選択</h3>
+  <div id="rewind-list"></div>
+  <div id="rewind-confirm" style="display:none">
+    <div id="rewind-files" class="muted"></div>
+    <div class="schedrow">
+      <button id="rewind-cancel" class="secondary">やめる</button>
+      <button id="rewind-commit" class="secondary danger">ここまで戻す</button>
+    </div>
+  </div>
+  <div class="schedrow">
+    <button id="rewind-close" class="secondary">閉じる</button>
   </div>
 </dialog>
 <script>
@@ -2846,6 +2868,83 @@ async function openInbox() {
   } catch (error) {
     fail(error);
   }
+}
+let rewindStaged = null;
+async function openRewind() {
+  if (!state.current) return;
+  try {
+    rewindStaged = null;
+    $("rewind-confirm").style.display = "none";
+    const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=100");
+    const box = $("rewind-list");
+    box.textContent = "";
+    const users = (data.messages || []).filter((m) => m.role === "user");
+    if (!users.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "巻き戻せる発言がありません";
+      box.appendChild(empty);
+    }
+    for (const m of users) {
+      const row = document.createElement("button");
+      row.className = "rewind-item";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "rewind-target";
+      radio.value = m.id;
+      const label = document.createElement("span");
+      label.className = "t";
+      label.textContent = "ここまで戻す: " + (m.text || "").slice(0, 80);
+      label.title = m.text || "";
+      row.appendChild(radio);
+      row.appendChild(label);
+      row.onclick = () => { radio.checked = true; stageRewind(m.id); };
+      box.appendChild(row);
+    }
+    document.getElementById("rewind-dialog").showModal();
+  } catch (error) {
+    fail(error);
+  }
+}
+async function stageRewind(messageID) {
+  if (!state.current) return;
+  try {
+    setStatus("巻き戻し内容を確認中…");
+    const data = await api("/sessions/" + state.current.id + "/revert/stage",
+      { method: "POST", body: JSON.stringify({ messageID }) });
+    rewindStaged = data;
+    const files = data.files || [];
+    $("rewind-files").textContent = files.length
+      ? "ファイル " + files.length + "件も戻ります: " + files.map((f) => f.path).join(", ")
+      : "ファイルの変更はありません";
+    $("rewind-confirm").style.display = "";
+    setStatus("");
+  } catch (error) {
+    fail(error);
+  }
+}
+async function commitRewind() {
+  if (!state.current || !rewindStaged) return;
+  try {
+    setStatus("巻き戻し中…");
+    await api("/sessions/" + state.current.id + "/revert/commit", { method: "POST", body: "{}" });
+    document.getElementById("rewind-dialog").close();
+    rewindStaged = null;
+    setStatus("巻き戻しました");
+    await loadMessages();
+    await loadSessions(true);
+  } catch (error) {
+    fail(error);
+  }
+}
+async function cancelRewind() {
+  if (state.current && rewindStaged) {
+    try {
+      await api("/sessions/" + state.current.id + "/revert", { method: "DELETE" });
+    } catch (error) {}
+    rewindStaged = null;
+  }
+  $("rewind-confirm").style.display = "none";
 }
 async function cancelInboxItem(itemID, button) {
   if (!state.current) return;
@@ -4406,6 +4505,13 @@ $("term-conn").onclick = () => {
 $("files").onclick = toggleFiles;
 $("model").onclick = openModelDialog;
 $("inbox").onclick = openInbox;
+$("rewind").onclick = openRewind;
+$("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
+$("rewind-cancel").onclick = cancelRewind;
+$("rewind-commit").onclick = commitRewind;
+document.getElementById("rewind-dialog").addEventListener("click", (event) => {
+  if (event.target.id === "rewind-dialog") { cancelRewind(); event.target.close(); }
+});
 $("inbox-close").onclick = () => document.getElementById("inbox-dialog").close();
 document.getElementById("inbox-dialog").addEventListener("click", (event) => {
   if (event.target.id === "inbox-dialog") event.target.close();
@@ -4804,6 +4910,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.send_payload(200, self.switch_session_model(parts[1], body or {}))
                 return
+            if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "revert" and parts[3] in ("stage", "commit"):
+                if not SESSION_RE.match(parts[1]):
+                    self.send_payload(404, {"error": f"not found: {path}"})
+                    return
+                if parts[3] == "stage":
+                    self.send_payload(200, self.revert_stage(parts[1], (body or {}).get("messageID")))
+                else:
+                    self.send_payload(200, self.revert_commit(parts[1]))
+                return
             if path == "/update/check":
                 restart = True
                 if isinstance(body, dict) and "restart" in body:
@@ -4858,6 +4973,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_payload(404, {"error": f"not found: {path}"})
                     return
                 self.send_payload(200, delete_inbox_item(parts[1], parts[3]))
+                return
+            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "revert":
+                if not SESSION_RE.match(parts[1]):
+                    self.send_payload(404, {"error": f"not found: {path}"})
+                    return
+                self.send_payload(200, self.revert_clear(parts[1]))
                 return
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
@@ -5057,6 +5178,33 @@ class Handler(BaseHTTPRequestHandler):
             "delivery": "steer",
         })
         return {"sessionID": result.get("sessionID") or session_id, "itemID": result.get("itemID")}
+
+    def revert_stage(self, session_id, message_id):
+        """指定メッセージまで巻き戻す準備をする。戻るファイル一覧を返す。"""
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError("sessionID の形式が不正です。", 400)
+        if not message_id:
+            raise RelayError("messageID を指定してください。", 400)
+        data = oc_request("POST", f"/api/session/{session_id}/revert/stage",
+                          {"messageID": message_id}, timeout=30)
+        info = (data or {}).get("data") or {}
+        files = info.get("files") or []
+        return {"sessionID": session_id, "messageID": info.get("messageID") or message_id,
+                "files": [{"path": f.get("file"), "status": f.get("status"),
+                           "additions": f.get("additions"), "deletions": f.get("deletions")}
+                          for f in files if isinstance(f, dict)]}
+
+    def revert_commit(self, session_id):
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError("sessionID の形式が不正です。", 400)
+        oc_request("POST", f"/api/session/{session_id}/revert/commit", {}, timeout=60)
+        return {"sessionID": session_id, "ok": True}
+
+    def revert_clear(self, session_id):
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError("sessionID の形式が不正です。", 400)
+        oc_request("DELETE", f"/api/session/{session_id}/revert", timeout=30)
+        return {"sessionID": session_id, "ok": True}
 
     def terminal_ws_route(self, query):
         """GET /terminal/ws を WebSocket に昇格し、PTY を中継する。"""
