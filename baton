@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.53"
+VERSION = "0.10.54"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -664,30 +664,33 @@ def attachment_content(session_id, message_id, index):
     return raw, target.get("mime") or "application/octet-stream", target.get("name") or f"file{idx}"
 
 
-def question_entry(part):
-    """OpenCode の question ツール呼び出しを表示用に整形する。質問でなければ None。"""
+def question_entries(part):
+    """OpenCode の question ツール呼び出しを表示用に整形する。戻り値はリスト。"""
     if not isinstance(part, dict):
-        return None
+        return []
     if part.get("type") != "tool" or part.get("name") != "question":
-        return None
+        return []
     state = part.get("state") or {}
     questions = ((state.get("input") or {}).get("questions") or [])
-    if not questions:
-        return None
-    first = questions[0] or {}
-    options = [
-        {"label": (opt or {}).get("label") or "", "description": (opt or {}).get("description") or ""}
-        for opt in (first.get("options") or [])
-    ]
-    return {
-        "role": "question",
-        "id": part.get("id"),
-        "header": first.get("header") or "",
-        "text": first.get("question") or "",
-        "multiple": bool(first.get("multiple")),
-        "options": options,
-        "pending": (state.get("status") or "") == "running" and not part.get("executed"),
-    }
+    pending = (state.get("status") or "") == "running" and not part.get("executed")
+    out = []
+    for index, raw in enumerate(questions):
+        first = raw if isinstance(raw, dict) else {}
+        options = [
+            {"label": (opt or {}).get("label") or "", "description": (opt or {}).get("description") or ""}
+            for opt in (first.get("options") or [])
+        ]
+        out.append({
+            "role": "question",
+            "id": part.get("id"),
+            "index": index,
+            "header": first.get("header") or "",
+            "text": first.get("question") or "",
+            "multiple": bool(first.get("multiple")),
+            "options": options,
+            "pending": pending,
+        })
+    return out
 
 
 def resolve_subpath(root, rel):
@@ -2454,15 +2457,24 @@ function showErrBanner(error) {
 }
 function hideErrBanner() { $("err-banner").style.display = "none"; }
 
-async function api(path, options) {
+// --- api timeout (shared, testable) ---
+const API_TIMEOUT_MS = 120000;
+function isTimeoutError(error) {
+  return !!error && (error.name === "AbortError" || /abort|timeout/i.test(error.message || ""));
+}
+// --- /api timeout ---
+
+async function api(path, options, timeoutMs) {
   options = options || {};
   options.headers = Object.assign({}, options.headers || {});
   if (!(options.body instanceof FormData) && !options.headers["Content-Type"]) {
     options.headers["Content-Type"] = "application/json";
   }
   if (token()) options.headers["X-Prompt-Token"] = token();
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || API_TIMEOUT_MS) : null;
   try {
-    const response = await fetch(path, options);
+    const response = await fetch(path, ctrl ? Object.assign({}, options, { signal: ctrl.signal }) : options);
     const data = await response.json().catch(() => ({error: response.statusText}));
     if (!response.ok) throw new Error(data.error || response.statusText);
     state.apiFails = 0;
@@ -2471,7 +2483,10 @@ async function api(path, options) {
   } catch (error) {
     state.apiFails = (state.apiFails || 0) + 1;
     if (errBannerVisible(state.apiFails)) showErrBanner(error);
+    if (isTimeoutError(error)) throw new Error("タイムアウトしました（サーバー無応答）");
     throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 function lines(value) { return value.split("\n").map((s) => s.trim()).filter(Boolean); }
@@ -5495,9 +5510,7 @@ class Handler(BaseHTTPRequestHandler):
                 if text.strip():
                     result.append({"role": "assistant", "id": message.get("id"), "text": text})
                 for part in message.get("content") or []:
-                    entry = question_entry(part)
-                    if entry is not None:
-                        result.append(entry)
+                    result.extend(question_entries(part))
                 entry = error_entry(message)
                 if entry is not None:
                     result.append(entry)

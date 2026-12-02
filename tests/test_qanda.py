@@ -31,25 +31,44 @@ def assistant_msg(parts):
 
 class QuestionEntryTest(unittest.TestCase):
     def test_pending(self):
-        entry = baton.question_entry(question_part())
+        entries = baton.question_entries(question_part())
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
         self.assertEqual(entry["role"], "question")
         self.assertEqual(entry["id"], "call_1")
+        self.assertEqual(entry["index"], 0)
         self.assertEqual(entry["header"], "H")
         self.assertEqual(entry["text"], "Q?")
         self.assertTrue(entry["pending"])
         self.assertEqual([o["label"] for o in entry["options"]], ["A", "B"])
 
+    def test_multiple_questions(self):
+        p = question_part()
+        p["state"] = {"status": "running", "input": {"questions": [
+            {"header": "H1", "question": "Q1?", "options": [{"label": "A", "description": ""}]},
+            {"header": "H2", "question": "Q2?", "multiple": True,
+             "options": [{"label": "B", "description": ""}, {"label": "C", "description": ""}]},
+        ]}}
+        entries = baton.question_entries(p)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual([e["text"] for e in entries], ["Q1?", "Q2?"])
+        self.assertEqual([e["index"] for e in entries], [0, 1])
+        self.assertTrue(all(e["pending"] for e in entries))
+        self.assertTrue(entries[1]["multiple"])
+
     def test_answered(self):
-        self.assertFalse(baton.question_entry(question_part(status="answered", executed=True))["pending"])
+        entries = baton.question_entries(question_part(status="answered", executed=True))
+        self.assertEqual(len(entries), 1)
+        self.assertFalse(entries[0]["pending"])
 
     def test_not_question(self):
-        self.assertIsNone(baton.question_entry({"type": "text", "text": "hi"}))
-        self.assertIsNone(baton.question_entry({"type": "tool", "name": "shell", "id": "c"}))
-        self.assertIsNone(baton.question_entry(None))
-        self.assertIsNone(baton.question_entry({
+        self.assertEqual(baton.question_entries({"type": "text", "text": "hi"}), [])
+        self.assertEqual(baton.question_entries({"type": "tool", "name": "shell", "id": "c"}), [])
+        self.assertEqual(baton.question_entries(None), [])
+        self.assertEqual(baton.question_entries({
             "type": "tool", "name": "question", "id": "c",
             "state": {"status": "running", "input": {"questions": []}},
-        }))
+        }), [])
 
 
 class AnswerRouteTest(unittest.TestCase):
