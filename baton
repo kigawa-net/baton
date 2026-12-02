@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.65"
+VERSION = "0.10.66"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3769,10 +3769,10 @@ async function send() {
       state.histIdx = state.hist.length;
       state.histDraft = "";
     }
-    if (state.current.active && !delivery) {
-      setStatus("送信しました。実行中のため、返答は現在の実行が終わってから出ます（すぐ割り込むなら「割り込む」）");
-    } else if (state.current.active && delivery === "steer") {
+    if (data.steered) {
       setStatus("実行中のセッションに割り込みました");
+    } else if (state.current.active && !delivery) {
+      setStatus("送信しました。実行中のため、返答は現在の実行が終わってから出ます（すぐ割り込むなら「割り込む」）");
     } else {
       setStatus("送信しました" + (data.expanded ? "（/" + data.expanded + " を展開）" : ""));
     }
@@ -6024,7 +6024,16 @@ class Handler(BaseHTTPRequestHandler):
             payload["files"] = files
         if body.get("id"):
             payload["id"] = body["id"]
-        if body.get("delivery") in ("steer", "queue"):
+        steered = False
+        if body.get("delivery") == "steer" and how != "new" and session_id in active_sessions():
+            # 実行中への steer は inbox に溜まるだけで割り込まないため、
+            # 先に割り込んでから通常送信する（再送と同じ手順）。
+            try:
+                oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
+                steered = True
+            except RelayError:
+                pass
+        if body.get("delivery") in ("steer", "queue") and not steered:
             payload["delivery"] = body["delivery"]
         if body.get("resume") is not None:
             payload["resume"] = bool(body["resume"])
@@ -6042,6 +6051,7 @@ class Handler(BaseHTTPRequestHandler):
             "itemID": item.get("id"),
             "files": len(files),
             "textLength": len(text),
+            "steered": steered,
         }
 
 

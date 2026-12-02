@@ -90,6 +90,8 @@ class AnswerRouteTest(unittest.TestCase):
         def call(method, path, body=None, timeout=120):
             if path.startswith("/api/session/ses_1/message"):
                 return {"data": messages}
+            if path.startswith("/api/session/active"):
+                return {"data": {}}
             if method == "POST" and path == "/api/session/ses_1/prompt":
                 self.calls.append(body)
                 return {"data": {"id": "msg_x"}}

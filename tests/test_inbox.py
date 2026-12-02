@@ -154,6 +154,8 @@ class ResendTest(unittest.TestCase):
         seen = {}
 
         def fake(method, path, body=None, timeout=120):
+            if path == "/api/session/active":
+                return {"data": {}}
             if path == "/api/session/ses_1/inbox":
                 return {"data": [{"id": "msg_a", "type": "user",
                                    "time": {"created": 1000},

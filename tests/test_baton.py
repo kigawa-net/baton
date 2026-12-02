@@ -181,5 +181,68 @@ class BatonTest(unittest.TestCase):
         self.assertNotIn("directory=", path)
 
 
+class SteerPromptTest(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.original = baton.oc_request
+
+    def tearDown(self):
+        baton.oc_request = self.original
+
+    def fake(self, active_ids, interrupt_ok=True):
+        def call(method, path, body=None, timeout=120.0):
+            self.calls.append((method, path, body))
+            if path.startswith("/api/session/active"):
+                return {"data": {sid: True for sid in active_ids}}
+            if path == "/api/session/ses_1/interrupt":
+                if not interrupt_ok:
+                    raise baton.RelayError("busy", 500)
+                return {"data": {"interrupted": True}}
+            if path == "/api/session/ses_1/prompt":
+                return {"data": {"id": "msg_new"}}
+            raise AssertionError(f"unexpected request: {method} {path}")
+        baton.oc_request = call
+
+    def handler(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        return handler
+
+    def paths(self):
+        return [(m, p) for m, p, _ in self.calls]
+
+    def test_steer_interrupts_busy_session(self):
+        self.fake(["ses_1"])
+        result = self.handler().prompt({"text": "hi", "sessionID": "ses_1", "delivery": "steer"})
+        self.assertTrue(result["steered"])
+        self.assertIn(("POST", "/api/session/ses_1/interrupt"), self.paths())
+        method, path, body = self.calls[-1]
+        self.assertEqual((method, path), ("POST", "/api/session/ses_1/prompt"))
+        self.assertNotIn("delivery", body)
+
+    def test_steer_idle_keeps_delivery(self):
+        self.fake([])
+        result = self.handler().prompt({"text": "hi", "sessionID": "ses_1", "delivery": "steer"})
+        self.assertFalse(result["steered"])
+        self.assertNotIn(("POST", "/api/session/ses_1/interrupt"), self.paths())
+        _, _, body = self.calls[-1]
+        self.assertEqual(body.get("delivery"), "steer")
+
+    def test_queue_never_interrupts(self):
+        self.fake(["ses_1"])
+        result = self.handler().prompt({"text": "hi", "sessionID": "ses_1", "delivery": "queue"})
+        self.assertFalse(result["steered"])
+        self.assertNotIn(("POST", "/api/session/ses_1/interrupt"), self.paths())
+        _, _, body = self.calls[-1]
+        self.assertEqual(body.get("delivery"), "queue")
+
+    def test_interrupt_failure_falls_back_to_steer(self):
+        self.fake(["ses_1"], interrupt_ok=False)
+        result = self.handler().prompt({"text": "hi", "sessionID": "ses_1", "delivery": "steer"})
+        self.assertFalse(result["steered"])
+        _, _, body = self.calls[-1]
+        self.assertEqual(body.get("delivery"), "steer")
+
+
 if __name__ == "__main__":
     unittest.main()
