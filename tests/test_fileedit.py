@@ -37,6 +37,18 @@ class SubpathTest(unittest.TestCase):
             target, norm = baton.resolve_subpath(tmp, inner)
             self.assertEqual(norm, "sub/file.txt")
 
+    def test_subdir_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "proj", "src"))
+            Path(tmp, "proj", "src", "a.txt").write_text("x", encoding="utf-8")
+            root = os.path.join(tmp, "proj")
+            target, norm = baton.resolve_subpath(root, "src/a.txt")
+            self.assertEqual(norm, "src/a.txt")
+            data = baton.list_files(root, ".")
+            self.assertEqual([e["name"] for e in data["entries"]], ["src"])
+            with self.assertRaises(baton.RelayError):
+                baton.resolve_subpath(root, "../other.txt")
+
 
 class FileApiTest(unittest.TestCase):
     def setUp(self):

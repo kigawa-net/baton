@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.32"
+VERSION = "0.10.33"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1906,6 +1906,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="termbox" style="display:none">
       <div class="termbar">
         <span id="term-status" class="muted">未接続</span>
+        <span id="term-cwd" class="muted"></span>
         <button id="term-conn" class="secondary">接続</button>
         <button id="term-close" class="secondary">閉じる</button>
       </div>
@@ -3430,8 +3431,14 @@ function termWsUrl() {
     ? "?cols=" + termUI.term.cols + "&rows=" + termUI.term.rows
     : "?cols=80&rows=24";
   const t = token();
+  const dir = state.current && state.current.directory ? state.current.directory : "";
   return scheme + "://" + location.host + "/terminal/ws" + size
-    + (t ? "&token=" + encodeURIComponent(t) : "");
+    + (t ? "&token=" + encodeURIComponent(t) : "")
+    + (dir ? "&dir=" + encodeURIComponent(dir) : "");
+}
+function termCwdLabel() {
+  const dir = state.current && state.current.directory ? state.current.directory : "";
+  return dir ? shortDir(dir) : "既定ディレクトリ";
 }
 function termStatus(text) { $("term-status").textContent = text; }
 function sendTermResize() {
@@ -3442,6 +3449,7 @@ function sendTermResize() {
 function connectTerm() {
   disconnectTerm();
   termStatus("接続中…");
+  $("term-cwd").textContent = termCwdLabel();
   termUI.term.writeln("接続中…");
   const ws = new WebSocket(termWsUrl());
   ws.binaryType = "arraybuffer";
@@ -3514,7 +3522,14 @@ window.addEventListener("resize", () => {
   termResizeTimer = setTimeout(sendTermResize, 150);
 });
 // --- ファイル編集 ---
-const fileUI = { cwd: ".", file: null };
+const fileUI = { cwd: ".", file: null, root: "" };
+function fileDirParam() {
+  return fileUI.root ? "&dir=" + encodeURIComponent(fileUI.root) : "";
+}
+function fileCwdLabel() {
+  const rel = fileUI.cwd || ".";
+  return fileUI.root ? shortDir(fileUI.root) + " / " + rel : rel;
+}
 function fmtSize(bytes) {
   if (bytes < 1024) return bytes + "B";
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + "KB";
@@ -3528,12 +3543,18 @@ function fileParent(rel) {
   parts.pop();
   return parts.length ? parts.join("/") : ".";
 }
-async function loadFileList(rel) {
+async function loadFileList(rel, root) {
+  if (root !== undefined) {
+    fileUI.root = root || "";
+    fileUI.cwd = ".";
+    fileUI.file = null;
+  }
   try {
     fileStatus("読込中…");
-    const data = await api("/files?path=" + encodeURIComponent(rel || "."));
+    const data = await api("/files?path=" + encodeURIComponent(rel || ".") + fileDirParam());
+    if (data.root) fileUI.root = data.root;
     fileUI.cwd = data.path;
-    $("file-cwd").textContent = data.path;
+    $("file-cwd").textContent = fileCwdLabel();
     const box = $("filelist");
     box.textContent = "";
     if (!data.entries.length) {
@@ -3563,7 +3584,8 @@ async function loadFileList(rel) {
 async function openFile(rel) {
   try {
     fileStatus("読込中…");
-    const data = await api("/file?path=" + encodeURIComponent(rel));
+    const data = await api("/file?path=" + encodeURIComponent(rel) + fileDirParam());
+    if (data.root) fileUI.root = data.root;
     $("filetext").value = data.text;
     fileUI.file = data.path;
     fileStatus(data.path + " · " + fmtSize(data.size) + " · "
@@ -3579,7 +3601,7 @@ async function saveFile() {
   }
   try {
     fileStatus("保存中…");
-    const data = await api("/file", { method: "POST", body: JSON.stringify({ path: fileUI.file, text: $("filetext").value }) });
+    const data = await api("/file", { method: "POST", body: JSON.stringify({ path: fileUI.file, text: $("filetext").value, dir: fileUI.root || undefined }) });
     fileStatus(data.path + " を保存しました（" + fmtSize(data.size) + "）");
     loadFileList(fileUI.cwd);
   } catch (error) {
@@ -3592,7 +3614,7 @@ async function toggleFiles() {
   $("log").style.display = show ? "none" : "";
   $("composerbox").style.display = show ? "none" : "";
   $("termbox").style.display = "none";
-  if (show) loadFileList(fileUI.cwd);
+  if (show) loadFileList(".", state.current && state.current.directory ? state.current.directory : "");
 }
 function closeFiles() {
   $("filebox").style.display = "none";
@@ -3892,11 +3914,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/files":
                 rel = (query.get("path") or [""])[0]
-                self.send_payload(200, list_files(self.server.directory, rel))
+                root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
+                result = list_files(root, rel)
+                result["root"] = root
+                self.send_payload(200, result)
                 return
             if path == "/file" and self.command == "GET":
                 rel = (query.get("path") or [""])[0]
-                self.send_payload(200, read_text_file(self.server.directory, rel))
+                root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
+                result = read_text_file(root, rel)
+                result["root"] = root
+                self.send_payload(200, result)
                 return
             if path == "/terminal/ws":
                 self.terminal_ws_route(parsed.query)
@@ -3935,8 +3963,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, self.set_project_order(body))
                 return
             if path == "/file":
-                self.send_payload(200, write_text_file(
-                    self.server.directory, body.get("path"), body.get("text")))
+                root = validate_directory((body or {}).get("dir")) or self.server.directory
+                result = write_text_file(
+                    root, body.get("path"), body.get("text"))
+                result["root"] = root
+                self.send_payload(200, result)
                 return
             parts = path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
@@ -4168,6 +4199,8 @@ class Handler(BaseHTTPRequestHandler):
     def terminal_ws_route(self, query):
         """GET /terminal/ws を WebSocket に昇格し、PTY を中継する。"""
         try:
+            qs = urllib.parse.parse_qs(query or "")
+            directory = validate_directory((qs.get("dir") or [""])[0]) or self.server.directory
             handshake = ws_handshake_response(self.headers)
         except RelayError as error:
             self.send_payload(error.status, {"error": str(error)})
@@ -4182,10 +4215,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             self.request.sendall(handshake)
-            qs = urllib.parse.parse_qs(query or "")
             cols = clamp_int((qs.get("cols") or ["80"])[0], 80, 10, 300)
             rows = clamp_int((qs.get("rows") or ["24"])[0], 24, 5, 100)
-            run_terminal_session(self.request, self.server.directory, cols, rows)
+            run_terminal_session(self.request, directory, cols, rows)
         except Exception as error:  # noqa: BLE001
             print(f"baton terminal: {error}", file=sys.stderr)
         finally:
