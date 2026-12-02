@@ -40,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.58"
+VERSION = "0.10.59"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2272,6 +2272,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="filebox" style="display:none">
       <div class="termbar">
         <span id="file-cwd" class="muted">.</span>
+        <button id="file-up" class="secondary" title="親ディレクトリへ">上へ</button>
         <button id="file-new" class="secondary">新規</button>
         <button id="file-rename" class="secondary">改名</button>
         <button id="file-del" class="secondary danger">削除</button>
@@ -4296,12 +4297,23 @@ window.addEventListener("resize", () => {
   termResizeTimer = setTimeout(sendTermResize, 150);
 });
 // --- ファイル編集 ---
-const fileUI = { cwd: ".", file: null, root: "" };
+const fileUI = { cwd: ".", file: null, root: "", expanded: {} };
+// --- file path (shared, testable) ---
+function parentDir(path) {
+  if (!path || path === "/") return path || ".";
+  const trimmed = path.replace(/\/+$/, "");
+  const slash = trimmed.lastIndexOf("/");
+  if (slash < 0) return ".";
+  if (slash === 0) return "/";
+  return trimmed.slice(0, slash);
+}
+// --- /file path ---
 function fileDirParam() {
   return fileUI.root ? "&dir=" + encodeURIComponent(fileUI.root) : "";
 }
 function fileCwdLabel() {
-  return fileUI.root ? shortDir(fileUI.root) : "(既定ディレクトリ)";
+  if (!fileUI.root) return "(既定ディレクトリ)";
+  return fileUI.root === "/" ? "/" : shortDir(fileUI.root);
 }
 function fmtSize(bytes) {
   if (bytes < 1024) return bytes + "B";
@@ -4315,8 +4327,20 @@ async function fetchFileEntries(rel) {
   if (data.root) fileUI.root = data.root;
   return data;
 }
-async function renderFileTree() {
-  // ルートを取得して描画し、展開中だったディレクトリを開き直す。
+async function goUpDir() {
+  // いまの起点の親ディレクトリに移動する（セッション外にも遡れる）。
+  if (!fileUI.root) {
+    await renderFileTree();
+    return;
+  }
+  fileUI.root = parentDir(fileUI.root);
+  fileUI.cwd = ".";
+  fileUI.file = null;
+  fileUI.expanded = {};
+  $("filetext").value = "";
+  await renderFileTree();
+}
+async function renderFileTree() {  // ルートを取得して描画し、展開中だったディレクトリを開き直す。
   fileStatus("読込中…");
   try {
     const data = await fetchFileEntries(".");
@@ -4725,6 +4749,7 @@ $("term-conn").onclick = () => {
   else if (termUI.term) connectTerm();
 };
 $("files").onclick = toggleFiles;
+$("file-up").onclick = goUpDir;
 $("model").onclick = openModelDialog;
 $("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
