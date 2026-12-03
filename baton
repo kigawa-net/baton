@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.80"
+VERSION = "0.10.81"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2582,6 +2582,7 @@ INDEX_HTML = r"""<!doctype html>
   <select id="model-select" title="モデル"></select>
   <div class="schedrow">
     <button id="model-cancel" class="secondary">キャンセル</button>
+    <button id="model-default" class="secondary" title="選んだモデルを新規セッションの既定にする">既定に設定</button>
     <button id="model-save" class="primary">変更する</button>
   </div>
 </dialog>
@@ -5387,6 +5388,21 @@ async function saveModel() {
     fail(error);
   }
 }
+async function saveDefaultModel() {
+  const value = $("model-select").value || "";
+  const slash = value.indexOf("/");
+  if (slash < 0) {
+    fail(new Error("モデルを選んでください"));
+    return;
+  }
+  try {
+    setStatus("既定モデルを保存中…");
+    await api("/config", { method: "PATCH", body: JSON.stringify({ default_model: value }) });
+    setStatus("既定モデルに設定しました（新規セッション用）");
+  } catch (error) {
+    fail(error);
+  }
+}
 $("fork").onclick = forkSession;
 $("copyall").onclick = copyAllMessages;
 $("stop").onclick = stopSession;
@@ -5469,6 +5485,7 @@ document.getElementById("inbox-dialog").addEventListener("click", (event) => {
 });
 $("model-cancel").onclick = () => document.getElementById("model-dialog").close();
 $("model-save").onclick = saveModel;
+$("model-default").onclick = saveDefaultModel;
 document.getElementById("model-dialog").addEventListener("click", (event) => {
   if (event.target.id === "model-dialog") event.target.close();
 });
