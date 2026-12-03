@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.97"
+VERSION = "0.10.98"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -646,8 +646,17 @@ def proc_cwd(pid):
     return cwd
 
 
+def proc_cmdline(pid):
+    try:
+        with open("/proc/{}/cmdline".format(pid), "rb") as fp:
+            raw = fp.read().replace(b"\0", b" ").strip()
+    except OSError:
+        return ""
+    return raw.decode("utf-8", "replace")
+
+
 def scan_processes(exclude_pids=()):
-    """{pid: (ppid, tty_nr, cwd)}。読めない項目は省く/None。"""
+    """{pid: (ppid, tty_nr, cwd, cmdline)}。読めない項目は省く/空。"""
     procs = {}
     try:
         pids = os.listdir("/proc")
@@ -663,7 +672,7 @@ def scan_processes(exclude_pids=()):
         if info is None:
             continue
         ppid, tty = info
-        procs[pid] = (ppid, tty, proc_cwd(pid))
+        procs[pid] = (ppid, tty, proc_cwd(pid), proc_cmdline(pid))
     return procs
 
 
@@ -699,18 +708,26 @@ def opencode_server_pid():
     return pid
 
 
+OC_INFRA_MARKERS = ("opencode serve", "opencode-pty")
+
+
+def is_oc_infra(cmdline):
+    """baton/opencode 自体の基盤プロセス（セッション作業ではない）。"""
+    return any(mark in (cmdline or "") for mark in OC_INFRA_MARKERS)
+
+
 def session_has_bg_process(directory, procs, oc_pid, recent):
-    """directory 配下で動く裏プロセスがあるか。
-    opencode 起動の子孫プロセスはいつでも対象。それ以外（切り離し済み）は
-    直近更新のセッションに限り、端末なしプロセスを数える。"""
+    """directory 直下を cwd とする裏プロセスがあるか。
+    opencode 起動の子孫プロセスはいつでも対象（自前の基盤は除く）。
+    それ以外（切り離し済み）は直近更新のセッションに限り、端末なしプロセスを数える。
+    サブディレクトリのプロセスは上位ディレクトリのセッションに付けない。"""
     if not directory or not procs:
         return False
     base = directory.rstrip("/") or "/"
-    if base == "/":
-        return False
-    prefix = base + "/"
-    for pid, (_, tty, cwd) in procs.items():
-        if not cwd or (cwd != base and not cwd.startswith(prefix)):
+    for pid, (_, tty, cwd, cmd) in procs.items():
+        if cwd != base:
+            continue
+        if pid == oc_pid or is_oc_infra(cmd):
             continue
         if oc_pid and is_descendant(pid, oc_pid, procs):
             return True

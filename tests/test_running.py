@@ -207,32 +207,49 @@ class ListLiveTest(unittest.TestCase):
 
 
 class BgProcessTest(unittest.TestCase):
-    def test_dir_match(self):
-        procs = {10: (1, 0, "/a/b"), 11: (1, 0, "/a/b/c"), 12: (1, 0, "/x")}
+    def test_dir_match_exact_only(self):
+        procs = {10: (1, 0, "/a/b", ""), 11: (1, 0, "/a/b/c", ""), 12: (1, 0, "/x", "")}
         self.assertTrue(baton.session_has_bg_process("/a/b", procs, None, True))
         self.assertTrue(baton.session_has_bg_process("/a/b/", procs, None, True))
+        # サブディレクトリのプロセスは上位セッションに付けない（過検出の原因）。
+        self.assertFalse(baton.session_has_bg_process("/a", procs, None, True))
         self.assertFalse(baton.session_has_bg_process("/a/bc", procs, None, True))
-        self.assertFalse(baton.session_has_bg_process("/a", {13: (1, 0, "/a-b")}, None, True))
         self.assertFalse(baton.session_has_bg_process(None, procs, None, True))
         self.assertFalse(baton.session_has_bg_process("", procs, None, True))
         self.assertFalse(baton.session_has_bg_process("/a/b", {}, None, True))
-        self.assertFalse(baton.session_has_bg_process("/", procs, None, True))
 
     def test_recent_gate(self):
-        procs = {10: (1, 0, "/a/b")}
+        procs = {10: (1, 0, "/a/b", "")}
         self.assertTrue(baton.session_has_bg_process("/a/b", procs, None, True))
         self.assertFalse(baton.session_has_bg_process("/a/b", procs, None, False))
 
     def test_tty_gated_for_orphans(self):
-        procs = {10: (1, 5, "/a/b")}
+        procs = {10: (1, 5, "/a/b", "")}
         self.assertFalse(baton.session_has_bg_process("/a/b", procs, None, True))
 
     def test_descendant_ignores_gates(self):
-        procs = {100: (1, 0, "/"), 10: (100, 5, "/a/b")}
+        procs = {100: (1, 0, "/", "init"), 10: (100, 5, "/a/b", "train")}
         self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, False))
 
+    def test_oc_infra_excluded(self):
+        procs = {100: (1, 0, "/", "opencode serve"),
+                 101: (100, 0, "/a/b", "opencode-pty helper"),
+                 10: (101, 0, "/a/b", "sleep 30")}
+        # 自前の基盤（server本体・pty）は対象外。子孫のsleepは対象。
+        self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, False))
+        procs_only_infra = {100: (1, 0, "/", "opencode serve"),
+                            101: (100, 0, "/a/b", "opencode-pty helper")}
+        self.assertFalse(baton.session_has_bg_process("/a/b", procs_only_infra, 100, True))
+
+    def test_is_oc_infra(self):
+        self.assertTrue(baton.is_oc_infra("/home/x/.opencode/bin/opencode serve --service"))
+        self.assertTrue(baton.is_oc_infra("/home/x/.cache/opencode/bin/opencode-pty/0.5/opencode-pty"))
+        self.assertFalse(baton.is_oc_infra("target/release/nexyra-cli serve"))
+        self.assertFalse(baton.is_oc_infra(""))
+        self.assertFalse(baton.is_oc_infra(None))
+
     def test_is_descendant(self):
-        procs = {100: (1, 0, "/"), 10: (100, 0, "/a"), 11: (10, 0, "/a")}
+        procs = {100: (1, 0, "/", ""), 10: (100, 0, "/a", ""), 11: (10, 0, "/a", "")}
         self.assertTrue(baton.is_descendant(11, 100, procs))
         self.assertTrue(baton.is_descendant(10, 100, procs))
         self.assertFalse(baton.is_descendant(11, 999, procs))
@@ -261,7 +278,7 @@ class BgProcessTest(unittest.TestCase):
             try:
                 procs = baton.scan_processes(exclude_pids={os.getpid()})
                 self.assertIn(proc.pid, procs)
-                _, _, cwd = procs[proc.pid]
+                _, _, cwd, _ = procs[proc.pid]
                 self.assertEqual(cwd, tmp)
             finally:
                 proc.kill()
