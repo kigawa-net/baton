@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.88"
+VERSION = "0.10.89"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -5028,6 +5028,7 @@ async function openTerm() {
   termUI.fit.fit();
   if (!termConnected()) connectTerm();
   else sendTermResize();
+  termUI.term.focus();
 }
 async function toggleTerminal() {
   const show = !termOpen();
@@ -5734,7 +5735,7 @@ $("reserve-save").onclick = reserveFromComposer;
 $("terminal").onclick = toggleTerminal;
 $("term-conn").onclick = () => {
   if (termConnected()) disconnectTerm();
-  else if (termUI.term) connectTerm();
+  else if (termUI.term) { connectTerm(); termUI.term.focus(); }
 };
 $("files").onclick = toggleFiles;
 $("file-jump").addEventListener("keydown", (event) => {
