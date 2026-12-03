@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.77"
+VERSION = "0.10.78"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2281,13 +2281,18 @@ INDEX_HTML = r"""<!doctype html>
   .chips { display:flex; flex-wrap:wrap; gap:6px; }
   .chips:empty { display:none; }
   .chips button { width:auto; padding:2px 7px; font-size:11px; }
+  .attachtags { display:flex; flex-wrap:wrap; gap:6px; }
+  .attachtags:empty { display:none; }
+  .attachtags span { font-size:11px; color:var(--accent); background:var(--input); border:1px solid var(--line); border-radius:4px; padding:2px 7px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .composer details { font-size:12px; color:var(--muted); }
   .composer details textarea { min-height:44px; width:100%; margin:3px 0 6px; }
   .sendrow { display:flex; justify-content:flex-end; align-items:center; gap:8px; flex-wrap:wrap; }
+  .sendrow.tools { padding-top:2px; border-top:1px solid var(--line); }
+  .sendrow.tools select, .sendrow.tools button { font-size:12px; padding:4px 10px; }
   .sendrow select { width:auto; font-size:12px; padding:4px 6px; max-width:200px; }
   .sendrow button { width:auto; font-size:13px; padding:6px 14px; }
-  .sendrow #status { margin-right:auto; }
-  #status { font-size:12px; flex:1 1 100%; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; order:-1; }
+  .sendrow #send { min-width:96px; }
+  #status { font-size:12px; flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; margin-right:auto; }
   #status:empty { display:none; }
   #reservebox { display:grid; gap:6px; }
   #termbox { flex:1; min-height:0; display:flex; flex-direction:column; }
@@ -2485,6 +2490,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="composer" id="composerbox">
       <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。画像の貼り付け可。先頭が /review なら定型プロンプトに展開"></textarea>
       <div class="chips" id="chips"></div>
+      <div class="attachtags" id="attachtags"></div>
       <details>
         <summary>添付（ファイル・URL・クリップボード）</summary>
         <label>ファイル（1行1件。絶対パスか、セッションのディレクトリからの相対パス）</label>
@@ -2493,8 +2499,7 @@ INDEX_HTML = r"""<!doctype html>
         <textarea id="urls" placeholder="https://example.com/article"></textarea>
         <label class="check"><input id="clip" type="checkbox"> サーバーのクリップボードを本文末尾に足す</label>
       </details>
-      <div class="sendrow">
-        <span id="status" class="muted"></span>
+      <div class="sendrow tools">
         <select id="model-sel" title="使うモデル"><option>モデル</option></select>
         <select id="delivery" title="実行中のセッションへの送り方">
           <option value="">自動</option>
@@ -2502,10 +2507,13 @@ INDEX_HTML = r"""<!doctype html>
           <option value="steer">割り込む</option>
         </select>
         <input id="picker" type="file" multiple style="display:none">
-        <button id="attach" class="secondary" title="ファイルを選択して添付">📎</button>
+        <button id="attach" class="secondary" title="ファイルを選択して添付">📎 添付</button>
         <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
         <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
-        <button id="send" class="primary" disabled>送信</button>
+      </div>
+      <div class="sendrow">
+        <span id="status" class="muted"></span>
+        <button id="send" class="primary">送信 ↵</button>
       </div>
       <div id="reservebox" style="display:none">
         <div class="schedrow">
@@ -2621,6 +2629,22 @@ const state = { sessions: [], projects: [], current: null, poll: null, searchTim
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
 function fail(error) { setStatus("失敗: " + (error && error.message ? error.message : error)); }
+function renderAttachTags() {
+  const box = $("attachtags");
+  if (!box) return;
+  box.textContent = "";
+  const lines = (v) => (v || "").split("\n").map((s) => s.trim()).filter(Boolean);
+  const items = [];
+  for (const p of lines($("files").value)) items.push("📎 " + p);
+  for (const u of lines($("urls").value)) items.push("🔗 " + u);
+  if ($("clip").checked) items.push("📋 クリップボード");
+  for (const text of items) {
+    const span = document.createElement("span");
+    span.textContent = text;
+    span.title = text;
+    box.appendChild(span);
+  }
+}
 
 // --- request errors (shared, testable) ---
 const ERR_BANNER_THRESHOLD = 2;
@@ -4137,6 +4161,7 @@ async function send() {
     $("files").value = "";
     $("urls").value = "";
     $("clip").checked = false;
+    renderAttachTags();
     if (state.current) {
       state.hist = histPush(state.hist, text);
       histSave(state.current.id, state.hist, localStorage);
@@ -5168,6 +5193,9 @@ for (const id of ["new-title", "new-dir"]) {
     }
   });
 }
+$("files").addEventListener("input", renderAttachTags);
+$("urls").addEventListener("input", renderAttachTags);
+$("clip").addEventListener("change", renderAttachTags);
 $("send").onclick = send;
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
@@ -5337,6 +5365,7 @@ async function uploadFiles(fileList) {
     const paths = (data.files || []).map((f) => f.path);
     const cur = $("files").value;
     $("files").value = (cur && !cur.endsWith("\n") ? cur + "\n" : cur) + paths.join("\n") + "\n";
+    renderAttachTags();
     setStatus(paths.length + "件を添付しました");
   } catch (error) {
     fail(error);
