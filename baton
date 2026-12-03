@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.107"
+VERSION = "0.10.108"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -760,17 +760,57 @@ def session_has_bg_process(directory, procs, oc_pid, recent):
     return False
 
 
+def disabled_model_keys():
+    """設定で disabled: true になっているモデルの (providerID, id) を返す。
+
+    OpenCode の設定画面で無効化したモデルは /api/config のドキュメントに
+    `disabled: true` として入るが、/api/model の enabled には反映されない。
+    ドキュメントは優先度の低い順なので、後で出た値を優先する。
+    """
+    try:
+        data = oc_request("GET", "/api/config", timeout=30)
+    except Exception:
+        return set()
+    if isinstance(data, dict):
+        docs = data.get("data")
+    else:
+        docs = data
+    if not isinstance(docs, list):
+        return set()
+    state = {}
+    for doc in docs:
+        info = doc.get("info") if isinstance(doc, dict) else None
+        if not isinstance(info, dict):
+            continue
+        for key in ("providers", "provider"):
+            providers = info.get(key)
+            if not isinstance(providers, dict):
+                continue
+            for provider_id, provider in providers.items():
+                models = provider.get("models") if isinstance(provider, dict) else None
+                if not isinstance(models, dict):
+                    continue
+                for model_id, config in models.items():
+                    if isinstance(config, dict) and "disabled" in config:
+                        state[(provider_id, model_id)] = bool(config.get("disabled"))
+    return {key for key, disabled in state.items() if disabled}
+
+
 def list_models():
     """利用可能なモデル一覧。[{providerID, id, name}]。
 
-    無効化したモデル（enabled=false / status=deprecated）は選択肢に出さない。
+    無効化したモデル（enabled=false / status=deprecated / 設定で disabled）は
+    選択肢に出さない。
     """
     data = oc_request("GET", "/api/model", timeout=30)
+    disabled = disabled_model_keys()
     out = []
     for m in (data or {}).get("data") or []:
         if not isinstance(m, dict) or not m.get("id") or not m.get("providerID"):
             continue
         if m.get("enabled") is False or m.get("status") == "deprecated":
+            continue
+        if (m.get("providerID"), m.get("id")) in disabled:
             continue
         out.append({"providerID": m.get("providerID"), "id": m.get("id"),
                     "name": m.get("name") or m.get("id")})

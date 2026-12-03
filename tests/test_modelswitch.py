@@ -12,26 +12,33 @@ loader.exec_module(baton)
 
 
 class ListModelsTest(unittest.TestCase):
-    def test_mapping_and_skip_invalid(self):
+    def patch(self, models, config=None):
         orig = baton.oc_request
-        baton.oc_request = lambda method, path, body=None, timeout=120: {"data": [
+
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/config":
+                return config if config is not None else []
+            if path == "/api/model":
+                return {"data": models}
+            raise AssertionError(f"unexpected: {method} {path}")
+        baton.oc_request = fake
+        self.addCleanup(setattr, baton, "oc_request", orig)
+
+    def test_mapping_and_skip_invalid(self):
+        self.patch([
             {"providerID": "p1", "id": "m1", "name": "M1"},
             {"providerID": "p1", "id": "", "name": "bad"},
             {"nope": True},
             {"providerID": "p2", "id": "m2"},
-        ]}
-        try:
-            out = baton.list_models()
-        finally:
-            baton.oc_request = orig
+        ])
+        out = baton.list_models()
         self.assertEqual(out["models"], [
             {"providerID": "p1", "id": "m1", "name": "M1"},
             {"providerID": "p2", "id": "m2", "name": "m2"}
         ])
 
     def test_skip_disabled_and_deprecated(self):
-        orig = baton.oc_request
-        baton.oc_request = lambda method, path, body=None, timeout=120: {"data": [
+        self.patch([
             {"providerID": "p1", "id": "on", "name": "On", "enabled": True,
              "status": "active"},
             {"providerID": "p1", "id": "off", "name": "Off", "enabled": False,
@@ -39,12 +46,50 @@ class ListModelsTest(unittest.TestCase):
             {"providerID": "p1", "id": "old", "name": "Old", "enabled": True,
              "status": "deprecated"},
             {"providerID": "p1", "id": "plain", "name": "Plain"},
-        ]}
-        try:
-            out = baton.list_models()
-        finally:
-            baton.oc_request = orig
+        ])
+        out = baton.list_models()
         self.assertEqual([m["id"] for m in out["models"]], ["on", "plain"])
+
+    def test_skip_config_disabled(self):
+        # 設定画面の無効化は /api/config に disabled:true として入る。
+        # /api/model 側は enabled:true のままなので、設定を見て除外する。
+        self.patch(
+            [
+                {"providerID": "opencode", "id": "keep", "name": "Keep",
+                 "enabled": True, "status": "active"},
+                {"providerID": "opencode", "id": "hide", "name": "Hide",
+                 "enabled": True, "status": "active"},
+            ],
+            config=[
+                {"type": "document", "info": {"providers": {"opencode": {
+                    "models": {"hide": {"disabled": True}}}}}},
+                {"type": "directory", "path": "/tmp"},
+            ],
+        )
+        out = baton.list_models()
+        self.assertEqual([m["id"] for m in out["models"]], ["keep"])
+
+    def test_config_reenable_wins(self):
+        # 後に出たドキュメント（高優先）の disabled:false を優先する。
+        self.patch(
+            [{"providerID": "p1", "id": "m1", "name": "M1"}],
+            config=[
+                {"info": {"providers": {"p1": {"models": {"m1": {"disabled": True}}}}}},
+                {"info": {"providers": {"p1": {"models": {"m1": {"disabled": False}}}}}},
+            ],
+        )
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
+
+    def test_config_failure_keeps_list(self):
+        orig = baton.oc_request
+
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/config":
+                raise baton.RelayError("boom", 500)
+            return {"data": [{"providerID": "p1", "id": "m1", "name": "M1"}]}
+        baton.oc_request = fake
+        self.addCleanup(setattr, baton, "oc_request", orig)
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
 
 
 class SessionModelTest(unittest.TestCase):
