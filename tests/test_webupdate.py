@@ -24,7 +24,7 @@ class WebUpdateTest(unittest.TestCase):
         for element_id in [
             "new-title", "new-dir", "create", "create-cancel", "create-dialog",
             "token", "search", "archived", "flat", "running", "sessions", "log", "text",
-            "send", "delivery", "status", "title", "meta",
+            "send", "delivery", "status", "title", "meta", "backlist",
             "rename", "archive", "link", "copyall", "stop", "remove", "settings", "notify", "moremenu",
             "update-banner", "update-now", "update-msg", "health", "chips",
             "files", "urls", "clip",
@@ -49,6 +49,14 @@ class WebUpdateTest(unittest.TestCase):
     def test_dialog_hidden_when_closed(self):
         html = baton.index_html()
         self.assertIn("dialog#create-dialog:not([open])", html)
+
+    def test_mobile_view_switch(self):
+        html = baton.index_html()
+        head = html.split("<script>")[0]
+        self.assertIn('id="backlist"', head)
+        self.assertIn("body.chat-open aside", head)
+        self.assertIn("body.chat-open main", head)
+        self.assertIn("#backlist { display:none; }", head)
 
     def test_initial_loading_placeholders(self):
         html = baton.index_html()

@@ -1,0 +1,55 @@
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+START = "// --- mobile view (shared, testable) ---"
+END = "// --- /mobile view ---"
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class MobileViewTest(unittest.TestCase):
+    def test_chat_open_toggle(self):
+        block = SOURCE[SOURCE.index(START) + len(START):SOURCE.index(END)]
+        script = block + r'''
+const classes = new Set();
+const searchFocused = { value: false };
+const fakeDocument = {
+  body: { classList: { toggle: (name, on) => { on ? classes.add(name) : classes.delete(name); } } },
+  getElementById: (id) => {
+    if (id !== "search") throw new Error("unexpected id " + id);
+    return { focus: () => { searchFocused.value = true; } };
+  },
+};
+let cleared = 0;
+function clearSelection() { cleared += 1; }
+const document = fakeDocument;
+function check(name, actual, expected) {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    console.error(name + " failed: got " + JSON.stringify(actual));
+    process.exit(1);
+  }
+}
+setChatOpen(true);
+check("add", [...classes], ["chat-open"]);
+setChatOpen(true);
+check("idempotent", [...classes], ["chat-open"]);
+setChatOpen(false);
+check("remove", [...classes], []);
+backToList();
+check("back-clears", cleared, 1);
+check("back-focus", searchFocused.value, true);
+check("back-no-chat", [...classes], []);
+console.log("mobileview OK");
+'''
+        # clearSelection はテスト側の定義を使うため、抽出ブロック内の
+        # 参照を差し替えずにそのまま連結する（関数宣言の巻き上げで解決）。
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("mobileview OK", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
