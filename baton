@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.92"
+VERSION = "0.10.93"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3303,6 +3303,8 @@ function renderSessions() {
     header.onclick = () => {
       state.treeCollapsed[group.id] = !state.treeCollapsed[group.id];
       try { localStorage.setItem("baton-tree", JSON.stringify(state.treeCollapsed)); } catch (error) {}
+      usageRecord(localStorage, "ui:project-toggle");
+      usageRecordServer("ui:project-toggle");
       renderSessions();
     };
     const caret = document.createElement("span");
@@ -3354,7 +3356,11 @@ function renderSessions() {
       }
       item.appendChild(title);
       item.appendChild(meta);
-      item.onclick = () => selectSession(session.id);
+      item.onclick = () => {
+        usageRecord(localStorage, "ui:session-select");
+        usageRecordServer("ui:session-select");
+        selectSession(session.id);
+      };
       kids.appendChild(item);
     }
     box.appendChild(kids);
@@ -4652,7 +4658,11 @@ function renderSchedules() {
     meta.textContent = "次回 " + (fmtSchedTime(item.nextRun) || "?") + " · " + last;
     button.appendChild(title);
     button.appendChild(meta);
-    button.onclick = () => editSchedule(item.id);
+    button.onclick = () => {
+      usageRecord(localStorage, "ui:sched-open");
+      usageRecordServer("ui:sched-open");
+      editSchedule(item.id);
+    };
     box.appendChild(button);
   }
 }
@@ -4963,6 +4973,8 @@ const USAGE_LABELS = {
   "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答",
   "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
+  "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
+  "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成",
 };
 function usageRecordServer(key) {
   // サーバー保存は裏で。失敗しても操作には影響させない（赤帯も出さない）。
@@ -5610,6 +5622,16 @@ document.getElementById("moremenu").addEventListener("keydown", (event) => {
   else next = (at + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
   items[next].focus();
 });
+document.getElementById("moremenu").querySelector("summary").addEventListener("click", () => {
+  const menu = document.getElementById("moremenu");
+  // details の toggle 後に開いていれば記録する。
+  setTimeout(() => {
+    if (menu.open) {
+      usageRecord(localStorage, "ui:menu");
+      usageRecordServer("ui:menu");
+    }
+  }, 0);
+});
 document.getElementById("moremenu").querySelector("summary").addEventListener("keydown", (event) => {
   if (event.key === "ArrowDown") {
     event.preventDefault();
@@ -5632,7 +5654,11 @@ document.getElementById("config-detail").addEventListener("close", () => configS
 $("config-save").onclick = () => saveConfig(false);
 $("config-restart").onclick = () => saveConfig(true);
 $("create").onclick = createSession;
-$("open-create").onclick = openCreateModal;
+$("open-create").onclick = () => {
+  usageRecord(localStorage, "ui:session-create");
+  usageRecordServer("ui:session-create");
+  openCreateModal();
+};
 $("create-cancel").onclick = () => document.getElementById("create-dialog").close();
 $("exec-close").onclick = () => document.getElementById("exec-dialog").close();
 $("exec-copy").onclick = () => copyText($("exec-out").textContent || "");
