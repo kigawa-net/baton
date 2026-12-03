@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.82"
+VERSION = "0.10.83"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2512,6 +2512,7 @@ INDEX_HTML = r"""<!doctype html>
       </details>
       <div class="sendrow tools">
         <select id="model-sel" title="使うモデル"><option>モデル</option></select>
+        <button id="model-pin" class="secondary" title="選んだモデルを新規セッションの既定にする">既定</button>
         <select id="delivery" title="実行中のセッションへの送り方">
           <option value="">自動</option>
           <option value="queue">キュー</option>
@@ -2587,7 +2588,6 @@ INDEX_HTML = r"""<!doctype html>
   <select id="model-select" title="モデル"></select>
   <div class="schedrow">
     <button id="model-cancel" class="secondary">キャンセル</button>
-    <button id="model-default" class="secondary" title="選んだモデルを新規セッションの既定にする">既定に設定</button>
     <button id="model-save" class="primary">変更する</button>
   </div>
 </dialog>
@@ -5432,7 +5432,7 @@ async function saveModel() {
   }
 }
 async function saveDefaultModel() {
-  const value = $("model-select").value || "";
+  const value = $("model-sel").value || "";
   const slash = value.indexOf("/");
   if (slash < 0) {
     fail(new Error("モデルを選んでください"));
@@ -5528,7 +5528,7 @@ document.getElementById("inbox-dialog").addEventListener("click", (event) => {
 });
 $("model-cancel").onclick = () => document.getElementById("model-dialog").close();
 $("model-save").onclick = saveModel;
-$("model-default").onclick = saveDefaultModel;
+$("model-pin").onclick = saveDefaultModel;
 document.getElementById("model-dialog").addEventListener("click", (event) => {
   if (event.target.id === "model-dialog") event.target.close();
 });

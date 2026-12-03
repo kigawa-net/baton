@@ -41,7 +41,8 @@ class WebUpdateTest(unittest.TestCase):
             "reserve-once-row", "reserve-when", "reserve-repeat-row",
             "reserve-preset", "reserve-cron", "reserve-save", "reserve-status",
             "upd-ver", "upd-check", "upd-status",
-            "model-dialog", "model-current", "model-select", "model-cancel", "model-default", "model-save",
+            "model-dialog", "model-current", "model-select", "model-cancel", "model-save",
+            "model-sel", "model-pin",
         ]:
             self.assertIn(f'id="{element_id}"', head, element_id)
 
