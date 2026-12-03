@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.93"
+VERSION = "0.10.94"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2550,9 +2550,11 @@ INDEX_HTML = r"""<!doctype html>
             <button id="copyall" class="secondary" disabled>会話をコピー</button>
             <button id="link" class="secondary" disabled>リンクをコピー</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
+            <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
             <div class="menusec">表示・ツール</div>
             <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
             <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
+            <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
             <button id="notify" class="secondary" title="バックグラウンド通知: オフ">通知: オフ</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
             <div class="menusec danger">危険</div>
@@ -2689,8 +2691,6 @@ INDEX_HTML = r"""<!doctype html>
         </select>
         <input id="picker" type="file" multiple style="display:none">
         <button id="attach" class="secondary" title="ファイルを選択して添付">📎 添付</button>
-        <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
-        <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
       </div>
       <div class="sendrow">
         <span id="status" class="muted"></span>
