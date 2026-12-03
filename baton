@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.108"
+VERSION = "0.10.109"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -58,6 +58,7 @@ SCHEDULES_FILE = CONFIG_DIR / "schedules.json"
 SCHED_ID_RE = re.compile(r"^sch[0-9A-Za-z_-]+$")
 SCHED_LOCK = threading.Lock()
 ORDER_FILE = CONFIG_DIR / "projects-order.json"
+MODELS_FILE = CONFIG_DIR / "models.json"
 
 DEFAULT_SHORTCUTS = {
     "review": {
@@ -796,14 +797,33 @@ def disabled_model_keys():
     return {key for key, disabled in state.items() if disabled}
 
 
+def load_model_allowlist():
+    """models.json の allow を読む。無い/空/壊れているときは None（全件表示）。
+
+    形式: {"allow": ["providerID/id", ...]}
+    指定したモデルだけを選択肢に残す。空リストは「絞り込みなし」とみなす。
+    """
+    try:
+        data = json.loads(MODELS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    items = data.get("allow") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return None
+    keys = {item.strip() for item in items
+            if isinstance(item, str) and item.strip()}
+    return keys or None
+
+
 def list_models():
     """利用可能なモデル一覧。[{providerID, id, name}]。
 
     無効化したモデル（enabled=false / status=deprecated / 設定で disabled）は
-    選択肢に出さない。
+    選択肢に出さない。models.json に allow があればそれだけに絞る。
     """
     data = oc_request("GET", "/api/model", timeout=30)
     disabled = disabled_model_keys()
+    allow = load_model_allowlist()
     out = []
     for m in (data or {}).get("data") or []:
         if not isinstance(m, dict) or not m.get("id") or not m.get("providerID"):
@@ -811,6 +831,8 @@ def list_models():
         if m.get("enabled") is False or m.get("status") == "deprecated":
             continue
         if (m.get("providerID"), m.get("id")) in disabled:
+            continue
+        if allow is not None and f"{m.get('providerID')}/{m.get('id')}" not in allow:
             continue
         out.append({"providerID": m.get("providerID"), "id": m.get("id"),
                     "name": m.get("name") or m.get("id")})

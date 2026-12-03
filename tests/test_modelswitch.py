@@ -1,5 +1,7 @@
 import importlib.machinery
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +14,13 @@ loader.exec_module(baton)
 
 
 class ListModelsTest(unittest.TestCase):
+    def setUp(self):
+        orig = baton.MODELS_FILE
+        tmp = tempfile.TemporaryDirectory()
+        baton.MODELS_FILE = Path(tmp.name) / "models.json"
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(setattr, baton, "MODELS_FILE", orig)
+
     def patch(self, models, config=None):
         orig = baton.oc_request
 
@@ -89,6 +98,34 @@ class ListModelsTest(unittest.TestCase):
             return {"data": [{"providerID": "p1", "id": "m1", "name": "M1"}]}
         baton.oc_request = fake
         self.addCleanup(setattr, baton, "oc_request", orig)
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
+
+    def write_allow(self, value):
+        baton.MODELS_FILE.write_text(json.dumps(value), encoding="utf-8")
+
+    def test_allowlist(self):
+        self.patch([
+            {"providerID": "p1", "id": "m1", "name": "M1"},
+            {"providerID": "p1", "id": "m2", "name": "M2"},
+            {"providerID": "p2", "id": "m3", "name": "M3"},
+        ])
+        self.write_allow({"allow": ["p1/m2", "p2/m3", "p9/missing"]})
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]],
+                         ["m2", "m3"])
+
+    def test_allowlist_plain_list(self):
+        self.patch([{"providerID": "p1", "id": "m1", "name": "M1"}])
+        self.write_allow(["p1/m1"])
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
+
+    def test_allowlist_empty_means_all(self):
+        self.patch([{"providerID": "p1", "id": "m1", "name": "M1"}])
+        self.write_allow({"allow": []})
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
+
+    def test_allowlist_broken_means_all(self):
+        self.patch([{"providerID": "p1", "id": "m1", "name": "M1"}])
+        baton.MODELS_FILE.write_text("{broken", encoding="utf-8")
         self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
 
 
