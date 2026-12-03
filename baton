@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.94"
+VERSION = "0.10.95"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2390,6 +2390,7 @@ INDEX_HTML = r"""<!doctype html>
   .actions { display:flex; gap:6px; flex-wrap:wrap; }
   .actions details.menu { position:relative; }
   .actions details.menu > summary { list-style:none; cursor:pointer; background:var(--input); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; font-size:12px; }
+  .actions details.menu > summary.hasbadge { color:var(--accent); font-weight:700; border-color:var(--accent); }
   .actions details.menu > summary::-webkit-details-marker { display:none; }
   .actions details.menu > summary::marker { content:""; }
   .actions details.menu[open] > summary { background:var(--line); }
@@ -2538,7 +2539,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="actions">
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
-        <button id="inbox" class="secondary" disabled title="送信待ちの一覧">待機</button>
+        <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
         <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
         <details id="moremenu" class="menu">
           <summary title="その他の操作">︙</summary>
@@ -2551,9 +2552,9 @@ INDEX_HTML = r"""<!doctype html>
             <button id="link" class="secondary" disabled>リンクをコピー</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
             <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
+            <button id="inbox" class="secondary" disabled title="送信待ちの一覧">待機</button>
             <div class="menusec">表示・ツール</div>
             <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
-            <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
             <button id="notify" class="secondary" title="バックグラウンド通知: オフ">通知: オフ</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
@@ -3385,9 +3386,20 @@ function isActiveNow(session) {
   if (session.active) return true;
   return !!(state.current && state.current.id === session.id && state.messageRunning);
 }
+function syncMenuBadge() {
+  // 送信待ちがあるときは ︙ に件数を出し、メニュー内の存在に気づけるようにする。
+  const summary = document.querySelector("#moremenu > summary");
+  if (!summary) return;
+  summary.textContent = "︙" + (state.inboxCount ? " " + state.inboxCount : "");
+  summary.title = state.inboxCount
+    ? "その他の操作（送信待ち " + state.inboxCount + "件あり）"
+    : "その他の操作";
+  summary.classList.toggle("hasbadge", !!state.inboxCount);
+}
 function updateHeader() {
   const session = state.current;
   const buttons = ["rename", "move", "archive", "link", "copyall", "fork", "model", "inbox", "remove", "send"];
+  syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
     $("meta").textContent = "";
