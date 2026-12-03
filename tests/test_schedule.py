@@ -75,6 +75,17 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(marked["scheduleCount"], 1)
         self.assertEqual(marked["scheduled"]["nextRun"], "2030-01-01T08:00")
 
+    def test_session_busy_time(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        plain = handler.simplify_session({"id": "ses_1", "title": "T"}, False)
+        self.assertIsNone(plain.get("busy"))
+        busy = handler.simplify_session(
+            {"id": "ses_1", "title": "T", "time": {"busy": 1796193541821, "idle": 1796193000000}},
+            {"ses_1"})
+        self.assertTrue(busy["active"])
+        self.assertEqual(busy["busy"], 1796193541821)
+
     def test_on_busy(self):
         self.assertEqual(baton.resolve_delivery("queue", True), ("send", None))
         self.assertEqual(baton.resolve_delivery("queue", False), ("send", None))

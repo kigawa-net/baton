@@ -23,7 +23,7 @@ class WebUpdateTest(unittest.TestCase):
         head = html.split("<script>")[0]
         for element_id in [
             "new-title", "new-dir", "create", "create-cancel", "create-dialog",
-            "token", "search", "archived", "sessions", "log", "text",
+            "token", "search", "archived", "flat", "running", "sessions", "log", "text",
             "send", "delivery", "status", "title", "meta",
             "rename", "archive", "link", "copyall", "stop", "remove", "settings", "notify", "moremenu",
             "update-banner", "update-now", "update-msg", "health", "chips",

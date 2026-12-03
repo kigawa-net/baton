@@ -2341,6 +2341,7 @@ INDEX_HTML = r"""<!doctype html>
       <input id="search" type="text" placeholder="タイトルで検索">
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
       <label class="check"><input id="flat" type="checkbox"> フラット</label>
+      <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
     </div>
 
     <div id="sessions" class="sessions"><div class="empty">読込中…</div></div>
@@ -2954,13 +2955,39 @@ function setFlatView(flat) {
     else localStorage.removeItem("baton-flat");
   } catch (error) {}
 }
+function isRunningOnly() {
+  try { return localStorage.getItem("baton-running") === "1"; } catch (error) { return false; }
+}
+function setRunningOnly(on) {
+  try {
+    if (on) localStorage.setItem("baton-running", "1");
+    else localStorage.removeItem("baton-running");
+  } catch (error) {}
+}
+// --- running filter (shared, testable) ---
+function countActive(sessions, isActive) {
+  let n = 0;
+  for (const s of sessions || []) if (isActive(s)) n += 1;
+  return n;
+}
+function filterRunning(sessions, isActive) {
+  return (sessions || []).filter((s) => isActive(s));
+}
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.floor((ms || 0) / 1000));
+  if (s < 60) return s + "秒";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "分";
+  return Math.floor(m / 60) + "時間" + (m % 60 ? (m % 60) + "分" : "");
+}
+// --- /running filter ---
 // --- /session tree ---
 
 
 
 // --- render skip (shared, testable) ---
-function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer) {
-  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0)];
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly) {
+  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0"];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
   parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory,
@@ -2991,16 +3018,18 @@ function renderSessions() {
   const readState = loadReadState(localStorage);
   const currentId = state.current ? state.current.id : null;
   const flat = isFlatView();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer);
+  const runningOnly = isRunningOnly();
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly);
   if (sig === state.sessionsSig) return;
   state.sessionsSig = sig;
   const box = $("sessions");
   const scrollTop = box.scrollTop;
   box.textContent = "";
-  if (!state.sessions.length) {
+  const visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
+  if (!visible.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = "セッションがありません";
+    empty.textContent = state.sessions.length ? "実行中のセッションはありません" : "セッションがありません";
     box.appendChild(empty);
     document.title = "Baton";
     return;
@@ -3008,12 +3037,13 @@ function renderSessions() {
   let hasUnread = false;
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s), active: isActiveNow(s), pending: isPendingQ(s.id) });
-  const groups = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), flat)
+  const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
     .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
   for (const group of groups) {
     const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
     if (unread > 0) hasUnread = true;
+    const running = countActive(group.sessions, isActiveNow);
     if (!flat) {
     const header = document.createElement("div");
     header.className = "treenode" + (unread > 0 ? " unread" : "");
@@ -3059,7 +3089,7 @@ function renderSessions() {
     };
     const label = document.createElement("span");
     label.className = "t";
-    label.textContent = group.name + " (" + group.sessions.length + ")" + (unread > 0 ? " ●" + unread : "");
+    label.textContent = group.name + " (" + group.sessions.length + ")" + (unread > 0 ? " ●" + unread : "") + (running > 0 ? " ▶" + running : "");
     header.appendChild(caret);
     header.appendChild(label);
     box.appendChild(header);
@@ -3087,8 +3117,10 @@ function renderSessions() {
       }
       const meta = document.createElement("div");
       meta.className = "d";
+      const active = isActiveNow(session);
       meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
-        + (session.archived ? " · アーカイブ" : "");
+        + (session.archived ? " · アーカイブ" : "")
+        + (active && session.busy ? " · 実行中 " + fmtElapsed(Date.now() - session.busy) : "");
       if (session.scheduled) {
         const next = fmtSchedTime(session.scheduled.nextRun);
         if (next) meta.textContent += " · 次回 " + next;
@@ -5509,6 +5541,10 @@ $("flat").addEventListener("change", () => {
   setFlatView($("flat").checked);
   renderSessions();
 });
+$("running").addEventListener("change", () => {
+  setRunningOnly($("running").checked);
+  renderSessions();
+});
 function autogrow() {
   const ta = $("text");
   ta.style.height = "auto";
@@ -5549,6 +5585,7 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { syncNotifyButton(); });
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
+  await safe(async () => { $("running").checked = isRunningOnly(); });
   await safe(loadHealth);
   await safe(loadShortcuts);
   await safe(async () => loadSessions(true));
@@ -6079,6 +6116,7 @@ class Handler(BaseHTTPRequestHandler):
             "updated": times.get("updated"),
             "viewed": times.get("viewed"),
             "archived": bool(times.get("archived")),
+            "busy": times.get("busy"),
             "active": running,
             "scheduled": (describe_schedule(schedules[0]) if schedules else None),
             "scheduleCount": len(schedules or []),
