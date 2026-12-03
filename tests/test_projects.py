@@ -73,6 +73,8 @@ check("before", moveProjectOrder(["a", "b", "c"], "c", "a", false), ["c", "a", "
 check("after", moveProjectOrder(["a", "b", "c"], "a", "c", true), ["b", "c", "a"]);
 check("after-mid", moveProjectOrder(["a", "b", "c"], "a", "b", true), ["b", "a", "c"]);
 check("same", moveProjectOrder(["a", "b"], "a", "a", false), null);
+check("noop-before", moveProjectOrder(["a", "b", "c"], "a", "b", false), null);
+check("noop-after", moveProjectOrder(["a", "b", "c"], "c", "b", true), null);
 check("unknown-target", moveProjectOrder(["a", "b"], "b", "z", false), null);
 console.log("order OK");
 '''

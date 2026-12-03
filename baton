@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.100"
+VERSION = "0.10.101"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3120,6 +3120,7 @@ function moveProjectOrder(ids, dragId, targetId, after) {
   if (at < 0) return null;
   if (after) at += 1;
   list.splice(at, 0, dragId);
+  if (list.length === (ids || []).length && list.every((id, i) => id === ids[i])) return null;
   return list;
 }
 // --- /project order ---
