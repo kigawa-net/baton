@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.78"
+VERSION = "0.10.79"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2624,7 +2624,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3212,21 +3212,30 @@ async function selectSession(id) {
   renderSessions();
   syncComposerModel();
   const log = $("log");
-  log.textContent = "";
-  const loading = document.createElement("div");
-  loading.className = "empty";
-  loading.textContent = "読込中…";
-  log.appendChild(loading);
+  // 切替直後は前の会話を残し、遅いときだけ読込中を出す（速い取得での点滅防止）。
+  if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   state.messagesSig = null;
+  state.loadTimer = setTimeout(() => {
+    state.loadTimer = null;
+    if (!state.current || state.current.id !== id) return;
+    const cur = $("log");
+    cur.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "empty";
+    loading.textContent = "読込中…";
+    cur.appendChild(loading);
+  }, 250);
   try { await loadMessages(); } catch (error) {
     fail(error);
-    if (log.querySelector(".empty") && !log.querySelector(".msg")) {
+    if (state.current && state.current.id === id && log.querySelector(".empty") && !log.querySelector(".msg")) {
       log.textContent = "";
       const empty = document.createElement("div");
       empty.className = "empty";
       empty.textContent = "読み込みに失敗しました";
       log.appendChild(empty);
     }
+  } finally {
+    if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   }
   startPolling();
   focusComposer();
@@ -3234,6 +3243,7 @@ async function selectSession(id) {
 
 function clearSelection() {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
+  if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   state.messageRunning = false;
   state.notifyInit = null;
   state.current = null;
@@ -3257,7 +3267,9 @@ function clearSelection() {
 
 async function loadMessages() {
   if (!state.current) return;
-  const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=3000");
+  const sid = state.current.id;
+  const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000");
+  if (!state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
