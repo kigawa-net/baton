@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.84"
+VERSION = "0.10.85"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -4860,12 +4860,26 @@ function connectTerm() {
     termUI.term.write(new Uint8Array(event.data));
   };
   ws.onclose = (event) => {
-    termStatus("未接続" + (event && event.code ? " (" + event.code + ")" : ""));
+    const code = event && event.code ? event.code : 0;
+    const reason = termCloseReason(code);
+    termStatus("未接続" + (code ? " (" + code + (reason ? ": " + reason : "") + ")" : ""));
+    if (termUI.term && code && code !== 1000 && reason) termUI.term.writeln("[" + reason + "]");
     $("term-conn").textContent = "接続";
     if (termUI.ws === ws) termUI.ws = null;
   };
   ws.onerror = () => termStatus("接続エラー");
 }
+// --- term close reason (shared, testable) ---
+function termCloseReason(code) {
+  if (code === 1000) return "正常終了";
+  if (code === 1001) return "サーバー再起動などで切断";
+  if (code === 1006) return "接続が切れました（ネットワーク・サーバー停止）";
+  if (code === 1011) return "サーバー内部エラー";
+  if (code === 1012) return "サーバー再起動中";
+  if (code === 1013) return "使用枠が一杯です（別タブのターミナルを閉じて再接続）";
+  return "";
+}
+// --- /term close reason ---
 function disconnectTerm() {
   if (termUI.ws) {
     try { termUI.ws.close(); } catch (error) {}

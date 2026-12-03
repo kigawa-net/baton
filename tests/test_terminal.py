@@ -143,5 +143,34 @@ class PtyTest(unittest.TestCase):
             self.assertIn(b"hello", out)
 
 
+@unittest.skipUnless(__import__("shutil").which("node"), "node is required")
+class TermCloseReasonTest(unittest.TestCase):
+    def test_reasons(self):
+        import subprocess
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+        start = "// --- term close reason (shared, testable) ---"
+        end = "// --- /term close reason ---"
+        block = source[source.index(start) + len(start):source.index(end)]
+        script = block + r'''
+function check(name, actual, expected) {
+  if (actual !== expected) {
+    console.error(name + " failed: got " + JSON.stringify(actual));
+    process.exit(1);
+  }
+}
+check("normal", termCloseReason(1000), "正常終了");
+check("gone", termCloseReason(1001), "サーバー再起動などで切断");
+check("abnormal", termCloseReason(1006), "接続が切れました（ネットワーク・サーバー停止）");
+check("internal", termCloseReason(1011), "サーバー内部エラー");
+check("restart", termCloseReason(1012), "サーバー再起動中");
+check("busy", termCloseReason(1013), "使用枠が一杯です（別タブのターミナルを閉じて再接続）");
+check("unknown", termCloseReason(4000), "");
+console.log("termclosereason OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("termclosereason OK", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
