@@ -24,6 +24,7 @@ class QuestionMultiTest(unittest.TestCase):
         block = SOURCE[SOURCE.index(START) + len(START):SOURCE.index(END)]
         script = block + "\n"
         script += extract_function(SOURCE, "answerQuestion")
+        script += extract_function(SOURCE, "submitGroupAnswers")
         script += extract_function(SOURCE, "appendQuestionUI")
         script += r'''
 function check(name, actual, expected) {
@@ -42,9 +43,18 @@ function makeEl(tag) {
     addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
     listeners: {},
     querySelectorAll(sel) {
+      if (sel === ":scope > .qitem") return this.children.filter((c) => c.className === "qitem");
       const m = sel.match(/^button\[aria-pressed="([^"]+)"\]$/);
       if (!m) return [];
       return this.children.filter((c) => c.tag === "button" && c.attrs["aria-pressed"] === m[1]);
+    },
+    querySelector(sel) {
+      if (sel === ".qopts") return this.children.find((c) => c.className === "qopts") || null;
+      if (sel === ".qfree input") {
+        const free = this.children.find((c) => c.className === "qfree");
+        return free ? (free.children.find((c) => c.tag === "input") || null) : null;
+      }
+      return null;
     },
   };
   return el;
@@ -101,6 +111,60 @@ async function main() {
   // pure helpers
   check("collect-empty", collectSelectedLabels(null), []);
   check("toggle-nil", toggleOptionButton(null), false);
+  check("combine", combineGroupAnswers([
+    {header: "H1", labels: ["A"], free: ""},
+    {header: "H2", labels: ["B", "C"], free: ""},
+  ]), {text: "【H1】\nA\n\n【H2】\nB\nC"});
+  check("combine-free", combineGroupAnswers([{header: "", labels: ["A"], free: "手入力"}]),
+    {text: "【質問1】\n手入力"});
+  check("combine-missing", combineGroupAnswers([{header: "H1", labels: [], free: " "}]), {missing: 0});
+  check("combine-empty", combineGroupAnswers([]), {text: ""});
+
+  // group card: defer UI (toggles only, free input without send)
+  const gbox = makeEl("div");
+  appendQuestionUI(gbox, { id: "g", index: 0, pending: true, multiple: false,
+    options: [{ label: "A" }, { label: "B" }] }, true);
+  check("defer-opts", gbox.children[0].children.length, 2);
+  check("defer-pressed", gbox.children[0].children[0].attrs["aria-pressed"], "false");
+  check("defer-free", gbox.children[1].children.length, 1);
+  check("defer-free-tag", gbox.children[1].children[0].tag, "input");
+
+  // group submit: answers collected from all items into one call
+  const qgroup = [
+    { id: "g", index: 0, header: "H1", pending: true, multiple: false,
+      options: [{ label: "A" }, { label: "B" }] },
+    { id: "g", index: 1, header: "H2", pending: true, multiple: false,
+      options: [{ label: "C" }] },
+  ];
+  const card = makeEl("div");
+  for (const q of qgroup) {
+    const item = makeEl("div");
+    item.className = "qitem";
+    appendQuestionUI(item, q, true);
+    card.appendChild(item);
+  }
+  card.children[0].children[0].children[0].onclick(); // H1: A
+  card.children[1].children[0].children[0].onclick(); // H2: C
+  card.children[1].children[1].children[0].value = ""; // free empty
+  await submitGroupAnswers(card, qgroup, makeEl("button"));
+  check("group-calls", calls.length, 1);
+  check("group-callid", calls[0].callID, "g");
+  check("group-label", calls[0].label, "【H1】\nA\n\n【H2】\nC");
+  calls.length = 0;
+
+  // group submit: free text wins over toggles
+  card.children[0].children[1].children[0].value = "直接入力";
+  await submitGroupAnswers(card, qgroup, makeEl("button"));
+  check("group-free-calls", calls.length, 1);
+  check("group-free-label", calls[0].label, "【H1】\n直接入力\n\n【H2】\nC");
+  calls.length = 0;
+  card.children[0].children[1].children[0].value = "";
+
+  // group submit: missing answer blocks the call
+  card.children[1].children[0].children[0].onclick(); // H2: C off
+  await submitGroupAnswers(card, qgroup, makeEl("button"));
+  check("group-missing-no-call", calls.length, 0);
+  check("group-missing-status", statuses[statuses.length - 1], "すべての質問に回答してください");
   console.log("qmulti OK");
 }
 main().catch((e) => { console.error("ERR " + (e && e.stack)); process.exit(1); });

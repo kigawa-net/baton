@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.105"
+VERSION = "0.10.106"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2552,6 +2552,8 @@ INDEX_HTML = r"""<!doctype html>
   .qfree button { width:auto; font-size:12px; flex:none; }
   .qitem { display:grid; gap:6px; }
   .qitem + .qitem { border-top:1px solid var(--line); margin-top:10px; padding-top:10px; }
+  .qsubmit { margin-top:10px; display:flex; }
+  .qsubmit button { width:auto; }
   .qitem .qhead { font-size:12px; font-weight:bold; }
   #filepreview { display:grid; gap:8px; margin:8px 0; }
   #filepreview video, #filepreview img { max-width:100%; max-height:50vh; border-radius:6px; background:#000; }
@@ -4359,13 +4361,26 @@ function toggleOptionButton(button) {
   button.setAttribute("aria-pressed", on ? "false" : "true");
   return !on;
 }
+function combineGroupAnswers(answers) {
+  // 同じ呼び出しの複数質問への回答を1通にまとめる。
+  // answers は [{header, labels, free}] の配列。未回答があれば {missing} を返す。
+  const blocks = [];
+  for (let i = 0; i < (answers || []).length; i++) {
+    const a = answers[i] || {};
+    const text = ((a.free || "").trim() || (a.labels || []).join("\n")).trim();
+    if (!text) return {missing: i};
+    const head = ((a.header || "").trim()) || ("質問" + (i + 1));
+    blocks.push("【" + head + "】\n" + text);
+  }
+  return {text: blocks.join("\n\n")};
+}
 // --- /question multi ---
-function appendQuestionUI(box, qmsg) {
+function appendQuestionUI(box, qmsg, defer) {
   if (qmsg.pending) {
     if (qmsg.options && qmsg.options.length) {
       const opts = document.createElement("div");
       opts.className = "qopts";
-      if (qmsg.multiple) {
+      if (qmsg.multiple && !defer) {
         for (const opt of qmsg.options) {
           const b = document.createElement("button");
           b.className = "secondary";
@@ -4388,6 +4403,19 @@ function appendQuestionUI(box, qmsg) {
           answerQuestion(qmsg.id, labels.join("\n"), submit, qmsg.index);
         };
         opts.appendChild(submit);
+      } else if (defer) {
+        // グループ回答の一部としては選択だけ受け付け、送信はカード下部のボタンにまとめる。
+        // ここで即答すると同じ呼び出しの2件目が 409 になり回答できないため。
+        for (const opt of qmsg.options) {
+          const b = document.createElement("button");
+          b.className = "secondary";
+          b.textContent = opt.label || "(無題)";
+          b.title = opt.description || "";
+          b.setAttribute("aria-pressed", "false");
+          b.dataset.label = opt.label || "";
+          b.onclick = () => { toggleOptionButton(b); };
+          opts.appendChild(b);
+        }
       } else {
         for (const opt of qmsg.options) {
           const b = document.createElement("button");
@@ -4405,6 +4433,12 @@ function appendQuestionUI(box, qmsg) {
     const input = document.createElement("input");
     input.type = "text";
     input.placeholder = "自由に入力して回答";
+    if (defer) {
+      // 送信はグループ回答にまとめる（単独送信は付けない）。
+      free.appendChild(input);
+      box.appendChild(free);
+      return;
+    }
     const sendBtn = document.createElement("button");
     sendBtn.className = "secondary";
     sendBtn.textContent = "送信";
@@ -4426,6 +4460,32 @@ function appendQuestionUI(box, qmsg) {
     done.textContent = "回答済み";
     box.appendChild(done);
   }
+}
+
+async function submitGroupAnswers(card, qgroup, button) {
+  // 同じ呼び出しの複数質問を1通にまとめて回答する。opencode の質問ツールは
+  // 呼び出し単位で応答を受け付けるため、1件ずつ送ると2件目が 409 になる。
+  if (!state.current) return;
+  const items = card && card.querySelectorAll
+    ? Array.from(card.querySelectorAll(":scope > .qitem")) : [];
+  const answers = [];
+  (qgroup || []).forEach((q, i) => {
+    if (!q || !q.pending) return;
+    const item = items[i];
+    const opts = item && item.querySelector ? item.querySelector(".qopts") : null;
+    const input = item && item.querySelector ? item.querySelector(".qfree input") : null;
+    answers.push({
+      header: q.header,
+      labels: collectSelectedLabels(opts),
+      free: input && typeof input.value === "string" ? input.value : "",
+    });
+  });
+  const combined = combineGroupAnswers(answers);
+  if (combined.missing !== undefined) {
+    setStatus("すべての質問に回答してください");
+    return;
+  }
+  await answerQuestion(qgroup[0].id, combined.text, button);
 }
 
 function renderMessages(messages) {
@@ -4485,8 +4545,18 @@ function renderMessages(messages) {
           qb.textContent = q.text || "";
         }
         item.appendChild(qb);
-        appendQuestionUI(item, q);
+        appendQuestionUI(item, q, true);
         div.appendChild(item);
+      }
+      if (qgroup.some((q) => q && q.pending)) {
+        const submit = document.createElement("div");
+        submit.className = "qsubmit";
+        const btn = document.createElement("button");
+        btn.className = "primary";
+        btn.textContent = "まとめて回答";
+        btn.onclick = () => submitGroupAnswers(div, qgroup, btn);
+        submit.appendChild(btn);
+        div.appendChild(submit);
       }
       return div;
     }
@@ -5973,6 +6043,7 @@ document.addEventListener("click", (event) => {
   let key = null;
   if (t.closest(".qopts")) key = "ui:q-answer";
   else if (t.closest(".qfree")) key = "ui:q-free";
+  else if (t.closest(".qsubmit")) key = "ui:q-answer";
   else if (t.classList.contains("copybtn")) {
     key = t.textContent.trim() === "分岐" ? "ui:msg-fork" : "ui:msg-copy";
   }
