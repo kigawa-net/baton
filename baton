@@ -2645,11 +2645,47 @@ function setStatus(text) { $("status").textContent = text || ""; }
 function fail(error) { setStatus("失敗: " + (error && error.message ? error.message : error)); }
 
 // --- usage (shared, testable) ---
+const USAGE_LOG_KEY = "baton-usage-log";
+const USAGE_LOG_MAX = 500;
+function usageLoadLog(store) {
+  try {
+    const data = JSON.parse(store.getItem(USAGE_LOG_KEY) || "[]");
+    return Array.isArray(data) ? data.filter((e) => e && typeof e.t === "number" && typeof e.k === "string") : [];
+  } catch (error) { return []; }
+}
+function usageLog(store, key, at) {
+  const log = usageLoadLog(store);
+  log.push({t: at || Date.now(), k: key});
+  while (log.length > USAGE_LOG_MAX) log.shift();
+  try { store.setItem(USAGE_LOG_KEY, JSON.stringify(log)); } catch (error) {}
+  return log.length;
+}
+function usageDay(timestamp) {
+  return new Date(timestamp).toISOString().slice(0, 10);
+}
+function usageStats(store) {
+  const log = usageLoadLog(store);
+  const byKey = {};
+  const byDay = {};
+  for (const e of log) {
+    byKey[e.k] = (byKey[e.k] || 0) + 1;
+    const day = usageDay(e.t);
+    byDay[day] = (byDay[day] || 0) + 1;
+  }
+  return {
+    total: log.length,
+    since: log.length ? log[0].t : null,
+    byKey: Object.entries(byKey).sort((a, b) => b[1] - a[1]),
+    byDay: Object.entries(byDay).sort((a, b) => b[0].localeCompare(a[0])).slice(0, 14),
+    recent: log.slice(-10).reverse(),
+  };
+}
 function usageRecord(store, key) {
   let data = {};
   try { data = JSON.parse(store.getItem("baton-usage") || "{}") || {}; } catch (error) { data = {}; }
   data[key] = (data[key] || 0) + 1;
   try { store.setItem("baton-usage", JSON.stringify(data)); } catch (error) {}
+  usageLog(store, key);
   return data[key];
 }
 function usageTop(store, limit) {
@@ -2657,7 +2693,10 @@ function usageTop(store, limit) {
   try { data = JSON.parse(store.getItem("baton-usage") || "{}") || {}; } catch (error) { data = {}; }
   return Object.entries(data).sort((a, b) => b[1] - a[1]).slice(0, limit || 20);
 }
-function usageReset(store) { try { store.removeItem("baton-usage"); } catch (error) {} }
+function usageReset(store) {
+  try { store.removeItem("baton-usage"); } catch (error) {}
+  try { store.removeItem(USAGE_LOG_KEY); } catch (error) {}
+}
 // --- /usage ---
 function renderAttachTags() {
   const box = $("attachtags");
@@ -4732,20 +4771,44 @@ const USAGE_LABELS = {
   "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
   "ui:file-del": "ファイル削除", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
+  "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
+  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替",
+  "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
+  "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答",
+  "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:upd-check": "更新チェック",
+  "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
 };
 function renderUsage() {
   const box = $("cfg-usage");
   if (!box) return;
-  const rows = usageTop(localStorage, 15);
+  const stats = usageStats(localStorage);
   box.textContent = "";
-  if (!rows.length) {
+  if (!stats.total) {
     box.textContent = "まだ記録がありません（ボタンを押すと集計されます）";
     return;
   }
-  for (const [key, count] of rows) {
+  const head = document.createElement("div");
+  head.textContent = "合計 " + stats.total + "件" + (stats.since ? "（" + usageDay(stats.since) + "〜）" : "");
+  box.appendChild(head);
+  for (const [key, count] of stats.byKey.slice(0, 15)) {
     const div = document.createElement("div");
     div.textContent = (USAGE_LABELS[key] || key) + " × " + count;
     box.appendChild(div);
+  }
+  if (stats.byDay.length > 1) {
+    const days = document.createElement("div");
+    days.textContent = "日別: " + stats.byDay.slice(0, 7).map(([d, n]) => d.slice(5) + "×" + n).join(" / ");
+    box.appendChild(days);
+  }
+  if (stats.recent.length) {
+    const recent = document.createElement("div");
+    recent.textContent = "直近: " + stats.recent.slice(0, 5).map((e) => {
+      const t = new Date(e.t);
+      const hh = String(t.getHours()).padStart(2, "0");
+      const mm = String(t.getMinutes()).padStart(2, "0");
+      return hh + ":" + mm + " " + (USAGE_LABELS[e.k] || e.k);
+    }).join(" / ");
+    box.appendChild(recent);
   }
 }
 function closeConfig() {
@@ -5354,10 +5417,30 @@ for (const id of ["send", "attach", "rewind", "reserve-toggle", "reserve-save", 
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
     "file-save", "file-new", "file-rename", "file-del",
-    "config-save", "model-save"]) {
+    "config-save", "model-save", "term-conn", "upd-check",
+    "sched-preset", "reserve-preset"]) {
   const el = document.getElementById(id);
   if (el) el.addEventListener("click", () => usageRecord(localStorage, "ui:" + id));
 }
+for (const id of ["model-sel", "delivery", "reserve-mode", "reserve-target", "reserve-onbusy",
+    "sched-mode", "sched-onbusy", "flat", "archived"]) {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("change", () => usageRecord(localStorage, "ui:" + id));
+}
+$("search").addEventListener("change", () => usageRecord(localStorage, "ui:search"));
+$("file-jump").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") usageRecord(localStorage, "ui:file-jump");
+});
+// 動的ボタン（発言コピー/分岐・質問回答）は委譲で拾う。id付きは上で記録済みのため除外。
+document.addEventListener("click", (event) => {
+  const t = event.target && event.target.closest ? event.target.closest("button") : null;
+  if (!t || t.id) return;
+  if (t.closest(".qopts")) usageRecord(localStorage, "ui:q-answer");
+  else if (t.closest(".qfree")) usageRecord(localStorage, "ui:q-free");
+  else if (t.classList.contains("copybtn")) {
+    usageRecord(localStorage, t.textContent.trim() === "分岐" ? "ui:msg-fork" : "ui:msg-copy");
+  }
+});
 $("usage-reset").onclick = () => { usageReset(localStorage); renderUsage(); };
 $("send").onclick = send;
 $("rename").onclick = renameSession;

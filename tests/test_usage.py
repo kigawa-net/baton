@@ -29,6 +29,18 @@ check("limit", usageTop(store, 1), [["ui:send", 2]]);
 usageReset(store);
 check("reset", usageTop(store, 5), []);
 check("broken-json", usageRecord({getItem: () => "{bad", setItem: () => { throw new Error("x"); }}, "ui:send"), 1);
+check("day", usageDay(Date.UTC(2026, 11, 3, 15, 0, 0)), "2026-12-03");
+usageReset(store);
+for (let i = 0; i < 505; i++) usageLog(store, "ui:send", Date.UTC(2026, 11, 3) + i * 1000);
+const stats = usageStats(store);
+check("cap", stats.total, 500);
+check("recent-first", stats.recent[0].k, "ui:send");
+check("byday", stats.byDay, [["2026-12-03", 500]]);
+usageLog(store, "ui:stop", Date.UTC(2026, 11, 4));
+const stats2 = usageStats(store);
+check("twodays", stats2.byDay, [["2026-12-04", 1], ["2026-12-03", 499]]);
+check("bykey", stats2.byKey, [["ui:send", 499], ["ui:stop", 1]]);
+check("since", typeof stats2.since, "number");
 console.log("usage OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
