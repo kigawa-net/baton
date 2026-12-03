@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.88"
+VERSION = "0.10.89"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2332,8 +2332,11 @@ INDEX_HTML = r"""<!doctype html>
   .md ul, .md ol { margin:.4em 0 .8em; padding-left:1.6em; }
   .md li { margin:.25em 0; }
   .md code { background:#181d18; padding:1px 4px; border-radius:4px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.92em; }
-  .md pre { background:#181d18; padding:12px 14px; border-radius:6px; overflow:auto; margin:.6em 0 .8em; }
+  .md pre { background:#181d18; padding:12px 14px; border-radius:6px; overflow:auto; margin:.6em 0 .8em; position:relative; }
   .md pre code { background:none; padding:0; }
+  .md pre .copybtn { position:absolute; top:6px; right:6px; font-size:11px; padding:2px 8px; border-radius:4px; background:#2a312a; color:var(--muted); border:1px solid var(--line); cursor:pointer; opacity:0; transition:opacity .15s; }
+  .md pre:hover .copybtn, .md pre:focus-within .copybtn { opacity:1; }
+  .md pre .copybtn:focus-visible { opacity:1; }
   .md blockquote { border-left:3px solid var(--line); margin:.6em 0; padding:.2em 0 .2em 12px; color:var(--muted); }
   .md a { color:var(--blue); }
   .md table { border-collapse:collapse; margin:.5em 0; display:block; overflow:auto; }
@@ -3897,6 +3900,25 @@ async function copyMessage(text, button) {
   if (!ok) setStatus("コピーできませんでした");
 }
 
+// --- code copy (shared, testable) ---
+function decorateCodeBlocks(container) {
+  if (!container || !container.querySelectorAll) return;
+  const blocks = container.querySelectorAll("pre");
+  for (const pre of blocks) {
+    if (pre.querySelector(":scope > .copybtn")) continue;
+    const code = pre.querySelector("code");
+    if (!code) continue;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copybtn";
+    btn.textContent = "コピー";
+    btn.title = "コードをコピー";
+    btn.onclick = () => copyMessage(code.textContent, btn);
+    pre.insertBefore(btn, pre.firstChild);
+  }
+}
+// --- /code copy ---
+
 async function forkSession() {
   if (!state.current) return;
   try {
@@ -4100,6 +4122,7 @@ function renderMessages(messages) {
         qb.className = "md";
         try {
           qb.innerHTML = renderMarkdown(q.text || "");
+          decorateCodeBlocks(qb);
         } catch (error) {
           qb.textContent = q.text || "";
         }
@@ -4113,6 +4136,7 @@ function renderMessages(messages) {
     body.className = "md";
     try {
       body.innerHTML = renderMarkdown(message.text || "");
+      decorateCodeBlocks(body);
     } catch (error) {
       body.textContent = message.text || "";
     }
