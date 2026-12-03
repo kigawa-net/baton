@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.103"
+VERSION = "0.10.104"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -407,6 +407,17 @@ def delete_inbox_item(session_id, item_id):
         raise RelayError("itemID の形式が不正です。", 400)
     oc_request("DELETE", f"/api/session/{session_id}/inbox/{item_id}", timeout=15)
     return {"sessionID": session_id, "itemID": item_id, "ok": True}
+
+
+def session_has_finished(session):
+    """OpenCode が完了を記録済みか（最終 run の後に idle が書かれている）。
+    完了済みなら裏プロセスや取り残しツールがあっても終了扱いにし、
+    一覧の実行中表示に復活させない。"""
+    times = session.get("time") or {}
+    busy = times.get("busy") or 0
+    idle = times.get("idle") or 0
+    return (isinstance(busy, (int, float)) and isinstance(idle, (int, float))
+            and busy > 0 and idle >= busy)
 
 
 def session_is_running(session, active_ids, now_ms=None):
@@ -6845,7 +6856,10 @@ class Handler(BaseHTTPRequestHandler):
         oc_checked = False
         for session in sessions:
             running = session_is_running(session, active, now_ms)
-            if not running and not (session.get("time") or {}).get("archived"):
+            # OpenCode が完了を記録済みなら裏付け検査をしない
+            # （置きっぱなしのプロセス等で終了済みが復活するのを防ぐ）。
+            if not running and not session_has_finished(session) \
+                    and not (session.get("time") or {}).get("archived"):
                 updated = (session.get("time") or {}).get("updated") or 0
                 recent_msg = (isinstance(updated, (int, float))
                               and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000)

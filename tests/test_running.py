@@ -134,6 +134,17 @@ class ListLiveTest(unittest.TestCase):
             {"type": "assistant", "id": "m1", "content": [tool_part()]}])
         self.assertTrue(out[0]["active"])
 
+    def test_finished_session_ignores_stale_signals(self):
+        # 完了記録あり（idle >= busy）なら、取り残しツールがあっても
+        # 一覧検査をせず終了扱い。/message 取得もしない。
+        now_ms = int(time.time() * 1000)
+        sessions = [{"id": "ses_1", "time": {"busy": now_ms - 600_000, "idle": now_ms - 300_000,
+                                             "updated": now_ms - 60_000}}]
+        out, paths = self.run_list(sessions, [
+            {"type": "assistant", "id": "m1", "content": [tool_part()]}])
+        self.assertFalse(out[0]["active"])
+        self.assertFalse(any("/message?" in p for p in paths))
+
     def test_old_updated_skips_fetch(self):
         now_ms = int(time.time() * 1000)
         sessions = [{"id": "ses_1", "time": {"busy": 0, "idle": 0,
@@ -250,6 +261,16 @@ class BgProcessTest(unittest.TestCase):
         old = now_ms - (baton.STALE_BUSY_SECONDS + 60) * 1000
         self.assertFalse(baton.session_is_running(
             {"id": "s1", "time": {"busy": old, "idle": old - 1000}}, set(), now_ms))
+
+    def test_has_finished(self):
+        now_ms = int(time.time() * 1000)
+        self.assertTrue(baton.session_has_finished(
+            {"id": "s", "time": {"busy": now_ms - 600_000, "idle": now_ms - 300_000}}))
+        self.assertFalse(baton.session_has_finished(
+            {"id": "s", "time": {"busy": now_ms - 300_000, "idle": now_ms - 600_000}}))
+        self.assertFalse(baton.session_has_finished({"id": "s", "time": {}}))
+        self.assertFalse(baton.session_has_finished(
+            {"id": "s", "time": {"busy": "x", "idle": 1}}))
 
     def test_oc_infra_excluded(self):
         procs = {100: (1, 0, "/", "opencode serve"),
