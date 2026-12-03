@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.102"
+VERSION = "0.10.103"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -409,15 +409,23 @@ def delete_inbox_item(session_id, item_id):
     return {"sessionID": session_id, "itemID": item_id, "ok": True}
 
 
-def session_is_running(session, active_ids):
+def session_is_running(session, active_ids, now_ms=None):
     """実行中かどうか。/active 集合に入っていない実行も拾うため、
-    最終 idle より後に run が始まっている（busy > idle）場合も実行中とみなす。"""
+    最終 idle より後に run が始まっている（busy > idle）場合も実行中とみなす。
+    ただし OpenCode が idle を書き損ねることがあるため、busy が古い
+    （STALE_BUSY_SECONDS 超）は終了済みとみなす。"""
     if session.get("id") in active_ids:
         return True
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
     times = session.get("time") or {}
     busy = times.get("busy") or 0
     idle = times.get("idle") or 0
-    return isinstance(busy, (int, float)) and isinstance(idle, (int, float)) and busy > idle
+    if not (isinstance(busy, (int, float)) and isinstance(idle, (int, float))):
+        return False
+    if not busy > idle:
+        return False
+    return 0 <= now_ms - busy <= STALE_BUSY_SECONDS * 1000
 
 
 def validate_directory(value):
@@ -606,6 +614,8 @@ def error_entry(message):
 
 LIVE_CHECK_SECONDS = 300
 BG_PROCESS_SECONDS = 1800
+# busy > idle がこの秒数より古ければ、OpenCode の書き損ねとみなして終了扱い。
+STALE_BUSY_SECONDS = 1800
 
 
 def session_has_live_work(session_id):
@@ -718,10 +728,13 @@ def is_oc_infra(cmdline):
 
 def session_has_bg_process(directory, procs, oc_pid, recent):
     """directory 直下を cwd とする裏プロセスがあるか。
-    opencode 起動の子孫プロセスはいつでも対象（自前の基盤は除く）。
-    それ以外（切り離し済み）は直近更新のセッションに限り、端末なしプロセスを数える。
-    サブディレクトリのプロセスは上位ディレクトリのセッションに付けない。"""
+    opencode 起動の子孫プロセスも、切り離し済みと同様に直近更新の
+    セッションに限る（置きっぱなしの開発サーバ等で永遠に実行中扱いに
+    しないため）。自前の基盤は除く。サブディレクトリのプロセスは
+    上位ディレクトリのセッションに付けない。"""
     if not directory or not procs:
+        return False
+    if not recent:
         return False
     base = directory.rstrip("/") or "/"
     for pid, (_, tty, cwd, cmd) in procs.items():
@@ -731,7 +744,7 @@ def session_has_bg_process(directory, procs, oc_pid, recent):
             continue
         if oc_pid and is_descendant(pid, oc_pid, procs):
             return True
-        if recent and tty == 0:
+        if tty == 0:
             return True
     return False
 
@@ -6831,7 +6844,7 @@ class Handler(BaseHTTPRequestHandler):
         oc_pid = None
         oc_checked = False
         for session in sessions:
-            running = session_is_running(session, active)
+            running = session_is_running(session, active, now_ms)
             if not running and not (session.get("time") or {}).get("archived"):
                 updated = (session.get("time") or {}).get("updated") or 0
                 recent_msg = (isinstance(updated, (int, float))

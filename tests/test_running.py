@@ -28,7 +28,13 @@ class RunningTest(unittest.TestCase):
 
     def test_busy_after_idle(self):
         # /active に無くても busy > idle なら実行中（Velink 事例）。
-        self.assertTrue(baton.session_is_running(session("s1", busy=200, idle=100), set()))
+        # ただし busy が古い（書き損ね）場合は終了扱い。
+        now_ms = int(time.time() * 1000)
+        self.assertTrue(baton.session_is_running(
+            session("s1", busy=now_ms - 60_000, idle=now_ms - 120_000), set(), now_ms))
+        self.assertFalse(baton.session_is_running(
+            session("s1", busy=now_ms - 3600_000, idle=now_ms - 3700_000), set(), now_ms))
+        self.assertTrue(baton.session_is_running({"id": "s1"}, {"s1"}, now_ms))
 
     def test_idle_after_busy(self):
         self.assertFalse(baton.session_is_running(session("s1", busy=100, idle=200), set()))
@@ -183,7 +189,7 @@ class ListLiveTest(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
-    def test_opencode_descendant_marks_running_regardless_of_age(self):
+    def test_opencode_descendant_requires_recent(self):
         import os
         import subprocess
         now_ms = int(time.time() * 1000)
@@ -195,9 +201,16 @@ class ListLiveTest(unittest.TestCase):
             baton.opencode_server_pid = lambda: os.getpid()
             try:
                 self.assertTrue(wait_proc_cwd(proc.pid, tmp))
+                # 置きっぱなし（更新が古い）は実行中扱いにしない。
                 sessions = [{"id": "ses_9", "location": {"directory": tmp},
                              "time": {"busy": 0, "idle": 0,
                                       "updated": now_ms - 3600_000}}]
+                out, _ = self.run_list(sessions, [])
+                self.assertFalse(out[0]["active"])
+                # 直近更新なら従来通り実行中。
+                sessions = [{"id": "ses_9", "location": {"directory": tmp},
+                             "time": {"busy": 0, "idle": 0,
+                                      "updated": now_ms - 60_000}}]
                 out, _ = self.run_list(sessions, [])
                 self.assertTrue(out[0]["active"])
             finally:
@@ -227,16 +240,24 @@ class BgProcessTest(unittest.TestCase):
         procs = {10: (1, 5, "/a/b", "")}
         self.assertFalse(baton.session_has_bg_process("/a/b", procs, None, True))
 
-    def test_descendant_ignores_gates(self):
+    def test_descendant_requires_recent(self):
         procs = {100: (1, 0, "/", "init"), 10: (100, 5, "/a/b", "train")}
-        self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, False))
+        self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, True))
+        self.assertFalse(baton.session_has_bg_process("/a/b", procs, 100, False))
+
+    def test_stale_busy_is_not_running(self):
+        now_ms = int(time.time() * 1000)
+        old = now_ms - (baton.STALE_BUSY_SECONDS + 60) * 1000
+        self.assertFalse(baton.session_is_running(
+            {"id": "s1", "time": {"busy": old, "idle": old - 1000}}, set(), now_ms))
 
     def test_oc_infra_excluded(self):
         procs = {100: (1, 0, "/", "opencode serve"),
                  101: (100, 0, "/a/b", "opencode-pty helper"),
                  10: (101, 0, "/a/b", "sleep 30")}
-        # 自前の基盤（server本体・pty）は対象外。子孫のsleepは対象。
-        self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, False))
+        # 自前の基盤（server本体・pty）は対象外。子孫のsleepは対象（直近更新に限る）。
+        self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, True))
+        self.assertFalse(baton.session_has_bg_process("/a/b", procs, 100, False))
         procs_only_infra = {100: (1, 0, "/", "opencode serve"),
                             101: (100, 0, "/a/b", "opencode-pty helper")}
         self.assertFalse(baton.session_has_bg_process("/a/b", procs_only_infra, 100, True))
