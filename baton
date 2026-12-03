@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.87"
+VERSION = "0.10.88"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -786,6 +786,67 @@ def read_raw_file(root, rel):
         raise RelayError(f"読み込めません: {error}", 500)
     mime, _ = mimetypes.guess_type(target.name)
     return data, mime or "application/octet-stream", target.name
+
+
+RANGE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def parse_range(header, size):
+    """Range ヘッダを解釈する。戻り値は (start, end)（両端含む）か None。
+
+    None は「Range なし・無視して 200 で返す」の意味。開始位置がサイズを
+    超えている場合は RelayError(416) を投げる。
+    """
+    if not header or not isinstance(header, str):
+        return None
+    text = header.strip()
+    if not text.lower().startswith("bytes="):
+        return None
+    spec = text[6:].strip()
+    if not spec or "," in spec:
+        return None
+    first, sep, last = spec.partition("-")
+    if not sep:
+        return None
+    try:
+        if first == "":
+            suffix = int(last)
+            if suffix <= 0:
+                return None
+            if size <= 0:
+                return None
+            return (max(size - suffix, 0), size - 1)
+        start = int(first)
+        end = int(last) if last != "" else size - 1
+    except ValueError:
+        return None
+    if start < 0 or end < start:
+        return None
+    if start >= size:
+        raise RelayError("範囲がファイルサイズを超えています。", 416)
+    return (start, min(end, size - 1))
+
+
+def read_raw_slice(root, rel, start, end):
+    """ファイルの [start, end]（両端含む）だけを読む。戻り値は (bytes, size, mime, name)。"""
+    target, norm = resolve_subpath(root, rel)
+    if not target.is_file():
+        raise RelayError("ファイルではありません。", 400)
+    try:
+        size = target.stat().st_size
+    except OSError as error:
+        raise RelayError(f"読み込めません: {error}", 500)
+    if start < 0 or end < start or start >= size:
+        raise RelayError("範囲がファイルサイズを超えています。", 416)
+    end = min(end, size - 1)
+    try:
+        with open(target, "rb") as stream:
+            stream.seek(start)
+            data = stream.read(end - start + 1)
+    except OSError as error:
+        raise RelayError(f"読み込めません: {error}", 500)
+    mime, _ = mimetypes.guess_type(target.name)
+    return data, size, mime or "application/octet-stream", target.name
 
 
 def write_text_file(root, rel, text):
@@ -5858,6 +5919,32 @@ class Handler(BaseHTTPRequestHandler):
         status = error.status if isinstance(error, RelayError) else 500
         self.send_payload(status, {"error": str(error)})
 
+    def send_file_bytes(self, body, mime, name, total, content_range=None, download=False):
+        """ファイル内容を配信する。content_range=(start, end) のとき 206 を返す。"""
+        if content_range is None:
+            self.send_response(200)
+        else:
+            start, end = content_range
+            self.send_response(206)
+            self.send_header("Content-Range",
+                             "bytes " + str(start) + "-" + str(end) + "/" + str(total))
+        safe = re.sub(r"[^\x20-\x7e]", "_", name)[:100] or "file"
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Accept-Ranges", "bytes")
+        disp = "attachment" if download else "inline"
+        self.send_header("Content-Disposition", disp + '; filename="' + safe + '"')
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_file_range_error(self, total):
+        self.send_response(416)
+        self.send_header("Content-Range", "bytes */" + str(total))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def send_vendor(self, content, content_type):
         """同梱ライブラリの配信（認証なし・長めにキャッシュ）。"""
         raw = content.encode("utf-8")
@@ -5985,16 +6072,24 @@ class Handler(BaseHTTPRequestHandler):
                     (query.get("sessionID") or [""])[0],
                     (query.get("messageID") or [""])[0],
                     (query.get("index") or ["0"])[0])
-                safe = re.sub(r"[^\x20-\x7e]", "_", name)[:100] or "file"
-                self.send_response(200)
-                self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(len(raw)))
-                disp = "attachment" if (query.get("download") or [""])[0] else "inline"
-                self.send_header("Content-Disposition", disp + '; filename="' + safe + '"')
-                self.send_header("Cache-Control", "private, max-age=3600")
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(raw)
+                if (not mime or mime == "application/octet-stream"):
+                    guessed, _ = mimetypes.guess_type(name or "")
+                    if guessed:
+                        mime = guessed
+                download = bool((query.get("download") or [""])[0])
+                try:
+                    asked = parse_range(self.headers.get("Range"), len(raw))
+                except RelayError:
+                    self.send_file_range_error(len(raw))
+                    return
+                if asked is None:
+                    self.send_file_bytes(raw, mime, name, len(raw), download=download)
+                else:
+                    start, end = asked
+                    if end - start + 1 > RANGE_MAX_BYTES:
+                        end = start + RANGE_MAX_BYTES - 1
+                    self.send_file_bytes(raw[start:end + 1], mime, name, len(raw),
+                                         content_range=(start, end), download=download)
                 return
             if path == "/files":
                 rel = (query.get("path") or [""])[0]
@@ -6013,16 +6108,33 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/raw":
                 rel = (query.get("path") or [""])[0]
                 root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
-                raw, mime, name = read_raw_file(root, rel)
-                safe = re.sub(r"[^\x20-\x7e]", "_", name)[:100] or "file"
-                self.send_response(200)
-                self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Content-Disposition", 'inline; filename="' + safe + '"')
-                self.send_header("Cache-Control", "private, max-age=3600")
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(raw)
+                download = bool((query.get("download") or [""])[0])
+                # Range 指定時は必要な部分だけを読み、50MB 上限を超える
+                # ファイルのプレビュー・シークにも対応する。
+                asked = None
+                if self.headers.get("Range"):
+                    target, _ = resolve_subpath(root, rel)
+                    if not target.is_file():
+                        raise RelayError("ファイルではありません。", 400)
+                    try:
+                        total = target.stat().st_size
+                    except OSError as error:
+                        raise RelayError(f"読み込めません: {error}", 500)
+                    try:
+                        asked = parse_range(self.headers.get("Range"), total)
+                    except RelayError:
+                        self.send_file_range_error(total)
+                        return
+                if asked is None:
+                    raw, mime, name = read_raw_file(root, rel)
+                    self.send_file_bytes(raw, mime, name, len(raw), download=download)
+                    return
+                start, end = asked
+                if end - start + 1 > RANGE_MAX_BYTES:
+                    end = start + RANGE_MAX_BYTES - 1
+                data, total, mime, name = read_raw_slice(root, rel, start, end)
+                self.send_file_bytes(data, mime, name, total,
+                                     content_range=(start, end), download=download)
                 return
             if path == "/terminal/ws":
                 self.terminal_ws_route(parsed.query)
