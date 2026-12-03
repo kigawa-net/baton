@@ -77,7 +77,20 @@ class ErrorEntryTest(unittest.TestCase):
 class ListErrorTest(unittest.TestCase):
     def run_list(self, messages):
         orig = baton.oc_request
-        baton.oc_request = lambda method, path, body=None, timeout=120: {"data": messages}
+        seen = {}
+
+        def fake(method, path, body=None, timeout=120):
+            copied = []
+            for m in messages:
+                item = dict(m)
+                key = (item.get("type"), item.get("id"))
+                seen[key] = seen.get(key, 0) + 1
+                if seen[key] > 1:
+                    item["id"] = item.get("id", "") + "_" + str(seen[key])
+                copied.append(item)
+            return {"data": copied, "cursor": {}}
+
+        baton.oc_request = fake
         try:
             handler = object.__new__(baton.Handler)
             handler.server = SimpleNamespace(directory="/tmp")

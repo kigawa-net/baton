@@ -79,5 +79,53 @@ class SessionPagingTest(unittest.TestCase):
         self.assertEqual(len(out["sessions"]), 1 + baton.SESSION_MAX_PAGES)
 
 
+class MessagePagingTest(unittest.TestCase):
+    def handler(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        return handler
+
+    def test_message_paginates_and_dedupes(self):
+        paths = []
+
+        def fake(method, path, body=None, timeout=120):
+            paths.append(path)
+            if "cursor=tok2" in path:
+                return {"data": [{"type": "user", "id": "m3", "text": "old"}]}
+            if "cursor=tok1" in path:
+                return {"data": [{"type": "user", "id": "m2", "text": "mid"},
+                                 {"type": "user", "id": "m1", "text": "dup"}],
+                        "cursor": {"next": "tok2"}}
+            return {"data": [{"type": "user", "id": "m1", "text": "dup"},
+                             {"type": "user", "id": "m4", "text": "new"}],
+                    "cursor": {"next": "tok1"}}
+
+        orig = baton.oc_request
+        baton.oc_request = fake
+        try:
+            out = self.handler().list_messages({"sessionID": ["ses_1"], "limit": ["2"]})
+        finally:
+            baton.oc_request = orig
+        self.assertEqual([m["id"] for m in out["messages"]], ["m3", "m2", "m4", "m1"])
+        self.assertTrue(any("cursor=tok1" in p for p in paths))
+        self.assertTrue(any("cursor=tok2" in p for p in paths))
+
+    def test_message_page_cap(self):
+        seq = [0]
+
+        def fake(method, path, body=None, timeout=120):
+            seq[0] += 1
+            return {"data": [{"type": "user", "id": "m" + str(seq[0])}],
+                    "cursor": {"next": "tok" + str(seq[0])}}
+
+        orig = baton.oc_request
+        baton.oc_request = fake
+        try:
+            out = self.handler().list_messages({"sessionID": ["ses_1"]})
+        finally:
+            baton.oc_request = orig
+        self.assertEqual(len(out["messages"]), 1 + baton.MESSAGE_MAX_PAGES)
+
+
 if __name__ == "__main__":
     unittest.main()

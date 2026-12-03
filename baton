@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.71"
+VERSION = "0.10.72"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -560,6 +560,8 @@ def make_dirs(root, rel):
         raise RelayError(f"作成できません: {error}", 500)
     return {"path": norm}
 SESSION_MAX_PAGES = 10
+MESSAGE_MAX_PAGES = 30
+MESSAGE_ALL_MAX = 3000
 
 
 def tool_is_live(part):
@@ -3022,7 +3024,7 @@ function clearSelection() {
 
 async function loadMessages() {
   if (!state.current) return;
-  const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=100");
+  const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=3000");
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
@@ -3098,7 +3100,7 @@ async function openRewind() {
     rewindStaged = null;
     rewindSelected = null;
     $("rewind-confirm").style.display = "none";
-    const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=100");
+    const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=3000");
     const box = $("rewind-list");
     box.textContent = "";
     const users = (data.messages || []).filter((m) => m.role === "user");
@@ -6050,6 +6052,32 @@ class Handler(BaseHTTPRequestHandler):
             "GET", f"/api/session/{session_id}/message?" + params, timeout=30
         )
         messages = list((data or {}).get("data") or [])
+        # 100件で切れるためカーソルを辿って全件読む（無限ループ防止に上限あり）。
+        # OpenCode は cursor と order の併用を拒否するため、cursor 側には order を含めない。
+        cursor = (data.get("cursor") or {}).get("next")
+        for _ in range(MESSAGE_MAX_PAGES):
+            if not cursor or len(messages) >= MESSAGE_ALL_MAX:
+                break
+            params = urllib.parse.urlencode({"limit": str(limit), "cursor": cursor})
+            data = oc_request(
+                "GET", f"/api/session/{session_id}/message?" + params, timeout=30
+            )
+            page = list((data or {}).get("data") or [])
+            if not page:
+                break
+            messages.extend(page)
+            cursor = (data.get("cursor") or {}).get("next")
+        messages = messages[:MESSAGE_ALL_MAX]
+        seen = set()
+        unique = []
+        for m in messages:
+            mid = m.get("id") if isinstance(m, dict) else None
+            if mid and mid in seen:
+                continue
+            if mid:
+                seen.add(mid)
+            unique.append(m)
+        messages = unique
         messages.reverse()
         running = any(message_has_live_tool(m) for m in messages)
         result = []
