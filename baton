@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.74"
+VERSION = "0.10.75"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2328,7 +2328,7 @@ INDEX_HTML = r"""<!doctype html>
       <label class="check"><input id="flat" type="checkbox"> フラット</label>
     </div>
 
-    <div id="sessions" class="sessions"></div>
+    <div id="sessions" class="sessions"><div class="empty">読込中…</div></div>
 
     <details id="schedbox">
       <summary>定期送信 <span id="sched-count" class="muted"></span></summary>
@@ -2368,7 +2368,7 @@ INDEX_HTML = r"""<!doctype html>
     </header>
 
     <div id="err-banner" style="display:none"></div>
-    <div id="log" class="log"></div>
+    <div id="log" class="log"><div class="empty">セッションを選んでください</div></div>
 
     <div id="termbox" style="display:none">
       <div class="termbar">
@@ -2702,6 +2702,14 @@ async function loadSessions(quiet) {
     }
   } catch (error) {
     if (!quiet) fail(error);
+    if (!state.sessions.length) {
+      const box = $("sessions");
+      box.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "読み込みに失敗しました";
+      box.appendChild(empty);
+    }
   }
 }
 
@@ -3156,7 +3164,23 @@ async function selectSession(id) {
   updateHeader();
   renderSessions();
   syncComposerModel();
-  try { await loadMessages(); } catch (error) { fail(error); }
+  const log = $("log");
+  log.textContent = "";
+  const loading = document.createElement("div");
+  loading.className = "empty";
+  loading.textContent = "読込中…";
+  log.appendChild(loading);
+  state.messagesSig = null;
+  try { await loadMessages(); } catch (error) {
+    fail(error);
+    if (log.querySelector(".empty") && !log.querySelector(".msg")) {
+      log.textContent = "";
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "読み込みに失敗しました";
+      log.appendChild(empty);
+    }
+  }
   startPolling();
   focusComposer();
 }
@@ -3176,7 +3200,12 @@ function clearSelection() {
   updateHeader();
   renderSessions();
   syncComposerModel();
-  $("log").textContent = "";
+  const log = $("log");
+  log.textContent = "";
+  const hint = document.createElement("div");
+  hint.className = "empty";
+  hint.textContent = "セッションを選んでください";
+  log.appendChild(hint);
 }
 
 async function loadMessages() {
