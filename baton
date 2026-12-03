@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.75"
+VERSION = "0.10.76"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2220,6 +2220,13 @@ INDEX_HTML = r"""<!doctype html>
   #title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #meta { font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .actions details.menu { position:relative; }
+  .actions details.menu > summary { list-style:none; cursor:pointer; background:var(--input); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 9px; font-size:12px; }
+  .actions details.menu > summary::-webkit-details-marker { display:none; }
+  .actions details.menu > summary::marker { content:""; }
+  .actions details.menu[open] > summary { background:var(--line); }
+  .actions .menuitems { position:absolute; right:0; top:calc(100% + 4px); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px; display:grid; gap:4px; z-index:50; min-width:170px; }
+  .actions .menuitems button { width:100%; text-align:left; }
   .log { flex:1; overflow:auto; min-height:0; padding:18px; }
   .msg { margin:0 0 14px; padding:12px 14px; border-radius:8px; background:var(--panel); word-break:break-word; }
   .msg.user { border-left:3px solid var(--accent); }
@@ -2350,20 +2357,25 @@ INDEX_HTML = r"""<!doctype html>
         <div id="meta" class="muted"></div>
       </div>
       <div class="actions">
-        <button id="rename" class="secondary" disabled>名前変更</button>
-        <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
-        <button id="archive" class="secondary" disabled>アーカイブ</button>
-        <button id="link" class="secondary" disabled>リンク</button>
-        <button id="copyall" class="secondary" disabled>コピー</button>
-        <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
-        <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
-        <button id="inbox" class="secondary" disabled title="送信待ちの一覧">待機</button>
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
-        <button id="remove" class="secondary danger" disabled>削除</button>
-        <button id="settings" class="secondary" title="設定">⚙</button>
-        <button id="notify" class="secondary" title="バックグラウンド通知">🔕</button>
-        <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
-        <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
+        <button id="inbox" class="secondary" disabled title="送信待ちの一覧">待機</button>
+        <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
+        <details id="moremenu" class="menu">
+          <summary title="その他の操作">︙</summary>
+          <div class="menuitems">
+            <button id="rename" class="secondary" disabled>名前変更</button>
+            <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
+            <button id="archive" class="secondary" disabled>アーカイブ</button>
+            <button id="link" class="secondary" disabled>リンク</button>
+            <button id="copyall" class="secondary" disabled>コピー</button>
+            <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
+            <button id="remove" class="secondary danger" disabled>削除</button>
+            <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
+            <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
+            <button id="notify" class="secondary" title="バックグラウンド通知">🔕</button>
+            <button id="settings" class="secondary" title="設定">⚙ 設定</button>
+          </div>
+        </details>
       </div>
     </header>
 
@@ -5090,6 +5102,11 @@ function closeFiles() {
 }
 $("settings").onclick = openConfig;
 $("notify").onclick = toggleNotify;
+document.getElementById("moremenu").addEventListener("click", (event) => {
+  if (event.target && event.target.closest && event.target.closest("button")) {
+    document.getElementById("moremenu").open = false;
+  }
+});
 $("config-close").onclick = closeConfig;
 $("config-save").onclick = () => saveConfig(false);
 $("config-restart").onclick = () => saveConfig(true);
