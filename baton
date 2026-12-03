@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.91"
+VERSION = "0.10.92"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -693,14 +693,31 @@ def question_entries(part):
     if part.get("type") != "tool" or part.get("name") != "question":
         return []
     state = part.get("state") or {}
-    questions = ((state.get("input") or {}).get("questions") or [])
+    raw_input = state.get("input") or {}
+    if isinstance(raw_input, str):
+        # 中断された呼び出し等では input 全体が JSON 文字列のまま残ることがある。
+        try:
+            raw_input = json.loads(raw_input)
+        except ValueError:
+            return []
+    questions = (raw_input.get("questions") if isinstance(raw_input, dict) else None)
+    if isinstance(questions, str):
+        try:
+            questions = json.loads(questions)
+        except ValueError:
+            return []
+    if not isinstance(questions, list):
+        return []
     pending = (state.get("status") or "") == "running" and not part.get("executed")
     out = []
     for index, raw in enumerate(questions):
-        first = raw if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict):
+            continue
+        first = raw
         options = [
             {"label": (opt or {}).get("label") or "", "description": (opt or {}).get("description") or ""}
             for opt in (first.get("options") or [])
+            if isinstance(opt, dict)
         ]
         out.append({
             "role": "question",

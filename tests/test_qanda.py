@@ -70,6 +70,47 @@ class QuestionEntryTest(unittest.TestCase):
             "state": {"status": "running", "input": {"questions": []}},
         }), [])
 
+    def test_string_questions_ignored(self):
+        # 中断された呼び出しでは questions が文字列のまま残ることがある。
+        # 以前は文字列を1文字ずつ列挙して空の質問を量産していた。
+        # JSON として読めないものは無視する。
+        p = question_part(status="aborted", executed=False)
+        p["state"] = {"status": "aborted",
+                      "input": {"questions": "[{broken"}}
+        self.assertEqual(baton.question_entries(p), [])
+
+    def test_string_questions_parsed(self):
+        # JSON 文字列なら復元して表示する。
+        p = question_part(status="aborted", executed=False)
+        p["state"] = {"status": "aborted",
+                      "input": {"questions": '[{"header": "H", "question": "Q?"}]'}}
+        entries = baton.question_entries(p)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["text"], "Q?")
+        self.assertFalse(entries[0]["pending"])
+
+    def test_string_input_parsed(self):
+        # input 全体が JSON 文字列の場合も復元する。
+        import json
+        p = question_part()
+        p["state"] = {"status": "running",
+                      "input": json.dumps({"questions": [
+                          {"header": "H", "question": "Q?",
+                           "options": [{"label": "A", "description": ""}]}]})}
+        entries = baton.question_entries(p)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["text"], "Q?")
+        self.assertTrue(entries[0]["pending"])
+
+    def test_garbage_shapes_ignored(self):
+        p = question_part()
+        p["state"] = {"status": "running", "input": {"questions": "not json"}}
+        self.assertEqual(baton.question_entries(p), [])
+        p["state"] = {"status": "running", "input": {"questions": ["str", 42, None]}}
+        self.assertEqual(baton.question_entries(p), [])
+        p["state"] = {"status": "running", "input": "not json at all"}
+        self.assertEqual(baton.question_entries(p), [])
+
 
 class AnswerRouteTest(unittest.TestCase):
     def setUp(self):
