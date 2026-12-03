@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.76"
+VERSION = "0.10.77"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2944,6 +2944,17 @@ function messagesSig(messages, active) {
   return (active ? "1" : "0") + "\n" + (messages || []).map(
     (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length].join("|")).join("\n");
 }
+function msgDivKey(m) {
+  if (m && m.role === "question" && m.id) return "q:" + m.id;
+  return (m ? m.role : "?") + ":" + (m && m.id != null ? m.id : "") + ":" + (m && m.index != null ? m.index : "");
+}
+function msgDivSig(m, group) {
+  const list = group || [m];
+  return list.map((q) => [q.role, q.id, q.index == null ? "" : q.index, q.header || "", q.text || "",
+    q.pending ? "1" : "0", ((q.options || []).map((o) => o.label || "")).join(","),
+    q.files || 0, ((q.attachments || []).map((a) => (a.name || "") + ":" + (a.mime || "") + ":" + (a.size || 0))).join(",")
+  ].join("|")).join("\n");
+}
 // --- /render skip ---
 
 function renderSessions() {
@@ -3844,20 +3855,7 @@ function renderMessages(messages) {
   state.messagesSig = sig;
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.textContent = "";
-  for (let mi = 0; mi < (messages || []).length; mi++) {
-    const message = messages[mi];
-    // 同じ質問ツール呼び出しの複数質問は1枚にまとめる。
-    let qgroup = null;
-    if (message && message.role === "question" && message.id) {
-      qgroup = [message];
-      while (mi + qgroup.length < messages.length) {
-        const nx = messages[mi + qgroup.length];
-        if (!nx || nx.role !== "question" || nx.id !== message.id) break;
-        qgroup.push(nx);
-      }
-      if (qgroup.length < 2) qgroup = null;
-    }
+  function buildDiv(message, qgroup) {
     const div = document.createElement("div");
     div.className = "msg " + message.role;
     const head = document.createElement("div");
@@ -3908,9 +3906,7 @@ function renderMessages(messages) {
         appendQuestionUI(item, q);
         div.appendChild(item);
       }
-      log.appendChild(div);
-      mi += qgroup.length - 1;
-      continue;
+      return div;
     }
     const body = document.createElement("div");
     body.className = "md";
@@ -3919,6 +3915,11 @@ function renderMessages(messages) {
     } catch (error) {
       body.textContent = message.text || "";
     }
+    div.appendChild(body);
+    renderAttachments(div, message);
+    if (message.role === "question") appendQuestionUI(div, message);
+    return div;
+  }
 function attachmentUrl(sid, mid, idx) {
   let u = "/attachment?sessionID=" + encodeURIComponent(sid) + "&messageID=" + encodeURIComponent(mid) + "&index=" + idx;
   const t = token();
@@ -3966,17 +3967,55 @@ function renderAttachments(box, message) {
   }
   box.appendChild(wrap);
 }
-    div.appendChild(body);
-    renderAttachments(div, message);
-    if (message.role === "question") appendQuestionUI(div, message);
-    log.appendChild(div);
+  const items = [];
+  for (let mi = 0; mi < (messages || []).length; mi++) {
+    const message = messages[mi];
+    // 同じ質問ツール呼び出しの複数質問は1枚にまとめる。
+    let qgroup = null;
+    if (message && message.role === "question" && message.id) {
+      qgroup = [message];
+      while (mi + qgroup.length < messages.length) {
+        const nx = messages[mi + qgroup.length];
+        if (!nx || nx.role !== "question" || nx.id !== message.id) break;
+        qgroup.push(nx);
+      }
+      if (qgroup.length < 2) qgroup = null;
+    }
+    items.push({key: msgDivKey(message), sig: msgDivSig(message, qgroup), message, qgroup});
+    if (qgroup) mi += qgroup.length - 1;
   }
-  if (state.current && isActiveNow(state.current)) {
-    const running = document.createElement("div");
-    running.className = "running";
-    running.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
-    log.appendChild(running);
+  if (state.current && isActiveNow(state.current)) items.push({key: "__running", sig: "run"});
+  // 差分更新：変わっていない発言の要素は使い回す（動画の再生継続・入力保持・チラつき防止）。
+  // キーのない要素（読み込み表示など）は今回の描画で置き換える。
+  const old = new Map();
+  const unkeyed = [];
+  for (const el of Array.from(log.children || [])) {
+    if (el.dataset && el.dataset.mk) old.set(el.dataset.mk, el);
+    else unkeyed.push(el);
   }
+  const seen = new Set();
+  for (const item of items) {
+    seen.add(item.key);
+    let el = old.get(item.key) || null;
+    if (el) {
+      old.delete(item.key);
+      if (el.dataset.ms !== item.sig) { el.remove(); el = null; }
+    }
+    if (!el) {
+      if (item.key === "__running") {
+        el = document.createElement("div");
+        el.className = "running";
+        el.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
+      } else {
+        el = buildDiv(item.message, item.qgroup);
+      }
+    }
+    el.dataset.mk = item.key;
+    el.dataset.ms = item.sig;
+    log.appendChild(el);
+  }
+  for (const [key, el] of old) if (!seen.has(key)) el.remove();
+  for (const el of unkeyed) el.remove();
   if (atBottom || !messages.length) log.scrollTop = log.scrollHeight;
   if (!state.scrollRestored) {
     state.scrollRestored = true;

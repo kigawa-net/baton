@@ -39,6 +39,15 @@ check("mactive", messagesSig(msgs, true) === c, false);
 check("mtext", messagesSig([{role: "user", id: "m1", text: "yo"}], false) === c, false);
 check("qpending", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: [{}, {}]}], false) !== messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: false, options: [{}, {}]}], false), true);
 check("qindex", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: []}], false) !== messagesSig([{role: "question", id: "q1", index: 1, text: "Q?", pending: true, options: []}], false), true);
+// per-message keys and sigs for incremental update
+check("key-user", msgDivKey({role: "user", id: "m1"}), "user:m1:");
+check("key-assistant", msgDivKey({role: "assistant", id: "m2"}), "assistant:m2:");
+check("key-qgroup", msgDivKey({role: "question", id: "c1", index: 0}), "q:c1");
+check("key-error", msgDivKey({role: "error", id: "e1"}), "error:e1:");
+check("sig-text", msgDivSig({role: "user", id: "m1", text: "a"}) === msgDivSig({role: "user", id: "m1", text: "b"}), false);
+check("sig-same", msgDivSig({role: "user", id: "m1", text: "a"}) === msgDivSig({role: "user", id: "m1", text: "a"}), true);
+check("sig-pending", msgDivSig({role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: []}) === msgDivSig({role: "question", id: "q1", index: 0, text: "Q?", pending: false, options: []}), false);
+check("sig-group", msgDivSig(null, [{role: "question", id: "c1", index: 0, text: "Q1?", pending: true, options: [{label: "A"}]}, {role: "question", id: "c1", index: 1, text: "Q2?", pending: true, options: [{label: "B"}]}]) === msgDivSig(null, [{role: "question", id: "c1", index: 0, text: "Q1?", pending: false, options: [{label: "A"}]}, {role: "question", id: "c1", index: 1, text: "Q2?", pending: true, options: [{label: "B"}]}]), false);
 console.log("renderskip OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
