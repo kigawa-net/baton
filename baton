@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.101"
+VERSION = "0.10.102"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2522,6 +2522,7 @@ INDEX_HTML = r"""<!doctype html>
   .msg.error { border-left:3px solid var(--danger); background:#2a1f22; }
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
   .qopts button { width:auto; font-size:12px; }
+  .qopts button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); background:#2b352b; }
   .qfree { display:flex; gap:6px; margin-top:6px; }
   .qfree input { flex:1; min-width:0; font-size:12px; padding:4px 8px; }
   .qfree button { width:auto; font-size:12px; flex:none; }
@@ -4291,18 +4292,57 @@ async function copyAllMessages() {
   await copyMessage(formatConversation(state.lastMessages), null);
 }
 
+// --- question multi (shared, testable) ---
+function collectSelectedLabels(opts) {
+  if (!opts || !opts.querySelectorAll) return [];
+  return Array.from(opts.querySelectorAll('button[aria-pressed="true"]'))
+    .map((el) => (el.dataset && el.dataset.label) || "")
+    .filter((label) => !!label);
+}
+function toggleOptionButton(button) {
+  if (!button || !button.setAttribute) return false;
+  const on = button.getAttribute("aria-pressed") === "true";
+  button.setAttribute("aria-pressed", on ? "false" : "true");
+  return !on;
+}
+// --- /question multi ---
 function appendQuestionUI(box, qmsg) {
   if (qmsg.pending) {
     if (qmsg.options && qmsg.options.length) {
       const opts = document.createElement("div");
       opts.className = "qopts";
-      for (const opt of qmsg.options) {
-        const b = document.createElement("button");
-        b.className = "secondary";
-        b.textContent = opt.label || "(無題)";
-        b.title = opt.description || "";
-        b.onclick = () => answerQuestion(qmsg.id, opt.label, b, qmsg.index);
-        opts.appendChild(b);
+      if (qmsg.multiple) {
+        for (const opt of qmsg.options) {
+          const b = document.createElement("button");
+          b.className = "secondary";
+          b.textContent = opt.label || "(無題)";
+          b.title = opt.description || "";
+          b.setAttribute("aria-pressed", "false");
+          b.dataset.label = opt.label || "";
+          b.onclick = () => { toggleOptionButton(b); };
+          opts.appendChild(b);
+        }
+        const submit = document.createElement("button");
+        submit.className = "primary";
+        submit.textContent = "選択して回答";
+        submit.onclick = () => {
+          const labels = collectSelectedLabels(opts);
+          if (!labels.length) {
+            setStatus("選択肢を選んでください");
+            return;
+          }
+          answerQuestion(qmsg.id, labels.join("\n"), submit, qmsg.index);
+        };
+        opts.appendChild(submit);
+      } else {
+        for (const opt of qmsg.options) {
+          const b = document.createElement("button");
+          b.className = "secondary";
+          b.textContent = opt.label || "(無題)";
+          b.title = opt.description || "";
+          b.onclick = () => answerQuestion(qmsg.id, opt.label, b, qmsg.index);
+          opts.appendChild(b);
+        }
       }
       box.appendChild(opts);
     }
