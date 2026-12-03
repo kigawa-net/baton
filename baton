@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.109"
+VERSION = "0.10.110"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -6145,20 +6145,27 @@ function fillModelSelect(select, models, cur) {
   head.value = "";
   head.textContent = "モデル";
   select.appendChild(head);
-  let lastProv = null;
-  let group = null;
+  // プロバイダごとに1つの見出しへまとめる。モデル一覧は更新日時順で
+  // プロバイダが交互に並ぶことがあり、素直に区切ると同じ名前の見出しが
+  // 何度も出るため。
+  const order = [];
+  const byProvider = {};
   for (const m of models) {
-    if (m.providerID !== lastProv) {
-      group = document.createElement("optgroup");
-      group.label = m.providerID;
-      select.appendChild(group);
-      lastProv = m.providerID;
+    const pid = m.providerID;
+    if (!byProvider[pid]) { byProvider[pid] = []; order.push(pid); }
+    byProvider[pid].push(m);
+  }
+  for (const pid of order) {
+    const group = document.createElement("optgroup");
+    group.label = pid;
+    select.appendChild(group);
+    for (const m of byProvider[pid]) {
+      const opt = document.createElement("option");
+      opt.value = modelKey(m);
+      opt.textContent = m.name || m.id;
+      if (cur && cur.providerID === m.providerID && cur.id === m.id) opt.selected = true;
+      group.appendChild(opt);
     }
-    const opt = document.createElement("option");
-    opt.value = modelKey(m);
-    opt.textContent = m.name || m.id;
-    if (cur && cur.providerID === m.providerID && cur.id === m.id) opt.selected = true;
-    group.appendChild(opt);
   }
 }
 async function currentModel() {

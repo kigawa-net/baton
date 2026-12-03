@@ -240,6 +240,17 @@ check("none-selected", sel.children[1].children[0].selected, false);
 const sel2 = el("select");
 fillModelSelect(sel2, [{ providerID: "p1", id: "m1", name: "M1" }], { providerID: "p1", id: "m1" });
 check("current-selected", sel2.children[1].children[0].selected, true);
+// interleaved providers still get one section each, first-appearance order
+const sel3 = el("select");
+fillModelSelect(sel3, [
+  { providerID: "a", id: "a1", name: "A1" },
+  { providerID: "b", id: "b1", name: "B1" },
+  { providerID: "a", id: "a2", name: "A2" },
+  { providerID: "b", id: "b2", name: "B2" },
+], {});
+check("dedupe-groups", sel3.children.slice(1).map((g) => g.label), ["a", "b"]);
+check("dedupe-a", sel3.children[1].children.map((o) => o.value), ["a/a1", "a/a2"]);
+check("dedupe-b", sel3.children[2].children.map((o) => o.value), ["b/b1", "b/b2"]);
 console.log("modelselect OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
