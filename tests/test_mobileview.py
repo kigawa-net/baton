@@ -26,6 +26,11 @@ const fakeDocument = {
 let cleared = 0;
 function clearSelection() { cleared += 1; }
 const document = fakeDocument;
+let narrow = false;
+const window = { matchMedia: (query) => {
+  if (query !== "(max-width:760px)") throw new Error("unexpected query " + query);
+  return { matches: narrow };
+} };
 function check(name, actual, expected) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     console.error(name + " failed: got " + JSON.stringify(actual));
@@ -42,6 +47,9 @@ backToList();
 check("back-clears", cleared, 1);
 check("back-focus", searchFocused.value, true);
 check("back-no-chat", [...classes], []);
+check("wide", isNarrowScreen(), false);
+narrow = true;
+check("narrow", isNarrowScreen(), true);
 console.log("mobileview OK");
 '''
         # clearSelection はテスト側の定義を使うため、抽出ブロック内の

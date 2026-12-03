@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.99"
+VERSION = "0.10.100"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3651,10 +3651,18 @@ async function selectSession(id) {
     if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   }
   startPolling();
-  focusComposer();
+  // 狭幅では選択直後の自動フォーカスでキーボードが出て履歴が読めないため抑止する。
+  if (!isNarrowScreen()) focusComposer();
 }
 
 // --- mobile view (shared, testable) ---
+function isNarrowScreen() {
+  try {
+    return !!(window.matchMedia && window.matchMedia("(max-width:760px)").matches);
+  } catch (error) {
+    return false;
+  }
+}
 function setChatOpen(on) {
   try { document.body.classList.toggle("chat-open", !!on); } catch (error) {}
 }
