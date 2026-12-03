@@ -1,12 +1,84 @@
+import importlib.machinery
+import importlib.util
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
-START = "// --- input history (per session) ---"
-END = "// --- /input history ---"
+HIST_START = "// --- input history (per session) ---"
+HIST_END = "// --- /input history ---"
+START = HIST_START
+END = HIST_END
+loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+
+
+class HistoryStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.orig = baton.HISTORY_FILE
+        baton.HISTORY_FILE = Path(self.tmp.name) / "history.json"
+
+    def tearDown(self):
+        baton.HISTORY_FILE = self.orig
+        self.tmp.cleanup()
+
+    def test_append_and_get(self):
+        self.assertEqual(baton.history_append("ses_1", "hello"), ["hello"])
+        self.assertEqual(baton.history_get("ses_1"), ["hello"])
+
+    def test_blank_and_dedupe(self):
+        baton.history_append("ses_1", "  ")
+        baton.history_append("ses_1", "a")
+        baton.history_append("ses_1", "a")
+        self.assertEqual(baton.history_get("ses_1"), ["a"])
+
+    def test_bulk_entries(self):
+        out = baton.history_append("ses_1", ["a", "", "a", "b"])
+        self.assertEqual(out, ["a", "b"])
+
+    def test_limit(self):
+        baton.history_append("ses_1", ["m%d" % i for i in range(105)])
+        self.assertEqual(len(baton.history_get("ses_1")), 100)
+        self.assertEqual(baton.history_get("ses_1")[-1], "m104")
+
+    def test_other_session_isolated(self):
+        baton.history_append("ses_1", "a")
+        baton.history_append("ses_2", "b")
+        self.assertEqual(baton.history_get("ses_1"), ["a"])
+        self.assertEqual(baton.history_get("ses_2"), ["b"])
+
+    def test_bad_session_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.history_append("nope", "a")
+        with self.assertRaises(baton.RelayError):
+            baton.history_get("nope")
+
+    def test_missing_text_rejected(self):
+        with self.assertRaises(baton.RelayError):
+            baton.history_append("ses_1", None)
+
+    def test_persistence(self):
+        baton.history_append("ses_1", "keep")
+        self.assertEqual(baton.load_history()["ses_1"]["entries"], ["keep"])
+
+    def test_session_cap(self):
+        orig = baton.HISTORY_SESSIONS_LIMIT
+        baton.HISTORY_SESSIONS_LIMIT = 3
+        try:
+            for i in range(5):
+                baton.history_append("ses_%d" % i, "x")
+            data = baton.load_history()
+            self.assertEqual(len(data), 3)
+            self.assertIn("ses_4", data)
+        finally:
+            baton.HISTORY_SESSIONS_LIMIT = orig
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")

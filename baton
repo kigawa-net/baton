@@ -1065,6 +1065,82 @@ def save_project_order(order):
     return order
 
 
+# ------------------------------------------------------------------ 送信履歴（サーバー保存）
+HISTORY_FILE = CONFIG_DIR / "history.json"
+HISTORY_LOCK = threading.Lock()
+HISTORY_LIMIT = 100
+HISTORY_SESSIONS_LIMIT = 500
+
+
+def load_history():
+    try:
+        data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_history(data):
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    temporary = HISTORY_FILE.with_suffix(".tmp")
+    temporary.write_text(raw, encoding="utf-8")
+    os.replace(temporary, HISTORY_FILE)
+
+
+def history_push(entries, text):
+    """localStorage 版と同じ規則（空・連続重複を無視、100件上限）。"""
+    t = str(text or "")
+    if not t.strip():
+        return entries
+    if entries and entries[-1] == t:
+        return entries
+    return (entries + [t])[-HISTORY_LIMIT:]
+
+
+def history_append(session_id, texts):
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    if isinstance(texts, str):
+        texts = [texts]
+    if not isinstance(texts, list):
+        raise RelayError("text か entries を指定してください。", 400)
+    with HISTORY_LOCK:
+        data = load_history()
+        entry = data.get(session_id)
+        if not isinstance(entry, dict):
+            entry = {"entries": [], "updated": 0}
+        entries = entry.get("entries")
+        if not isinstance(entries, list):
+            entries = []
+        entries = [e for e in entries if isinstance(e, str)]
+        for text in texts:
+            if not isinstance(text, str):
+                continue
+            if len(text) > 20000:
+                text = text[:20000]
+            entries = history_push(entries, text)
+        entry["entries"] = entries
+        entry["updated"] = int(time.time() * 1000)
+        data[session_id] = entry
+        if len(data) > HISTORY_SESSIONS_LIMIT:
+            keep = sorted(data.items(), key=lambda kv: kv[1].get("updated", 0)
+                          if isinstance(kv[1], dict) else 0)[-HISTORY_SESSIONS_LIMIT:]
+            data = dict(keep)
+        save_history(data)
+        return entry["entries"]
+
+
+def history_get(session_id):
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    with HISTORY_LOCK:
+        entry = load_history().get(session_id)
+    if not isinstance(entry, dict):
+        return []
+    return [e for e in entry.get("entries") or [] if isinstance(e, str)][-HISTORY_LIMIT:]
+
+
 def apply_project_order(projects, order):
     rank = {pid: index for index, pid in enumerate(order)}
     known = [p for p in projects if p.get("id") in rank]
@@ -2994,6 +3070,7 @@ async function selectSession(id) {
   history.replaceState(null, "", "?session=" + encodeURIComponent(session.id));
   if (session.directory) $("new-dir").value = session.directory;
   histResetForSession(session.id, localStorage);
+  histSyncFromServer(session.id);
   $("text").value = "";
   try { $("text").value = localStorage.getItem("baton-draft-" + session.id) || ""; } catch (error) {}
   autogrow();
@@ -3417,6 +3494,35 @@ function histResetForSession(id, storage) {
   state.histIdx = state.hist.length;
   state.histDraft = "";
 }
+function histRecord(id, text) {
+  // サーバー保存は裏で。失敗しても入力履歴の操作には影響させない（赤帯も出さない）。
+  try {
+    const headers = {"Content-Type": "application/json"};
+    if (token()) headers["X-Prompt-Token"] = token();
+    fetch("/history", {method: "POST", headers, body: JSON.stringify({sessionID: id, text})}).catch(() => {});
+  } catch (error) {}
+}
+async function histSyncFromServer(id) {
+  const before = state.hist;
+  let server = null;
+  try {
+    const data = await api("/history?sessionID=" + encodeURIComponent(id));
+    server = Array.isArray(data.history) ? data.history.filter((s) => typeof s === "string") : [];
+  } catch (error) { return; }
+  if (!state.current || state.current.id !== id || state.hist !== before) return;
+  if (server.length) {
+    state.hist = server.slice(-100);
+    histSave(id, state.hist, localStorage);
+  } else if (before.length) {
+    // 初回移行：ローカルの履歴をサーバーへ上げる。
+    try {
+      await api("/history", {method: "POST", body: JSON.stringify({sessionID: id, entries: before.slice(-100)})});
+    } catch (error) {}
+    return;
+  }
+  state.histIdx = state.hist.length;
+  state.histDraft = "";
+}
 // --- /input history ---
 
 // --- conversation copy (shared, testable) ---
@@ -3540,6 +3646,7 @@ async function runCommand(text) {
     if (state.current) {
       state.hist = histPush(state.hist, text);
       histSave(state.current.id, state.hist, localStorage);
+      histRecord(state.current.id, text);
       state.histIdx = state.hist.length;
       state.histDraft = "";
     }
@@ -3872,6 +3979,7 @@ async function send() {
     if (state.current) {
       state.hist = histPush(state.hist, text);
       histSave(state.current.id, state.hist, localStorage);
+      histRecord(state.current.id, text);
       state.histIdx = state.hist.length;
       state.histDraft = "";
     }
@@ -5375,6 +5483,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/projects":
                 self.send_payload(200, self.list_projects_route())
                 return
+            if path == "/history":
+                sid = (query.get("sessionID") or [""])[0]
+                self.send_payload(200, {"history": history_get(sid)})
+                return
             if path == "/messages":
                 self.send_payload(200, self.list_messages(query))
                 return
@@ -5482,6 +5594,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/projects/order":
                 self.send_payload(200, self.set_project_order(body))
+                return
+            if path == "/history":
+                texts = body.get("entries") if isinstance(body.get("entries"), list) else body.get("text")
+                self.send_payload(200, {"history": history_append(body.get("sessionID"), texts)})
                 return
             if path == "/file":
                 root = validate_directory((body or {}).get("dir")) or self.server.directory
