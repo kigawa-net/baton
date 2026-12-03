@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.81"
+VERSION = "0.10.82"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2201,13 +2201,17 @@ INDEX_HTML = r"""<!doctype html>
   .sched.off { opacity:.55; }
   .sched .t { font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .sched .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #sched-detail, #config-detail { border-top:1px solid var(--line); background:var(--panel); padding:12px 16px; display:grid; gap:8px; }
-  #sched-detail h3, #config-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+  #sched-detail, dialog#config-detail[open] { border-top:1px solid var(--line); background:var(--panel); padding:12px 16px; display:grid; gap:8px; }
+  dialog#config-detail:not([open]) { display:none; }
+  dialog#config-detail[open] { position:fixed; inset:0; margin:auto; width:min(560px, 92vw); height:fit-content; max-height:82vh; overflow:auto; border:1px solid var(--line); border-radius:10px; padding:18px 20px; gap:10px; z-index:200; }
+  dialog#config-detail::backdrop { background:rgba(0,0,0,.55); }
+  #sched-detail h3, #config-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; position:sticky; top:-18px; background:var(--panel); padding:4px 0; }
   #sched-detail h3 button, #config-detail h3 button { width:auto; }
   #sched-detail textarea, #config-detail textarea { min-height:56px; width:100%; }
   #sched-detail .muted, #config-detail .muted { font-size:12px; }
   #config-detail label { font-size:12px; color:var(--muted); }
-  #config-detail input[type=text], #config-detail input:not([type]), #config-detail input[type=password] { width:100%; }
+  #config-detail input[type=text], #config-detail input:not([type]), #config-detail input[type=password], #config-detail select { width:100%; }
+  #config-detail .schedrow button { width:auto; }
   .schedrow { display:flex; gap:8px; align-items:center; }
   .schedrow > * { flex:1; min-width:0; }
   .schedrow button { flex:1; }
@@ -2428,8 +2432,8 @@ INDEX_HTML = r"""<!doctype html>
       <button id="update-now" class="secondary">今すぐ再読み込み</button>
     </div>
 
-    <div id="config-detail" style="display:none">
-      <h3><span>設定</span><button id="config-close" class="secondary">閉じる</button></h3>
+    <dialog id="config-detail">
+      <h3><span>⚙ 設定</span><button id="config-close" class="secondary">閉じる</button></h3>
       <label>待ち受けアドレス（変更は再起動後に反映）</label>
       <input id="cfg-host" placeholder="127.0.0.1">
       <label>待ち受けポート（変更は再起動後に反映）</label>
@@ -2455,7 +2459,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="config-restart" class="secondary">保存して再起動</button>
       </div>
       <div id="config-status" class="muted"></div>
-    </div>
+    </dialog>
 
     <div id="sched-detail" style="display:none">
       <h3><span>定期送信の詳細</span><button id="sched-close" class="secondary">閉じる</button></h3>
@@ -4677,6 +4681,9 @@ $("update-now").onclick = () => {
 };
 function configStatus(text) { $("config-status").textContent = text || ""; }
 async function openConfig() {
+  const dialog = $("config-detail");
+  if (!dialog.open) dialog.showModal();
+  $("sched-detail").style.display = "none";
   try {
     configStatus("読み込み中…");
     const data = await api("/config");
@@ -4696,11 +4703,10 @@ async function openConfig() {
   } catch (error) {
     configStatus("読み込みに失敗: " + error.message);
   }
-  $("config-detail").style.display = "";
-  $("sched-detail").style.display = "none";
 }
 function closeConfig() {
-  $("config-detail").style.display = "none";
+  const dialog = $("config-detail");
+  if (dialog.open) dialog.close();
   configStatus("");
 }
 function collectConfig(restart) {
@@ -5255,6 +5261,11 @@ document.addEventListener("click", (event) => {
   if (menu.open && !menu.contains(event.target)) menu.open = false;
 });
 $("config-close").onclick = closeConfig;
+document.getElementById("config-detail").addEventListener("click", (event) => {
+  // 背景クリックで閉じる（中身のクリックでは閉じない）。
+  if (event.target.id === "config-detail") closeConfig();
+});
+document.getElementById("config-detail").addEventListener("close", () => configStatus(""));
 $("config-save").onclick = () => saveConfig(false);
 $("config-restart").onclick = () => saveConfig(true);
 $("create").onclick = createSession;
