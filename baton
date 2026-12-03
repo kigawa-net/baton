@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.90"
+VERSION = "0.10.91"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1200,6 +1200,86 @@ def history_get(session_id):
     if not isinstance(entry, dict):
         return []
     return [e for e in entry.get("entries") or [] if isinstance(e, str)][-HISTORY_LIMIT:]
+
+
+# ------------------------------------------------------------------ 操作利用率（サーバー保存）
+USAGE_FILE = CONFIG_DIR / "usage.json"
+USAGE_LOCK = threading.Lock()
+USAGE_LOG_MAX = 2000
+USAGE_KEY_RE = re.compile(r"^ui:[A-Za-z0-9_-]{1,48}$")
+
+
+def load_usage_log():
+    try:
+        data = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [e for e in data
+            if isinstance(e, dict) and isinstance(e.get("t"), int) and isinstance(e.get("k"), str)]
+
+
+def save_usage_log(log):
+    USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(log, ensure_ascii=False) + "\n"
+    temporary = USAGE_FILE.with_suffix(".tmp")
+    temporary.write_text(raw, encoding="utf-8")
+    os.replace(temporary, USAGE_FILE)
+
+
+def usage_record(key, at=None):
+    if not isinstance(key, str) or not USAGE_KEY_RE.match(key):
+        raise RelayError("key の形式が不正です。", 400)
+    now = int(time.time() * 1000)
+    if at is None:
+        at = now
+    if not isinstance(at, int) or at < 0 or at > now + 60000:
+        raise RelayError("t の形式が不正です。", 400)
+    with USAGE_LOCK:
+        log = load_usage_log()
+        log.append({"t": at, "k": key})
+        log = log[-USAGE_LOG_MAX:]
+        save_usage_log(log)
+        return len(log)
+
+
+def usage_record_batch(events):
+    if not isinstance(events, list) or len(events) > USAGE_LOG_MAX:
+        raise RelayError("events は配列（上限あり）で指定してください。", 400)
+    now = int(time.time() * 1000)
+    cleaned = []
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        key, at = e.get("k"), e.get("t")
+        if not isinstance(key, str) or not USAGE_KEY_RE.match(key):
+            continue
+        if not isinstance(at, int) or at < 0 or at > now + 60000:
+            continue
+        cleaned.append({"t": at, "k": key})
+    with USAGE_LOCK:
+        log = (load_usage_log() + cleaned)[-USAGE_LOG_MAX:]
+        save_usage_log(log)
+        return len(log)
+
+
+def usage_stats():
+    with USAGE_LOCK:
+        log = load_usage_log()
+    by_key = {}
+    by_day = {}
+    for e in log:
+        by_key[e["k"]] = by_key.get(e["k"], 0) + 1
+        day = datetime.datetime.fromtimestamp(e["t"] / 1000, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+        by_day[day] = by_day.get(day, 0) + 1
+    return {
+        "total": len(log),
+        "since": log[0]["t"] if log else None,
+        "byKey": sorted(by_key.items(), key=lambda kv: kv[1], reverse=True),
+        "byDay": sorted(by_day.items(), key=lambda kv: kv[0], reverse=True)[:14],
+        "recent": log[-10:][::-1],
+    }
 
 
 def apply_project_order(projects, order):
@@ -4867,17 +4947,37 @@ const USAGE_LABELS = {
   "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
 };
-function renderUsage() {
-  const box = $("cfg-usage");
-  if (!box) return;
-  const stats = usageStats(localStorage);
+function usageRecordServer(key) {
+  // サーバー保存は裏で。失敗しても操作には影響させない（赤帯も出さない）。
+  try {
+    const headers = {"Content-Type": "application/json"};
+    if (token()) headers["X-Prompt-Token"] = token();
+    fetch("/usage", {method: "POST", headers, body: JSON.stringify({key})}).catch(() => {});
+  } catch (error) {}
+}
+async function usageMigrate() {
+  // 初回のみ、端末内の記録をサーバーへ上げる。
+  try {
+    if (localStorage.getItem("baton-usage-migrated") === "1") return;
+    const log = usageLoadLog(localStorage);
+    if (!log.length) {
+      localStorage.setItem("baton-usage-migrated", "1");
+      return;
+    }
+    await api("/usage", {method: "POST", body: JSON.stringify({events: log.slice(-500)})});
+    localStorage.setItem("baton-usage-migrated", "1");
+  } catch (error) {}
+}
+function renderUsageStats(box, stats, source) {
   box.textContent = "";
   if (!stats.total) {
     box.textContent = "まだ記録がありません（ボタンを押すと集計されます）";
     return;
   }
   const head = document.createElement("div");
-  head.textContent = "合計 " + stats.total + "件" + (stats.since ? "（" + usageDay(stats.since) + "〜）" : "");
+  let title = "合計 " + stats.total + "件";
+  if (stats.since) title += "（" + usageDay(stats.since) + "〜）";
+  head.textContent = title + " · " + source;
   box.appendChild(head);
   for (const [key, count] of stats.byKey.slice(0, 15)) {
     const div = document.createElement("div");
@@ -4899,6 +4999,19 @@ function renderUsage() {
     }).join(" / ");
     box.appendChild(recent);
   }
+}
+async function renderUsage() {
+  const box = $("cfg-usage");
+  if (!box) return;
+  await usageMigrate();
+  try {
+    const data = await api("/usage");
+    if (data && data.usage && typeof data.usage.total === "number") {
+      renderUsageStats(box, data.usage, "サーバー集計");
+      return;
+    }
+  } catch (error) {}
+  renderUsageStats(box, usageStats(localStorage), "端末内");
 }
 function closeConfig() {
   const dialog = $("config-detail");
@@ -5532,28 +5645,50 @@ for (const id of ["send", "attach", "rewind", "reserve-toggle", "reserve-save", 
     "config-save", "model-save", "term-conn", "upd-check",
     "sched-preset", "reserve-preset"]) {
   const el = document.getElementById(id);
-  if (el) el.addEventListener("click", () => usageRecord(localStorage, "ui:" + id));
+  if (el) el.addEventListener("click", () => {
+    usageRecord(localStorage, "ui:" + id);
+    usageRecordServer("ui:" + id);
+  });
 }
 for (const id of ["model-sel", "delivery", "reserve-mode", "reserve-target", "reserve-onbusy",
     "sched-mode", "sched-onbusy", "flat", "archived"]) {
   const el = document.getElementById(id);
-  if (el) el.addEventListener("change", () => usageRecord(localStorage, "ui:" + id));
+  if (el) el.addEventListener("change", () => {
+    usageRecord(localStorage, "ui:" + id);
+    usageRecordServer("ui:" + id);
+  });
 }
-$("search").addEventListener("change", () => usageRecord(localStorage, "ui:search"));
+$("search").addEventListener("change", () => {
+  usageRecord(localStorage, "ui:search");
+  usageRecordServer("ui:search");
+});
 $("file-jump").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") usageRecord(localStorage, "ui:file-jump");
+  if (event.key === "Enter") {
+    usageRecord(localStorage, "ui:file-jump");
+    usageRecordServer("ui:file-jump");
+  }
 });
 // 動的ボタン（発言コピー/分岐・質問回答）は委譲で拾う。id付きは上で記録済みのため除外。
 document.addEventListener("click", (event) => {
   const t = event.target && event.target.closest ? event.target.closest("button") : null;
   if (!t || t.id) return;
-  if (t.closest(".qopts")) usageRecord(localStorage, "ui:q-answer");
-  else if (t.closest(".qfree")) usageRecord(localStorage, "ui:q-free");
+  let key = null;
+  if (t.closest(".qopts")) key = "ui:q-answer";
+  else if (t.closest(".qfree")) key = "ui:q-free";
   else if (t.classList.contains("copybtn")) {
-    usageRecord(localStorage, t.textContent.trim() === "分岐" ? "ui:msg-fork" : "ui:msg-copy");
+    key = t.textContent.trim() === "分岐" ? "ui:msg-fork" : "ui:msg-copy";
+  }
+  if (key) {
+    usageRecord(localStorage, key);
+    usageRecordServer(key);
   }
 });
-$("usage-reset").onclick = () => { usageReset(localStorage); renderUsage(); };
+$("usage-reset").onclick = async () => {
+  usageReset(localStorage);
+  try { localStorage.removeItem("baton-usage-migrated"); } catch (error) {}
+  try { await api("/usage", {method: "DELETE"}); } catch (error) {}
+  renderUsage();
+};
 $("send").onclick = send;
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
@@ -6089,6 +6224,9 @@ class Handler(BaseHTTPRequestHandler):
                 sid = (query.get("sessionID") or [""])[0]
                 self.send_payload(200, {"history": history_get(sid)})
                 return
+            if path == "/usage":
+                self.send_payload(200, {"usage": usage_stats()})
+                return
             if path == "/messages":
                 self.send_payload(200, self.list_messages(query))
                 return
@@ -6226,6 +6364,13 @@ class Handler(BaseHTTPRequestHandler):
                 texts = body.get("entries") if isinstance(body.get("entries"), list) else body.get("text")
                 self.send_payload(200, {"history": history_append(body.get("sessionID"), texts)})
                 return
+            if path == "/usage":
+                if isinstance((body or {}).get("events"), list):
+                    total = usage_record_batch((body or {}).get("events"))
+                else:
+                    total = usage_record((body or {}).get("key"), (body or {}).get("t"))
+                self.send_payload(200, {"ok": True, "total": total})
+                return
             if path == "/file":
                 root = validate_directory((body or {}).get("dir")) or self.server.directory
                 result = write_text_file(
@@ -6341,6 +6486,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = delete_path(root, (query.get("path") or [""])[0])
                 result["root"] = root
                 self.send_payload(200, result)
+                return
+            if path == "/usage":
+                with USAGE_LOCK:
+                    save_usage_log([])
+                self.send_payload(200, {"ok": True, "total": 0})
                 return
             parts = path.strip("/").split("/")
             if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "inbox":
