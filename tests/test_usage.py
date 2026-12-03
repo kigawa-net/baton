@@ -41,6 +41,9 @@ const stats2 = usageStats(store);
 check("twodays", stats2.byDay, [["2026-12-04", 1], ["2026-12-03", 499]]);
 check("bykey", stats2.byKey, [["ui:send", 499], ["ui:stop", 1]]);
 check("since", typeof stats2.since, "number");
+check("order", usageOrder(["a", "b", "c"], {a: 1, b: 5, c: 5}), ["b", "c", "a"]);
+check("order-empty", usageOrder([], {}), []);
+check("order-missing", usageOrder(["x", "y"], {}), ["x", "y"]);
 console.log("usage OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

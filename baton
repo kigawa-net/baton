@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.86"
+VERSION = "0.10.87"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2697,6 +2697,10 @@ function usageReset(store) {
   try { store.removeItem("baton-usage"); } catch (error) {}
   try { store.removeItem(USAGE_LOG_KEY); } catch (error) {}
 }
+function usageOrder(ids, counts) {
+  // 利用率の高い順。stable sort なので同数は元の順序を保つ。
+  return (ids || []).slice().sort((a, b) => (counts[b] || 0) - (counts[a] || 0));
+}
 // --- /usage ---
 function renderAttachTags() {
   const box = $("attachtags");
@@ -5350,6 +5354,28 @@ document.getElementById("moremenu").addEventListener("click", (event) => {
   }
 });
 // メニューは Esc で閉じ、↑↓で項目を移動、Enterで実行する。
+// 開くたびに利用率順に並べ替える（セクション内のみ。同数は既定順）。
+function sortMenuByUsage() {
+  const box = document.querySelector("#moremenu .menuitems");
+  if (!box) return;
+  let counts = {};
+  try { counts = JSON.parse(localStorage.getItem("baton-usage") || "{}") || {}; } catch (error) {}
+  const key = (btn) => counts["ui:" + btn.id] || 0;
+  const kids = [...box.children];
+  let i = 0;
+  while (i < kids.length) {
+    if (kids[i].tagName !== "BUTTON") { i++; continue; }
+    let j = i;
+    while (j < kids.length && kids[j].tagName === "BUTTON") j++;
+    const run = kids.slice(i, j).sort((a, b) => key(b) - key(a));
+    const anchor = kids[j] || null;
+    for (const b of run) box.insertBefore(b, anchor);
+    i = j;
+  }
+}
+document.getElementById("moremenu").addEventListener("toggle", (event) => {
+  if (event.target.open) sortMenuByUsage();
+});
 document.getElementById("moremenu").addEventListener("keydown", (event) => {
   const menu = document.getElementById("moremenu");
   if (event.key === "Escape") {
