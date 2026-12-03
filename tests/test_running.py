@@ -79,6 +79,21 @@ class LiveToolTest(unittest.TestCase):
                 baton.oc_request = orig
 
 
+def wait_proc_cwd(pid, directory, timeout=5):
+    """子プロセスが指定cwdで起動完了するまで待つ（fork直後の読み取り競合対策）。"""
+    import os
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if os.readlink("/proc/%d/cwd" % pid) == directory:
+                return True
+        except OSError:
+            pass
+        time.sleep(0.05)
+    return False
+
+
 class ListLiveTest(unittest.TestCase):
     def handler(self):
         handler = object.__new__(baton.Handler)
@@ -139,9 +154,10 @@ class ListLiveTest(unittest.TestCase):
                 ["sleep", "30"], cwd=tmp, start_new_session=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
+                self.assertTrue(wait_proc_cwd(proc.pid, tmp))
                 sessions = [{"id": "ses_9", "location": {"directory": tmp},
                              "time": {"busy": 0, "idle": 0,
-                                      "updated": now_ms - 3600_000}}]
+                                      "updated": now_ms - 10 * 60_000}}]
                 out, paths = self.run_list(sessions, [])
                 self.assertTrue(out[0]["active"])
                 self.assertFalse(any("/message?" in p for p in paths))
@@ -149,23 +165,93 @@ class ListLiveTest(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_old_session_orphan_does_not_mark_running(self):
+        import subprocess
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                ["sleep", "30"], cwd=tmp, start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                self.assertTrue(wait_proc_cwd(proc.pid, tmp))
+                sessions = [{"id": "ses_9", "location": {"directory": tmp},
+                             "time": {"busy": 0, "idle": 0,
+                                      "updated": now_ms - 3600_000}}]
+                out, _ = self.run_list(sessions, [])
+                self.assertFalse(out[0]["active"])
+            finally:
+                proc.kill()
+                proc.wait()
 
-class LiveProcessTest(unittest.TestCase):
-    def test_dir_match(self):
-        cwds = {"/a/b", "/a/b/c", "/x"}
-        self.assertTrue(baton.dir_has_live_process("/a/b", cwds))
-        self.assertTrue(baton.dir_has_live_process("/a/b/", cwds))
-        self.assertFalse(baton.dir_has_live_process("/a/bc", cwds))
-        self.assertFalse(baton.dir_has_live_process("/a", {"/a-b"}))
-        self.assertFalse(baton.dir_has_live_process(None, cwds))
-        self.assertFalse(baton.dir_has_live_process("", cwds))
-        self.assertFalse(baton.dir_has_live_process("/a/b", set()))
-
-    def test_proc_tty_nr_self(self):
+    def test_opencode_descendant_marks_running_regardless_of_age(self):
         import os
-        self.assertIsInstance(baton.proc_tty_nr(os.getpid()), int)
+        import subprocess
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                ["sleep", "30"], cwd=tmp, start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            orig = baton.opencode_server_pid
+            baton.opencode_server_pid = lambda: os.getpid()
+            try:
+                self.assertTrue(wait_proc_cwd(proc.pid, tmp))
+                sessions = [{"id": "ses_9", "location": {"directory": tmp},
+                             "time": {"busy": 0, "idle": 0,
+                                      "updated": now_ms - 3600_000}}]
+                out, _ = self.run_list(sessions, [])
+                self.assertTrue(out[0]["active"])
+            finally:
+                baton.opencode_server_pid = orig
+                proc.kill()
+                proc.wait()
 
-    def test_detached_sleep_detected(self):
+
+class BgProcessTest(unittest.TestCase):
+    def test_dir_match(self):
+        procs = {10: (1, 0, "/a/b"), 11: (1, 0, "/a/b/c"), 12: (1, 0, "/x")}
+        self.assertTrue(baton.session_has_bg_process("/a/b", procs, None, True))
+        self.assertTrue(baton.session_has_bg_process("/a/b/", procs, None, True))
+        self.assertFalse(baton.session_has_bg_process("/a/bc", procs, None, True))
+        self.assertFalse(baton.session_has_bg_process("/a", {13: (1, 0, "/a-b")}, None, True))
+        self.assertFalse(baton.session_has_bg_process(None, procs, None, True))
+        self.assertFalse(baton.session_has_bg_process("", procs, None, True))
+        self.assertFalse(baton.session_has_bg_process("/a/b", {}, None, True))
+        self.assertFalse(baton.session_has_bg_process("/", procs, None, True))
+
+    def test_recent_gate(self):
+        procs = {10: (1, 0, "/a/b")}
+        self.assertTrue(baton.session_has_bg_process("/a/b", procs, None, True))
+        self.assertFalse(baton.session_has_bg_process("/a/b", procs, None, False))
+
+    def test_tty_gated_for_orphans(self):
+        procs = {10: (1, 5, "/a/b")}
+        self.assertFalse(baton.session_has_bg_process("/a/b", procs, None, True))
+
+    def test_descendant_ignores_gates(self):
+        procs = {100: (1, 0, "/"), 10: (100, 5, "/a/b")}
+        self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, False))
+
+    def test_is_descendant(self):
+        procs = {100: (1, 0, "/"), 10: (100, 0, "/a"), 11: (10, 0, "/a")}
+        self.assertTrue(baton.is_descendant(11, 100, procs))
+        self.assertTrue(baton.is_descendant(10, 100, procs))
+        self.assertFalse(baton.is_descendant(11, 999, procs))
+        self.assertFalse(baton.is_descendant(777, 100, procs))
+        self.assertFalse(baton.is_descendant(100, 100, procs))
+
+    def test_proc_stat_info_self(self):
+        import os
+        info = baton.proc_stat_info(os.getpid())
+        self.assertIsNotNone(info)
+        ppid, tty = info
+        self.assertIsInstance(ppid, int)
+        self.assertIsInstance(tty, int)
+
+    def test_opencode_server_pid_shape(self):
+        pid = baton.opencode_server_pid()
+        self.assertTrue(pid is None or isinstance(pid, int))
+
+    def test_scan_processes(self):
         import os
         import subprocess
         with tempfile.TemporaryDirectory() as tmp:
@@ -173,8 +259,10 @@ class LiveProcessTest(unittest.TestCase):
                 ["sleep", "30"], cwd=tmp, start_new_session=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                dirs = baton.live_process_dirs(exclude_pids={os.getpid()})
-                self.assertIn(tmp, dirs)
+                procs = baton.scan_processes(exclude_pids={os.getpid()})
+                self.assertIn(proc.pid, procs)
+                _, _, cwd = procs[proc.pid]
+                self.assertEqual(cwd, tmp)
             finally:
                 proc.kill()
                 proc.wait()

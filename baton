@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.96"
+VERSION = "0.10.97"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -605,6 +605,7 @@ def error_entry(message):
 
 
 LIVE_CHECK_SECONDS = 300
+BG_PROCESS_SECONDS = 1800
 
 
 def session_has_live_work(session_id):
@@ -621,46 +622,101 @@ def session_has_live_work(session_id):
     return False
 
 
-def proc_tty_nr(pid):
-    """プロセスの制御端末番号（/proc/<pid>/stat の tty_nr。0 は端末なし）。"""
-    with open("/proc/{}/stat".format(pid), encoding="utf-8", errors="replace") as fp:
-        text = fp.read()
-    after = text.rsplit(")", 1)[1].split()
-    return int(after[4])
+def proc_stat_info(pid):
+    """/proc/<pid>/stat から (ppid, tty_nr)。読めなければ None。"""
+    try:
+        with open("/proc/{}/stat".format(pid), encoding="utf-8", errors="replace") as fp:
+            text = fp.read()
+    except OSError:
+        return None
+    try:
+        after = text.rsplit(")", 1)[1].split()
+        return int(after[1]), int(after[4])
+    except (ValueError, IndexError):
+        return None
 
 
-def live_process_dirs(exclude_pids=()):
-    """端末を持たないプロセスのカレントディレクトリ集合。バックグラウンド検出用。
-    対話シェル等の誤検出を避けるため tty 付きプロセスは除く。"""
-    out = set()
+def proc_cwd(pid):
+    try:
+        cwd = os.readlink("/proc/{}/cwd".format(pid))
+    except OSError:
+        return None
+    if cwd.endswith(" (deleted)"):
+        return None
+    return cwd
+
+
+def scan_processes(exclude_pids=()):
+    """{pid: (ppid, tty_nr, cwd)}。読めない項目は省く/None。"""
+    procs = {}
     try:
         pids = os.listdir("/proc")
     except OSError:
-        return out
-    for pid in pids:
-        if not pid.isdigit() or int(pid) in exclude_pids:
+        return procs
+    for name in pids:
+        if not name.isdigit():
             continue
-        try:
-            if proc_tty_nr(pid) != 0:
-                continue
-            cwd = os.readlink("/proc/{}/cwd".format(pid))
-        except (OSError, ValueError, IndexError):
+        pid = int(name)
+        if pid in exclude_pids:
             continue
-        if cwd.endswith(" (deleted)"):
+        info = proc_stat_info(pid)
+        if info is None:
             continue
-        out.add(cwd)
-    return out
+        ppid, tty = info
+        procs[pid] = (ppid, tty, proc_cwd(pid))
+    return procs
 
 
-def dir_has_live_process(directory, cwds):
-    """directory 配下を cwd とする生存プロセスがあるか。"""
-    if not directory or not cwds:
+def is_descendant(pid, ancestor, procs):
+    """procs 上で pid が ancestor の子孫プロセスか。"""
+    seen = set()
+    while pid in procs and pid not in seen:
+        seen.add(pid)
+        pid = procs[pid][0]
+        if pid == ancestor:
+            return True
+        if pid <= 1:
+            return False
+    return False
+
+
+def opencode_server_pid():
+    """service.json の pid が生きている opencode プロセスなら返す。"""
+    try:
+        info = json.loads(SERVICE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    pid = info.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        return None
+    try:
+        with open("/proc/{}/cmdline".format(pid), "rb") as fp:
+            cmd = fp.read().replace(b"\0", b" ").decode("utf-8", "replace")
+    except OSError:
+        return None
+    if "opencode" not in cmd:
+        return None
+    return pid
+
+
+def session_has_bg_process(directory, procs, oc_pid, recent):
+    """directory 配下で動く裏プロセスがあるか。
+    opencode 起動の子孫プロセスはいつでも対象。それ以外（切り離し済み）は
+    直近更新のセッションに限り、端末なしプロセスを数える。"""
+    if not directory or not procs:
         return False
     base = directory.rstrip("/") or "/"
     if base == "/":
-        return True
+        return False
     prefix = base + "/"
-    return any(c == base or c.startswith(prefix) for c in cwds)
+    for pid, (_, tty, cwd) in procs.items():
+        if not cwd or (cwd != base and not cwd.startswith(prefix)):
+            continue
+        if oc_pid and is_descendant(pid, oc_pid, procs):
+            return True
+        if recent and tty == 0:
+            return True
+    return False
 
 
 def list_models():
@@ -6685,23 +6741,32 @@ class Handler(BaseHTTPRequestHandler):
             if sid:
                 sched_by_session.setdefault(sid, []).append(item)
         out = []
-        proc_dirs = None
+        procs = None
+        oc_pid = None
+        oc_checked = False
         for session in sessions:
             running = session_is_running(session, active)
             if not running and not (session.get("time") or {}).get("archived"):
-                # 最近更新の停止中セッションだけ軽量検査する（sleep待機等の取りこぼし対策）。
                 updated = (session.get("time") or {}).get("updated") or 0
-                if (isinstance(updated, (int, float)) and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000
-                        and session_has_live_work(session.get("id"))):
+                recent_msg = (isinstance(updated, (int, float))
+                              and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000)
+                # 最近更新の停止中セッションだけ軽量検査する（sleep待機等の取りこぼし対策）。
+                if recent_msg and session_has_live_work(session.get("id")):
                     running = True
                 if not running:
                     # バックグラウンドで動く長時間プロセス（学習等）があれば実行中とみなす。
                     directory = (session.get("location") or {}).get("directory")
                     if directory:
-                        if proc_dirs is None:
-                            proc_dirs = live_process_dirs(exclude_pids={os.getpid()})
-                        if dir_has_live_process(directory, proc_dirs):
-                            running = True
+                        if procs is None:
+                            procs = scan_processes(exclude_pids={os.getpid()})
+                        if procs:
+                            if not oc_checked:
+                                oc_checked = True
+                                oc_pid = opencode_server_pid()
+                            recent = (isinstance(updated, (int, float))
+                                      and 0 <= now_ms - updated <= BG_PROCESS_SECONDS * 1000)
+                            if session_has_bg_process(directory, procs, oc_pid, recent):
+                                running = True
             out.append(self.simplify_session(session, running, sched_by_session.get(session.get("id"))))
         return {"sessions": out}
 
