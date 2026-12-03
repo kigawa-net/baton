@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.79"
+VERSION = "0.10.80"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2225,8 +2225,11 @@ INDEX_HTML = r"""<!doctype html>
   .actions details.menu > summary::-webkit-details-marker { display:none; }
   .actions details.menu > summary::marker { content:""; }
   .actions details.menu[open] > summary { background:var(--line); }
-  .actions .menuitems { position:absolute; right:0; top:calc(100% + 4px); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px; display:grid; gap:4px; z-index:50; min-width:170px; }
+  .actions .menuitems { position:absolute; right:0; top:calc(100% + 4px); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px; display:grid; gap:4px; z-index:50; min-width:180px; max-height:70vh; overflow:auto; box-shadow:0 8px 24px rgba(0,0,0,.4); }
   .actions .menuitems button { width:100%; text-align:left; }
+  .actions .menuitems .menusec { font-size:10px; color:var(--muted); padding:6px 6px 2px; letter-spacing:.04em; }
+  .actions .menuitems .menusec:not(:first-child) { border-top:1px solid var(--line); margin-top:4px; }
+  .actions .menuitems .menusec.danger { color:var(--danger); }
   .log { flex:1; overflow:auto; min-height:0; padding:18px; }
   .msg { margin:0 0 14px; padding:12px 14px; border-radius:8px; background:var(--panel); word-break:break-word; }
   .msg.user { border-left:3px solid var(--accent); }
@@ -2368,17 +2371,20 @@ INDEX_HTML = r"""<!doctype html>
         <details id="moremenu" class="menu">
           <summary title="その他の操作">︙</summary>
           <div class="menuitems">
+            <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
             <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
-            <button id="archive" class="secondary" disabled>アーカイブ</button>
-            <button id="link" class="secondary" disabled>リンク</button>
-            <button id="copyall" class="secondary" disabled>コピー</button>
             <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
-            <button id="remove" class="secondary danger" disabled>削除</button>
+            <button id="copyall" class="secondary" disabled>会話をコピー</button>
+            <button id="link" class="secondary" disabled>リンクをコピー</button>
+            <button id="archive" class="secondary" disabled>アーカイブ</button>
+            <div class="menusec">表示・ツール</div>
             <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
             <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
-            <button id="notify" class="secondary" title="バックグラウンド通知">🔕</button>
+            <button id="notify" class="secondary" title="バックグラウンド通知: オフ">通知: オフ</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
+            <div class="menusec danger">危険</div>
+            <button id="remove" class="secondary danger" disabled>削除</button>
           </div>
         </details>
       </div>
@@ -3134,7 +3140,7 @@ function notifyEnabled() {
 }
 function syncNotifyButton() {
   const on = notifyEnabled();
-  $("notify").textContent = on ? "🔔" : "🔕";
+  $("notify").textContent = on ? "🔔 通知: オン" : "🔕 通知: オフ";
   $("notify").title = on ? "バックグラウンド通知: オン（クリックでオフ）" : "バックグラウンド通知: オフ（クリックでオン）";
 }
 async function toggleNotify() {
@@ -5182,6 +5188,38 @@ document.getElementById("moremenu").addEventListener("click", (event) => {
   if (event.target && event.target.closest && event.target.closest("button")) {
     document.getElementById("moremenu").open = false;
   }
+});
+// メニューは Esc で閉じ、↑↓で項目を移動、Enterで実行する。
+document.getElementById("moremenu").addEventListener("keydown", (event) => {
+  const menu = document.getElementById("moremenu");
+  if (event.key === "Escape") {
+    event.preventDefault();
+    menu.open = false;
+    menu.querySelector("summary").focus();
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  const items = [...menu.querySelectorAll(".menuitems button:not(:disabled)")];
+  if (!items.length) return;
+  const at = items.indexOf(document.activeElement);
+  let next;
+  if (at < 0) next = event.key === "ArrowDown" ? 0 : items.length - 1;
+  else next = (at + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+  items[next].focus();
+});
+document.getElementById("moremenu").querySelector("summary").addEventListener("keydown", (event) => {
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    const menu = document.getElementById("moremenu");
+    menu.open = true;
+    const first = menu.querySelector(".menuitems button:not(:disabled)");
+    if (first) first.focus();
+  }
+});
+document.addEventListener("click", (event) => {
+  const menu = document.getElementById("moremenu");
+  if (menu.open && !menu.contains(event.target)) menu.open = false;
 });
 $("config-close").onclick = closeConfig;
 $("config-save").onclick = () => saveConfig(false);
