@@ -131,6 +131,8 @@ class AnswerRouteTest(unittest.TestCase):
         def call(method, path, body=None, timeout=120):
             if path.startswith("/api/session/ses_1/message"):
                 return {"data": messages}
+            if path.startswith("/api/session/ses_1/inbox"):
+                return {"data": []}
             if path.startswith("/api/session/active"):
                 return {"data": {}}
             if method == "POST" and path == "/api/session/ses_1/prompt":
@@ -163,6 +165,31 @@ class AnswerRouteTest(unittest.TestCase):
                 {"sessionID": "ses_1", "callID": "call_1", "label": "A"})
         self.assertEqual(ctx.exception.status, 409)
         self.assertEqual(self.calls, [])
+
+    def test_superseded(self):
+        # 質問より後にユーザーの発言があれば回答済み扱い。
+        p = question_part()
+        self.assertTrue(baton.question_entries(p)[0]["pending"])
+        self.assertFalse(baton.question_entries(p, superseded=True)[0]["pending"])
+
+    def test_list_messages_supersedes_old_question(self):
+        assistant = assistant_msg([question_part()])
+        user = {"type": "user", "id": "msg_u", "text": "別件を送る"}
+        # API は新しい順で返す（user が最新）。
+        baton.oc_request = self.fake_oc([user, assistant])
+        view = self.handler().list_messages({"sessionID": ["ses_1"]})
+        questions = [m for m in view["messages"] if m.get("role") == "question"]
+        self.assertEqual(len(questions), 1)
+        self.assertFalse(questions[0]["pending"])
+
+    def test_list_messages_latest_question_stays_pending(self):
+        user = {"type": "user", "id": "msg_u", "text": "先に送る"}
+        assistant = assistant_msg([question_part()])
+        baton.oc_request = self.fake_oc([assistant, user])
+        view = self.handler().list_messages({"sessionID": ["ses_1"]})
+        questions = [m for m in view["messages"] if m.get("role") == "question"]
+        self.assertEqual(len(questions), 1)
+        self.assertTrue(questions[0]["pending"])
 
 
 if __name__ == "__main__":
