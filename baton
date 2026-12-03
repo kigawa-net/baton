@@ -686,8 +686,14 @@ def attachment_content(session_id, message_id, index):
     return raw, target.get("mime") or "application/octet-stream", target.get("name") or f"file{idx}"
 
 
-def question_entries(part):
-    """OpenCode の question ツール呼び出しを表示用に整形する。戻り値はリスト。"""
+def question_entries(part, superseded=False):
+    """OpenCode の question ツール呼び出しを表示用に整形する。戻り値はリスト。
+
+    superseded が真のとき（この質問より後にユーザーの発言があるとき）は、
+    回答・割込・別件送信のどれで会話が進んだ場合も「回答済み」扱いにする。
+    OpenCode 側の part は running のまま残ることがあるため、
+    放置された質問が一覧の先頭に居座るのを防ぐ。
+    """
     if not isinstance(part, dict):
         return []
     if part.get("type") != "tool" or part.get("name") != "question":
@@ -708,7 +714,7 @@ def question_entries(part):
             return []
     if not isinstance(questions, list):
         return []
-    pending = (state.get("status") or "") == "running" and not part.get("executed")
+    pending = (state.get("status") or "") == "running" and not part.get("executed") and not superseded
     out = []
     for index, raw in enumerate(questions):
         if not isinstance(raw, dict):
@@ -7017,8 +7023,17 @@ class Handler(BaseHTTPRequestHandler):
         messages = unique
         messages.reverse()
         running = any(message_has_live_tool(m) for m in messages)
+        # 質問より後にユーザーの発言があれば、その質問はもう有効でない
+        # （回答・割込・別件送信のいずれかで会話が進んでいる）。
+        later_user = [False] * len(messages)
+        seen_user = False
+        for i in range(len(messages) - 1, -1, -1):
+            later_user[i] = seen_user
+            m = messages[i]
+            if isinstance(m, dict) and m.get("type") == "user":
+                seen_user = True
         result = []
-        for message in messages:
+        for index, message in enumerate(messages):
             kind = message.get("type")
             if kind == "user":
                 # OpenCode 2.x は本文を message.text に置く（payload.text ではない）。旧形式も受ける。
@@ -7045,7 +7060,7 @@ class Handler(BaseHTTPRequestHandler):
                 if text.strip():
                     result.append({"role": "assistant", "id": message.get("id"), "text": text})
                 for part in message.get("content") or []:
-                    result.extend(question_entries(part))
+                    result.extend(question_entries(part, superseded=later_user[index]))
                 entry = error_entry(message)
                 if entry is not None:
                     result.append(entry)
