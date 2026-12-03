@@ -130,6 +130,55 @@ class ListLiveTest(unittest.TestCase):
             {"type": "assistant", "id": "m1", "content": [q]}])
         self.assertFalse(out[0]["active"])
 
+    def test_background_process_marks_running(self):
+        import os
+        import subprocess
+        now_ms = int(time.time() * 1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                ["sleep", "30"], cwd=tmp, start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                sessions = [{"id": "ses_9", "location": {"directory": tmp},
+                             "time": {"busy": 0, "idle": 0,
+                                      "updated": now_ms - 3600_000}}]
+                out, paths = self.run_list(sessions, [])
+                self.assertTrue(out[0]["active"])
+                self.assertFalse(any("/message?" in p for p in paths))
+            finally:
+                proc.kill()
+                proc.wait()
+
+
+class LiveProcessTest(unittest.TestCase):
+    def test_dir_match(self):
+        cwds = {"/a/b", "/a/b/c", "/x"}
+        self.assertTrue(baton.dir_has_live_process("/a/b", cwds))
+        self.assertTrue(baton.dir_has_live_process("/a/b/", cwds))
+        self.assertFalse(baton.dir_has_live_process("/a/bc", cwds))
+        self.assertFalse(baton.dir_has_live_process("/a", {"/a-b"}))
+        self.assertFalse(baton.dir_has_live_process(None, cwds))
+        self.assertFalse(baton.dir_has_live_process("", cwds))
+        self.assertFalse(baton.dir_has_live_process("/a/b", set()))
+
+    def test_proc_tty_nr_self(self):
+        import os
+        self.assertIsInstance(baton.proc_tty_nr(os.getpid()), int)
+
+    def test_detached_sleep_detected(self):
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                ["sleep", "30"], cwd=tmp, start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                dirs = baton.live_process_dirs(exclude_pids={os.getpid()})
+                self.assertIn(tmp, dirs)
+            finally:
+                proc.kill()
+                proc.wait()
+
 
 if __name__ == "__main__":
     unittest.main()

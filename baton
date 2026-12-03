@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.95"
+VERSION = "0.10.96"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -619,6 +619,48 @@ def session_has_live_work(session_id):
             if tool_is_live(part) and part.get("name") != "question":
                 return True
     return False
+
+
+def proc_tty_nr(pid):
+    """プロセスの制御端末番号（/proc/<pid>/stat の tty_nr。0 は端末なし）。"""
+    with open("/proc/{}/stat".format(pid), encoding="utf-8", errors="replace") as fp:
+        text = fp.read()
+    after = text.rsplit(")", 1)[1].split()
+    return int(after[4])
+
+
+def live_process_dirs(exclude_pids=()):
+    """端末を持たないプロセスのカレントディレクトリ集合。バックグラウンド検出用。
+    対話シェル等の誤検出を避けるため tty 付きプロセスは除く。"""
+    out = set()
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return out
+    for pid in pids:
+        if not pid.isdigit() or int(pid) in exclude_pids:
+            continue
+        try:
+            if proc_tty_nr(pid) != 0:
+                continue
+            cwd = os.readlink("/proc/{}/cwd".format(pid))
+        except (OSError, ValueError, IndexError):
+            continue
+        if cwd.endswith(" (deleted)"):
+            continue
+        out.add(cwd)
+    return out
+
+
+def dir_has_live_process(directory, cwds):
+    """directory 配下を cwd とする生存プロセスがあるか。"""
+    if not directory or not cwds:
+        return False
+    base = directory.rstrip("/") or "/"
+    if base == "/":
+        return True
+    prefix = base + "/"
+    return any(c == base or c.startswith(prefix) for c in cwds)
 
 
 def list_models():
@@ -6643,6 +6685,7 @@ class Handler(BaseHTTPRequestHandler):
             if sid:
                 sched_by_session.setdefault(sid, []).append(item)
         out = []
+        proc_dirs = None
         for session in sessions:
             running = session_is_running(session, active)
             if not running and not (session.get("time") or {}).get("archived"):
@@ -6651,6 +6694,14 @@ class Handler(BaseHTTPRequestHandler):
                 if (isinstance(updated, (int, float)) and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000
                         and session_has_live_work(session.get("id"))):
                     running = True
+                if not running:
+                    # バックグラウンドで動く長時間プロセス（学習等）があれば実行中とみなす。
+                    directory = (session.get("location") or {}).get("directory")
+                    if directory:
+                        if proc_dirs is None:
+                            proc_dirs = live_process_dirs(exclude_pids={os.getpid()})
+                        if dir_has_live_process(directory, proc_dirs):
+                            running = True
             out.append(self.simplify_session(session, running, sched_by_session.get(session.get("id"))))
         return {"sessions": out}
 
