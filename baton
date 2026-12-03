@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.104"
+VERSION = "0.10.105"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3118,7 +3118,13 @@ async function loadSessions(quiet) {
     if (query) params.set("search", query);
     params.set("archived", $("archived").checked ? "all" : "false");
     const data = await api("/sessions?" + params.toString());
+    const finished = detectFinished(state.sessions, data.sessions || []);
     state.sessions = data.sessions || [];
+    if (finished.length) {
+      const byId = {};
+      for (const s of state.sessions) { if (s && s.id) byId[s.id] = s; }
+      for (const id of finished) markSessionUnread(byId[id] || {id}, localStorage);
+    }
     renderSessions();
     refreshPendingQ();
     if (state.current) {
@@ -3179,6 +3185,26 @@ function markSessionRead(session, storage) {
   readState[session.id] = Date.now();
   saveReadState(readState, storage);
   return readState;
+}
+function markSessionUnread(session, storage) {
+  // 処理の完了などで未読に戻す。エントリを消せば updated との比較で未読になる。
+  if (!session || !session.id) return {};
+  const readState = loadReadState(storage);
+  delete readState[session.id];
+  saveReadState(readState, storage);
+  return readState;
+}
+function detectFinished(prevSessions, nextSessions) {
+  // 実行中→停止に変わったセッションの id を返す。一覧から消えたものは判定不能なので対象外。
+  const nextById = {};
+  for (const s of nextSessions || []) { if (s && s.id) nextById[s.id] = s; }
+  const finished = [];
+  for (const s of prevSessions || []) {
+    if (!s || !s.id || !s.active) continue;
+    const next = nextById[s.id];
+    if (next && !next.active) finished.push(s.id);
+  }
+  return finished;
 }
 function countUnread(sessions, readState, currentId) {
   let count = 0;
@@ -3727,6 +3753,7 @@ async function loadMessages() {
   const sid = state.current.id;
   const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000");
   if (!state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
+  let wasRunning = state.messageRunning;
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
@@ -3734,6 +3761,9 @@ async function loadMessages() {
   renderMessages(data.messages || []);
   // 未回答の質問がある間は既読にしない（回答を促すため未読のまま残す）。
   if (!hasPendingQuestion(data.messages)) markSessionRead(state.current, localStorage);
+  // 開いている会話が終わったら未読に戻す。終了直後のポーリングで
+  // 既読が付いてしまい、あとで一覧に戻っても気づけないため（既読化より後で行う）。
+  if (wasRunning && data.sessionID === state.current.id && !data.running) markSessionUnread(state.current, localStorage);
   if (data.sessionID === state.current.id) setPendingQ(state.current.id, hasPendingQuestion(data.messages));
   notifyCheck(data);
   renderSessions();

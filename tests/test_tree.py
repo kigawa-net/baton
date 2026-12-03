@@ -104,6 +104,13 @@ check("after-read", isUnread({id: "s1", updated: 200}, seen, false), false);
 check("after-bump", isUnread({id: "s1", updated: Date.now() + 60000}, seen, false), true);
 check("count", countUnread([{id: "s1", updated: 300}, {id: "s2", updated: 100}, {id: "s3"}], {s1: 200, s2: 100}, null), 1);
 check("count-current", countUnread([{id: "s1", updated: 300}], {s1: 100}, "s1"), 0);
+markSessionUnread({id: "s1"}, store);
+check("after-unread", isUnread({id: "s1", updated: 300}, loadReadState(store)["s1"], false), true);
+check("unread-missing", isUnread({id: "s9", updated: 300}, loadReadState(store)["s9"], false), true);
+check("finish", detectFinished([{id: "a", active: true}, {id: "b", active: true}, {id: "c"}],
+  [{id: "a"}, {id: "b", active: true}]), ["a"]);
+check("finish-gone", detectFinished([{id: "a", active: true}], [{id: "b"}]), []);
+check("finish-empty", detectFinished(null, null), []);
 check("pending", hasPendingQuestion([{role: "question", pending: true}]), true);
 check("answered", hasPendingQuestion([{role: "question", pending: false}]), false);
 check("noquestion", hasPendingQuestion([{role: "user"}, {role: "assistant"}]), false);
