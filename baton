@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.106"
+VERSION = "0.10.107"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -761,11 +761,16 @@ def session_has_bg_process(directory, procs, oc_pid, recent):
 
 
 def list_models():
-    """利用可能なモデル一覧。[{providerID, id, name}]。"""
+    """利用可能なモデル一覧。[{providerID, id, name}]。
+
+    無効化したモデル（enabled=false / status=deprecated）は選択肢に出さない。
+    """
     data = oc_request("GET", "/api/model", timeout=30)
     out = []
     for m in (data or {}).get("data") or []:
         if not isinstance(m, dict) or not m.get("id") or not m.get("providerID"):
+            continue
+        if m.get("enabled") is False or m.get("status") == "deprecated":
             continue
         out.append({"providerID": m.get("providerID"), "id": m.get("id"),
                     "name": m.get("name") or m.get("id")})
@@ -6072,6 +6077,12 @@ function modelLabel(m) { return (m.name || m.id) + " [" + m.providerID + "]"; }
 function modelKey(m) { return m.providerID + "/" + m.id; }
 function fillModelSelect(select, models, cur) {
   select.textContent = "";
+  // 先頭は未選択のプレースホルダー。現在のモデルが無効化されて一覧から
+  // 消えた場合に、別のモデルを選んだように見せないため。
+  const head = document.createElement("option");
+  head.value = "";
+  head.textContent = "モデル";
+  select.appendChild(head);
   let lastProv = null;
   let group = null;
   for (const m of models) {

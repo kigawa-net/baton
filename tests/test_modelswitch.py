@@ -29,6 +29,23 @@ class ListModelsTest(unittest.TestCase):
             {"providerID": "p2", "id": "m2", "name": "m2"}
         ])
 
+    def test_skip_disabled_and_deprecated(self):
+        orig = baton.oc_request
+        baton.oc_request = lambda method, path, body=None, timeout=120: {"data": [
+            {"providerID": "p1", "id": "on", "name": "On", "enabled": True,
+             "status": "active"},
+            {"providerID": "p1", "id": "off", "name": "Off", "enabled": False,
+             "status": "active"},
+            {"providerID": "p1", "id": "old", "name": "Old", "enabled": True,
+             "status": "deprecated"},
+            {"providerID": "p1", "id": "plain", "name": "Plain"},
+        ]}
+        try:
+            out = baton.list_models()
+        finally:
+            baton.oc_request = orig
+        self.assertEqual([m["id"] for m in out["models"]], ["on", "plain"])
+
 
 class SessionModelTest(unittest.TestCase):
     def test_extract(self):
@@ -105,6 +122,47 @@ class ForkTest(unittest.TestCase):
                 handler.fork_session("ses_1", None)
         finally:
             baton.oc_request = orig
+
+
+class ModelSelectJsTest(unittest.TestCase):
+    @unittest.skipUnless(__import__("shutil").which("node"), "node is required")
+    def test_placeholder_when_current_missing(self):
+        import re
+        import shutil
+        import subprocess
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+
+        def fn(name):
+            pattern = re.compile(r"(?:async\s+)?function\s+" + re.escape(name) + r"\([\s\S]*?\n\}\n")
+            match = pattern.search(source)
+            self.assertIsNotNone(match, name)
+            return match.group(0)
+
+        script = fn("modelKey") + fn("fillModelSelect") + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+function el(tag) {
+  return { tag, children: [], value: "", textContent: "", label: "", selected: false,
+    appendChild(c) { this.children.push(c); return c; } };
+}
+globalThis.document = { createElement: (tag) => el(tag) };
+const sel = el("select");
+fillModelSelect(sel, [{ providerID: "p1", id: "m1", name: "M1" }], {});
+check("head", [sel.children[0].tag, sel.children[0].value, sel.children[0].textContent], ["option", "", "モデル"]);
+check("group", sel.children[1].label, "p1");
+check("opt", [sel.children[1].children[0].value, sel.children[1].children[0].textContent], ["p1/m1", "M1"]);
+check("none-selected", sel.children[1].children[0].selected, false);
+const sel2 = el("select");
+fillModelSelect(sel2, [{ providerID: "p1", id: "m1", name: "M1" }], { providerID: "p1", id: "m1" });
+check("current-selected", sel2.children[1].children[0].selected, true);
+console.log("modelselect OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("modelselect OK", result.stdout)
 
 
 if __name__ == "__main__":
