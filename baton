@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.83"
+VERSION = "0.10.84"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2459,6 +2459,8 @@ INDEX_HTML = r"""<!doctype html>
         <button id="config-restart" class="secondary">保存して再起動</button>
       </div>
       <div id="config-status" class="muted"></div>
+      <h3><span>利用状況（この端末のみ）</span><button id="usage-reset" class="secondary">リセット</button></h3>
+      <div id="cfg-usage" class="muted">集計中…</div>
     </dialog>
 
     <div id="sched-detail" style="display:none">
@@ -2641,6 +2643,22 @@ const state = { sessions: [], projects: [], current: null, poll: null, loadTimer
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
 function fail(error) { setStatus("失敗: " + (error && error.message ? error.message : error)); }
+
+// --- usage (shared, testable) ---
+function usageRecord(store, key) {
+  let data = {};
+  try { data = JSON.parse(store.getItem("baton-usage") || "{}") || {}; } catch (error) { data = {}; }
+  data[key] = (data[key] || 0) + 1;
+  try { store.setItem("baton-usage", JSON.stringify(data)); } catch (error) {}
+  return data[key];
+}
+function usageTop(store, limit) {
+  let data = {};
+  try { data = JSON.parse(store.getItem("baton-usage") || "{}") || {}; } catch (error) { data = {}; }
+  return Object.entries(data).sort((a, b) => b[1] - a[1]).slice(0, limit || 20);
+}
+function usageReset(store) { try { store.removeItem("baton-usage"); } catch (error) {} }
+// --- /usage ---
 function renderAttachTags() {
   const box = $("attachtags");
   if (!box) return;
@@ -4703,6 +4721,32 @@ async function openConfig() {
   } catch (error) {
     configStatus("読み込みに失敗: " + error.message);
   }
+  renderUsage();
+}
+const USAGE_LABELS = {
+  "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
+  "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "待機一覧", "ui:model": "モデル変更",
+  "ui:rename": "名前変更", "ui:move": "移動", "ui:fork": "フォーク", "ui:copyall": "会話コピー",
+  "ui:link": "リンク", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
+  "ui:notify": "通知切替", "ui:settings": "設定", "ui:remove": "削除",
+  "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
+  "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
+  "ui:file-del": "ファイル削除", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
+};
+function renderUsage() {
+  const box = $("cfg-usage");
+  if (!box) return;
+  const rows = usageTop(localStorage, 15);
+  box.textContent = "";
+  if (!rows.length) {
+    box.textContent = "まだ記録がありません（ボタンを押すと集計されます）";
+    return;
+  }
+  for (const [key, count] of rows) {
+    const div = document.createElement("div");
+    div.textContent = (USAGE_LABELS[key] || key) + " × " + count;
+    box.appendChild(div);
+  }
 }
 function closeConfig() {
   const dialog = $("config-detail");
@@ -5290,6 +5334,17 @@ for (const id of ["new-title", "new-dir"]) {
 $("files").addEventListener("input", renderAttachTags);
 $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
+// 操作の利用率を端末内に記録する（レイアウト判断の材料）。
+for (const id of ["send", "attach", "rewind", "reserve-toggle", "reserve-save", "stop",
+    "inbox", "model", "rename", "move", "fork", "copyall", "link", "archive",
+    "terminal", "files", "notify", "settings", "remove",
+    "sched-save", "sched-run", "sched-del",
+    "file-save", "file-new", "file-rename", "file-del",
+    "config-save", "model-save"]) {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("click", () => usageRecord(localStorage, "ui:" + id));
+}
+$("usage-reset").onclick = () => { usageReset(localStorage); renderUsage(); };
 $("send").onclick = send;
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;

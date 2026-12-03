@@ -35,7 +35,7 @@ class WebUpdateTest(unittest.TestCase):
             "sched-save", "sched-run", "sched-del", "sched-close", "sched-status",
             "config-detail", "config-close",
             "cfg-host", "cfg-port", "cfg-directory", "cfg-token", "cfg-email",
-            "cfg-cors", "cfg-repo", "cfg-auto", "cfg-interval",
+            "cfg-cors", "cfg-repo", "cfg-auto", "cfg-interval", "cfg-usage", "usage-reset",
             "config-save", "config-restart", "config-status",
             "reserve-toggle", "reservebox", "reserve-mode", "reserve-target",
             "reserve-once-row", "reserve-when", "reserve-repeat-row",
