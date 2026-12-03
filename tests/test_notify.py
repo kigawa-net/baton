@@ -1,0 +1,56 @@
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+START = "// --- background notify (shared, testable) ---"
+END = "// --- /background notify ---"
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class NotifyTest(unittest.TestCase):
+    def test_notify(self):
+        block = SOURCE[SOURCE.index(START) + len(START):SOURCE.index(END)]
+        script = block + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) {
+    console.error(name + " failed: got " + a + " want " + e);
+    process.exit(1);
+  }
+}
+// done: running -> idle without pending question
+check("done-ok", shouldNotifyDone(true, false, false), true);
+check("done-still-running", shouldNotifyDone(true, true, false), false);
+check("done-was-idle", shouldNotifyDone(false, false, false), false);
+check("done-with-pending", shouldNotifyDone(true, false, true), false);
+// question: false -> true
+check("q-new", shouldNotifyQuestion(false, true), true);
+check("q-still-pending", shouldNotifyQuestion(true, true), false);
+check("q-cleared", shouldNotifyQuestion(true, false), false);
+check("q-none", shouldNotifyQuestion(false, false), false);
+// first pending question text
+check("first-q", firstPendingQuestion([
+  {role: "user", text: "hi"},
+  {role: "question", pending: false, text: "old"},
+  {role: "question", pending: true, text: "answer me?"},
+]), "answer me?");
+check("first-q-none", firstPendingQuestion([{role: "user", text: "hi"}]), "");
+check("first-q-empty", firstPendingQuestion([]), "");
+// title composition
+check("title-plain", composeTitle(false, false), "Baton");
+check("title-unread", composeTitle(true, false), "(●) Baton");
+check("title-running", composeTitle(false, true), "(▶) Baton");
+check("title-both", composeTitle(true, true), "(▶●) Baton");
+console.log("notify OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("notify OK", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

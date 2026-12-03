@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.73"
+VERSION = "0.10.74"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2361,6 +2361,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
         <button id="remove" class="secondary danger" disabled>削除</button>
         <button id="settings" class="secondary" title="設定">⚙</button>
+        <button id="notify" class="secondary" title="バックグラウンド通知">🔕</button>
         <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
         <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
       </div>
@@ -2603,7 +2604,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0 };
+const state = { sessions: [], projects: [], current: null, poll: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -2793,6 +2794,25 @@ async function refreshPendingQ() {
   }
 }
 // --- /unread ---
+
+// --- background notify (shared, testable) ---
+function shouldNotifyDone(wasRunning, isRunning, hasPending) {
+  return !!wasRunning && !isRunning && !hasPending;
+}
+function shouldNotifyQuestion(hadPending, hasPending) {
+  return !hadPending && !!hasPending;
+}
+function firstPendingQuestion(messages) {
+  for (const m of messages || []) {
+    if (m && m.role === "question" && m.pending) return m.text || "";
+  }
+  return "";
+}
+function composeTitle(hasUnread, running) {
+  const marks = (running ? "▶" : "") + (hasUnread ? "●" : "");
+  return marks ? "(" + marks + ") Baton" : "Baton";
+}
+// --- /background notify ---
 
 // --- session tree (shared, testable) ---
 function lastSeg(path) {
@@ -3019,7 +3039,7 @@ function renderSessions() {
     }
     box.appendChild(kids);
   }
-  document.title = hasUnread ? "(●) Baton" : "Baton";
+  document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)));
   box.scrollTop = scrollTop;
 }
 
@@ -3053,6 +3073,64 @@ function updateHeader() {
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
 }
 
+// --- background notify (browser) ---
+function notifyEnabled() {
+  try { return localStorage.getItem("baton-notify") === "1"; } catch (error) { return false; }
+}
+function syncNotifyButton() {
+  const on = notifyEnabled();
+  $("notify").textContent = on ? "🔔" : "🔕";
+  $("notify").title = on ? "バックグラウンド通知: オン（クリックでオフ）" : "バックグラウンド通知: オフ（クリックでオン）";
+}
+async function toggleNotify() {
+  if (!("Notification" in window)) { setStatus("このブラウザは通知に未対応です"); return; }
+  if (notifyEnabled()) {
+    try { localStorage.removeItem("baton-notify"); } catch (error) {}
+    syncNotifyButton();
+    setStatus("バックグラウンド通知をオフにしました");
+    return;
+  }
+  let perm = "default";
+  try { perm = await Notification.requestPermission(); } catch (error) {}
+  if (perm !== "granted") { setStatus("通知が許可されませんでした"); return; }
+  try { localStorage.setItem("baton-notify", "1"); } catch (error) {}
+  syncNotifyButton();
+  setStatus("バックグラウンド通知をオンにしました（タブ非表示中の完了・質問を通知）");
+}
+function sendBackgroundNotification(title, body) {
+  try {
+    if (typeof document === "undefined" || document.hidden !== true) return;
+    if (!notifyEnabled()) return;
+    if (!("Notification" in window) || Notification.permission !== "granted") return;
+    const n = new Notification(title, {body: body || "", tag: "baton-" + title});
+    n.onclick = () => { try { window.focus(); } catch (error) {} try { n.close(); } catch (error) {} };
+  } catch (error) {}
+}
+function notifyCheck(data) {
+  const sid = state.current && state.current.id;
+  if (!sid || !data || data.sessionID !== sid) return;
+  const running = !!data.running;
+  const pending = hasPendingQuestion(data.messages || []);
+  if (state.notifyInit !== sid) {
+    state.notifyInit = sid;
+    state.notifyRunning = running;
+    state.notifyQ = pending;
+    return;
+  }
+  if (shouldNotifyQuestion(state.notifyQ, pending)) {
+    const q = firstPendingQuestion(data.messages || []);
+    const name = (state.current && (state.current.title || state.current.id)) || sid;
+    sendBackgroundNotification("Baton: 質問があります", name + "\n" + String(q || "").slice(0, 120));
+  }
+  state.notifyQ = pending;
+  if (shouldNotifyDone(state.notifyRunning, running, pending)) {
+    const name = (state.current && (state.current.title || state.current.id)) || sid;
+    sendBackgroundNotification("Baton: 実行が終わりました", name);
+  }
+  state.notifyRunning = running;
+}
+// --- /background notify ---
+
 function focusComposer() {
   try {
     if ($("composerbox").style.display === "none") return;
@@ -3064,6 +3142,7 @@ async function selectSession(id) {
   if (!session) return;
   state.current = session;
   state.messageRunning = false;
+  state.notifyInit = null;
   state.inboxCount = 0;
   localStorage.setItem("baton-session", session.id);
   localStorage.setItem("baton-dir", session.directory || "");
@@ -3085,6 +3164,7 @@ async function selectSession(id) {
 function clearSelection() {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
   state.messageRunning = false;
+  state.notifyInit = null;
   state.current = null;
   state.inboxCount = 0;
   state.lastMessages = [];
@@ -3110,6 +3190,7 @@ async function loadMessages() {
   // 未回答の質問がある間は既読にしない（回答を促すため未読のまま残す）。
   if (!hasPendingQuestion(data.messages)) markSessionRead(state.current, localStorage);
   if (data.sessionID === state.current.id) setPendingQ(state.current.id, hasPendingQuestion(data.messages));
+  notifyCheck(data);
   renderSessions();
   updateHeader();
 }
@@ -4979,6 +5060,7 @@ function closeFiles() {
   focusComposer();
 }
 $("settings").onclick = openConfig;
+$("notify").onclick = toggleNotify;
 $("config-close").onclick = closeConfig;
 $("config-save").onclick = () => saveConfig(false);
 $("config-restart").onclick = () => saveConfig(true);
@@ -5300,6 +5382,7 @@ $("text").addEventListener("keydown", (event) => {
 
 (async function init() {
   const safe = async (fn) => { try { await fn(); } catch (error) { console.error(error); } };
+  await safe(async () => { syncNotifyButton(); });
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(loadHealth);
