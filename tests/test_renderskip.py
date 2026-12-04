@@ -46,6 +46,13 @@ const w2 = messageWindow(100, 200);
 check("mw-all", [w2.start, w2.count], [0, 100]);
 const w3 = messageWindow(0, 200);
 check("mw-zero", [w3.start, w3.count], [0, 0]);
+check("scroll-restore", messageScrollAction({ restoreTo: 100, stateOnly: true }), "restore");
+check("scroll-jump", messageScrollAction({ jumpToBottom: true, stateOnly: false }), "jump");
+check("scroll-jump-stateonly", messageScrollAction({ jumpToBottom: true, stateOnly: true }), "none");
+check("scroll-follow", messageScrollAction({ atBottom: true, stateOnly: false }), "follow");
+check("scroll-follow-stateonly", messageScrollAction({ atBottom: true, stateOnly: true }), "none");
+check("scroll-empty", messageScrollAction({ empty: true, stateOnly: false }), "follow");
+check("scroll-none", messageScrollAction({}), "none");
 check("qpending", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: [{}, {}]}], false) !== messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: false, options: [{}, {}]}], false), true);
 check("qindex", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: []}], false) !== messagesSig([{role: "question", id: "q1", index: 1, text: "Q?", pending: true, options: []}], false), true);
 // per-message keys and sigs for incremental update
@@ -129,6 +136,14 @@ class ScrollMemoryWiringTest(unittest.TestCase):
         self.assertIn("state.jumpToBottom = changed && !state.restoreScrollFor;", SOURCE)
         self.assertIn("log.scrollTop = restoreTo;", SOURCE)
         self.assertIn("saveLogScroll();", SOURCE)
+
+
+class NoAutoScrollOnStateChangeTest(unittest.TestCase):
+    def test_state_only_render_does_not_scroll(self):
+        self.assertIn("messagesOnlySig", SOURCE)
+        self.assertIn("const stateOnly = state.messagesOnlySig === onlySig;", SOURCE)
+        self.assertIn("function messageScrollAction", SOURCE)
+        self.assertIn("状態（実行中/完了など）だけが変わった再描画では位置を動かさない", SOURCE)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.140"
+VERSION = "0.10.141"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3223,7 +3223,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesOnlySig: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3797,6 +3797,13 @@ function messageWindow(total, limit) {
   const start = Math.max(0, n - lim);
   return { start, count: n - start };
 }
+function messageScrollAction(opts) {
+  const o = opts || {};
+  if (o.restoreTo != null) return "restore";
+  if (o.jumpToBottom) return o.stateOnly ? "none" : "jump";
+  if ((o.atBottom || o.empty) && !o.stateOnly) return "follow";
+  return "none";
+}
 function msgDivKey(m) {
   if (m && m.role === "question" && m.id) return "q:" + m.id;
   return (m ? m.role : "?") + ":" + (m && m.id != null ? m.id : "") + ":" + (m && m.index != null ? m.index : "");
@@ -3818,7 +3825,10 @@ function renderSessions() {
   const unreadOnly = isUnreadOnly();
   const searching = !!$("search").value.trim();
   const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching, unreadOnly);
-  if (sig === state.sessionsSig) return;
+  if (sig === state.sessionsSig) {
+    state.scrollToCurrent = false;
+    return;
+  }
   state.sessionsSig = sig;
   const box = $("sessions");
   const scrollTop = box.scrollTop;
@@ -4161,6 +4171,7 @@ async function selectSession(id) {
   // 切替直後は前の会話を残し、遅いときだけ読込中を出す（速い取得での点滅防止）。
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   state.messagesSig = null;
+  state.messagesOnlySig = null;
   state.loadTimer = setTimeout(() => {
     state.loadTimer = null;
     if (!state.current || state.current.id !== id) return;
@@ -5056,7 +5067,13 @@ function renderMessages(messages) {
   state.lastMessages = messages;
   const active = !!(state.current && isActiveNow(state.current));
   const sig = messagesSig(messages, active, state.messageLimit);
-  if (sig === state.messagesSig) return;
+  const onlySig = messagesSig(messages, false, state.messageLimit);
+  const stateOnly = state.messagesOnlySig === onlySig;
+  state.messagesOnlySig = onlySig;
+  if (sig === state.messagesSig) {
+    state.jumpToBottom = false;
+    return;
+  }
   state.messagesSig = sig;
   const log = $("log");
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -5251,12 +5268,19 @@ function renderAttachments(box, message) {
   for (const el of unkeyed) el.remove();
   const restoreTo = (state.restoreScrollFor && state.current && state.current.id === state.restoreScrollFor)
     ? state.logScroll[state.current.id] : null;
-  if (restoreTo != null) {
+  const action = messageScrollAction({
+    restoreTo,
+    jumpToBottom: state.jumpToBottom,
+    atBottom,
+    empty: !messages.length,
+    stateOnly,
+  });
+  state.jumpToBottom = false;
+  if (action === "restore") {
     state.restoreScrollFor = null;
-    state.jumpToBottom = false;
     log.scrollTop = restoreTo;
-  } else if (atBottom || !messages.length || state.jumpToBottom) {
-    state.jumpToBottom = false;
+  } else if (action === "jump" || action === "follow") {
+    // 状態（実行中/完了など）だけが変わった再描画では位置を動かさない。
     log.scrollTop = log.scrollHeight;
   }
   if (!state.scrollRestored) {
