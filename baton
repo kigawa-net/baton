@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.112"
+VERSION = "0.10.113"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -7210,7 +7210,26 @@ class Handler(BaseHTTPRequestHandler):
         item = (data or {}).get("data") or {}
         if not item.get("id"):
             raise RelayError("フォークできませんでした。", 500)
-        return {"sessionID": item.get("id"), "trimmed": trimmed}
+        session_id_new = item.get("id")
+        if trimmed:
+            # 完了済みのやり取りが無い実行中セッションでは、切り詰めると空の
+            # フォークになる。空セッションへ切り替えるより、理由を返す。
+            try:
+                probe = oc_request(
+                    "GET", f"/api/session/{session_id_new}/message?limit=1",
+                    timeout=20)
+                has_messages = bool((probe or {}).get("data"))
+            except RelayError:
+                has_messages = True
+            if not has_messages:
+                try:
+                    oc_request("DELETE", f"/api/session/{session_id_new}", timeout=20)
+                except RelayError:
+                    pass
+                raise RelayError(
+                    "完了済みのやり取りがまだありません。停止してからフォークしてください。",
+                    409)
+        return {"sessionID": session_id_new, "trimmed": trimmed}
 
     def move_session(self, session_id, directory):
         """セッションを別ディレクトリ（＝別プロジェクト）に移す。"""

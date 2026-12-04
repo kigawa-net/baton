@@ -257,6 +257,30 @@ class ForkTest(unittest.TestCase):
         self.assertEqual(out, {"sessionID": "ses_2", "trimmed": False})
         self.assertEqual(calls[0][2], {})
 
+    def test_fork_running_empty_is_rejected(self):
+        baton.active_sessions = lambda: {"ses_1"}
+        orig = baton.last_user_message_id
+        baton.last_user_message_id = lambda sid: "msg_u"
+        self.addCleanup(setattr, baton, "last_user_message_id", orig)
+        calls = []
+
+        def fake(method, path, body=None, timeout=120):
+            calls.append((method, path, body))
+            if path.endswith("/fork"):
+                return {"data": {"id": "ses_2"}}
+            if "/message?limit=1" in path:
+                return {"data": []}
+            if method == "DELETE" and path == "/api/session/ses_2":
+                return {"data": {}}
+            raise AssertionError(f"unexpected: {method} {path}")
+        orig_oc = baton.oc_request
+        baton.oc_request = fake
+        self.addCleanup(setattr, baton, "oc_request", orig_oc)
+        with self.assertRaises(baton.RelayError) as ctx:
+            self.handler().fork_session("ses_1", None)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn(("DELETE", "/api/session/ses_2", None), calls)
+
     def test_fork_running_keeps_explicit_before(self):
         baton.active_sessions = lambda: {"ses_1"}
         orig = baton.last_user_message_id
