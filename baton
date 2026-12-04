@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.134"
+VERSION = "0.10.135"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3221,7 +3221,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200 };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3822,6 +3822,7 @@ function renderSessions() {
   const flagsOf = (s) => ({ unread: isNew(s), active: isActiveNow(s), pending: isPendingQ(s.id) });
   const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
     .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
+  let currentEl = null;
   for (const group of groups) {
     const collapsed = !searching && !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
@@ -3898,6 +3899,7 @@ function renderSessions() {
         + (state.current && state.current.id === session.id ? " selected" : "")
         + (session.archived ? " archived" : "")
         + (unread ? " unread" : "");
+      if (currentId && session.id === currentId) currentEl = item;
       const title = document.createElement("div");
       title.className = "t";
       title.textContent = (unread ? "● " : "") + (isActiveNow(session) ? "▶ " : "") + (session.title || session.id);
@@ -3954,6 +3956,15 @@ function renderSessions() {
   }
   document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)));
   box.scrollTop = scrollTop;
+  if (state.scrollToCurrent) {
+    state.scrollToCurrent = false;
+    if (currentEl) {
+      const r = currentEl.getBoundingClientRect();
+      const b = box.getBoundingClientRect();
+      if (r.top < b.top) box.scrollTop -= (b.top - r.top) + 8;
+      else if (r.bottom > b.bottom) box.scrollTop += (r.bottom - b.bottom) + 8;
+    }
+  }
 }
 
 function isScheduledNow(session) {
@@ -4065,6 +4076,8 @@ async function selectSession(id) {
   const session = state.sessions.find((s) => s.id === id);
   if (!session) return;
   const hadCurrent = !!state.current;
+  const changed = !state.current || state.current.id !== id;
+  state.scrollToCurrent = changed;
   setChatOpen(true);
   state.current = session;
   state.messageRunning = false;

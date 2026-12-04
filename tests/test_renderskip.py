@@ -103,5 +103,13 @@ class MessageWindowWiringTest(unittest.TestCase):
         self.assertIn("以前の発言を表示", SOURCE)
 
 
+class ScrollToCurrentWiringTest(unittest.TestCase):
+    def test_scroll_to_selected(self):
+        self.assertIn("scrollToCurrent: false", SOURCE)
+        self.assertIn("state.scrollToCurrent = changed;", SOURCE)
+        self.assertIn("if (state.scrollToCurrent) {", SOURCE)
+        self.assertIn("currentEl = item;", SOURCE)
+
+
 if __name__ == "__main__":
     unittest.main()
