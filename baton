@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.118"
+VERSION = "0.10.119"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2535,6 +2535,15 @@ INDEX_HTML = r"""<!doctype html>
   dialog#move-dialog h3 .muted { font-weight:400; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   dialog#move-dialog label { font-size:12px; color:var(--muted); }
   dialog#move-dialog input, dialog#move-dialog select { width:100%; }
+  #move-picker { display:grid; gap:6px; }
+  .movebar { display:flex; gap:6px; align-items:center; }
+  .movebar input { flex:1; min-width:0; }
+  .movebar button { width:auto; flex:none; }
+  #move-list { border:1px solid var(--line); border-radius:6px; max-height:36vh; overflow:auto; background:var(--input); }
+  #move-list .mrow { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:7px 9px; color:var(--fg); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #move-list .mrow:last-child { border-bottom:0; }
+  #move-list .mrow:hover, #move-list .mrow:focus-visible { background:var(--line); }
+  #move-list .empty { padding:8px 9px; }
   dialog#inbox-dialog:not([open]) { display:none; }
   dialog#inbox-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
   dialog#inbox-dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -3016,7 +3025,14 @@ INDEX_HTML = r"""<!doctype html>
   <label for="move-target">移動先プロジェクト</label>
   <select id="move-target" title="移動先プロジェクト"></select>
   <label for="move-dir" id="move-custom-label" style="display:none">移動先ディレクトリ</label>
-  <input id="move-dir" placeholder="/home/kigawa/dev/repo" style="display:none">
+  <div id="move-picker" style="display:none">
+    <div class="movebar">
+      <button id="move-up" class="secondary" title="1つ上へ">↑ 上へ</button>
+      <input id="move-dir" placeholder="/home/kigawa/dev/repo">
+      <button id="move-browse" class="secondary" title="入力したパスを開く">開く</button>
+    </div>
+    <div id="move-list"></div>
+  </div>
   <div class="schedrow">
     <button id="move-cancel" class="secondary">キャンセル</button>
     <button id="move-run" class="primary danger">移動する</button>
@@ -6329,9 +6345,72 @@ function moveTargetOptions(session, projects) {
 }
 function syncMoveTarget() {
   const custom = $("move-target").value === "__custom__";
-  $("move-dir").style.display = custom ? "" : "none";
+  $("move-picker").style.display = custom ? "" : "none";
   $("move-custom-label").style.display = custom ? "" : "none";
-  if (custom) $("move-dir").focus();
+  if (!custom) return;
+  const start = moveUI.dir || moveNormalize($("move-dir").value) || "/";
+  moveUI.dir = start;
+  $("move-dir").value = start;
+  loadMoveDir(start);
+  try { $("move-dir").focus({ preventScroll: true }); } catch (error) {}
+}
+// --- move picker (shared, testable) ---
+function moveJoin(dir, name) {
+  const base = String(dir || "/").replace(/\/+$/, "");
+  return base + "/" + name;
+}
+function moveNormalize(dir) {
+  const value = String(dir || "").trim();
+  if (!value) return "";
+  if (value === "/") return "/";
+  return value.replace(/\/+$/, "");
+}
+// --- /move picker ---
+const moveUI = { dir: "", seq: 0 };
+function renderMoveList(entries) {
+  const box = $("move-list");
+  box.textContent = "";
+  const dirs = (entries || []).filter((item) => item && item.dir);
+  if (!dirs.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "サブディレクトリはありません";
+    box.appendChild(empty);
+    return;
+  }
+  for (const item of dirs) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "mrow";
+    btn.textContent = "📁 " + item.name;
+    btn.title = moveJoin(moveUI.dir, item.name);
+    btn.onclick = () => { loadMoveDir(moveJoin(moveUI.dir, item.name)); };
+    box.appendChild(btn);
+  }
+}
+async function loadMoveDir(dir) {
+  const target = moveNormalize(dir) || "/";
+  const seq = ++moveUI.seq;
+  const box = $("move-list");
+  box.textContent = "";
+  const loading = document.createElement("div");
+  loading.className = "empty";
+  loading.textContent = "読込中…";
+  box.appendChild(loading);
+  try {
+    const data = await api("/files?path=.&dir=" + encodeURIComponent(target));
+    if (seq !== moveUI.seq) return;  // 連続クリック時は最後の結果だけ使う
+    moveUI.dir = data.root || target;
+    $("move-dir").value = moveUI.dir;
+    renderMoveList(data.entries || []);
+  } catch (error) {
+    if (seq !== moveUI.seq) return;
+    box.textContent = "";
+    const failed = document.createElement("div");
+    failed.className = "empty";
+    failed.textContent = "開けません: " + (error && error.message ? error.message : error);
+    box.appendChild(failed);
+  }
 }
 async function openMoveDialog(source) {
   const session = (source && source.id) ? source : state.current;
@@ -6347,7 +6426,8 @@ async function openMoveDialog(source) {
     select.appendChild(opt);
   }
   select.value = picker.current || "__custom__";
-  $("move-dir").value = "";
+  moveUI.dir = moveNormalize(picker.current) || "/";
+  $("move-dir").value = moveUI.dir;
   $("move-session").textContent = session.title || session.id || "";
   syncMoveTarget();
   document.getElementById("move-dialog").showModal();
@@ -6356,12 +6436,12 @@ async function moveSession() {
   const session = moveSource || state.current;
   if (!session) return;
   const selected = $("move-target").value;
-  const dir = (selected === "__custom__" ? ($("move-dir").value || "") : selected).trim();
+  const dir = moveNormalize(selected === "__custom__" ? ($("move-dir").value || "") : selected);
   if (!dir) {
     fail(new Error("移動先ディレクトリを入力してください"));
     return;
   }
-  if (dir === (session.directory || "")) {
+  if (dir === moveNormalize(session.directory)) {
     document.getElementById("move-dialog").close();
     moveSource = null;
     setStatus("現在のプロジェクトと同じです");
@@ -6495,6 +6575,18 @@ $("inbox").onclick = openInbox;
 $("move").onclick = openMoveDialog;
 $("move-cancel").onclick = () => document.getElementById("move-dialog").close();
 $("move-target").onchange = syncMoveTarget;
+$("move-up").onclick = () => { loadMoveDir(parentDir(moveUI.dir || "/")); };
+$("move-browse").onclick = () => {
+  const value = moveNormalize($("move-dir").value);
+  if (value) loadMoveDir(value);
+};
+$("move-dir").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    const value = moveNormalize($("move-dir").value);
+    if (value) loadMoveDir(value);
+  }
+});
 $("move-run").onclick = moveSession;
 document.getElementById("move-dialog").addEventListener("click", (event) => {
   if (event.target.id === "move-dialog") event.target.close();

@@ -43,6 +43,8 @@ class WebUpdateTest(unittest.TestCase):
             "upd-ver", "upd-check", "upd-status",
             "model-dialog", "model-current", "model-select", "model-cancel", "model-save",
             "model-sel", "model-pin",
+            "move-dialog", "move-target", "move-dir", "move-picker", "move-up",
+            "move-browse", "move-list", "move-run", "move-cancel", "move-session",
         ]:
             self.assertIn(f'id="{element_id}"', head, element_id)
 
