@@ -45,11 +45,21 @@ check("title-plain", composeTitle(false, false), "Baton");
 check("title-unread", composeTitle(true, false), "(●) Baton");
 check("title-running", composeTitle(false, true), "(▶) Baton");
 check("title-both", composeTitle(true, true), "(▶●) Baton");
+check("title-pending", composeTitle(false, false, true), "(❓) Baton");
+check("title-all", composeTitle(true, true, true), "(▶●❓) Baton");
 console.log("notify OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("notify OK", result.stdout)
+
+
+class PendingQWiringTest(unittest.TestCase):
+    def test_pending_surface(self):
+        self.assertIn("knownPending", SOURCE)
+        self.assertIn("回答待ちの質問があります", SOURCE)
+        self.assertIn('"pbadge"', SOURCE)
+        self.assertIn("pendingTotal > 0", SOURCE)
 
 
 if __name__ == "__main__":

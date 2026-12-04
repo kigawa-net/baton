@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.136"
+VERSION = "0.10.137"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2672,6 +2672,7 @@ INDEX_HTML = r"""<!doctype html>
   .treenode.dragover { outline:2px dashed var(--accent); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .treenode .gcost { margin-left:auto; flex:none; padding-left:6px; font-size:11px; font-weight:600; color:var(--muted); }
+  .treenode .pbadge { flex:none; margin-left:4px; font-size:11px; font-weight:700; color:var(--accent); }
   .treenode.unread .t { color:var(--accent); }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
   .proj { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
@@ -3504,15 +3505,17 @@ function pendingQStale(sessionId) {
   return !entry || Date.now() - entry.at >= PENDINGQ_TTL_MS;
 }
 async function refreshPendingQ() {
-  // 実行中＋未読だけ調べる（選択肢つきを実行中でも一番上に置くため）。重いので上限あり。
+  // 未読セッション（実行中でなくても）と、既に回答待ちと分かっているセッションを調べる。
+  // 選択肢つきを一覧の上に出すため。重いので1回あたりの上限あり。
   const readState = loadReadState(localStorage);
   const currentId = state.current ? state.current.id : null;
   let checked = 0;
   for (const s of state.sessions || []) {
     if (checked >= 10) break;
     if (!s || s.archived || s.id === currentId) continue;
-    if (!isActiveNow(s)) continue;
-    if (!isUnread(s, readState[s.id], false)) continue;
+    const entry = state.pendingQ[s.id];
+    const knownPending = !!(entry && entry.pending);
+    if (!knownPending && !isUnread(s, readState[s.id], false)) continue;
     if (!pendingQStale(s.id)) continue;
     checked += 1;
     try {
@@ -3536,8 +3539,8 @@ function firstPendingQuestion(messages) {
   }
   return "";
 }
-function composeTitle(hasUnread, running) {
-  const marks = (running ? "▶" : "") + (hasUnread ? "●" : "");
+function composeTitle(hasUnread, running, pending) {
+  const marks = (running ? "▶" : "") + (hasUnread ? "●" : "") + (pending ? "❓" : "");
   return marks ? "(" + marks + ") Baton" : "Baton";
 }
 // --- /background notify ---
@@ -3833,6 +3836,7 @@ function renderSessions() {
     return;
   }
   let hasUnread = false;
+  let pendingTotal = 0;
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s), active: isActiveNow(s), pending: isPendingQ(s.id) });
   const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
@@ -3843,6 +3847,8 @@ function renderSessions() {
     const unread = countUnread(group.sessions, readState, currentId);
     if (unread > 0) hasUnread = true;
     const running = countActive(group.sessions, isActiveNow);
+    const pendingCount = group.sessions.filter((s) => isPendingQ(s.id)).length;
+    if (pendingCount > 0) pendingTotal += pendingCount;
     if (!flat) {
     const header = document.createElement("div");
     header.className = "treenode" + (unread > 0 ? " unread" : "");
@@ -3893,6 +3899,13 @@ function renderSessions() {
     label.textContent = group.name + " (" + group.sessions.length + ")" + (unread > 0 ? " ●" + unread : "") + (running > 0 ? " ▶" + running : "");
     header.appendChild(caret);
     header.appendChild(label);
+    if (pendingCount > 0) {
+      const qbadge = document.createElement("span");
+      qbadge.className = "pbadge";
+      qbadge.textContent = "❓" + pendingCount;
+      qbadge.title = "回答待ちの質問があります";
+      header.appendChild(qbadge);
+    }
     const groupCost = sumCost(group.sessions);
     if (groupCost >= 0.01) {
       const costEl = document.createElement("span");
@@ -3969,7 +3982,7 @@ function renderSessions() {
     }
     box.appendChild(kids);
   }
-  document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)));
+  document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)), pendingTotal > 0);
   box.scrollTop = scrollTop;
   if (state.scrollToCurrent) {
     state.scrollToCurrent = false;
