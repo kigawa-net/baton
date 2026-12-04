@@ -33,6 +33,7 @@ check("read", sessionsSig("s1", false, {}, sessions, projects, {s1: 200}) === a,
 check("pendingver", sessionsSig("s1", false, {}, sessions, projects, {}, false, 1) === a, false);
 check("pendingver-stable", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0) === a, true);
 check("searching", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, true) === a, false);
+check("unreadonly", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, false, true) === a, false);
 const msgs = [{role: "user", id: "m1", text: "hi"}];
 const c = messagesSig(msgs, false);
 check("msame", messagesSig(msgs, false) === c, true);
@@ -109,6 +110,16 @@ class ScrollToCurrentWiringTest(unittest.TestCase):
         self.assertIn("state.scrollToCurrent = changed;", SOURCE)
         self.assertIn("if (state.scrollToCurrent) {", SOURCE)
         self.assertIn("currentEl = item;", SOURCE)
+
+
+class UnreadFilterWiringTest(unittest.TestCase):
+    def test_unread_filter(self):
+        self.assertIn('id="unread"', SOURCE)
+        self.assertIn("function isUnreadOnly", SOURCE)
+        self.assertIn("function setUnreadOnly", SOURCE)
+        self.assertIn('"baton-unread"', SOURCE)
+        self.assertIn('"ui:unread"', SOURCE)
+        self.assertIn("未読のセッションはありません", SOURCE)
 
 
 if __name__ == "__main__":

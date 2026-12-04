@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.135"
+VERSION = "0.10.136"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2909,6 +2909,7 @@ INDEX_HTML = r"""<!doctype html>
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
       <label class="check"><input id="flat" type="checkbox"> フラット</label>
       <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
+      <label class="check"><input id="unread" type="checkbox"> 未読</label>
     </div>
 
     <div id="sessions" class="sessions"><div class="empty">読込中…</div></div>
@@ -3640,6 +3641,15 @@ function setRunningOnly(on) {
     else localStorage.removeItem("baton-running");
   } catch (error) {}
 }
+function isUnreadOnly() {
+  try { return localStorage.getItem("baton-unread") === "1"; } catch (error) { return false; }
+}
+function setUnreadOnly(on) {
+  try {
+    if (on) localStorage.setItem("baton-unread", "1");
+    else localStorage.removeItem("baton-unread");
+  } catch (error) {}
+}
 // --- quick session switch (shared, testable) ---
 function quickFilter(sessions, query, limit) {
   const q = (query || "").trim().toLowerCase();
@@ -3762,8 +3772,8 @@ function fmtElapsed(ms) {
 
 
 // --- render skip (shared, testable) ---
-function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, searching) {
-  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", searching ? "1" : "0"];
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, searching, unreadOnly) {
+  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", searching ? "1" : "0", unreadOnly ? "1" : "0"];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
   parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory,
@@ -3801,18 +3811,23 @@ function renderSessions() {
   const currentId = state.current ? state.current.id : null;
   const flat = isFlatView();
   const runningOnly = isRunningOnly();
+  const unreadOnly = isUnreadOnly();
   const searching = !!$("search").value.trim();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching);
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching, unreadOnly);
   if (sig === state.sessionsSig) return;
   state.sessionsSig = sig;
   const box = $("sessions");
   const scrollTop = box.scrollTop;
   box.textContent = "";
-  const visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
+  let visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
+  if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
   if (!visible.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = state.sessions.length ? "実行中のセッションはありません" : "セッションがありません";
+    empty.textContent = !state.sessions.length ? "セッションがありません"
+      : unreadOnly ? "未読のセッションはありません"
+      : runningOnly ? "実行中のセッションはありません"
+      : "セッションがありません";
     box.appendChild(empty);
     document.title = "Baton";
     return;
@@ -5850,7 +5865,7 @@ const USAGE_LABELS = {
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
   "ui:file-del": "ファイル削除", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
-  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替",
+  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
   "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答",
   "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:upd-check": "更新チェック",
@@ -7358,6 +7373,12 @@ $("running").addEventListener("change", () => {
   setRunningOnly($("running").checked);
   renderSessions();
 });
+$("unread").addEventListener("change", () => {
+  setUnreadOnly($("unread").checked);
+  usageRecord(localStorage, "ui:unread");
+  usageRecordServer("ui:unread");
+  renderSessions();
+});
 function autogrow() {
   const ta = $("text");
   ta.style.height = "auto";
@@ -7399,6 +7420,7 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });
+  await safe(async () => { $("unread").checked = isUnreadOnly(); });
   await safe(loadHealth);
   await safe(loadUsageBadge);
   await safe(loadShortcuts);
