@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.124"
+VERSION = "0.10.125"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2797,6 +2797,8 @@ INDEX_HTML = r"""<!doctype html>
     dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
     /* ホームインジケータの下に送信欄が隠れないようにする */
     .composer { padding-bottom:calc(8px + env(safe-area-inset-bottom)); }
+    /* ファイル編集も16pxにして入力時の自動ズームを防ぐ */
+    #filetext { font-size:16px; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
     dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
     dialog#quick-dialog[open], dialog#config-detail[open] {
@@ -5764,15 +5766,25 @@ function disconnectTerm() {
   }
   $("term-conn").textContent = "接続";
 }
+// --- terminal font (shared, testable) ---
+function termFontSize(narrow) {
+  // スマホでは1行に入る文字数を増やす。
+  return narrow ? 12 : 14;
+}
+// --- /terminal font ---
 async function openTerm() {
   if (!termUI.term) {
-    termUI.term = new Terminal({ cursorBlink: true, fontSize: 14, theme: { background: "#101410" } });
+    termUI.term = new Terminal({ cursorBlink: true, fontSize: termFontSize(isNarrowScreen()), theme: { background: "#101410" } });
     termUI.fit = new FitAddon.FitAddon();
     termUI.term.loadAddon(termUI.fit);
     termUI.term.open($("term"));
     termUI.term.onData((data) => {
       if (termConnected()) termUI.ws.send(new TextEncoder().encode(data));
     });
+  }
+  const wantFont = termFontSize(isNarrowScreen());
+  if (termUI.term.options && termUI.term.options.fontSize !== wantFont) {
+    termUI.term.options.fontSize = wantFont;
   }
   termUI.fit.fit();
   if (!termConnected()) connectTerm();
@@ -5805,11 +5817,18 @@ function closeTerminal() {
   focusComposer();
 }
 let termResizeTimer = null;
-window.addEventListener("resize", () => {
+function refitTerminal() {
   if (!termOpen() || !termUI.term) return;
+  const want = termFontSize(isNarrowScreen());
+  if (termUI.term.options && termUI.term.options.fontSize !== want) {
+    termUI.term.options.fontSize = want;
+  }
   clearTimeout(termResizeTimer);
   termResizeTimer = setTimeout(sendTermResize, 150);
-});
+}
+window.addEventListener("resize", refitTerminal);
+// スマホのキーボード表示は window の resize が来ないことがある。
+if (window.visualViewport) window.visualViewport.addEventListener("resize", refitTerminal);
 // --- ファイル編集 ---
 const fileUI = { cwd: ".", file: null, root: "", expanded: {} };
 // --- file path (shared, testable) ---

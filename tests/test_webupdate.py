@@ -60,6 +60,12 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn("body.chat-open main", head)
         self.assertIn("#backlist { display:none; }", head)
 
+    def test_mobile_terminal_refit(self):
+        html = baton.index_html()
+        self.assertIn('visualViewport.addEventListener("resize", refitTerminal)', html)
+        self.assertIn("function refitTerminal()", html)
+        self.assertIn("fontSize: termFontSize(isNarrowScreen())", html)
+
     def test_mobile_tap_targets(self):
         html = baton.index_html()
         head = html.split("<script>")[0]
@@ -78,6 +84,7 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn("height:100vh; height:100dvh; }", head)
         self.assertIn("env(safe-area-inset-bottom)", head)
         self.assertIn("dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }", head)
+        self.assertIn("#filetext { font-size:16px; }", head)
 
     def test_initial_loading_placeholders(self):
         html = baton.index_html()
