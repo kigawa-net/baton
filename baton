@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.120"
+VERSION = "0.10.121"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2771,6 +2771,14 @@ INDEX_HTML = r"""<!doctype html>
     .session .t { font-size:14px; }
     .sendrow button, .sendrow select { min-height:38px; }
     .sendrow select { max-width:none; flex:1 1 120px; min-width:0; }
+    /* 本文を画面幅いっぱいに使い、横長の表・コードは横スクロールで読む */
+    .log { padding:10px; }
+    .msg { padding:10px 12px; }
+    .md pre { padding:10px 12px; font-size:12px; }
+    .md th, .md td { padding:5px 8px; }
+    .md table { max-width:100%; }
+    /* タッチ端末には hover が無いので、hover で出すボタンは常時表示にする */
+    .md pre .copybtn, .sessionrow .sessionmove { opacity:1; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
     dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
     dialog#config-detail[open] {

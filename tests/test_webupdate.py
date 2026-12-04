@@ -69,6 +69,10 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn("header { flex-wrap:wrap; row-gap:6px; }", head)
         self.assertIn(".actions { flex:1 1 100%; justify-content:flex-end; }", head)
         self.assertIn(".sendrow select { max-width:none;", head)
+        # 横長コンテンツとタッチ端末向けの調整
+        self.assertIn(".log { padding:10px; }", head)
+        self.assertIn(".md pre { padding:10px 12px; font-size:12px; }", head)
+        self.assertIn(".md pre .copybtn, .sessionrow .sessionmove { opacity:1; }", head)
 
     def test_initial_loading_placeholders(self):
         html = baton.index_html()
