@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.139"
+VERSION = "0.10.140"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3519,7 +3519,7 @@ async function refreshPendingQ() {
     if (!pendingQStale(s.id)) continue;
     checked += 1;
     try {
-      const data = await api("/messages?sessionID=" + encodeURIComponent(s.id) + "&limit=15");
+      const data = await api("/messages?sessionID=" + encodeURIComponent(s.id) + "&limit=15&tail=1");
       if (setPendingQ(s.id, hasPendingQuestion(data.messages))) renderSessions();
     } catch (error) { /* 個別の失敗は無視（TTL切れで再試行） */ }
   }
@@ -8458,6 +8458,7 @@ class Handler(BaseHTTPRequestHandler):
         if not SESSION_RE.match(session_id):
             raise RelayError("sessionID が不正です。", 400)
         limit = int_param(query, "limit", 20, 1, 100)
+        tail = bool((query.get("tail") or [""])[0])
         params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
         data = oc_request(
             "GET", f"/api/session/{session_id}/message?" + params, timeout=30
@@ -8465,7 +8466,8 @@ class Handler(BaseHTTPRequestHandler):
         messages = list((data or {}).get("data") or [])
         # 100件で切れるためカーソルを辿って全件読む（無限ループ防止に上限あり）。
         # OpenCode は cursor と order の併用を拒否するため、cursor 側には order を含めない。
-        cursor = (data.get("cursor") or {}).get("next")
+        # tail=1 のときは最新limit件だけを1ページで取り、全件は辿らない。
+        cursor = None if tail else (data.get("cursor") or {}).get("next")
         for _ in range(MESSAGE_MAX_PAGES):
             if not cursor or len(messages) >= MESSAGE_ALL_MAX:
                 break
