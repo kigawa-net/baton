@@ -13,7 +13,13 @@ END = "// --- /mobile view ---"
 class MobileViewTest(unittest.TestCase):
     def test_chat_open_toggle(self):
         block = SOURCE[SOURCE.index(START) + len(START):SOURCE.index(END)]
-        script = block + r'''
+        script = r'''
+let narrow = false;
+const window = { matchMedia: (query) => {
+  if (query !== "(max-width:760px)") throw new Error("unexpected query " + query);
+  return { matches: narrow };
+}, addEventListener: () => {} };
+''' + block + r'''
 const classes = new Set();
 const searchFocused = { value: false };
 const fakeDocument = {
@@ -26,11 +32,6 @@ const fakeDocument = {
 let cleared = 0;
 function clearSelection() { cleared += 1; }
 const document = fakeDocument;
-let narrow = false;
-const window = { matchMedia: (query) => {
-  if (query !== "(max-width:760px)") throw new Error("unexpected query " + query);
-  return { matches: narrow };
-} };
 function check(name, actual, expected) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     console.error(name + " failed: got " + JSON.stringify(actual));
@@ -56,6 +57,11 @@ check("auto-narrow-saved", shouldAutoOpenSession(null, true), false);
 check("auto-narrow-explicit", shouldAutoOpenSession("ses_1", true), true);
 check("auto-narrow-empty", shouldAutoOpenSession("", true), false);
 check("auto-wide-empty", shouldAutoOpenSession("", false), true);
+check("url", sessionUrl("ses_1"), "?session=ses_1");
+check("push-list-to-chat", historyMode(true, false, true), "push");
+check("replace-chat-to-chat", historyMode(true, true, true), "replace");
+check("replace-desktop", historyMode(false, false, true), "replace");
+check("replace-first-load", historyMode(true, false, false), "replace");
 console.log("mobileview OK");
 '''
         # clearSelection はテスト側の定義を使うため、抽出ブロック内の

@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.125"
+VERSION = "0.10.126"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3876,6 +3876,7 @@ function focusComposer() {
 async function selectSession(id) {
   const session = state.sessions.find((s) => s.id === id);
   if (!session) return;
+  const hadCurrent = !!state.current;
   setChatOpen(true);
   state.current = session;
   state.messageRunning = false;
@@ -3883,7 +3884,10 @@ async function selectSession(id) {
   state.inboxCount = 0;
   localStorage.setItem("baton-session", session.id);
   localStorage.setItem("baton-dir", session.directory || "");
-  history.replaceState(null, "", "?session=" + encodeURIComponent(session.id));
+  const mode = historyMode(isNarrowScreen(), hadCurrent, !!state.sessionHistoryReady);
+  if (mode === "push") history.pushState({ session: session.id }, "", sessionUrl(session.id));
+  else history.replaceState({ session: session.id }, "", sessionUrl(session.id));
+  state.sessionHistoryReady = true;
   if (session.directory) $("new-dir").value = session.directory;
   histResetForSession(session.id, localStorage);
   histSyncFromServer(session.id);
@@ -3925,6 +3929,13 @@ async function selectSession(id) {
 }
 
 // --- mobile view (shared, testable) ---
+function sessionUrl(id) {
+  return "?session=" + encodeURIComponent(id);
+}
+function historyMode(narrow, hadCurrent, ready) {
+  // スマホでは一覧→チャットだけ履歴を積む（戻るで一覧へ）。初回は置き換える。
+  return (narrow && !hadCurrent && ready) ? "push" : "replace";
+}
 function shouldAutoOpenSession(explicitId, narrow) {
   // スマホでは一覧から始める（URLで ?session= を明示したときだけ開く）。
   return !!explicitId || !narrow;
@@ -3943,6 +3954,17 @@ function backToList() {
   clearSelection();
   try { document.getElementById("search").focus({ preventScroll: true }); } catch (error) {}
 }
+// ブラウザ/OS の戻る（Android の戻る・iOS のスワイプ）で一覧へ戻す。
+window.addEventListener("popstate", () => {
+  if (!isNarrowScreen()) return;
+  const sid = new URLSearchParams(location.search).get("session");
+  if (!sid) {
+    if (state.current) clearSelection();
+    return;
+  }
+  if (state.current && state.current.id === sid) return;
+  if (state.sessions.some((s) => s.id === sid)) selectSession(sid);
+});
 // --- /mobile view ---
 function clearSelection() {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
@@ -6927,6 +6949,7 @@ $("text").addEventListener("keydown", (event) => {
     )[0];
     if (recent) await selectSession(recent.id);
   }
+  state.sessionHistoryReady = true;
   });
   setInterval(() => { if (!document.hidden) loadSessions(true); }, 15000);
   checkClientVersion();
