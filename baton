@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.141"
+VERSION = "0.10.142"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3223,7 +3223,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesOnlySig: null };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3791,6 +3791,11 @@ function messagesSig(messages, active, limit) {
   return (active ? "1" : "0") + "|" + String(limit || 0) + "\n" + (messages || []).map(
     (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length].join("|")).join("\n");
 }
+function messagesContentSig(messages) {
+  // 発言の中身（役割・ID・本文）だけの署名。pending や options の変化は含めない。
+  // これが同じなら「状態だけが変わった再描画」とみなし、スクロールを動かさない。
+  return (messages || []).map((m) => [m.role, m.id, m.text || ""].join("|")).join("\n");
+}
 function messageWindow(total, limit) {
   const n = Math.max(0, Number(total) || 0);
   const lim = Math.max(1, Number(limit) || DEFAULT_MESSAGE_LIMIT);
@@ -4123,7 +4128,7 @@ function saveLogScroll() {
   if (!state.current) return;
   const log = $("log");
   if (!log) return;
-  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= AT_BOTTOM_PX;
   if (atBottom) delete state.logScroll[state.current.id];
   else state.logScroll[state.current.id] = log.scrollTop;
 }
@@ -4171,7 +4176,7 @@ async function selectSession(id) {
   // 切替直後は前の会話を残し、遅いときだけ読込中を出す（速い取得での点滅防止）。
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   state.messagesSig = null;
-  state.messagesOnlySig = null;
+  state.messagesContentSig = null;
   state.loadTimer = setTimeout(() => {
     state.loadTimer = null;
     if (!state.current || state.current.id !== id) return;
@@ -5067,16 +5072,16 @@ function renderMessages(messages) {
   state.lastMessages = messages;
   const active = !!(state.current && isActiveNow(state.current));
   const sig = messagesSig(messages, active, state.messageLimit);
-  const onlySig = messagesSig(messages, false, state.messageLimit);
-  const stateOnly = state.messagesOnlySig === onlySig;
-  state.messagesOnlySig = onlySig;
+  const contentSig = messagesContentSig(messages);
+  const stateOnly = state.messagesContentSig === contentSig;
+  state.messagesContentSig = contentSig;
   if (sig === state.messagesSig) {
     state.jumpToBottom = false;
     return;
   }
   state.messagesSig = sig;
   const log = $("log");
-  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= AT_BOTTOM_PX;
   function buildDiv(message, qgroup) {
     const div = document.createElement("div");
     div.className = "msg " + message.role;
@@ -5435,6 +5440,7 @@ async function send() {
     } else {
       setStatus("送信しました" + (data.expanded ? "（/" + data.expanded + " を展開）" : ""));
     }
+    state.jumpToBottom = true;
     await loadMessages();
     startPolling();
   } catch (error) {
@@ -5450,6 +5456,7 @@ const POLL_DEADLINE_MS = 60 * 60 * 1000;
 const IDLE_POLL_EVERY = 5; // 待機中は5回に1回だけ取得（3秒×5＝15秒）
 const DEFAULT_MESSAGE_LIMIT = 200; // 最初に描画する直近メッセージ数
 const MESSAGE_LIMIT_STEP = 400; // 「以前を表示」で増やす件数
+const AT_BOTTOM_PX = 8; // 最下部とみなす許容誤差（px）。これより離れていたら追従しない
 function pollExpired(startedAt, nowMs) {
   return nowMs - startedAt > POLL_DEADLINE_MS;
 }

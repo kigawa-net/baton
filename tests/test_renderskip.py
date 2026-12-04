@@ -140,10 +140,12 @@ class ScrollMemoryWiringTest(unittest.TestCase):
 
 class NoAutoScrollOnStateChangeTest(unittest.TestCase):
     def test_state_only_render_does_not_scroll(self):
-        self.assertIn("messagesOnlySig", SOURCE)
-        self.assertIn("const stateOnly = state.messagesOnlySig === onlySig;", SOURCE)
+        self.assertIn("function messagesContentSig(messages)", SOURCE)
+        self.assertIn("const stateOnly = state.messagesContentSig === contentSig;", SOURCE)
         self.assertIn("function messageScrollAction", SOURCE)
+        self.assertIn("const AT_BOTTOM_PX = 8;", SOURCE)
         self.assertIn("状態（実行中/完了など）だけが変わった再描画では位置を動かさない", SOURCE)
+        self.assertIn("state.jumpToBottom = true;", SOURCE)
 
 
 if __name__ == "__main__":
