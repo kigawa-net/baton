@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.123"
+VERSION = "0.10.124"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2543,6 +2543,20 @@ INDEX_HTML = r"""<!doctype html>
   #move-list .mrow { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:7px 9px; color:var(--fg); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #move-list .mrow:last-child { border-bottom:0; }
   #move-list .mrow:hover, #move-list .mrow:focus-visible { background:var(--line); }
+  dialog#quick-dialog:not([open]) { display:none; }
+  dialog#quick-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px; width:min(520px, 92vw); display:grid; gap:10px; }
+  dialog#quick-dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog#quick-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  dialog#quick-dialog h3 .muted { font-weight:400; font-size:12px; }
+  #quick-list { display:grid; gap:2px; max-height:50vh; overflow:auto; }
+  .quick-item { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
+  .quick-item:hover, .quick-item.active { background:var(--input); }
+  .quick-item.selected { outline:1px solid var(--line); }
+  .quick-item .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .quick-item .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .usagerow { position:relative; border-radius:4px; overflow:hidden; margin:1px 0; }
+  .usagebar { position:absolute; top:0; bottom:0; left:0; background:var(--accent); opacity:.16; }
+  .usagelabel { position:relative; display:block; padding:1px 5px; font-size:12px; }
   #move-list .empty { padding:8px 9px; }
   dialog#inbox-dialog:not([open]) { display:none; }
   dialog#inbox-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
@@ -2785,7 +2799,7 @@ INDEX_HTML = r"""<!doctype html>
     .composer { padding-bottom:calc(8px + env(safe-area-inset-bottom)); }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
     dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
-    dialog#config-detail[open] {
+    dialog#quick-dialog[open], dialog#config-detail[open] {
       width:min(520px, 94vw); padding:16px;
     }
   }
@@ -2803,6 +2817,7 @@ INDEX_HTML = r"""<!doctype html>
 
     <div class="filter">
       <input id="search" type="text" placeholder="タイトルで検索">
+      <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
       <label class="check"><input id="flat" type="checkbox"> フラット</label>
       <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
@@ -2850,6 +2865,8 @@ INDEX_HTML = r"""<!doctype html>
             <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
             <button id="notify" class="secondary" title="バックグラウンド通知: オフ">通知: オフ</button>
+            <button id="collapse-all" class="secondary" title="サイドバーの全プロジェクトを閉じる">全プロジェクトを閉じる</button>
+            <button id="expand-all" class="secondary" title="サイドバーの全プロジェクトを開く">全プロジェクトを開く</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
             <div class="menusec danger">危険</div>
             <button id="remove" class="secondary danger" disabled>削除</button>
@@ -3071,6 +3088,11 @@ INDEX_HTML = r"""<!doctype html>
     <button id="move-cancel" class="secondary">キャンセル</button>
     <button id="move-run" class="primary danger">移動する</button>
   </div>
+</dialog>
+<dialog id="quick-dialog">
+  <h3>セッション切替 <span class="muted">Ctrl/⌘+K</span></h3>
+  <input id="quick-input" placeholder="タイトル・パスで絞り込み" autocomplete="off">
+  <div id="quick-list"></div>
 </dialog>
 <dialog id="inbox-dialog">
   <h3>送信待ち <span id="inbox-count" class="muted"></span></h3>
@@ -3526,6 +3548,30 @@ function setRunningOnly(on) {
     else localStorage.removeItem("baton-running");
   } catch (error) {}
 }
+// --- quick session switch (shared, testable) ---
+function quickFilter(sessions, query, limit) {
+  const q = (query || "").trim().toLowerCase();
+  const parts = q ? q.split(/\s+/) : [];
+  const out = (sessions || []).filter((s) => {
+    if (!s) return false;
+    const hay = ((s.title || "") + " " + (s.id || "") + " " + (s.directory || "")).toLowerCase();
+    return parts.every((part) => hay.includes(part));
+  });
+  out.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  return typeof limit === "number" && limit >= 0 ? out.slice(0, limit) : out;
+}
+function setAllCollapsed(collapsed) {
+  const next = {};
+  if (collapsed) {
+    for (const p of state.projects || []) {
+      if (p && p.id) next[p.id] = true;
+    }
+  }
+  state.treeCollapsed = next;
+  try { localStorage.setItem("baton-tree", JSON.stringify(next)); } catch (error) {}
+  renderSessions();
+}
+// --- /quick session switch ---
 // --- running filter (shared, testable) ---
 function countActive(sessions, isActive) {
   let n = 0;
@@ -5497,6 +5543,8 @@ const USAGE_LABELS = {
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成",
+  "ui:quick": "セッション切替(⌘K)", "ui:collapse-all": "全プロジェクト閉じる",
+  "ui:expand-all": "全プロジェクト開く",
 };
 function usageRecordServer(key) {
   // サーバー保存は裏で。失敗しても操作には影響させない（赤帯も出さない）。
@@ -5519,6 +5567,10 @@ async function usageMigrate() {
     localStorage.setItem("baton-usage-migrated", "1");
   } catch (error) {}
 }
+function usagePercent(count, total) {
+  if (!total || total <= 0) return 0;
+  return Math.round((count / total) * 100);
+}
 function renderUsageStats(box, stats, source) {
   box.textContent = "";
   if (!stats.total) {
@@ -5530,10 +5582,19 @@ function renderUsageStats(box, stats, source) {
   if (stats.since) title += "（" + usageDay(stats.since) + "〜）";
   head.textContent = title + " · " + source;
   box.appendChild(head);
+  const max = stats.byKey.length ? (stats.byKey[0][1] || 0) : 0;
   for (const [key, count] of stats.byKey.slice(0, 15)) {
-    const div = document.createElement("div");
-    div.textContent = (USAGE_LABELS[key] || key) + " × " + count;
-    box.appendChild(div);
+    const row = document.createElement("div");
+    row.className = "usagerow";
+    const bar = document.createElement("div");
+    bar.className = "usagebar";
+    bar.style.width = (max ? Math.round((count / max) * 100) : 0) + "%";
+    const label = document.createElement("span");
+    label.className = "usagelabel";
+    label.textContent = (USAGE_LABELS[key] || key) + " × " + count + "（" + usagePercent(count, stats.total) + "%）";
+    row.appendChild(bar);
+    row.appendChild(label);
+    box.appendChild(row);
   }
   if (stats.byDay.length > 1) {
     const days = document.createElement("div");
@@ -6498,6 +6559,63 @@ async function moveSession() {
     fail(error);
   }
 }
+// --- quick session switch ---
+let quickItems = [];
+let quickActive = 0;
+function openQuickSwitch() {
+  quickActive = 0;
+  $("quick-input").value = "";
+  renderQuickList();
+  const dialog = $("quick-dialog");
+  if (!dialog.open) dialog.showModal();
+  $("quick-input").focus();
+  usageRecord(localStorage, "ui:quick");
+  usageRecordServer("ui:quick");
+}
+function renderQuickList() {
+  const list = $("quick-list");
+  list.textContent = "";
+  quickItems = quickFilter(state.sessions, $("quick-input").value, 60);
+  if (!quickItems.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "一致するセッションがありません";
+    list.appendChild(empty);
+    return;
+  }
+  if (quickActive >= quickItems.length) quickActive = quickItems.length - 1;
+  if (quickActive < 0) quickActive = 0;
+  quickItems.forEach((session, index) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "quick-item" + (index === quickActive ? " active" : "")
+      + (state.current && state.current.id === session.id ? " selected" : "");
+    const title = document.createElement("div");
+    title.className = "t";
+    title.textContent = (isActiveNow(session) ? "▶ " : "") + (session.title || session.id);
+    const meta = document.createElement("div");
+    meta.className = "d";
+    meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated);
+    item.appendChild(title);
+    item.appendChild(meta);
+    item.onclick = () => chooseQuick(session.id);
+    list.appendChild(item);
+  });
+  const active = list.querySelector(".quick-item.active");
+  if (active && active.scrollIntoView) active.scrollIntoView({block: "nearest"});
+}
+function chooseQuick(id) {
+  if (!id) return;
+  $("quick-dialog").close();
+  usageRecord(localStorage, "ui:session-select");
+  usageRecordServer("ui:session-select");
+  selectSession(id);
+}
+function moveQuick(delta) {
+  if (!quickItems.length) return;
+  quickActive = (quickActive + delta + quickItems.length) % quickItems.length;
+  renderQuickList();
+}
 async function openModelDialog() {
   if (!state.current) return;
   try {
@@ -6628,6 +6746,47 @@ $("move-dir").addEventListener("keydown", (event) => {
 $("move-run").onclick = moveSession;
 document.getElementById("move-dialog").addEventListener("click", (event) => {
   if (event.target.id === "move-dialog") event.target.close();
+});
+$("quick-open").onclick = openQuickSwitch;
+$("quick-input").addEventListener("input", () => {
+  quickActive = 0;
+  renderQuickList();
+});
+$("quick-input").addEventListener("keydown", (event) => {
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    moveQuick(1);
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    moveQuick(-1);
+  } else if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    const session = quickItems[quickActive];
+    if (session) chooseQuick(session.id);
+  } else if (event.key === "Escape") {
+    $("quick-dialog").close();
+  }
+});
+document.getElementById("quick-dialog").addEventListener("click", (event) => {
+  if (event.target.id === "quick-dialog") event.target.close();
+});
+$("collapse-all").onclick = () => {
+  setAllCollapsed(true);
+  usageRecord(localStorage, "ui:collapse-all");
+  usageRecordServer("ui:collapse-all");
+  $("moremenu").open = false;
+};
+$("expand-all").onclick = () => {
+  setAllCollapsed(false);
+  usageRecord(localStorage, "ui:expand-all");
+  usageRecordServer("ui:expand-all");
+  $("moremenu").open = false;
+};
+document.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "k") {
+    event.preventDefault();
+    openQuickSwitch();
+  }
 });
 $("rewind").onclick = openRewind;
 $("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
