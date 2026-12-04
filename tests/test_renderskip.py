@@ -53,6 +53,11 @@ check("scroll-follow", messageScrollAction({ atBottom: true, stateOnly: false })
 check("scroll-follow-stateonly", messageScrollAction({ atBottom: true, stateOnly: true }), "none");
 check("scroll-empty", messageScrollAction({ empty: true, stateOnly: false }), "follow");
 check("scroll-none", messageScrollAction({}), "none");
+const um = [{time: 100}, {time: 200}, {time: 300}];
+check("unread-first", firstUnreadIndex(um, 150), 1);
+check("unread-none", firstUnreadIndex(um, 300), -1);
+check("unread-from-zero", firstUnreadIndex(um, 0), 0);
+check("unread-empty", firstUnreadIndex([], 0), -1);
 check("qpending", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: [{}, {}]}], false) !== messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: false, options: [{}, {}]}], false), true);
 check("qindex", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: []}], false) !== messagesSig([{role: "question", id: "q1", index: 1, text: "Q?", pending: true, options: []}], false), true);
 // per-message keys and sigs for incremental update
@@ -146,6 +151,15 @@ class NoAutoScrollOnStateChangeTest(unittest.TestCase):
         self.assertIn("const AT_BOTTOM_PX = 8;", SOURCE)
         self.assertIn("状態（実行中/完了など）だけが変わった再描画では位置を動かさない", SOURCE)
         self.assertIn("state.jumpToBottom = true;", SOURCE)
+
+
+class UnreadScrollTest(unittest.TestCase):
+    def test_selecting_unread_scrolls_to_first_unread(self):
+        self.assertIn("function firstUnreadIndex(messages, since)", SOURCE)
+        self.assertIn("state.unreadFrom = wasUnread ? {sid: session.id, time: rs[session.id] || 0} : null;", SOURCE)
+        self.assertIn("const unreadIndex = unreadJump ? firstUnreadIndex(messages, unreadJump.time) : -1;", SOURCE)
+        self.assertIn("const unreadTarget = unreadIndex < 0 ? -1 : Math.max(unreadIndex, win.start);", SOURCE)
+        self.assertIn("if (unreadEl === lastMessageEl) {", SOURCE)
 
 
 if __name__ == "__main__":

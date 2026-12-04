@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.142"
+VERSION = "0.10.143"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -687,6 +687,17 @@ def message_has_live_tool(message):
     if not isinstance(message, dict):
         return False
     return any(tool_is_live(p) for p in (message.get("content") or []))
+
+
+def message_time(message):
+    """OpenCode メッセージの作成時刻（epoch ms）。無ければ 0。"""
+    t = (message or {}).get("time") if isinstance(message, dict) else None
+    if isinstance(t, dict):
+        t = t.get("created")
+    try:
+        return int(t or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def error_entry(message):
@@ -3223,7 +3234,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, unreadFrom: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3809,6 +3820,16 @@ function messageScrollAction(opts) {
   if ((o.atBottom || o.empty) && !o.stateOnly) return "follow";
   return "none";
 }
+function firstUnreadIndex(messages, since) {
+  // 最後に読んだ時刻より後に作られた最初の発言の位置。無ければ -1。
+  const list = messages || [];
+  const t = Number(since) || 0;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    if (m && (Number(m.time) || 0) > t) return i;
+  }
+  return -1;
+}
 function msgDivKey(m) {
   if (m && m.role === "question" && m.id) return "q:" + m.id;
   return (m ? m.role : "?") + ":" + (m && m.id != null ? m.id : "") + ":" + (m && m.index != null ? m.index : "");
@@ -4144,6 +4165,12 @@ async function selectSession(id) {
   state.messageRunning = false;
   state.restoreScrollFor = (changed && state.logScroll[session.id] != null) ? session.id : null;
   state.jumpToBottom = changed && !state.restoreScrollFor;
+  // 未読セッションを選んだら、最後に読んだ位置の次の発言（未読の先頭）へ移動する。
+  try {
+    const rs = loadReadState(localStorage);
+    const wasUnread = changed && isUnread(session, rs[session.id], false);
+    state.unreadFrom = wasUnread ? {sid: session.id, time: rs[session.id] || 0} : null;
+  } catch (error) { state.unreadFrom = null; }
   state.messageLimit = DEFAULT_MESSAGE_LIMIT;
   state.notifyInit = null;
   state.inboxCount = 0;
@@ -4251,6 +4278,7 @@ function clearSelection() {
   state.notifyInit = null;
   state.current = null;
   state.restoreScrollFor = null;
+  state.unreadFrom = null;
   state.inboxCount = 0;
   state.lastMessages = [];
   state.hist = [];
@@ -5081,6 +5109,10 @@ function renderMessages(messages) {
   }
   state.messagesSig = sig;
   const log = $("log");
+  // 未読の先頭へ移動する対象（このセッションの選択直後だけ有効）。
+  const unreadJump = (state.unreadFrom && state.current && state.unreadFrom.sid === state.current.id)
+    ? state.unreadFrom : null;
+  if (unreadJump) state.unreadFrom = null;
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= AT_BOTTOM_PX;
   function buildDiv(message, qgroup) {
     const div = document.createElement("div");
@@ -5208,6 +5240,9 @@ function renderAttachments(box, message) {
 }
   const items = [];
   const win = messageWindow((messages || []).length, state.messageLimit);
+  const unreadIndex = unreadJump ? firstUnreadIndex(messages, unreadJump.time) : -1;
+  // 未読の先頭が描画範囲より前なら、範囲内の先頭（＝一番古い表示）を対象にする。
+  const unreadTarget = unreadIndex < 0 ? -1 : Math.max(unreadIndex, win.start);
   if (win.start > 0) items.push({key: "__older", sig: "older:" + win.start, message: null, older: win.start});
   for (let mi = win.start; mi < (messages || []).length; mi++) {
     const message = messages[mi];
@@ -5222,7 +5257,7 @@ function renderAttachments(box, message) {
       }
       if (qgroup.length < 2) qgroup = null;
     }
-    items.push({key: msgDivKey(message), sig: msgDivSig(message, qgroup), message, qgroup});
+    items.push({key: msgDivKey(message), sig: msgDivSig(message, qgroup), message, qgroup, idx: mi, span: qgroup ? qgroup.length : 1});
     if (qgroup) mi += qgroup.length - 1;
   }
   if (state.current && isActiveNow(state.current)) items.push({key: "__running", sig: "run"});
@@ -5235,6 +5270,8 @@ function renderAttachments(box, message) {
     else unkeyed.push(el);
   }
   const seen = new Set();
+  let unreadEl = null;
+  let lastMessageEl = null;
   for (const item of items) {
     seen.add(item.key);
     let el = old.get(item.key) || null;
@@ -5268,6 +5305,12 @@ function renderAttachments(box, message) {
     el.dataset.mk = item.key;
     el.dataset.ms = item.sig;
     log.appendChild(el);
+    if (item.message) {
+      lastMessageEl = el;
+      if (!unreadEl && unreadTarget >= 0 && unreadTarget >= item.idx && unreadTarget < item.idx + (item.span || 1)) {
+        unreadEl = el;
+      }
+    }
   }
   for (const [key, el] of old) if (!seen.has(key)) el.remove();
   for (const el of unkeyed) el.remove();
@@ -5281,7 +5324,17 @@ function renderAttachments(box, message) {
     stateOnly,
   });
   state.jumpToBottom = false;
-  if (action === "restore") {
+  if (unreadJump && unreadEl) {
+    // 未読の先頭が見える位置へ。最後の発言なら最下部まで出す。
+    state.restoreScrollFor = null;
+    if (unreadEl === lastMessageEl) {
+      log.scrollTop = log.scrollHeight;
+    } else {
+      const lr = log.getBoundingClientRect();
+      const er = unreadEl.getBoundingClientRect();
+      log.scrollTop += (er.top - lr.top) - 8;
+    }
+  } else if (action === "restore") {
     state.restoreScrollFor = null;
     log.scrollTop = restoreTo;
   } else if (action === "jump" || action === "follow") {
@@ -8536,6 +8589,7 @@ class Handler(BaseHTTPRequestHandler):
         result = []
         for index, message in enumerate(messages):
             kind = message.get("type")
+            created = message_time(message)
             if kind == "user":
                 # OpenCode 2.x は本文を message.text に置く（payload.text ではない）。旧形式も受ける。
                 payload = message.get("payload") or {}
@@ -8549,6 +8603,7 @@ class Handler(BaseHTTPRequestHandler):
                     "role": "user",
                     "id": message.get("id"),
                     "text": text,
+                    "time": created,
                     "files": len(files),
                     "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
                 })
@@ -8559,11 +8614,14 @@ class Handler(BaseHTTPRequestHandler):
                     if part.get("type") == "text"
                 )
                 if text.strip():
-                    result.append({"role": "assistant", "id": message.get("id"), "text": text})
+                    result.append({"role": "assistant", "id": message.get("id"), "text": text, "time": created})
                 for part in message.get("content") or []:
-                    result.extend(question_entries(part, superseded=later_user[index]))
+                    for entry in question_entries(part, superseded=later_user[index]):
+                        entry["time"] = created
+                        result.append(entry)
                 entry = error_entry(message)
                 if entry is not None:
+                    entry["time"] = created
                     result.append(entry)
             elif kind == "idle":
                 # 直前が同じ失敗の表示なら重複表示しない（detail で判定）。
@@ -8571,6 +8629,7 @@ class Handler(BaseHTTPRequestHandler):
                 if entry is not None and not (
                         result and result[-1].get("role") == "error"
                         and result[-1].get("detail") == entry.get("detail")):
+                    entry["time"] = created
                     result.append(entry)
         try:
             inbox = session_inbox(session_id)["inbox"]
