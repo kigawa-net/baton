@@ -73,5 +73,25 @@ globalThis.api = async () => { apiCalls += 1; return {}; };
         self.assertIn("rewindguard OK", result.stdout)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class ForkStatusTest(unittest.TestCase):
+    def test_texts(self):
+        script = extract("forkStatusText") + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+check("plain", forkStatusText({}, false), "フォークしました");
+check("plain-active", forkStatusText({}, true), "フォークしました（元のセッションは実行中です）");
+check("trimmed", forkStatusText({trimmed: true}, false), "実行中のため、完了済みの地点までをフォークしました");
+check("fresh", forkStatusText({fresh: true}, false), "空だったため新規セッションを作成しました");
+console.log("forkstatus OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("forkstatus OK", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

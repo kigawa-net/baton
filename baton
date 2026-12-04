@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.115"
+VERSION = "0.10.116"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3985,6 +3985,7 @@ async function stageRewind(messageID) {
 }
 async function forkFromHere() {
   if (!state.current || !rewindSelected) return;
+  const wasActive = isActiveNow(state.current);
   try {
     await cancelRewind();
     setStatus("フォーク中…");
@@ -3992,7 +3993,7 @@ async function forkFromHere() {
       { method: "POST", body: JSON.stringify({ before: rewindSelected }) });
     document.getElementById("rewind-dialog").close();
     rewindSelected = null;
-    setStatus(data.fresh ? "空だったため新規セッションを作成しました" : "フォークしました");
+    setStatus(forkStatusText(data, wasActive));
     await loadSessions(true);
     await selectSession(data.sessionID);
   } catch (error) {
@@ -4340,14 +4341,19 @@ function decorateCodeBlocks(container) {
 }
 // --- /code copy ---
 
+function forkStatusText(data, wasActive) {
+  let text = "フォークしました";
+  if (data && data.fresh) text = "空だったため新規セッションを作成しました";
+  else if (data && data.trimmed) text = "実行中のため、完了済みの地点までをフォークしました";
+  return text + (wasActive ? "（元のセッションは実行中です）" : "");
+}
 async function forkSession() {
   if (!state.current) return;
+  const wasActive = isActiveNow(state.current);
   try {
     setStatus("フォーク中…");
     const data = await api("/sessions/" + state.current.id + "/fork", {method: "POST", body: "{}"});
-    setStatus(data.fresh ? "空だったため新規セッションを作成しました"
-      : data.trimmed ? "実行中のため、完了済みの地点までをフォークしました"
-      : "フォークしました");
+    setStatus(forkStatusText(data, wasActive));
     await loadSessions(true);
     await selectSession(data.sessionID);
   } catch (error) {
@@ -4357,12 +4363,13 @@ async function forkSession() {
 async function forkMessage(messageID, button) {
   if (!state.current || !messageID) return;
   if (!confirm("この発言から分岐しますか？")) return;
+  const wasActive = isActiveNow(state.current);
   try {
     if (button) button.disabled = true;
     setStatus("フォーク中…");
     const data = await api("/sessions/" + state.current.id + "/fork",
       {method: "POST", body: JSON.stringify({before: messageID})});
-    setStatus(data.fresh ? "空だったため新規セッションを作成しました" : "フォークしました");
+    setStatus(forkStatusText(data, wasActive));
     await loadSessions(true);
     await selectSession(data.sessionID);
   } catch (error) {
@@ -4843,9 +4850,13 @@ async function toggleArchive() {
   if (!state.current) return;
   const id = state.current.id;
   const archived = !state.current.archived;
+  const active = isActiveNow(state.current);
+  if (archived && active && !confirm("実行中です。アーカイブしますか？（実行は続きます）")) return;
   try {
     await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({archived})});
-    setStatus(archived ? "アーカイブしました" : "復元しました");
+    setStatus(archived
+      ? (active ? "アーカイブしました（実行は継続中）" : "アーカイブしました")
+      : "復元しました");
     await loadSessions(true);
     if (state.sessions.some((s) => s.id === id)) await selectSession(id);
     else clearSelection();
@@ -4855,7 +4866,9 @@ async function toggleArchive() {
 async function removeSession() {
   if (!state.current) return;
   const session = state.current;
-  if (!confirm("セッション「" + (session.title || session.id) + "」を削除しますか？")) return;
+  const note = isActiveNow(session)
+    ? "\n実行中です。削除すると実行も止まります。" : "";
+  if (!confirm("セッション「" + (session.title || session.id) + "」を削除しますか？" + note)) return;
   try {
     await api("/sessions/" + session.id, {method: "DELETE"});
     clearSelection();
