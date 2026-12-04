@@ -32,6 +32,7 @@ check("active", sessionsSig("s1", false, {}, [{id: "s1", updated: 100, active: t
 check("read", sessionsSig("s1", false, {}, sessions, projects, {s1: 200}) === a, false);
 check("pendingver", sessionsSig("s1", false, {}, sessions, projects, {}, false, 1) === a, false);
 check("pendingver-stable", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0) === a, true);
+check("searching", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, true) === a, false);
 const msgs = [{role: "user", id: "m1", text: "hi"}];
 const c = messagesSig(msgs, false);
 check("msame", messagesSig(msgs, false) === c, true);
@@ -77,6 +78,13 @@ console.log("sortrank OK");
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("sortrank OK", result.stdout)
+
+
+class SearchUxWiringTest(unittest.TestCase):
+    def test_search_expands_collapsed_groups(self):
+        self.assertIn('const searching = !!$("search").value.trim();', SOURCE)
+        self.assertIn("const collapsed = !searching && !flat", SOURCE)
+        self.assertIn("選択したセッションが折りたたまれたプロジェクト内なら", SOURCE)
 
 
 if __name__ == "__main__":

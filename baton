@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.130"
+VERSION = "0.10.131"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3758,8 +3758,8 @@ function fmtElapsed(ms) {
 
 
 // --- render skip (shared, testable) ---
-function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly) {
-  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0"];
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, searching) {
+  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", searching ? "1" : "0"];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
   parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory,
@@ -3791,7 +3791,8 @@ function renderSessions() {
   const currentId = state.current ? state.current.id : null;
   const flat = isFlatView();
   const runningOnly = isRunningOnly();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly);
+  const searching = !!$("search").value.trim();
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching);
   if (sig === state.sessionsSig) return;
   state.sessionsSig = sig;
   const box = $("sessions");
@@ -3812,7 +3813,7 @@ function renderSessions() {
   const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
     .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
   for (const group of groups) {
-    const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
+    const collapsed = !searching && !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
     if (unread > 0) hasUnread = true;
     const running = countActive(group.sessions, isActiveNow);
@@ -4072,6 +4073,15 @@ async function selectSession(id) {
   try { $("text").value = localStorage.getItem("baton-draft-" + session.id) || ""; } catch (error) {}
   autogrow();
   updateHeader();
+  // 選択したセッションが折りたたまれたプロジェクト内なら、開いて見えるようにする。
+  try {
+    const group = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), isFlatView())
+      .find((g) => g.sessions.some((s) => s.id === id));
+    if (group && state.treeCollapsed[group.id]) {
+      state.treeCollapsed[group.id] = false;
+      localStorage.setItem("baton-tree", JSON.stringify(state.treeCollapsed));
+    }
+  } catch (error) {}
   renderSessions();
   syncComposerModel();
   const log = $("log");
