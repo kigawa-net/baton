@@ -15,7 +15,7 @@ SORT_END = "// --- /session sort ---"
 class RenderSkipTest(unittest.TestCase):
     def test_sigs(self):
         block = SOURCE[SOURCE.index(RENDER_START) + len(RENDER_START):SOURCE.index(RENDER_END)]
-        script = block + r'''
+        script = "const DEFAULT_MESSAGE_LIMIT = 200;\n" + block + r'''
 function check(name, actual, expected) {
   const a = JSON.stringify(actual);
   const e = JSON.stringify(expected);
@@ -38,6 +38,13 @@ const c = messagesSig(msgs, false);
 check("msame", messagesSig(msgs, false) === c, true);
 check("mactive", messagesSig(msgs, true) === c, false);
 check("mtext", messagesSig([{role: "user", id: "m1", text: "yo"}], false) === c, false);
+check("mlimit", messagesSig(msgs, false, 200) === c, false);
+const w = messageWindow(500, 200);
+check("mw-cut", [w.start, w.count], [300, 200]);
+const w2 = messageWindow(100, 200);
+check("mw-all", [w2.start, w2.count], [0, 100]);
+const w3 = messageWindow(0, 200);
+check("mw-zero", [w3.start, w3.count], [0, 0]);
 check("qpending", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: [{}, {}]}], false) !== messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: false, options: [{}, {}]}], false), true);
 check("qindex", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: []}], false) !== messagesSig([{role: "question", id: "q1", index: 1, text: "Q?", pending: true, options: []}], false), true);
 // per-message keys and sigs for incremental update
@@ -85,6 +92,15 @@ class SearchUxWiringTest(unittest.TestCase):
         self.assertIn('const searching = !!$("search").value.trim();', SOURCE)
         self.assertIn("const collapsed = !searching && !flat", SOURCE)
         self.assertIn("選択したセッションが折りたたまれたプロジェクト内なら", SOURCE)
+
+
+class MessageWindowWiringTest(unittest.TestCase):
+    def test_window_render(self):
+        self.assertIn("function messageWindow", SOURCE)
+        self.assertIn("function showOlderMessages", SOURCE)
+        self.assertIn('"__older"', SOURCE)
+        self.assertIn("state.messageLimit = DEFAULT_MESSAGE_LIMIT;", SOURCE)
+        self.assertIn("以前の発言を表示", SOURCE)
 
 
 if __name__ == "__main__":

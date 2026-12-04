@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.132"
+VERSION = "0.10.133"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2699,6 +2699,8 @@ INDEX_HTML = r"""<!doctype html>
   .peek .pmeta { color:var(--muted); font-size:11px; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .peek .ptext { white-space:pre-wrap; word-break:break-word; max-height:9em; overflow:hidden; }
   .empty { color:var(--muted); font-size:12px; padding:8px; }
+  .olderbar { text-align:center; padding:4px 0 8px; }
+  .olderbar button { font-size:12px; }
   #schedbox { border-top:1px solid var(--line); padding:8px 14px 12px; max-height:44vh; overflow:auto; }
   #schedbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:4px 0; }
   #schedules { display:grid; gap:6px; margin:8px 0; }
@@ -3217,7 +3219,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3769,9 +3771,15 @@ function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, 
   parts.push(JSON.stringify(readState || {}));
   return parts.join("\n");
 }
-function messagesSig(messages, active) {
-  return (active ? "1" : "0") + "\n" + (messages || []).map(
+function messagesSig(messages, active, limit) {
+  return (active ? "1" : "0") + "|" + String(limit || 0) + "\n" + (messages || []).map(
     (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length].join("|")).join("\n");
+}
+function messageWindow(total, limit) {
+  const n = Math.max(0, Number(total) || 0);
+  const lim = Math.max(1, Number(limit) || DEFAULT_MESSAGE_LIMIT);
+  const start = Math.max(0, n - lim);
+  return { start, count: n - start };
 }
 function msgDivKey(m) {
   if (m && m.role === "question" && m.id) return "q:" + m.id;
@@ -4058,6 +4066,7 @@ async function selectSession(id) {
   setChatOpen(true);
   state.current = session;
   state.messageRunning = false;
+  state.messageLimit = DEFAULT_MESSAGE_LIMIT;
   state.notifyInit = null;
   state.inboxCount = 0;
   localStorage.setItem("baton-session", session.id);
@@ -4933,7 +4942,7 @@ async function submitGroupAnswers(card, qgroup, button) {
 function renderMessages(messages) {
   state.lastMessages = messages;
   const active = !!(state.current && isActiveNow(state.current));
-  const sig = messagesSig(messages, active);
+  const sig = messagesSig(messages, active, state.messageLimit);
   if (sig === state.messagesSig) return;
   state.messagesSig = sig;
   const log = $("log");
@@ -5063,7 +5072,9 @@ function renderAttachments(box, message) {
   box.appendChild(wrap);
 }
   const items = [];
-  for (let mi = 0; mi < (messages || []).length; mi++) {
+  const win = messageWindow((messages || []).length, state.messageLimit);
+  if (win.start > 0) items.push({key: "__older", sig: "older:" + win.start, message: null, older: win.start});
+  for (let mi = win.start; mi < (messages || []).length; mi++) {
     const message = messages[mi];
     // 同じ質問ツール呼び出しの複数質問は1枚にまとめる。
     let qgroup = null;
@@ -5097,7 +5108,15 @@ function renderAttachments(box, message) {
       if (el.dataset.ms !== item.sig) { el.remove(); el = null; }
     }
     if (!el) {
-      if (item.key === "__running") {
+      if (item.key === "__older") {
+        el = document.createElement("div");
+        el.className = "olderbar";
+        const older = document.createElement("button");
+        older.className = "secondary";
+        older.textContent = "以前の発言を表示（あと " + formatCount(item.older) + " 件）";
+        older.onclick = showOlderMessages;
+        el.appendChild(older);
+      } else if (item.key === "__running") {
         el = document.createElement("div");
         el.className = "running";
         el.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
@@ -5128,6 +5147,16 @@ function renderAttachments(box, message) {
       }
     } catch (error) {}
   }
+}
+
+function showOlderMessages() {
+  const log = $("log");
+  const beforeHeight = log.scrollHeight;
+  const beforeTop = log.scrollTop;
+  state.messageLimit = (Number(state.messageLimit) || DEFAULT_MESSAGE_LIMIT) + MESSAGE_LIMIT_STEP;
+  renderMessages(state.lastMessages);
+  // 上に追加した分だけスクロールをずらし、読んでいた位置を保つ。
+  log.scrollTop = beforeTop + (log.scrollHeight - beforeHeight);
 }
 
 async function loadProjects() {
@@ -5272,6 +5301,8 @@ async function send() {
 const POLL_INTERVAL_MS = 3000;
 const POLL_DEADLINE_MS = 60 * 60 * 1000;
 const IDLE_POLL_EVERY = 5; // 待機中は5回に1回だけ取得（3秒×5＝15秒）
+const DEFAULT_MESSAGE_LIMIT = 200; // 最初に描画する直近メッセージ数
+const MESSAGE_LIMIT_STEP = 400; // 「以前を表示」で増やす件数
 function pollExpired(startedAt, nowMs) {
   return nowMs - startedAt > POLL_DEADLINE_MS;
 }
