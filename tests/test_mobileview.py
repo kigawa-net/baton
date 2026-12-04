@@ -50,6 +50,12 @@ check("back-no-chat", [...classes], []);
 check("wide", isNarrowScreen(), false);
 narrow = true;
 check("narrow", isNarrowScreen(), true);
+check("auto-wide-saved", shouldAutoOpenSession(null, false), true);
+check("auto-wide-explicit", shouldAutoOpenSession("ses_1", false), true);
+check("auto-narrow-saved", shouldAutoOpenSession(null, true), false);
+check("auto-narrow-explicit", shouldAutoOpenSession("ses_1", true), true);
+check("auto-narrow-empty", shouldAutoOpenSession("", true), false);
+check("auto-wide-empty", shouldAutoOpenSession("", false), true);
 console.log("mobileview OK");
 '''
         # clearSelection はテスト側の定義を使うため、抽出ブロック内の

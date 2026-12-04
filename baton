@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.121"
+VERSION = "0.10.122"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3873,6 +3873,10 @@ async function selectSession(id) {
 }
 
 // --- mobile view (shared, testable) ---
+function shouldAutoOpenSession(explicitId, narrow) {
+  // スマホでは一覧から始める（URLで ?session= を明示したときだけ開く）。
+  return !!explicitId || !narrow;
+}
 function isNarrowScreen() {
   try {
     return !!(window.matchMedia && window.matchMedia("(max-width:760px)").matches);
@@ -6729,10 +6733,12 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { syncSchedMode(); syncReserveMode(); });
   await safe(async () => {
   const params = new URLSearchParams(location.search);
-  const saved = params.get("session") || localStorage.getItem("baton-session");
-  if (saved && state.sessions.some((s) => s.id === saved)) {
+  const explicit = params.get("session");
+  const saved = explicit || localStorage.getItem("baton-session");
+  const autoOpen = shouldAutoOpenSession(explicit, isNarrowScreen());
+  if (saved && state.sessions.some((s) => s.id === saved) && autoOpen) {
     await selectSession(saved);
-  } else if (state.sessions.length) {
+  } else if (state.sessions.length && autoOpen) {
     // 端末の TUI で最後に見たセッションを引き継ぐ
     const recent = [...state.sessions].sort((a, b) =>
       ((b.viewed || 0) - (a.viewed || 0)) || ((b.updated || 0) - (a.updated || 0))
