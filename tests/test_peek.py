@@ -1,0 +1,53 @@
+import importlib.machinery
+import importlib.util
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+_loader = importlib.machinery.SourceFileLoader("baton_peek_mod", str(ROOT / "baton"))
+_spec = importlib.util.spec_from_loader("baton_peek_mod", _loader)
+mod = importlib.util.module_from_spec(_spec)
+_loader.exec_module(mod)
+
+
+class PeekTextTest(unittest.TestCase):
+    def test_user_text(self):
+        self.assertEqual(mod.message_peek_text({"type": "user", "text": "  hello\n world "}), "hello world")
+
+    def test_user_payload(self):
+        self.assertEqual(mod.message_peek_text({"type": "user", "payload": {"text": "hi there"}}), "hi there")
+
+    def test_assistant_prefers_text(self):
+        message = {"type": "assistant", "content": [
+            {"type": "text", "text": "line1\nline2"},
+            {"type": "tool", "name": "shell"},
+        ]}
+        self.assertEqual(mod.message_peek_text(message), "line1 line2")
+
+    def test_assistant_tools(self):
+        message = {"type": "assistant", "content": [
+            {"type": "tool", "name": "shell"},
+            {"type": "tool", "name": "read"},
+        ]}
+        self.assertEqual(mod.message_peek_text(message), "（ツール: shell, read）")
+
+    def test_empty(self):
+        self.assertEqual(mod.message_peek_text({"type": "assistant", "content": []}), "")
+        self.assertEqual(mod.message_peek_text(None), "")
+        self.assertEqual(mod.message_peek_text({"type": "idle"}), "")
+
+
+class PeekWiringTest(unittest.TestCase):
+    def test_route_and_ui(self):
+        self.assertIn('path == "/peek"', SOURCE)
+        self.assertIn("def session_peek", SOURCE)
+        self.assertIn("def message_peek_text", SOURCE)
+        self.assertIn('id="peek"', SOURCE)
+        self.assertIn("showPeek", SOURCE)
+        self.assertIn("hidePeek", SOURCE)
+        self.assertIn("/peek?sessionID=", SOURCE)
+
+
+if __name__ == "__main__":
+    unittest.main()

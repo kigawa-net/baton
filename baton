@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.129"
+VERSION = "0.10.130"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -207,6 +207,48 @@ def opencode_usage_limits():
     if isinstance(data, dict):
         return data.get("data", data)
     return None
+
+
+def message_peek_text(message):
+    """メッセージ1件から、プレビュー用の短い本文を取り出す。"""
+    if not isinstance(message, dict):
+        return ""
+    kind = message.get("type")
+    if kind == "user":
+        text = message.get("text")
+        if text is None:
+            text = (message.get("payload") or {}).get("text") or ""
+        return " ".join(str(text).split())
+    if kind == "assistant":
+        parts = message.get("content") or []
+        texts = [p.get("text") or "" for p in parts
+                 if isinstance(p, dict) and p.get("type") == "text"]
+        text = " ".join(" ".join(texts).split())
+        if text:
+            return text
+        tools = [p.get("name") or "" for p in parts
+                 if isinstance(p, dict) and p.get("type") == "tool"]
+        tools = [t for t in tools if t]
+        if tools:
+            return "（ツール: " + ", ".join(tools) + "）"
+    return ""
+
+
+def session_peek(session_id):
+    """最新メッセージ1件だけを取ってプレビューを返す（全件は読まない）。"""
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        raise RelayError("sessionID が不正です。", 400)
+    data = oc_request(
+        "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
+            {"limit": "1", "order": "desc"}), timeout=15)
+    items = list((data or {}).get("data") or [])
+    if not items:
+        return {"text": "", "role": "", "at": None}
+    message = items[0]
+    text = message_peek_text(message)[:400]
+    times = message.get("time") or {} if isinstance(message, dict) else {}
+    role = message.get("type") if isinstance(message, dict) else ""
+    return {"text": text, "role": role or "", "at": times.get("created")}
 
 
 # ------------------------------------------------------------------ ショートカット
@@ -2652,6 +2694,10 @@ INDEX_HTML = r"""<!doctype html>
   .session.archived { opacity:.55; }
   .session.unread .t { font-weight:700; color:var(--fg); }
   .session .dot { color:var(--accent); margin-right:4px; }
+  .peek { position:fixed; z-index:60; max-width:min(420px, 46vw); background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:8px 10px; box-shadow:0 6px 24px rgba(0,0,0,.35); font-size:12px; pointer-events:none; display:none; }
+  .peek.show { display:block; }
+  .peek .pmeta { color:var(--muted); font-size:11px; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .peek .ptext { white-space:pre-wrap; word-break:break-word; max-height:9em; overflow:hidden; }
   .empty { color:var(--muted); font-size:12px; padding:8px; }
   #schedbox { border-top:1px solid var(--line); padding:8px 14px 12px; max-height:44vh; overflow:auto; }
   #schedbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:4px 0; }
@@ -3163,6 +3209,7 @@ INDEX_HTML = r"""<!doctype html>
     <button id="rewind-close" class="secondary">閉じる</button>
   </div>
 </dialog>
+<div id="peek" class="peek"></div>
 <script>
 const CLIENT_VERSION = "__BATON_VERSION__";
 const __nullEl = new Proxy(function () {}, {
@@ -3636,6 +3683,65 @@ function costTitle(session) {
   if (model.id) parts.push("モデル " + (model.providerID ? model.providerID + "/" : "") + model.id);
   return parts.join(" · ");
 }
+// --- session peek (hover preview) ---
+const PEEK_TTL_MS = 120000;
+const peekCache = {};
+let peekSeq = 0;
+function peekAt(anchor) {
+  const rect = anchor.getBoundingClientRect();
+  return { left: rect.right + 10, top: rect.top, right: rect.left - 10, h: rect.height };
+}
+function hidePeek() {
+  peekSeq += 1;
+  const el = $("peek");
+  if (el) el.classList.remove("show");
+}
+function paintPeek(el, session, data, anchor) {
+  const meta = document.createElement("div");
+  meta.className = "pmeta";
+  const role = data.role === "user" ? "あなた" : (data.role === "assistant" ? "AI" : "エージェント");
+  const when = data.at ? fmtTime(data.at) : "";
+  meta.textContent = (session.title || session.id) + " · " + role + (when ? " · " + when : "");
+  const text = document.createElement("div");
+  text.className = "ptext";
+  text.textContent = data.text || "（本文なし）";
+  el.textContent = "";
+  el.appendChild(meta);
+  el.appendChild(text);
+  el.classList.add("show");
+  const pos = peekAt(anchor);
+  let left = pos.left;
+  if (left + el.offsetWidth > window.innerWidth - 8) left = pos.right - el.offsetWidth;
+  left = Math.max(8, left);
+  let top = pos.top;
+  if (top + el.offsetHeight > window.innerHeight - 8) top = Math.max(8, window.innerHeight - el.offsetHeight - 8);
+  el.style.left = left + "px";
+  el.style.top = top + "px";
+}
+async function showPeek(session, anchor) {
+  if (!session || window.innerWidth <= 760) return;
+  const el = $("peek");
+  if (!el) return;
+  const cached = peekCache[session.id];
+  if (cached && Date.now() - cached.at < PEEK_TTL_MS) {
+    paintPeek(el, session, cached.data, anchor);
+    return;
+  }
+  const seq = ++peekSeq;
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  if (seq !== peekSeq) return;
+  try {
+    const headers = {};
+    if (token()) headers["X-Prompt-Token"] = token();
+    const response = await fetch("/peek?sessionID=" + encodeURIComponent(session.id), {headers});
+    if (!response.ok) return;
+    const data = await response.json();
+    if (seq !== peekSeq) return;
+    peekCache[session.id] = { data, at: Date.now() };
+    paintPeek(el, session, data, anchor);
+  } catch (error) {}
+}
+// --- /session peek ---
 function filterRunning(sessions, isActive) {
   return (sessions || []).filter((s) => isActive(s));
 }
@@ -3814,6 +3920,10 @@ function renderSessions() {
       const row = document.createElement("div");
       row.className = "sessionrow";
       row.appendChild(item);
+      item.addEventListener("mouseenter", () => showPeek(session, item));
+      item.addEventListener("mouseleave", hidePeek);
+      item.addEventListener("focus", () => showPeek(session, item));
+      item.addEventListener("blur", hidePeek);
       const moveBtn = document.createElement("button");
       moveBtn.type = "button";
       moveBtn.className = "sessionmove secondary";
@@ -7075,6 +7185,8 @@ document.addEventListener("keydown", (event) => {
     openQuickSwitch();
   }
 });
+document.addEventListener("scroll", hidePeek, true);
+window.addEventListener("resize", hidePeek);
 $("rewind").onclick = openRewind;
 $("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
 $("rewind-cancel").onclick = cancelRewind;
@@ -7402,6 +7514,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/messages":
                 self.send_payload(200, self.list_messages(query))
+                return
+            if path == "/peek":
+                self.send_payload(200, session_peek((query.get("sessionID") or [""])[0]))
                 return
             if path == "/attachment":
                 raw, mime, name = attachment_content(
