@@ -82,6 +82,11 @@ class AttachmentRouteTest(unittest.TestCase):
 
 
 class ForkTest(unittest.TestCase):
+    def setUp(self):
+        orig = baton.active_sessions
+        baton.active_sessions = lambda: set()
+        self.addCleanup(setattr, baton, "active_sessions", orig)
+
     def test_fork(self):
         orig = baton.oc_request
         calls = []
@@ -96,7 +101,7 @@ class ForkTest(unittest.TestCase):
             out = handler.fork_session("ses_1", None)
         finally:
             baton.oc_request = orig
-        self.assertEqual(out, {"sessionID": "ses_2"})
+        self.assertEqual(out, {"sessionID": "ses_2", "trimmed": False})
         self.assertEqual(calls[0][1], "/api/session/ses_1/fork")
 
     def test_fork_bad_id(self):
@@ -119,7 +124,7 @@ class ForkTest(unittest.TestCase):
             out = handler.fork_session("ses_1", "msg_5")
         finally:
             baton.oc_request = orig
-        self.assertEqual(out, {"sessionID": "ses_9"})
+        self.assertEqual(out, {"sessionID": "ses_9", "trimmed": False})
         self.assertEqual(calls[0], ("POST", "/api/session/ses_1/fork", {"before": "msg_5"}))
 
 

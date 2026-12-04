@@ -121,6 +121,11 @@ class ListErrorTest(unittest.TestCase):
 
 
 class ForkEmptyTest(unittest.TestCase):
+    def setUp(self):
+        orig = baton.active_sessions
+        baton.active_sessions = lambda: set()
+        self.addCleanup(setattr, baton, "active_sessions", orig)
+
     def test_empty_falls_back_to_new(self):
         orig = baton.oc_request
         calls = []

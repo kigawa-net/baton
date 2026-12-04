@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.111"
+VERSION = "0.10.112"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -408,6 +408,33 @@ def delete_inbox_item(session_id, item_id):
         raise RelayError("itemID の形式が不正です。", 400)
     oc_request("DELETE", f"/api/session/{session_id}/inbox/{item_id}", timeout=15)
     return {"sessionID": session_id, "itemID": item_id, "ok": True}
+
+
+def last_user_message_id(session_id):
+    """直近のユーザー発言IDを返す（実行中フォークの切り詰め位置）。
+
+    新しい順に数ページだけ辿る。見つからなければ None。
+    """
+    cursor = None
+    for _ in range(5):
+        params = {"limit": "100"}
+        if cursor:
+            params["cursor"] = cursor
+        else:
+            params["order"] = "desc"
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?"
+            + urllib.parse.urlencode(params), timeout=30)
+        for message in (data or {}).get("data") or []:
+            if not isinstance(message, dict) or message.get("type") != "user":
+                continue
+            mid = message.get("id")
+            if isinstance(mid, str) and mid.startswith("msg_"):
+                return mid
+        cursor = (data.get("cursor") or {}).get("next")
+        if not cursor:
+            break
+    return None
 
 
 def session_has_finished(session):
@@ -4313,7 +4340,9 @@ async function forkSession() {
   try {
     setStatus("フォーク中…");
     const data = await api("/sessions/" + state.current.id + "/fork", {method: "POST", body: "{}"});
-    setStatus(data.fresh ? "空だったため新規セッションを作成しました" : "フォークしました");
+    setStatus(data.fresh ? "空だったため新規セッションを作成しました"
+      : data.trimmed ? "実行中のため、完了済みの地点までをフォークしました"
+      : "フォークしました");
     await loadSessions(true);
     await selectSession(data.sessionID);
   } catch (error) {
@@ -7156,10 +7185,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def fork_session(self, session_id, before=None):
         """セッションを分岐する。before を渡すとそのメッセージより前だけ複製。
+        実行中に before 無しでフォークすると、未回答のユーザー発言だけを持つ
+        中途半端な分岐になるため、最後のユーザー発言より前までに切り詰める。
         空セッションはフォーク不可のため、同条件の新規作成にフォールバックする。"""
         if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
             raise RelayError("sessionID の形式が不正です。", 400)
         payload = {"before": before} if before else {}
+        trimmed = False
+        if not before and session_id in active_sessions():
+            last_user = last_user_message_id(session_id)
+            if last_user:
+                payload["before"] = last_user
+                trimmed = True
         try:
             data = oc_request("POST", f"/api/session/{session_id}/fork", payload, timeout=60)
         except RelayError as error:
@@ -7169,11 +7206,11 @@ class Handler(BaseHTTPRequestHandler):
             location = info.get("location") or {}
             title = info.get("title") or ""
             created = create_session(location.get("directory"), (title + " (fork)") if title else None)
-            return {"sessionID": created["id"], "fresh": True}
+            return {"sessionID": created["id"], "fresh": True, "trimmed": trimmed}
         item = (data or {}).get("data") or {}
         if not item.get("id"):
             raise RelayError("フォークできませんでした。", 500)
-        return {"sessionID": item.get("id")}
+        return {"sessionID": item.get("id"), "trimmed": trimmed}
 
     def move_session(self, session_id, directory):
         """セッションを別ディレクトリ（＝別プロジェクト）に移す。"""

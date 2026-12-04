@@ -129,6 +129,38 @@ class ListModelsTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
 
 
+class LastUserMessageTest(unittest.TestCase):
+    def patch(self, pages):
+        calls = []
+        def fake(method, path, body=None, timeout=120):
+            calls.append(path)
+            page = pages[min(len(calls) - 1, len(pages) - 1)]
+            return page
+        orig = baton.oc_request
+        baton.oc_request = fake
+        self.addCleanup(setattr, baton, "oc_request", orig)
+        return calls
+
+    def test_newest_user(self):
+        self.patch([{"data": [
+            {"type": "assistant", "id": "msg_a"},
+            {"type": "user", "id": "msg_u"},
+        ]}])
+        self.assertEqual(baton.last_user_message_id("ses_1"), "msg_u")
+
+    def test_pages_until_user(self):
+        calls = self.patch([
+            {"data": [{"type": "assistant", "id": "msg_a"}], "cursor": {"next": "c1"}},
+            {"data": [{"type": "user", "id": "msg_u"}]},
+        ])
+        self.assertEqual(baton.last_user_message_id("ses_1"), "msg_u")
+        self.assertEqual(len(calls), 2)
+
+    def test_missing(self):
+        self.patch([{"data": []}])
+        self.assertIsNone(baton.last_user_message_id("ses_1"))
+
+
 class SessionModelTest(unittest.TestCase):
     def test_extract(self):
         orig = baton.oc_request
@@ -177,31 +209,72 @@ class SwitchModelTest(unittest.TestCase):
 
 
 class ForkTest(unittest.TestCase):
-    def test_fork(self):
-        orig = baton.oc_request
+    def setUp(self):
+        orig = baton.active_sessions
+        baton.active_sessions = lambda: set()
+        self.addCleanup(setattr, baton, "active_sessions", orig)
+
+    def handler(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        return handler
+
+    def fake_calls(self):
         calls = []
 
         def fake(method, path, body=None, timeout=120):
             calls.append((method, path, body))
             return {"data": {"id": "ses_2"}}
+        orig = baton.oc_request
         baton.oc_request = fake
-        try:
-            handler = object.__new__(baton.Handler)
-            handler.server = SimpleNamespace(directory="/tmp")
-            out = handler.fork_session("ses_1", None)
-        finally:
-            baton.oc_request = orig
-        self.assertEqual(out, {"sessionID": "ses_2"})
+        self.addCleanup(setattr, baton, "oc_request", orig)
+        return calls
+
+    def test_fork(self):
+        calls = self.fake_calls()
+        out = self.handler().fork_session("ses_1", None)
+        self.assertEqual(out, {"sessionID": "ses_2", "trimmed": False})
         self.assertEqual(calls[0][1], "/api/session/ses_1/fork")
+        self.assertEqual(calls[0][2], {})
+
+    def test_fork_running_trims_to_last_completed(self):
+        baton.active_sessions = lambda: {"ses_1"}
+        orig = baton.last_user_message_id
+        baton.last_user_message_id = lambda sid: "msg_c"
+        self.addCleanup(setattr, baton, "last_user_message_id", orig)
+        calls = self.fake_calls()
+        out = self.handler().fork_session("ses_1", None)
+        self.assertEqual(out, {"sessionID": "ses_2", "trimmed": True})
+        self.assertEqual(calls[0][2], {"before": "msg_c"})
+
+    def test_fork_running_without_user_message(self):
+        baton.active_sessions = lambda: {"ses_1"}
+        orig = baton.last_user_message_id
+        baton.last_user_message_id = lambda sid: None
+        self.addCleanup(setattr, baton, "last_user_message_id", orig)
+        calls = self.fake_calls()
+        out = self.handler().fork_session("ses_1", None)
+        self.assertEqual(out, {"sessionID": "ses_2", "trimmed": False})
+        self.assertEqual(calls[0][2], {})
+
+    def test_fork_running_keeps_explicit_before(self):
+        baton.active_sessions = lambda: {"ses_1"}
+        orig = baton.last_user_message_id
+        baton.last_user_message_id = lambda sid: (_ for _ in ()).throw(
+            AssertionError("should not inspect messages"))
+        self.addCleanup(setattr, baton, "last_user_message_id", orig)
+        calls = self.fake_calls()
+        handler = self.handler()
+        out = handler.fork_session("ses_1", "msg_b")
+        self.assertEqual(out, {"sessionID": "ses_2", "trimmed": False})
+        self.assertEqual(calls[0][2], {"before": "msg_b"})
 
     def test_fork_no_id(self):
         orig = baton.oc_request
         baton.oc_request = lambda *a, **k: {"data": {}}
         try:
-            handler = object.__new__(baton.Handler)
-            handler.server = SimpleNamespace(directory="/tmp")
             with self.assertRaises(baton.RelayError):
-                handler.fork_session("ses_1", None)
+                self.handler().fork_session("ses_1", None)
         finally:
             baton.oc_request = orig
 
