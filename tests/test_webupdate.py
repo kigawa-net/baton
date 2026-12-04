@@ -85,6 +85,7 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn("env(safe-area-inset-bottom)", head)
         self.assertIn("dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }", head)
         self.assertIn("#filetext { font-size:16px; }", head)
+        self.assertIn(".qfree input, .termbar #file-jump { font-size:16px; }", head)
 
     def test_initial_loading_placeholders(self):
         html = baton.index_html()

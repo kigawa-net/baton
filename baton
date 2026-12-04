@@ -2833,6 +2833,8 @@ INDEX_HTML = r"""<!doctype html>
     .composer { padding-bottom:calc(8px + env(safe-area-inset-bottom)); }
     /* ファイル編集も16pxにして入力時の自動ズームを防ぐ */
     #filetext { font-size:16px; }
+    /* 12px指定が残っている入力欄もスマホでは16pxにする（iOSの自動ズーム対策） */
+    .qfree input, .termbar #file-jump { font-size:16px; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
     dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
     dialog#quick-dialog[open], dialog#config-detail[open] {
