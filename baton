@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.126"
+VERSION = "0.10.127"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -185,6 +185,28 @@ def opencode_health():
         return {"ok": True, "version": (data or {}).get("version")}
     except RelayError as error:
         return {"ok": False, "error": str(error)}
+
+
+def opencode_stats():
+    """OpenCode の集計統計（実験API）。取れなければ None。"""
+    try:
+        data = oc_request("GET", "/api/experimental/session/stats?tools=summary", timeout=30)
+    except RelayError:
+        return None
+    if isinstance(data, dict):
+        return data.get("data", data)
+    return None
+
+
+def opencode_usage_limits():
+    """OpenCode の利用上限（実験API）。取れなければ None。"""
+    try:
+        data = oc_request("GET", "/api/experimental/usage/limits", timeout=20)
+    except RelayError:
+        return None
+    if isinstance(data, dict):
+        return data.get("data", data)
+    return None
 
 
 # ------------------------------------------------------------------ ショートカット
@@ -2512,6 +2534,10 @@ INDEX_HTML = r"""<!doctype html>
   .app { display:grid; grid-template-columns:320px minmax(0,1fr); height:100vh; }
   aside { border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; background:var(--panel); }
   .brand { padding:12px 14px; font-weight:700; color:var(--accent); display:flex; justify-content:space-between; align-items:center; }
+  .brand-right { display:flex; align-items:center; gap:8px; min-width:0; }
+  .usagebadge { background:var(--input); color:var(--muted); border:1px solid var(--line); border-radius:10px; padding:1px 7px; font-size:11px; font-weight:600; line-height:1.5; }
+  .usagebadge:hover { color:var(--fg); }
+  .usagebadge.limited { color:var(--danger); border-color:var(--danger); }
   .brand .online { color:var(--accent); }
   .brand .offline { color:var(--danger); }
   .newbox { padding:0 14px 12px; display:grid; gap:8px; }
@@ -2557,6 +2583,14 @@ INDEX_HTML = r"""<!doctype html>
   .usagerow { position:relative; border-radius:4px; overflow:hidden; margin:1px 0; }
   .usagebar { position:absolute; top:0; bottom:0; left:0; background:var(--accent); opacity:.16; }
   .usagelabel { position:relative; display:block; padding:1px 5px; font-size:12px; }
+  .ostats { display:grid; gap:5px; font-size:12px; }
+  .ostats .orow { display:flex; flex-wrap:wrap; gap:4px 14px; }
+  .ostats .ok { color:var(--fg); font-weight:600; }
+  .ostats .olimit { line-height:1.4; }
+  .ostats .olimit.limited { color:var(--danger); }
+  .oact { display:flex; align-items:flex-end; gap:2px; height:34px; padding:2px 0; }
+  .oact .obar { flex:1; min-width:2px; background:var(--accent); opacity:.55; border-radius:1px 1px 0 0; }
+  .oact .obar.zero { opacity:.12; }
   #move-list .empty { padding:8px 9px; }
   dialog#inbox-dialog:not([open]) { display:none; }
   dialog#inbox-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
@@ -2811,7 +2845,7 @@ INDEX_HTML = r"""<!doctype html>
 <body>
 <div class="app">
   <aside>
-    <div class="brand"><span>Baton</span><span id="health" class="muted">…</span></div>
+    <div class="brand"><span>Baton</span><span class="brand-right"><span id="health" class="muted">…</span><button id="usage-badge" class="usagebadge" title="利用上限" style="display:none"></button></span></div>
 
     <div class="newbox">
       <button id="open-create" class="primary">＋ セッションを作成</button>
@@ -2943,6 +2977,8 @@ INDEX_HTML = r"""<!doctype html>
       <div id="config-status" class="muted"></div>
       <h3><span>利用状況（この端末のみ）</span><button id="usage-reset" class="secondary">リセット</button></h3>
       <div id="cfg-usage" class="muted">集計中…</div>
+      <h3><span>利用統計・上限（OpenCode）</span></h3>
+      <div id="cfg-ostats" class="ostats muted">集計中…</div>
     </dialog>
 
     <div id="sched-detail" style="display:none">
@@ -5549,6 +5585,7 @@ async function openConfig() {
     configStatus("読み込みに失敗: " + error.message);
   }
   renderUsage();
+  renderOpenCodeStats();
 }
 const USAGE_LABELS = {
   "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
@@ -5595,6 +5632,150 @@ function usagePercent(count, total) {
   if (!total || total <= 0) return 0;
   return Math.round((count / total) * 100);
 }
+// --- OpenCode usage stats / limits (shared, testable) ---
+const LIMIT_LABELS = { rolling: "ローリング", weekly: "週", monthly: "月" };
+function limitMeters(limits) {
+  const go = (limits && limits.go) || {};
+  return ["rolling", "weekly", "monthly"].map((key) => {
+    const meter = go[key] || {};
+    const raw = Number(meter.percent);
+    return {
+      key,
+      percent: Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 0,
+      limited: !!meter.limited,
+      resetsAt: Number(meter.resetsAt) || 0,
+    };
+  });
+}
+function worstLimit(limits) {
+  const meters = limitMeters(limits);
+  return meters.slice().sort((a, b) => (Number(b.limited) - Number(a.limited)) || (b.percent - a.percent))[0] || null;
+}
+function limitResetText(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return (d.getMonth() + 1) + "/" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+function formatCount(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e9) return (v / 1e9).toFixed(1).replace(/\.0$/, "") + "B";
+  if (v >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+  if (v >= 1e4) return (v / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
+  return String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+function formatMoney(v) {
+  return "$" + (Number(v) || 0).toFixed(2);
+}
+function renderUsageBadge(limits) {
+  const badge = $("usage-badge");
+  if (!badge) return;
+  const worst = (limits && limits.go) ? worstLimit(limits) : null;
+  if (!worst) {
+    badge.style.display = "none";
+    return;
+  }
+  badge.style.display = "";
+  badge.textContent = LIMIT_LABELS[worst.key] + " " + worst.percent + "%";
+  badge.title = limitMeters(limits).map((m) =>
+    LIMIT_LABELS[m.key] + " " + m.percent + "%" + (m.limited ? "（上限に達しています）" : "")
+    + (m.resetsAt ? " · リセット " + limitResetText(m.resetsAt) : "")).join("\n");
+  badge.classList.toggle("limited", worst.limited || worst.percent >= 100);
+}
+async function loadUsageBadge() {
+  try {
+    const data = await api("/usage/limits");
+    state.usageLimits = data.limits || null;
+    renderUsageBadge(state.usageLimits);
+  } catch (error) {
+    renderUsageBadge(null);
+  }
+}
+function renderOpenCodeStatsBox(box, stats, limits) {
+  box.textContent = "";
+  if (!stats) {
+    box.textContent = "取得できませんでした（OpenCode の実験APIが無い可能性）";
+    return;
+  }
+  const addRow = (items) => {
+    const row = document.createElement("div");
+    row.className = "orow";
+    for (const [label, value] of items) {
+      const span = document.createElement("span");
+      span.textContent = label + " " + value;
+      row.appendChild(span);
+    }
+    box.appendChild(row);
+  };
+  const tokens = stats.tokens || {};
+  const cache = tokens.cache || {};
+  const tools = (stats.tools && stats.tools.totals) || {};
+  const calls = Number(tools.calls) || 0;
+  const okRate = calls ? Math.round((Number(tools.succeeded || 0) / calls) * 100) : 0;
+  addRow([["コスト", formatMoney(stats.cost)], ["セッション", formatCount(stats.sessions)],
+          ["プロンプト", formatCount(stats.prompts)], ["ステップ", formatCount(stats.steps)]]);
+  addRow([["入力", formatCount(tokens.input)], ["出力", formatCount(tokens.output)],
+          ["推論", formatCount(tokens.reasoning)], ["キャッシュ", formatCount(cache.read)]]);
+  addRow([["ツール", formatCount(calls) + "回"], ["成功率", okRate + "%"],
+          ["失敗", formatCount(tools.failed)], ["連続", (stats.streak || 0) + "日"],
+          ["活動", (stats.activeDays || 0) + "日"]]);
+  const meters = limitMeters(limits);
+  if (limits && meters.some((m) => m.percent || m.resetsAt)) {
+    const line = document.createElement("div");
+    line.className = "olimit" + (meters.some((m) => m.limited) ? " limited" : "");
+    line.textContent = "上限: " + meters.map((m) =>
+      LIMIT_LABELS[m.key] + " " + m.percent + "%" + (m.limited ? "（上限）" : "")
+      + (m.resetsAt ? "→" + limitResetText(m.resetsAt) : "")).join(" / ");
+    box.appendChild(line);
+  }
+  const act = (stats.activity || []).slice(-14);
+  if (act.length) {
+    const spark = document.createElement("div");
+    spark.className = "oact";
+    const max = Math.max.apply(null, act.map((a) => Number(a.steps) || 0)) || 1;
+    for (const a of act) {
+      const steps = Number(a.steps) || 0;
+      const bar = document.createElement("div");
+      bar.className = "obar" + (steps ? "" : " zero");
+      bar.style.height = Math.max(2, Math.round((steps / max) * 100)) + "%";
+      bar.title = (a.date || "") + " " + formatCount(steps) + " ステップ";
+      spark.appendChild(bar);
+    }
+    box.appendChild(spark);
+    const cap = document.createElement("div");
+    cap.textContent = "直近14日のステップ（最大 " + formatCount(max) + "）";
+    box.appendChild(cap);
+  }
+  const models = (stats.models || []).slice(0, 3);
+  if (models.length) {
+    const lines = models.map((m) => {
+      const model = m.model || {};
+      return (model.providerID ? model.providerID + "/" : "") + (model.id || "?")
+        + " " + formatCount(m.steps) + "ステップ";
+    });
+    addRow([["モデル", lines.join(" / ")]]);
+  }
+}
+async function renderOpenCodeStats() {
+  const box = $("cfg-ostats");
+  if (!box) return;
+  box.textContent = "集計中…";
+  try {
+    const [statsData, limitsData] = await Promise.all([
+      api("/stats").catch(() => ({})),
+      api("/usage/limits").catch(() => ({})),
+    ]);
+    const limits = limitsData.limits || state.usageLimits || null;
+    if (limits) {
+      state.usageLimits = limits;
+      renderUsageBadge(limits);
+    }
+    renderOpenCodeStatsBox(box, statsData.stats || null, limits);
+  } catch (error) {
+    box.textContent = "取得できませんでした";
+  }
+}
+// --- /OpenCode usage stats / limits ---
 function renderUsageStats(box, stats, source) {
   box.textContent = "";
   if (!stats.total) {
@@ -6199,6 +6380,7 @@ function closeFiles() {
   focusComposer();
 }
 $("settings").onclick = openConfig;
+$("usage-badge").onclick = openConfig;
 $("notify").onclick = toggleNotify;
 document.getElementById("moremenu").addEventListener("click", (event) => {
   if (event.target && event.target.closest && event.target.closest("button")) {
@@ -6930,6 +7112,7 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });
   await safe(loadHealth);
+  await safe(loadUsageBadge);
   await safe(loadShortcuts);
   await safe(async () => loadSessions(true));
   await safe(loadProjects);
@@ -6952,6 +7135,7 @@ $("text").addEventListener("keydown", (event) => {
   state.sessionHistoryReady = true;
   });
   setInterval(() => { if (!document.hidden) loadSessions(true); }, 15000);
+  setInterval(() => { if (!document.hidden) loadUsageBadge(); }, 300000);
   checkClientVersion();
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
 })();
@@ -7145,6 +7329,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/usage":
                 self.send_payload(200, {"usage": usage_stats()})
+                return
+            if path == "/usage/limits":
+                self.send_payload(200, {"limits": opencode_usage_limits()})
+                return
+            if path == "/stats":
+                self.send_payload(200, {"stats": opencode_stats()})
                 return
             if path == "/messages":
                 self.send_payload(200, self.list_messages(query))
