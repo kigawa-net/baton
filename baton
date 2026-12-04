@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.122"
+VERSION = "0.10.123"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2502,7 +2502,7 @@ INDEX_HTML = r"""<!doctype html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Baton</title>
 <style>
   :root { color-scheme: dark; --bg:#1d211e; --panel:#242924; --fg:#e2ded1; --muted:#a2aba0; --line:#3c433c; --accent:#a7c080; --blue:#8ab4c7; --danger:#e67e80; --input:#272d27; }
@@ -2745,8 +2745,8 @@ INDEX_HTML = r"""<!doctype html>
   .muted { color:var(--muted); }
   #backlist { display:none; }
   @media (max-width:760px) {
-    .app { grid-template-columns:1fr; grid-template-rows:1fr; }
-    aside { border-right:0; }
+    .app { grid-template-columns:1fr; grid-template-rows:1fr; height:100vh; height:100dvh; }
+    aside { border-right:0; padding-bottom:env(safe-area-inset-bottom); }
     body.chat-open aside { display:none; }
     body.chat-open main { display:flex; min-height:0; }
     body:not(.chat-open) main { display:none; }
@@ -2779,6 +2779,10 @@ INDEX_HTML = r"""<!doctype html>
     .md table { max-width:100%; }
     /* タッチ端末には hover が無いので、hover で出すボタンは常時表示にする */
     .md pre .copybtn, .sessionrow .sessionmove { opacity:1; }
+    /* キーボード表示時もモーダルが画面内に収まるようにする */
+    dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
+    /* ホームインジケータの下に送信欄が隠れないようにする */
+    .composer { padding-bottom:calc(8px + env(safe-area-inset-bottom)); }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
     dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
     dialog#config-detail[open] {

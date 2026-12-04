@@ -73,6 +73,11 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn(".log { padding:10px; }", head)
         self.assertIn(".md pre { padding:10px 12px; font-size:12px; }", head)
         self.assertIn(".md pre .copybtn, .sessionrow .sessionmove { opacity:1; }", head)
+        # キーボード・セーフエリア対応
+        self.assertIn("interactive-widget=resizes-content", head)
+        self.assertIn("height:100vh; height:100dvh; }", head)
+        self.assertIn("env(safe-area-inset-bottom)", head)
+        self.assertIn("dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }", head)
 
     def test_initial_loading_placeholders(self):
         html = baton.index_html()
