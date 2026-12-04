@@ -46,6 +46,7 @@ check("title-unread", composeTitle(true, false), "(●) Baton");
 check("title-running", composeTitle(false, true), "(▶) Baton");
 check("title-both", composeTitle(true, true), "(▶●) Baton");
 check("title-pending", composeTitle(false, false, true), "(❓) Baton");
+check("title-pending-n", composeTitle(false, false, 3), "(❓3) Baton");
 check("title-all", composeTitle(true, true, true), "(▶●❓) Baton");
 console.log("notify OK");
 '''
@@ -57,9 +58,11 @@ console.log("notify OK");
 class PendingQWiringTest(unittest.TestCase):
     def test_pending_surface(self):
         self.assertIn("knownPending", SOURCE)
-        self.assertIn("回答待ちの質問があります", SOURCE)
+        self.assertIn("回答待ちの質問を開く", SOURCE)
         self.assertIn('"pbadge"', SOURCE)
-        self.assertIn("pendingTotal > 0", SOURCE)
+        self.assertIn("pendingTotal", SOURCE)
+        self.assertIn('isPendingQ(session.id) ? "❓ "', SOURCE)
+        self.assertIn("selectSession(target.id)", SOURCE)
 
 
 if __name__ == "__main__":

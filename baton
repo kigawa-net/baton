@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.138"
+VERSION = "0.10.139"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2672,7 +2672,7 @@ INDEX_HTML = r"""<!doctype html>
   .treenode.dragover { outline:2px dashed var(--accent); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .treenode .gcost { margin-left:auto; flex:none; padding-left:6px; font-size:11px; font-weight:600; color:var(--muted); }
-  .treenode .pbadge { flex:none; margin-left:4px; font-size:11px; font-weight:700; color:var(--accent); }
+  .treenode .pbadge { flex:none; margin-left:4px; padding:0 3px; font-size:11px; font-weight:700; color:var(--accent); cursor:pointer; }
   .treenode.unread .t { color:var(--accent); }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
   .proj { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
@@ -3540,7 +3540,8 @@ function firstPendingQuestion(messages) {
   return "";
 }
 function composeTitle(hasUnread, running, pending) {
-  const marks = (running ? "▶" : "") + (hasUnread ? "●" : "") + (pending ? "❓" : "");
+  const q = typeof pending === "number" ? (pending > 0 ? "❓" + pending : "") : (pending ? "❓" : "");
+  const marks = (running ? "▶" : "") + (hasUnread ? "●" : "") + q;
   return marks ? "(" + marks + ") Baton" : "Baton";
 }
 // --- /background notify ---
@@ -3903,7 +3904,15 @@ function renderSessions() {
       const qbadge = document.createElement("span");
       qbadge.className = "pbadge";
       qbadge.textContent = "❓" + pendingCount;
-      qbadge.title = "回答待ちの質問があります";
+      qbadge.title = "回答待ちの質問を開く";
+      qbadge.onclick = (event) => {
+        event.stopPropagation();
+        const target = group.sessions.find((s) => isPendingQ(s.id));
+        if (!target) return;
+        usageRecord(localStorage, "ui:q-jump");
+        usageRecordServer("ui:q-jump");
+        selectSession(target.id);
+      };
       header.appendChild(qbadge);
     }
     const groupCost = sumCost(group.sessions);
@@ -3930,7 +3939,7 @@ function renderSessions() {
       if (currentId && session.id === currentId) currentEl = item;
       const title = document.createElement("div");
       title.className = "t";
-      title.textContent = (unread ? "● " : "") + (isActiveNow(session) ? "▶ " : "") + (session.title || session.id);
+      title.textContent = (isPendingQ(session.id) ? "❓ " : "") + (unread ? "● " : "") + (isActiveNow(session) ? "▶ " : "") + (session.title || session.id);
       if (isScheduledNow(session)) {
         const badge = document.createElement("span");
         badge.className = "schedbadge";
@@ -3982,7 +3991,7 @@ function renderSessions() {
     }
     box.appendChild(kids);
   }
-  document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)), pendingTotal > 0);
+  document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)), pendingTotal);
   box.scrollTop = scrollTop;
   if (state.scrollToCurrent) {
     state.scrollToCurrent = false;
@@ -5902,7 +5911,7 @@ const USAGE_LABELS = {
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
-  "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答",
+  "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
   "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
