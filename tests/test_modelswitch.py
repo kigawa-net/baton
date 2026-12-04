@@ -337,6 +337,12 @@ check("none-selected", sel.children[1].children[0].selected, false);
 const sel2 = el("select");
 fillModelSelect(sel2, [{ providerID: "p1", id: "m1", name: "M1" }], { providerID: "p1", id: "m1" });
 check("current-selected", sel2.children[1].children[0].selected, true);
+// current model outside the list is shown in the placeholder
+const sel4 = el("select");
+fillModelSelect(sel4, [{ providerID: "p1", id: "m1", name: "M1" }],
+  { providerID: "p2", id: "m9" });
+check("missing-current-hint", sel4.children[0].textContent, "モデル（現在: p2/m9）");
+check("missing-current-selected", sel4.children[1].children[0].selected, false);
 // interleaved providers still get one section each, first-appearance order
 const sel3 = el("select");
 fillModelSelect(sel3, [

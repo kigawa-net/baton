@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.113"
+VERSION = "0.10.114"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -6186,6 +6186,7 @@ function fillModelSelect(select, models, cur) {
   // 何度も出るため。
   const order = [];
   const byProvider = {};
+  let matched = false;
   for (const m of models) {
     const pid = m.providerID;
     if (!byProvider[pid]) { byProvider[pid] = []; order.push(pid); }
@@ -6199,9 +6200,17 @@ function fillModelSelect(select, models, cur) {
       const opt = document.createElement("option");
       opt.value = modelKey(m);
       opt.textContent = m.name || m.id;
-      if (cur && cur.providerID === m.providerID && cur.id === m.id) opt.selected = true;
+      if (cur && cur.providerID === m.providerID && cur.id === m.id) {
+        opt.selected = true;
+        matched = true;
+      }
       group.appendChild(opt);
     }
+  }
+  // 許可リスト等で現在のモデルが一覧に無いときは、何も選ばれていない
+  // 「モデル」ではなく現在値を出す（別モデルに変わったように見せない）。
+  if (cur && cur.id && !matched) {
+    head.textContent = "モデル（現在: " + modelKey(cur) + "）";
   }
 }
 async function currentModel() {
