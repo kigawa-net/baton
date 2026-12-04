@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.119"
+VERSION = "0.10.120"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2743,6 +2743,7 @@ INDEX_HTML = r"""<!doctype html>
   #reservebox .schedrow { display:flex; gap:6px; flex-wrap:wrap; }
   #err-banner { padding:6px 14px; border-bottom:1px solid var(--danger); color:var(--danger); font-size:12px; }
   .muted { color:var(--muted); }
+  #backlist { display:none; }
   @media (max-width:760px) {
     .app { grid-template-columns:1fr; grid-template-rows:1fr; }
     aside { border-right:0; }
@@ -2750,11 +2751,32 @@ INDEX_HTML = r"""<!doctype html>
     body.chat-open main { display:flex; min-height:0; }
     body:not(.chat-open) main { display:none; }
     body:not(.chat-open) aside { height:100vh; height:100dvh; }
-    #backlist { display:none; }
     body.chat-open #backlist { display:inline-block; }
-    .actions button { padding:4px 6px; }
+    /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
+    input, textarea, select { font-size:16px; }
+    /* タップ領域を広げる（小さい付属ボタンは除外） */
+    button { min-height:36px; }
+    .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove { min-height:0; }
+    button.secondary { padding:7px 10px; font-size:13px; }
+    header { flex-wrap:wrap; row-gap:6px; }
+    header .titles { flex:1 1 auto; min-width:0; }
+    .actions { flex:1 1 100%; justify-content:flex-end; }
+    .actions button { padding:7px 9px; font-size:13px; }
+    .actions details.menu > summary { padding:7px 10px; font-size:14px; }
+    .actions .menuitems { min-width:min(220px, 80vw); }
+    .filter { flex-wrap:wrap; }
+    .filter input { flex:1 1 100%; }
+    .check { min-height:30px; font-size:13px; }
+    .session { padding:11px 10px; }
+    .session .t { font-size:14px; }
+    .sendrow button, .sendrow select { min-height:38px; }
+    .sendrow select { max-width:none; flex:1 1 120px; min-width:0; }
+    dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
+    dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
+    dialog#config-detail[open] {
+      width:min(520px, 94vw); padding:16px;
+    }
   }
-  #backlist { display:none; }
 </style>
 <link rel="stylesheet" href="/vendor/xterm.css">
 </head>

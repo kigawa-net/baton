@@ -60,6 +60,16 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn("body.chat-open main", head)
         self.assertIn("#backlist { display:none; }", head)
 
+    def test_mobile_tap_targets(self):
+        html = baton.index_html()
+        head = html.split("<script>")[0]
+        # 16px 未満だと iOS が入力時に自動ズームする。
+        self.assertIn("input, textarea, select { font-size:16px; }", head)
+        self.assertIn("button { min-height:36px; }", head)
+        self.assertIn("header { flex-wrap:wrap; row-gap:6px; }", head)
+        self.assertIn(".actions { flex:1 1 100%; justify-content:flex-end; }", head)
+        self.assertIn(".sendrow select { max-width:none;", head)
+
     def test_initial_loading_placeholders(self):
         html = baton.index_html()
         head = html.split("<script>")[0]
