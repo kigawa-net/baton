@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.137"
+VERSION = "0.10.138"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3223,7 +3223,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -4100,15 +4100,26 @@ function focusComposer() {
     $("text").focus({ preventScroll: true });
   } catch (error) {}
 }
+function saveLogScroll() {
+  if (!state.current) return;
+  const log = $("log");
+  if (!log) return;
+  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  if (atBottom) delete state.logScroll[state.current.id];
+  else state.logScroll[state.current.id] = log.scrollTop;
+}
 async function selectSession(id) {
   const session = state.sessions.find((s) => s.id === id);
   if (!session) return;
   const hadCurrent = !!state.current;
   const changed = !state.current || state.current.id !== id;
+  if (changed) saveLogScroll();
   state.scrollToCurrent = changed;
   setChatOpen(true);
   state.current = session;
   state.messageRunning = false;
+  state.restoreScrollFor = (changed && state.logScroll[session.id] != null) ? session.id : null;
+  state.jumpToBottom = changed && !state.restoreScrollFor;
   state.messageLimit = DEFAULT_MESSAGE_LIMIT;
   state.notifyInit = null;
   state.inboxCount = 0;
@@ -4209,10 +4220,12 @@ window.addEventListener("popstate", () => {
 function clearSelection() {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
+  saveLogScroll();
   setChatOpen(false);
   state.messageRunning = false;
   state.notifyInit = null;
   state.current = null;
+  state.restoreScrollFor = null;
   state.inboxCount = 0;
   state.lastMessages = [];
   state.hist = [];
@@ -5227,7 +5240,16 @@ function renderAttachments(box, message) {
   }
   for (const [key, el] of old) if (!seen.has(key)) el.remove();
   for (const el of unkeyed) el.remove();
-  if (atBottom || !messages.length) log.scrollTop = log.scrollHeight;
+  const restoreTo = (state.restoreScrollFor && state.current && state.current.id === state.restoreScrollFor)
+    ? state.logScroll[state.current.id] : null;
+  if (restoreTo != null) {
+    state.restoreScrollFor = null;
+    state.jumpToBottom = false;
+    log.scrollTop = restoreTo;
+  } else if (atBottom || !messages.length || state.jumpToBottom) {
+    state.jumpToBottom = false;
+    log.scrollTop = log.scrollHeight;
+  }
   if (!state.scrollRestored) {
     state.scrollRestored = true;
     try {

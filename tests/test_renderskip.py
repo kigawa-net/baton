@@ -122,5 +122,14 @@ class UnreadFilterWiringTest(unittest.TestCase):
         self.assertIn("未読のセッションはありません", SOURCE)
 
 
+class ScrollMemoryWiringTest(unittest.TestCase):
+    def test_scroll_memory(self):
+        self.assertIn("function saveLogScroll", SOURCE)
+        self.assertIn("logScroll: {}", SOURCE)
+        self.assertIn("state.jumpToBottom = changed && !state.restoreScrollFor;", SOURCE)
+        self.assertIn("log.scrollTop = restoreTo;", SOURCE)
+        self.assertIn("saveLogScroll();", SOURCE)
+
+
 if __name__ == "__main__":
     unittest.main()
