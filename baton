@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.110"
+VERSION = "0.10.111"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2656,6 +2656,7 @@ INDEX_HTML = r"""<!doctype html>
   .md th, .md td { border:1px solid var(--line); padding:6px 10px; }
   .md hr { border:0; border-top:1px solid var(--line); margin:.8em 0; }
   .running { color:var(--muted); font-size:12px; padding:4px 2px; }
+  .running .stoprunning { width:auto; margin-left:8px; padding:2px 10px; font-size:11px; vertical-align:middle; }
   .running::before { content:"●"; color:var(--accent); margin-right:6px; animation:pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
   #update-banner { border-top:1px solid var(--line); background:#2f3828; padding:10px 16px; display:flex; gap:8px; align-items:center; font-size:13px; }
@@ -3642,21 +3643,21 @@ function syncMenuBadge() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "move", "archive", "link", "copyall", "fork", "model", "inbox", "remove", "send"];
+  const buttons = ["rename", "move", "archive", "link", "copyall", "fork", "model", "inbox", "remove", "send", "stop"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
     $("meta").textContent = "";
     for (const id of buttons) $(id).disabled = true;
-    $("stop").disabled = true;
     return;
   }
   const active = isActiveNow(session);
   $("title").textContent = session.title || session.id;
   $("meta").textContent = session.id + " · " + (session.directory || "?")
     + (active ? " · 実行中" : "");
+  // 停止は実行中と判定できなくても押せるようにする（検出漏れで止められない事故を防ぐ）。
+  // 実行中でないときは stopSession 側で確認を出す。
   for (const id of buttons) $(id).disabled = false;
-  $("stop").disabled = !active;
   $("inbox").textContent = "待機" + (state.inboxCount ? " (" + state.inboxCount + ")" : "");
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
 }
@@ -4726,6 +4727,12 @@ function renderAttachments(box, message) {
         el = document.createElement("div");
         el.className = "running";
         el.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
+        const stop = document.createElement("button");
+        stop.className = "secondary danger stoprunning";
+        stop.textContent = "停止";
+        stop.title = "実行中の操作を停止";
+        stop.onclick = stopSession;
+        el.appendChild(stop);
       } else {
         el = buildDiv(item.message, item.qgroup);
       }
