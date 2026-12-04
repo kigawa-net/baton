@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.143"
+VERSION = "0.10.144"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3234,7 +3234,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, unreadFrom: null };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, unreadFrom: null, selectedWasUnread: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3875,7 +3875,7 @@ function renderSessions() {
   let hasUnread = false;
   let pendingTotal = 0;
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
-  const flagsOf = (s) => ({ unread: isNew(s), active: isActiveNow(s), pending: isPendingQ(s.id) });
+  const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
   const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
     .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
   let currentEl = null;
@@ -4168,9 +4168,11 @@ async function selectSession(id) {
   // 未読セッションを選んだら、最後に読んだ位置の次の発言（未読の先頭）へ移動する。
   try {
     const rs = loadReadState(localStorage);
-    const wasUnread = changed && isUnread(session, rs[session.id], false);
-    state.unreadFrom = wasUnread ? {sid: session.id, time: rs[session.id] || 0} : null;
-  } catch (error) { state.unreadFrom = null; }
+    const wasUnread = isUnread(session, rs[session.id], false);
+    state.unreadFrom = (changed && wasUnread) ? {sid: session.id, time: rs[session.id] || 0} : null;
+    // 一覧で選んだ瞬間に未読→既読へ移動して並びが変わらないよう、選択時点の未読位置を保つ。
+    if (changed) state.selectedWasUnread = wasUnread ? session.id : null;
+  } catch (error) { state.unreadFrom = null; state.selectedWasUnread = null; }
   state.messageLimit = DEFAULT_MESSAGE_LIMIT;
   state.notifyInit = null;
   state.inboxCount = 0;
@@ -4279,6 +4281,7 @@ function clearSelection() {
   state.current = null;
   state.restoreScrollFor = null;
   state.unreadFrom = null;
+  state.selectedWasUnread = null;
   state.inboxCount = 0;
   state.lastMessages = [];
   state.hist = [];

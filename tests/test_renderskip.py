@@ -93,6 +93,9 @@ const sessions = [{id: "read"}, {id: "active"}, {id: "pending"}, {id: "unread"}]
 const flags = {read: {}, unread: {unread: true}, active: {active: true}, pending: {pending: true, unread: true, active: true}};
 const sorted = sortSessionsVisible(sessions, (s) => flags[s.id]).map((s) => s.id);
 check("order", sorted, ["pending", "unread", "read", "active"]);
+const sticky = [{id: "a"}, {id: "b"}, {id: "c"}];
+const stickyFlags = {a: {unread: true}, b: {}, c: {unread: true}};
+check("sticky-unread-order", sortSessionsVisible(sticky, (s) => stickyFlags[s.id]).map((s) => s.id), ["a", "c", "b"]);
 console.log("sortrank OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
@@ -156,10 +159,18 @@ class NoAutoScrollOnStateChangeTest(unittest.TestCase):
 class UnreadScrollTest(unittest.TestCase):
     def test_selecting_unread_scrolls_to_first_unread(self):
         self.assertIn("function firstUnreadIndex(messages, since)", SOURCE)
-        self.assertIn("state.unreadFrom = wasUnread ? {sid: session.id, time: rs[session.id] || 0} : null;", SOURCE)
+        self.assertIn("state.unreadFrom = (changed && wasUnread) ? {sid: session.id, time: rs[session.id] || 0} : null;", SOURCE)
         self.assertIn("const unreadIndex = unreadJump ? firstUnreadIndex(messages, unreadJump.time) : -1;", SOURCE)
         self.assertIn("const unreadTarget = unreadIndex < 0 ? -1 : Math.max(unreadIndex, win.start);", SOURCE)
         self.assertIn("if (unreadEl === lastMessageEl) {", SOURCE)
+
+
+class SessionListNoJumpTest(unittest.TestCase):
+    def test_selected_unread_keeps_its_position(self):
+        # 選択した瞬間に未読→既読へ並び替わらないよう、選択時点の未読位置を保つ。
+        self.assertIn("if (changed) state.selectedWasUnread = wasUnread ? session.id : null;", SOURCE)
+        self.assertIn("unread: isNew(s) || state.selectedWasUnread === s.id", SOURCE)
+        self.assertIn("state.selectedWasUnread = null;", SOURCE)
 
 
 if __name__ == "__main__":
