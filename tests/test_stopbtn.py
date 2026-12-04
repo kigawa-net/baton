@@ -46,5 +46,32 @@ console.log("stopbtn OK");
         self.assertIn("stopbtn OK", result.stdout)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class RewindGuardTest(unittest.TestCase):
+    def test_running_blocks_rewind(self):
+        script = extract("openRewind") + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+const statuses = [];
+globalThis.setStatus = (t) => statuses.push(t);
+globalThis.state = { current: { id: "s" } };
+globalThis.isActiveNow = () => true;
+let apiCalls = 0;
+globalThis.api = async () => { apiCalls += 1; return {}; };
+(async () => {
+  await openRewind();
+  check("status", statuses, ["実行中は巻き戻せません。停止してから行ってください"]);
+  check("no-api", apiCalls, 0);
+  console.log("rewindguard OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("rewindguard OK", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

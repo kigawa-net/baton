@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.114"
+VERSION = "0.10.115"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3926,6 +3926,11 @@ let rewindStaged = null;
 let rewindSelected = null;
 async function openRewind() {
   if (!state.current) return;
+  // 実行中に巻き戻すと、進行中のターンと競合する。停止してから行う。
+  if (isActiveNow(state.current)) {
+    setStatus("実行中は巻き戻せません。停止してから行ってください");
+    return;
+  }
   try {
     rewindStaged = null;
     rewindSelected = null;
@@ -6167,8 +6172,14 @@ $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
 // --- model switch ---
 let modelCache = null;
-async function loadModels() {
-  if (!modelCache) modelCache = await api("/models");
+let modelCacheAt = 0;
+const MODEL_CACHE_MS = 30000;
+async function loadModels(force) {
+  const now = Date.now();
+  if (force || !modelCache || now - modelCacheAt > MODEL_CACHE_MS) {
+    modelCache = await api("/models");
+    modelCacheAt = now;
+  }
   return modelCache.models || [];
 }
 function modelLabel(m) { return (m.name || m.id) + " [" + m.providerID + "]"; }
@@ -6209,7 +6220,11 @@ function fillModelSelect(select, models, cur) {
   }
   // 許可リスト等で現在のモデルが一覧に無いときは、何も選ばれていない
   // 「モデル」ではなく現在値を出す（別モデルに変わったように見せない）。
-  if (cur && cur.id && !matched) {
+  if (!models.length) {
+    head.textContent = cur && cur.id
+      ? "モデル（現在: " + modelKey(cur) + "）"
+      : "選択できるモデルがありません";
+  } else if (cur && cur.id && !matched) {
     head.textContent = "モデル（現在: " + modelKey(cur) + "）";
   }
 }
@@ -6232,8 +6247,11 @@ async function syncComposerModel() {
     return;
   }
   try {
-    const models = await loadModels();
+    let models = await loadModels();
     const cur = await currentModel();
+    if (cur && cur.id && !models.some((m) => m.providerID === cur.providerID && m.id === cur.id)) {
+      models = await loadModels(true);
+    }
     fillModelSelect(sel, models, cur || {});
     if (!sel.value && sel.options.length) sel.selectedIndex = 0;
   } catch (error) {
@@ -6294,7 +6312,7 @@ async function openModelDialog() {
   if (!state.current) return;
   try {
     setStatus("読込中…");
-    const [models, current] = await Promise.all([loadModels(), api("/sessions/" + state.current.id + "/model")]);
+    const [models, current] = await Promise.all([loadModels(true), api("/sessions/" + state.current.id + "/model")]);
     const cur = current.model || {};
     $("model-current").textContent = cur.id ? ("現在: " + cur.providerID + "/" + cur.id) : "現在: 不明";
     fillModelSelect($("model-select"), models, cur);
