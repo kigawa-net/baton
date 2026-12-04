@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.133"
+VERSION = "0.10.134"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2804,6 +2804,7 @@ INDEX_HTML = r"""<!doctype html>
   .chips { display:flex; flex-wrap:wrap; gap:6px; }
   .chips:empty { display:none; }
   .chips button { width:auto; padding:2px 7px; font-size:11px; }
+  .chips.recent button { border-style:dashed; }
   .attachtags { display:flex; flex-wrap:wrap; gap:6px; }
   .attachtags:empty { display:none; }
   .attachtags span { font-size:11px; color:var(--accent); background:var(--input); border:1px solid var(--line); border-radius:4px; padding:2px 7px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -3071,6 +3072,7 @@ INDEX_HTML = r"""<!doctype html>
 
     <div class="composer" id="composerbox">
       <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。画像の貼り付け可。先頭が /review なら定型プロンプトに展開"></textarea>
+      <div class="chips recent" id="recent"></div>
       <div class="chips" id="chips"></div>
       <div class="attachtags" id="attachtags"></div>
       <details>
@@ -4077,6 +4079,7 @@ async function selectSession(id) {
   state.sessionHistoryReady = true;
   if (session.directory) $("new-dir").value = session.directory;
   histResetForSession(session.id, localStorage);
+  renderRecent(state.hist);
   histSyncFromServer(session.id);
   $("text").value = "";
   try { $("text").value = localStorage.getItem("baton-draft-" + session.id) || ""; } catch (error) {}
@@ -4174,6 +4177,7 @@ function clearSelection() {
   state.hist = [];
   state.histIdx = 0;
   state.histDraft = "";
+  renderRecent([]);
   localStorage.removeItem("baton-session");
   history.replaceState(null, "", location.pathname);
   updateHeader();
@@ -4619,10 +4623,55 @@ async function histSyncFromServer(id) {
     try {
       await api("/history", {method: "POST", body: JSON.stringify({sessionID: id, entries: before.slice(-100)})});
     } catch (error) {}
+    renderRecent(state.hist);
     return;
   }
   state.histIdx = state.hist.length;
   state.histDraft = "";
+  renderRecent(state.hist);
+}
+function isRecentSafe(text) {
+  if (!text || text.length > 24) return false;
+  if (/[\n\r]/.test(text)) return false;
+  if (/[\u3000-\u9fff\uff00-\uffef]/.test(text)) return true;
+  return text.length <= 12 && /^[\x20-\x7e]+$/.test(text);
+}
+function recentEntries(hist, limit) {
+  const out = [];
+  const seen = new Set();
+  const max = Math.max(0, Number(limit) || 0);
+  for (let i = (hist || []).length - 1; i >= 0 && out.length < max; i--) {
+    const text = String(hist[i] == null ? "" : hist[i]).trim();
+    if (!isRecentSafe(text)) continue;
+    if (seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+  }
+  return out;
+}
+function renderRecent(hist) {
+  const box = $("recent");
+  if (!box) return;
+  box.textContent = "";
+  for (const text of recentEntries(hist, 6)) {
+    const button = document.createElement("button");
+    button.className = "secondary";
+    button.textContent = text;
+    button.title = "この内容を入力欄に入れる";
+    button.onclick = () => useRecent(text);
+    box.appendChild(button);
+  }
+}
+function useRecent(text) {
+  const ta = $("text");
+  if (!ta) return;
+  const cur = ta.value;
+  ta.value = cur.trim() ? cur.replace(/\s*$/, "") + "\n" + text : text;
+  ta.focus();
+  if (typeof autogrow === "function") autogrow();
+  try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (error) {}
+  usageRecord(localStorage, "ui:recent");
+  usageRecordServer("ui:recent");
 }
 // --- /input history ---
 
@@ -4777,6 +4826,7 @@ async function runCommand(text) {
       histRecord(state.current.id, text);
       state.histIdx = state.hist.length;
       state.histDraft = "";
+      renderRecent(state.hist);
     }
     $("exec-cmd").textContent = "$ " + data.command + "  （" + shortDir(data.directory) + ")";
     $("exec-exit").textContent = "exit " + data.exit;
@@ -5280,6 +5330,7 @@ async function send() {
       histRecord(state.current.id, text);
       state.histIdx = state.hist.length;
       state.histDraft = "";
+      renderRecent(state.hist);
     }
     if (data.steered) {
       setStatus("実行中のセッションに割り込みました");
@@ -5794,7 +5845,7 @@ const USAGE_LABELS = {
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成",
   "ui:quick": "セッション切替(⌘K)", "ui:collapse-all": "全プロジェクト閉じる",
-  "ui:expand-all": "全プロジェクト開く",
+  "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
 };
 function usageRecordServer(key) {
   // サーバー保存は裏で。失敗しても操作には影響させない（赤帯も出さない）。
