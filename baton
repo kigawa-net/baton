@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.131"
+VERSION = "0.10.132"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -5271,8 +5271,13 @@ async function send() {
 // --- polling (shared, testable) ---
 const POLL_INTERVAL_MS = 3000;
 const POLL_DEADLINE_MS = 60 * 60 * 1000;
+const IDLE_POLL_EVERY = 5; // 待機中は5回に1回だけ取得（3秒×5＝15秒）
 function pollExpired(startedAt, nowMs) {
   return nowMs - startedAt > POLL_DEADLINE_MS;
+}
+function shouldPollFetch(tick, running) {
+  if (running) return true;
+  return tick % IDLE_POLL_EVERY === 0;
 }
 // --- /polling ---
 
@@ -5286,6 +5291,7 @@ function startPolling() {
       state.poll = null;
       return;
     }
+    if (document.hidden) return;
     if (pollExpired(startedAt, Date.now())) {
       // 長時間実行の見守り終わり。最後に状態を取り直して表示を確定させる。
       clearInterval(state.poll);
@@ -5294,6 +5300,7 @@ function startPolling() {
       return;
     }
     ticks += 1;
+    if (!shouldPollFetch(ticks, state.messageRunning)) return;
     try {
       await loadMessages();
       if (ticks % 5 === 0) await loadSessions(true);

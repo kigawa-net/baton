@@ -19,6 +19,11 @@ function check(name, actual, expected) {
 }
 check("interval", POLL_INTERVAL_MS, 3000);
 check("deadline", POLL_DEADLINE_MS, 3600000);
+check("idle-every", IDLE_POLL_EVERY, 5);
+check("running", shouldPollFetch(1, true), true);
+check("idle-skip", shouldPollFetch(1, false), false);
+check("idle-fetch", shouldPollFetch(5, false), true);
+check("idle-0", shouldPollFetch(0, false), true);
 check("fresh", pollExpired(1000, 2000), false);
 check("boundary", pollExpired(0, 3600000), false);
 check("expired", pollExpired(0, 3600001), true);
