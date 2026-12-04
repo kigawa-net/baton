@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.117"
+VERSION = "0.10.118"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2531,7 +2531,8 @@ INDEX_HTML = r"""<!doctype html>
   dialog#move-dialog:not([open]) { display:none; }
   dialog#move-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
   dialog#move-dialog::backdrop { background:rgba(0,0,0,.5); }
-  dialog#move-dialog h3 { margin:0; font-size:14px; }
+  dialog#move-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  dialog#move-dialog h3 .muted { font-weight:400; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   dialog#move-dialog label { font-size:12px; color:var(--muted); }
   dialog#move-dialog input, dialog#move-dialog select { width:100%; }
   dialog#inbox-dialog:not([open]) { display:none; }
@@ -2581,6 +2582,10 @@ INDEX_HTML = r"""<!doctype html>
   .check { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap; }
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 8px 10px; }
   .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 10px; margin:3px 0; color:var(--fg); }
+  .sessionrow { position:relative; }
+  .sessionrow .session { padding-right:40px; }
+  .sessionmove { position:absolute; right:6px; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; }
+  .sessionrow:hover .sessionmove, .sessionmove:focus { opacity:1; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
   .session .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -3007,7 +3012,7 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </dialog>
 <dialog id="move-dialog">
-  <h3>セッションの移動</h3>
+  <h3>セッションの移動 <span id="move-session" class="muted"></span></h3>
   <label for="move-target">移動先プロジェクト</label>
   <select id="move-target" title="移動先プロジェクト"></select>
   <label for="move-dir" id="move-custom-label" style="display:none">移動先ディレクトリ</label>
@@ -3641,7 +3646,23 @@ function renderSessions() {
         usageRecordServer("ui:session-select");
         selectSession(session.id);
       };
-      kids.appendChild(item);
+      const row = document.createElement("div");
+      row.className = "sessionrow";
+      row.appendChild(item);
+      const moveBtn = document.createElement("button");
+      moveBtn.type = "button";
+      moveBtn.className = "sessionmove secondary";
+      moveBtn.textContent = "↔";
+      moveBtn.title = "このセッションを別のプロジェクトへ移動";
+      moveBtn.onclick = (event) => {
+        event.stopPropagation();
+        event.preventDefault();
+        usageRecord(localStorage, "ui:move");
+        usageRecordServer("ui:move");
+        openMoveDialog(session);
+      };
+      row.appendChild(moveBtn);
+      kids.appendChild(row);
     }
     box.appendChild(kids);
   }
@@ -6288,6 +6309,7 @@ async function changeComposerModel() {
     await syncComposerModel();
   }
 }
+let moveSource = null;
 function moveTargetOptions(session, projects) {
   const current = (session && session.directory) || "";
   const seen = {};
@@ -6311,9 +6333,11 @@ function syncMoveTarget() {
   $("move-custom-label").style.display = custom ? "" : "none";
   if (custom) $("move-dir").focus();
 }
-async function openMoveDialog() {
-  if (!state.current) return;
-  const picker = moveTargetOptions(state.current, state.projects);
+async function openMoveDialog(source) {
+  const session = (source && source.id) ? source : state.current;
+  if (!session) return;
+  moveSource = session;
+  const picker = moveTargetOptions(session, state.projects);
   const select = $("move-target");
   select.textContent = "";
   for (const item of picker.options) {
@@ -6324,27 +6348,31 @@ async function openMoveDialog() {
   }
   select.value = picker.current || "__custom__";
   $("move-dir").value = "";
+  $("move-session").textContent = session.title || session.id || "";
   syncMoveTarget();
   document.getElementById("move-dialog").showModal();
 }
 async function moveSession() {
-  if (!state.current) return;
+  const session = moveSource || state.current;
+  if (!session) return;
   const selected = $("move-target").value;
   const dir = (selected === "__custom__" ? ($("move-dir").value || "") : selected).trim();
   if (!dir) {
     fail(new Error("移動先ディレクトリを入力してください"));
     return;
   }
-  if (dir === (state.current.directory || "")) {
+  if (dir === (session.directory || "")) {
     document.getElementById("move-dialog").close();
+    moveSource = null;
     setStatus("現在のプロジェクトと同じです");
     return;
   }
-  const wasActive = isActiveNow(state.current);
+  const wasActive = isActiveNow(session);
   try {
     setStatus("移動中…");
-    await api("/sessions/" + state.current.id + "/move", { method: "POST", body: JSON.stringify({ directory: dir }) });
+    await api("/sessions/" + session.id + "/move", { method: "POST", body: JSON.stringify({ directory: dir }) });
     document.getElementById("move-dialog").close();
+    moveSource = null;
     setStatus("移動しました" + (wasActive ? "（実行は継続中）" : ""));
     await loadSessions(true);
     await loadProjects();

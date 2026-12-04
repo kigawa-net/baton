@@ -59,5 +59,13 @@ console.log("movepick OK");
         self.assertIn("movepick OK", result.stdout)
 
 
+class SidebarMoveWiringTest(unittest.TestCase):
+    def test_session_row_has_move_button_and_source(self):
+        self.assertIn("sessionmove secondary", SOURCE)
+        self.assertIn("openMoveDialog(session)", SOURCE)
+        self.assertIn("const session = moveSource || state.current;", SOURCE)
+        self.assertIn("const session = (source && source.id) ? source : state.current;", SOURCE)
+
+
 if __name__ == "__main__":
     unittest.main()
