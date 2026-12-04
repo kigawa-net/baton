@@ -79,6 +79,31 @@ class UsageStatsWiringTest(unittest.TestCase):
         self.assertIn("def opencode_usage_limits", SOURCE)
         self.assertIn("renderOpenCodeStatsBox", SOURCE)
         self.assertIn("loadUsageBadge", SOURCE)
+        self.assertIn('"cost": session.get("cost")', SOURCE)
+        self.assertIn('"tokens": session.get("tokens")', SOURCE)
+        self.assertIn('"model": session.get("model")', SOURCE)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class CostTest(unittest.TestCase):
+    def test_sum_and_title(self):
+        script = (extract("formatCount") + extract("formatMoney")
+                  + extract("sumCost") + extract("costTitle") + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+check("sum", sumCost([{ cost: 1.5 }, { cost: 0.25 }, {}, { cost: null }]), 1.75);
+check("sum-empty", sumCost(null), 0);
+check("title", costTitle({ cost: 0.5, tokens: { input: 1000, output: 200 }, model: { providerID: "p", id: "m" } }),
+  "コスト $0.50 · トークン 入力 1,000 / 出力 200 · モデル p/m");
+check("title-empty", costTitle({}), "");
+console.log("cost OK");
+''')
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("cost OK", result.stdout)
 
 
 if __name__ == "__main__":

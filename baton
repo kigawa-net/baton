@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.128"
+VERSION = "0.10.129"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2629,6 +2629,7 @@ INDEX_HTML = r"""<!doctype html>
   .treenode.dragging { opacity:.4; }
   .treenode.dragover { outline:2px dashed var(--accent); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .treenode .gcost { margin-left:auto; flex:none; padding-left:6px; font-size:11px; font-weight:600; color:var(--muted); }
   .treenode.unread .t { color:var(--accent); }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
   .proj { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
@@ -3618,6 +3619,23 @@ function countActive(sessions, isActive) {
   for (const s of sessions || []) if (isActive(s)) n += 1;
   return n;
 }
+function sumCost(sessions) {
+  let total = 0;
+  for (const s of sessions || []) total += Number(s && s.cost) || 0;
+  return total;
+}
+function costTitle(session) {
+  const cost = Number(session && session.cost) || 0;
+  const tokens = (session && session.tokens) || {};
+  const model = (session && session.model) || {};
+  const parts = [];
+  if (cost > 0) parts.push("コスト " + formatMoney(cost));
+  const input = Number(tokens.input) || 0;
+  const output = Number(tokens.output) || 0;
+  if (input || output) parts.push("トークン 入力 " + formatCount(input) + " / 出力 " + formatCount(output));
+  if (model.id) parts.push("モデル " + (model.providerID ? model.providerID + "/" : "") + model.id);
+  return parts.join(" · ");
+}
 function filterRunning(sessions, isActive) {
   return (sessions || []).filter((s) => isActive(s));
 }
@@ -3742,6 +3760,14 @@ function renderSessions() {
     label.textContent = group.name + " (" + group.sessions.length + ")" + (unread > 0 ? " ●" + unread : "") + (running > 0 ? " ▶" + running : "");
     header.appendChild(caret);
     header.appendChild(label);
+    const groupCost = sumCost(group.sessions);
+    if (groupCost >= 0.01) {
+      const costEl = document.createElement("span");
+      costEl.className = "gcost";
+      costEl.textContent = formatMoney(groupCost);
+      costEl.title = "表示中のセッションの累計コスト";
+      header.appendChild(costEl);
+    }
     box.appendChild(header);
     } // if (!flat)
     if (collapsed) continue;
@@ -3771,6 +3797,9 @@ function renderSessions() {
       meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
         + (session.archived ? " · アーカイブ" : "")
         + (active && session.busy ? " · 実行中 " + fmtElapsed(Date.now() - session.busy) : "");
+      const sessionCost = Number(session.cost) || 0;
+      if (sessionCost >= 0.01) meta.textContent += " · " + formatMoney(sessionCost);
+      meta.title = costTitle(session);
       if (session.scheduled) {
         const next = fmtSchedTime(session.scheduled.nextRun);
         if (next) meta.textContent += " · 次回 " + next;
@@ -5693,7 +5722,7 @@ async function loadUsageBadge() {
     renderUsageBadge(null);
   }
 }
-function renderOpenCodeStatsBox(box, stats, limits) {
+function renderOpenCodeStatsBox(box, stats, limits, sessions) {
   box.textContent = "";
   if (!stats) {
     box.textContent = "取得できませんでした（OpenCode の実験APIが無い可能性）";
@@ -5757,6 +5786,39 @@ function renderOpenCodeStatsBox(box, stats, limits) {
     });
     addRow([["モデル", lines.join(" / ")]]);
   }
+  const priced = (sessions || [])
+    .filter((s) => (Number(s.cost) || 0) >= 0.01)
+    .sort((a, b) => (Number(b.cost) || 0) - (Number(a.cost) || 0))
+    .slice(0, 5);
+  if (priced.length) {
+    const head = document.createElement("div");
+    head.textContent = "コスト上位セッション（表示中）";
+    box.appendChild(head);
+    for (const s of priced) {
+      const line = document.createElement("div");
+      line.className = "orow";
+      line.textContent = formatMoney(s.cost) + " " + (s.title || s.id) + " — " + shortDir(s.directory);
+      box.appendChild(line);
+    }
+  }
+  const byDir = {};
+  for (const s of sessions || []) {
+    if (!s || !s.directory) continue;
+    byDir[s.directory] = (byDir[s.directory] || 0) + (Number(s.cost) || 0);
+  }
+  const dirs = Object.entries(byDir)
+    .filter(([, cost]) => cost >= 0.01)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5);
+  if (dirs.length) {
+    const head = document.createElement("div");
+    head.textContent = "プロジェクト別コスト（表示中）";
+    box.appendChild(head);
+    const line = document.createElement("div");
+    line.className = "orow";
+    line.textContent = dirs.map(([dir, cost]) => shortDir(dir) + " " + formatMoney(cost)).join(" / ");
+    box.appendChild(line);
+  }
 }
 async function renderOpenCodeStats() {
   const box = $("cfg-ostats");
@@ -5772,7 +5834,7 @@ async function renderOpenCodeStats() {
       state.usageLimits = limits;
       renderUsageBadge(limits);
     }
-    renderOpenCodeStatsBox(box, statsData.stats || null, limits);
+    renderOpenCodeStatsBox(box, statsData.stats || null, limits, state.sessions);
   } catch (error) {
     box.textContent = "取得できませんでした";
   }
@@ -7743,6 +7805,9 @@ class Handler(BaseHTTPRequestHandler):
             "archived": bool(times.get("archived")),
             "busy": times.get("busy"),
             "active": running,
+            "cost": session.get("cost") or 0,
+            "tokens": session.get("tokens") or {},
+            "model": session.get("model") or {},
             "scheduled": (describe_schedule(schedules[0]) if schedules else None),
             "scheduleCount": len(schedules or []),
         }
