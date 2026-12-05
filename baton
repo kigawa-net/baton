@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.162"
+VERSION = "0.10.163"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1372,6 +1372,34 @@ def preview_rel(url_path):
     if text.startswith("/preview"):
         text = text[len("/preview"):]
     return urllib.parse.unquote(text)
+
+
+PREVIEW_LINK_SCRIPT = (
+    "<script>(function(){"
+    "if(window===window.top)return;"  # 別タブで開いたときは通常のリンクとして動かす
+    "document.addEventListener('click',function(event){"
+    "var a=event.target&&event.target.closest?event.target.closest('a[href]'):null;"
+    "if(!a)return;var href=a.getAttribute('href')||'';"
+    "if(!href||href.charAt(0)==='#'||/^[a-z][a-z0-9+.-]*:/i.test(href))return;"
+    "event.preventDefault();try{parent.postMessage({batonPath:href},'*')}catch(error){}}"
+    ",true);})();</script>"
+)
+
+
+def inject_preview_links(raw):
+    """HTML プレビュー内の相対リンクを Baton 側で開けるよう、小さなスクリプトを足す。"""
+    if not isinstance(raw, (bytes, bytearray)):
+        return raw
+    data = bytes(raw)
+    # 中身が HTML らしくなければ足さない（画像などを壊さない）。
+    head = data[:2048].lower()
+    if b"<html" not in head and b"<body" not in head and b"<!doctype" not in head:
+        return raw
+    marker = PREVIEW_LINK_SCRIPT.encode("utf-8")
+    idx = data.lower().rfind(b"</body>")
+    if idx >= 0:
+        return data[:idx] + marker + data[idx:]
+    return data + marker
 
 
 RANGE_MAX_BYTES = 32 * 1024 * 1024
@@ -3042,6 +3070,13 @@ INDEX_HTML = r"""<!doctype html>
   #filepreview .previewbar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   #filepreview .previewbar .secondary { width:auto; }
   #filepreview .htmlframe { flex:1; width:100%; height:60vh; min-height:240px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  #filepreview .filemd { padding:10px 14px; border:1px solid var(--line); border-radius:6px; background:var(--panel, #141914); overflow:auto; max-height:70vh; }
+  #filepreview .filemd p { margin:0 0 .8em; }
+  #filepreview .filemd p:last-child { margin-bottom:0; }
+  #filepreview .filemd a { color:var(--blue); text-decoration:underline dotted; text-underline-offset:2px; cursor:pointer; }
+  #filepreview .filemd a:hover { color:var(--accent); text-decoration-style:solid; }
+  .md a.mdlink { color:var(--blue); text-decoration:underline dotted; text-underline-offset:2px; cursor:pointer; }
+  .md a.mdlink:hover { color:var(--accent); text-decoration-style:solid; }
   .attachs { display:grid; gap:8px; margin-top:8px; }
   .attachs img { max-width:100%; max-height:40vh; border-radius:6px; cursor:zoom-in; }
   .attachs video { max-width:100%; max-height:50vh; border-radius:6px; background:#000; }
@@ -4907,8 +4942,8 @@ function renderInline(source) {
     return "\u0000C" + (codes.length - 1) + "\u0000";
   });
   const links = [];
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, label, url) => {
-    links.push({label, url});
+  text = text.replace(/\[([^\]]+)\]\(([^\s)]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, label, href) => {
+    links.push({label, href});
     return "\u0000L" + (links.length - 1) + "\u0000";
   });
   const bare = [];
@@ -4931,7 +4966,15 @@ function renderInline(source) {
   text = text.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   text = text.replace(/\u0000L(\d+)\u0000/g, (_, index) => {
     const link = links[Number(index)];
-    return '<a href="' + link.url + '" target="_blank" rel="noopener noreferrer">' + link.label + "</a>";
+    if (/^https?:/i.test(link.href)) {
+      return '<a href="' + link.href + '" target="_blank" rel="noopener noreferrer">' + link.label + "</a>";
+    }
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link.href)) {
+      // mailto: などのスキームはリンクにしない（安全のため文字列のまま）。
+      return link.label;
+    }
+    // 相対パスはファイルパネルで開けるリンクにする（クリック処理は decorateFilePaths）。
+    return '<a href="#" class="mdlink" data-mdpath="' + link.href + '">' + link.label + "</a>";
   });
   text = text.replace(/\u0000B(\d+)\u0000/g, (_, index) => {
     const url = bare[Number(index)];
@@ -5077,7 +5120,8 @@ function chatPathToken(value, plain) {
   if (locMatched) path = loc[1];
   if (!path || path.length > CHAT_PATH_MAX) return null;
   if (/[:*?"<>|#]/.test(path)) return null;
-  if (path.startsWith("~")) return null; // サーバー側で展開できないため対象外
+  const nonAscii = /[^\x00-\x7f]/.test(path);
+  if (nonAscii && !/(?:\.[A-Za-z0-9]+|\/)$/.test(path)) return null; // 日本語パスは拡張子か / で終わるものだけ
   if (/^v?\d+(?:\.\d+)+(?:[-+][\w.]+)?$/.test(path)) return null; // バージョン
   if (/^\d+(?:\/\d+)+$/.test(path)) return null; // 分数・日付の断片
   if (path === "." || path === ".." || /^[./-]+$/.test(path)) return null;
@@ -5106,7 +5150,7 @@ function chatPathAbs(path, dir) {
   // チャット内の相対パスを、セッションのディレクトリ基準の絶対パスにする。
   const value = String(path || "").trim();
   if (!value) return "";
-  if (value.startsWith("/")) return value;
+  if (value.startsWith("/") || value.startsWith("~")) return value;
   const base = String(dir || "").replace(/\/+$/, "");
   const rel = value.replace(/^\.\//, "");
   if (!base) return rel;
@@ -5120,7 +5164,7 @@ function chatPathParts(text) {
   if (!source) return parts;
   let last = 0;
   // 本文では ASCII のパスらしい連続だけを拾う（日本語の文章に混ざっても切り出せる）。
-  const scan = /[A-Za-z0-9_@%+.,\/=:\-]+/g;
+  const scan = /[A-Za-z0-9_@%+.,\/=:\-~]+/g;
   let match;
   while ((match = scan.exec(source))) {
     const run = match[0];
@@ -6983,13 +7027,24 @@ function fileAbsPath(root, rel) {
 }
 function filePreviewUrl(root, rel, tokenValue) {
   // URL パスを実パスと一致させることで、HTML 内の相対 CSS・画像・JS が解決する。
+  // inject=1 で、プレビュー内の相対リンクを Baton 側で開けるスクリプトを足す。
   let u = "/preview" + fileAbsPath(root, rel);
-  if (tokenValue) u += "?token=" + encodeURIComponent(tokenValue);
-  return u;
+  const query = ["inject=1"];
+  if (tokenValue) query.push("token=" + encodeURIComponent(tokenValue));
+  return u + "?" + query.join("&");
 }
 function isHtmlFile(rel) {
   return /\.(html?|xhtml)$/i.test(rel || "");
 }
+function filePreviewBase(rel) {
+  // プレビュー内の相対リンクを、いま開いているファイルのディレクトリ基準で解決する。
+  const abs = fileAbsPath(fileUI.root, rel);
+  return parentDir(abs);
+}
+function isMarkdownFile(rel) {
+  return /\.(md|markdown|mdx)$/i.test(rel || "");
+}
+const MD_PREVIEW_MAX = 2 * 1024 * 1024; // 2MB を超える Markdown はレンダリングしない
 // --- /file path ---
 function fileDirParam() {
   return fileUI.root ? "&dir=" + encodeURIComponent(fileUI.root) : "";
@@ -7071,8 +7126,8 @@ async function goFilePath() {
     return false;
   }
 }
-function decorateFilePaths(container) {
-  // チャット内のパスをクリックでファイルパネルから開けるようにする。
+function decorateFilePaths(container, baseDir) {
+  // パスをクリックでファイルパネルから開けるようにする。baseDir は解決の基準ディレクトリ。
   if (!container || !container.querySelectorAll) return;
   for (const code of container.querySelectorAll("code")) {
     if (code.closest("pre")) continue;
@@ -7083,15 +7138,26 @@ function decorateFilePaths(container) {
     code.title = path + " を開く";
     code.setAttribute("role", "link");
     code.tabIndex = 0;
-    code.addEventListener("click", (event) => { event.preventDefault(); openChatPath(path); });
+    code.addEventListener("click", (event) => { event.preventDefault(); openChatPath(path, {base: baseDir}); });
     code.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        openChatPath(path);
+        openChatPath(path, {base: baseDir});
       }
     });
   }
   if (typeof document.createTreeWalker !== "function") return;
+  // Markdown の相対リンク [text](path) を、ファイルパネルで開けるようにする。
+  for (const link of container.querySelectorAll("a.mdlink")) {
+    let path = link.getAttribute("data-mdpath") || "";
+    if (!path) continue;
+    try { path = decodeURIComponent(path); } catch (error) {}
+    path = path.split("#")[0].split("?")[0];
+    if (!path) continue;
+    link.href = "#";
+    link.title = path + " を開く";
+    link.addEventListener("click", (event) => { event.preventDefault(); openChatPath(path, {base: baseDir}); });
+  }
   const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const parent = node.parentNode;
@@ -7118,11 +7184,11 @@ function decorateFilePaths(container) {
       link.setAttribute("role", "link");
       link.tabIndex = 0;
       const path = part.path;
-      link.addEventListener("click", (event) => { event.preventDefault(); openChatPath(path); });
+      link.addEventListener("click", (event) => { event.preventDefault(); openChatPath(path, {base: baseDir}); });
       link.addEventListener("keydown", (event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
-          openChatPath(path);
+          openChatPath(path, {base: baseDir});
         }
       });
       frag.appendChild(link);
@@ -7176,10 +7242,24 @@ async function openLocatedMatch(match) {
     fileStatus("失敗: " + error.message);
   }
 }
-async function openChatPath(path) {
-  // チャットのパスを、いまのセッションのディレクトリ基準でファイルパネルに開く。
+// HTML プレビュー内の相対リンクは、親（この画面）で開く。
+// iframe は sandbox で別オリジン扱いになるため、origin ではなく送信元と内容で判定する。
+window.addEventListener("message", (event) => {
+  const data = event.data;
+  if (!data || typeof data !== "object" || typeof data.batonPath !== "string") return;
+  const frame = document.querySelector("#filepreview iframe");
+  if (!frame || event.source !== frame.contentWindow) return;
+  let path = data.batonPath;
+  try { path = decodeURIComponent(path); } catch (error) {}
+  if (!path || path.charAt(0) === "#") return;
+  const rel = fileUI.file || "";
+  openChatPath(path, {base: rel ? filePreviewBase(rel) : ""});
+});
+async function openChatPath(path, opts) {
+  // チャットのパスを、いまのセッション（または opts.base）のディレクトリ基準で開く。
   // 見つからないときはワークスペース内を検索し、いちばん近い候補を開く。
-  const dir = state.current && state.current.directory ? state.current.directory : "";
+  const dir = (opts && opts.base)
+    || (state.current && state.current.directory ? state.current.directory : "");
   const abs = chatPathAbs(path, dir);
   if (!abs) return;
   if ($("filebox").style.display === "none") {
@@ -7273,6 +7353,46 @@ function showHtmlPreview(rel) {
   fileUI.preview = isHtmlFile(rel) ? "html" : "media";
   if ($("file-preview-toggle")) $("file-preview-toggle").textContent = "編集";
   fileStatus(rel + "（プレビュー表示中。編集はできません）");
+}
+function showMarkdownPreview(rel, text) {
+  // Markdown はレンダリングして表示する。文中の相対リンクやパスはここから開ける。
+  const box = $("filepreview");
+  box.textContent = "";
+  const bar = document.createElement("div");
+  bar.className = "previewbar";
+  const download = document.createElement("a");
+  download.href = fileRawUrl(rel) + "&download=1";
+  download.className = "dl";
+  download.textContent = "⬇ ダウンロード";
+  const source = document.createElement("button");
+  source.type = "button";
+  source.className = "secondary";
+  source.textContent = "ソースを表示";
+  source.onclick = () => {
+    fileUI.forceEdit = true;
+    openFile(rel).finally(() => { fileUI.forceEdit = false; });
+  };
+  bar.appendChild(download);
+  bar.appendChild(source);
+  box.appendChild(bar);
+  const body = document.createElement("div");
+  body.className = "md filemd";
+  const base = filePreviewBase(rel);
+  try {
+    body.innerHTML = renderMarkdown(text || "");
+  } catch (error) {
+    body.textContent = text || "";
+  }
+  try {
+    decorateCodeBlocks(body);
+    decorateFilePaths(body, base);
+  } catch (error) {}
+  box.appendChild(body);
+  $("filetext").style.display = "none";
+  box.style.display = "";
+  fileUI.preview = "md";
+  if ($("file-preview-toggle")) $("file-preview-toggle").textContent = "編集";
+  fileStatus(rel + "（Markdown プレビュー。「編集」でソース表示）");
 }
 function showFilePreview(rel) {
   const box = $("filepreview");
@@ -7409,6 +7529,11 @@ async function openFile(rel, rowEl) {
     if (isHtmlFile(data.path) && !fileUI.forceEdit) {
       showHtmlPreview(data.path);
       fileStatus(data.path + " · " + fmtSize(data.size) + " · HTMLプレビュー（「編集」でソース表示）");
+      return;
+    }
+    // Markdown も既定でレンダリング表示にする（巨大なものはソースのまま）。
+    if (isMarkdownFile(data.path) && !fileUI.forceEdit && (data.size || 0) <= MD_PREVIEW_MAX) {
+      showMarkdownPreview(data.path, data.text);
       return;
     }
     $("filetext").value = data.text;
@@ -8209,7 +8334,8 @@ $("file-preview-toggle").onclick = () => {
   }
   usageRecord(localStorage, "ui:file-preview");
   // プレビュー中ならソース表示、ソース表示中ならプレビューへ戻す。
-  const toSource = fileUI.preview === "html" || !!document.querySelector("#filepreview iframe");
+  const toSource = fileUI.preview === "html" || fileUI.preview === "md"
+    || !!document.querySelector("#filepreview iframe");
   fileUI.forceEdit = toSource;
   openFile(fileUI.file).finally(() => { fileUI.forceEdit = false; });
 };
@@ -8504,6 +8630,8 @@ class Handler(BaseHTTPRequestHandler):
                 # HTML 内の相対 CSS・画像・JS も自然に解決する。
                 rel = preview_rel(parsed.path)
                 raw, mime, name = read_raw_file(self.server.directory, rel)
+                if mime.startswith("text/html") and (query.get("inject") or [""])[0] == "1":
+                    raw = inject_preview_links(raw)
                 self.send_file_bytes(raw, mime, name, len(raw))
                 return
 

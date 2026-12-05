@@ -24,11 +24,11 @@ class ChatPathWiringTest(unittest.TestCase):
         self.assertIn("decorateCodeBlocks(qb);\n          decorateFilePaths(qb);", SOURCE)
 
     def test_open_path_handler(self):
-        for needle in ("function openChatPath(path)",
+        for needle in ("function openChatPath(path, opts)",
                        "function locateChatPath(path, dir)",
                        "function appendPathChoices(query, matches, chosen)",
                        "function openLocatedMatch(match)",
-                       "function decorateFilePaths(container)",
+                       "function decorateFilePaths(container, baseDir)",
                        'usageRecordServer("ui:path-open")',
                        'id="files"'):
             self.assertIn(needle, SOURCE)
@@ -144,7 +144,7 @@ check("number", chatPathToken("0.10.154"), null);
 check("fraction", chatPathToken("1/2"), null);
 check("hostport", chatPathToken("example.com:8080"), null);
 check("bare-word", chatPathToken("baton"), null);
-check("home", chatPathToken("~/x.ts"), null);
+check("home", chatPathToken("~/x.ts"), "~/x.ts");
 check("space", chatPathToken("a b/c.ts"), null);
 check("nonsense", chatPathToken("foo:bar/baz.ts"), null);
 check("plain-prose", chatPathToken("windows/unix", true), null);
@@ -167,6 +167,7 @@ check("slash", chatPathAbs("./src/a.ts", "/home/u/proj/"), "/home/u/proj/src/a.t
 check("abs", chatPathAbs("/abs/x", "/home/u"), "/abs/x");
 check("nodir", chatPathAbs("x", ""), "x");
 check("empty", chatPathAbs("", "/home/u"), "");
+check("home", chatPathAbs("~/x.ts", "/home/u"), "~/x.ts");
 console.log("chatpath OK");
 ''')
 
