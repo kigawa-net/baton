@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.154"
+VERSION = "0.10.155"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2868,6 +2868,9 @@ INDEX_HTML = r"""<!doctype html>
   .msg .tagrow .tag { margin-bottom:0; }
   .msg .copybtn { background:transparent; border:1px solid var(--line); border-radius:4px; color:var(--muted); font-size:10px; padding:1px 6px; width:auto; flex:none; }
   .msg .copybtn:hover { color:var(--fg); }
+  .md .filepath, .md code.filepath { color:var(--blue); cursor:pointer; text-decoration:underline dotted; text-underline-offset:2px; }
+  .md .filepath:hover, .md .filepath:focus-visible { color:var(--accent); text-decoration-style:solid; outline:none; }
+  .md code.filepath { background:transparent; padding:0; }
   .md p { margin:0 0 .8em; }
   .md p:last-child { margin-bottom:0; }
   .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin:1em 0 .5em; line-height:1.35; }
@@ -4865,6 +4868,88 @@ function renderMarkdown(source) {
 }
 // --- /markdown renderer ---
 
+// --- chat paths (shared, testable) ---
+const CHAT_PATH_MAX = 300;
+// 前後に付きがちな括弧・句読点はパスから外す（表示は元のまま残す）。
+const CHAT_PATH_LEAD = /^[（(「『【〈《\[\{'"“”‘’]+/;
+const CHAT_PATH_TRAIL = /[）)」』】〉》\]\},.;:!?、。：；'"“”‘’]+$/;
+// ホスト名（example.com:8080 等）をファイルと誤認しないための代表的な TLD。
+const CHAT_HOST_TLDS = /^(?:com|net|org|jp|co|io|dev|ai|app|me|local|email|example)$/i;
+
+function chatPathToken(value) {
+  // 1 つのトークンがファイルパスなら、行番号を落としたパスを返す。違えば null。
+  let raw = String(value == null ? "" : value).trim();
+  if (!raw || raw.length > CHAT_PATH_MAX) return null;
+  raw = raw.replace(CHAT_PATH_LEAD, "").replace(CHAT_PATH_TRAIL, "");
+  if (!raw || raw.length > CHAT_PATH_MAX) return null;
+  if (/\s/.test(raw) || raw.includes("://")) return null;
+  // 既知のスキーム（http: 等）はパスではない。
+  if (/^(?:https?|ftp|ftps|mailto|tel|file|data|javascript|blob):/i.test(raw)) return null;
+  let path = raw;
+  const loc = path.match(/^(.*?):(\d+)(?::(\d+))?$/);
+  const locMatched = !!(loc && loc[1]);
+  if (locMatched) path = loc[1];
+  if (!path || path.length > CHAT_PATH_MAX) return null;
+  if (/[:*?"<>|#]/.test(path)) return null;
+  if (path.startsWith("~")) return null; // サーバー側で展開できないため対象外
+  if (/^v?\d+(?:\.\d+)+(?:[-+][\w.]+)?$/.test(path)) return null; // バージョン
+  if (/^\d+(?:\/\d+)+$/.test(path)) return null; // 分数・日付の断片
+  if (path === "." || path === ".." || /^[./-]+$/.test(path)) return null;
+  const base = path.split("/").pop() || "";
+  const hasSlash = path.includes("/");
+  if (locMatched && !hasSlash && CHAT_HOST_TLDS.test(base.split(".").pop() || "")) {
+    return null; // example.com:8080
+  }
+  const looksFile = /^[^\s/]+\.[A-Za-z0-9_-]{1,12}$/.test(base);
+  if (!hasSlash && !looksFile) {
+    // 行番号付き（baton:4714）はファイル名だけでも拾う。時刻（10:30）は除外。
+    if (!(locMatched && /[A-Za-z_][\w.-]*$/.test(base))) return null;
+  }
+  return path;
+}
+
+function chatPathAbs(path, dir) {
+  // チャット内の相対パスを、セッションのディレクトリ基準の絶対パスにする。
+  const value = String(path || "").trim();
+  if (!value) return "";
+  if (value.startsWith("/")) return value;
+  const base = String(dir || "").replace(/\/+$/, "");
+  const rel = value.replace(/^\.\//, "");
+  if (!base) return rel;
+  return base + "/" + rel;
+}
+
+function chatPathParts(text) {
+  // 文章を {text, path} に分割する。path が入った断片だけクリック可能にする。
+  const source = String(text == null ? "" : text);
+  const parts = [];
+  if (!source) return parts;
+  let last = 0;
+  // 本文では ASCII のパスらしい連続だけを拾う（日本語の文章に混ざっても切り出せる）。
+  const scan = /[A-Za-z0-9_@%+.,\/=:\-]+/g;
+  let match;
+  while ((match = scan.exec(source))) {
+    const run = match[0];
+    let core = run;
+    let trail = "";
+    const trailing = core.match(CHAT_PATH_TRAIL);
+    if (trailing) {
+      trail = trailing[0];
+      core = core.slice(0, core.length - trail.length);
+    }
+    const path = core ? chatPathToken(core) : null;
+    if (!path) continue;
+    const start = match.index;
+    if (start > last) parts.push({text: source.slice(last, start), path: null});
+    parts.push({text: core, path});
+    if (trail) parts.push({text: trail, path: null});
+    last = start + run.length;
+  }
+  if (last < source.length) parts.push({text: source.slice(last), path: null});
+  return parts;
+}
+// --- /chat paths ---
+
 // --- input history (per session) ---
 function histKey(id) { return "baton-history-" + id; }
 function histLoad(id, storage) {
@@ -5347,6 +5432,7 @@ function renderMessages(messages) {
         try {
           qb.innerHTML = renderMarkdown(q.text || "");
           decorateCodeBlocks(qb);
+          decorateFilePaths(qb);
         } catch (error) {
           qb.textContent = q.text || "";
         }
@@ -5371,6 +5457,7 @@ function renderMessages(messages) {
     try {
       body.innerHTML = renderMarkdown(message.text || "");
       decorateCodeBlocks(body);
+      decorateFilePaths(body);
     } catch (error) {
       body.textContent = message.text || "";
     }
@@ -6216,7 +6303,7 @@ const USAGE_LABELS = {
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
   "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
-  "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:upd-check": "更新チェック",
+  "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成",
@@ -6788,6 +6875,80 @@ async function goFilePath() {
     }
     fileStatus("失敗: " + error.message);
   }
+}
+function decorateFilePaths(container) {
+  // チャット内のパスをクリックでファイルパネルから開けるようにする。
+  if (!container || !container.querySelectorAll) return;
+  for (const code of container.querySelectorAll("code")) {
+    if (code.closest("pre")) continue;
+    if (code.classList.contains("filepath")) continue;
+    const path = chatPathToken(code.textContent || "");
+    if (!path) continue;
+    code.classList.add("filepath");
+    code.title = path + " を開く";
+    code.setAttribute("role", "link");
+    code.tabIndex = 0;
+    code.addEventListener("click", (event) => { event.preventDefault(); openChatPath(path); });
+    code.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openChatPath(path);
+      }
+    });
+  }
+  if (typeof document.createTreeWalker !== "function") return;
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentNode;
+      if (!parent || !parent.closest) return NodeFilter.FILTER_REJECT;
+      if (parent.closest("a, code, pre, button, textarea, .filepath")) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const targets = [];
+  while (walker.nextNode()) targets.push(walker.currentNode);
+  for (const node of targets) {
+    const parts = chatPathParts(node.nodeValue || "");
+    if (!parts.some((part) => part.path)) continue;
+    const frag = document.createDocumentFragment();
+    for (const part of parts) {
+      if (!part.path) {
+        frag.appendChild(document.createTextNode(part.text));
+        continue;
+      }
+      const link = document.createElement("span");
+      link.className = "filepath";
+      link.textContent = part.text;
+      link.title = part.path + " を開く";
+      link.setAttribute("role", "link");
+      link.tabIndex = 0;
+      const path = part.path;
+      link.addEventListener("click", (event) => { event.preventDefault(); openChatPath(path); });
+      link.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          openChatPath(path);
+        }
+      });
+      frag.appendChild(link);
+    }
+    node.parentNode.replaceChild(frag, node);
+  }
+}
+async function openChatPath(path) {
+  // チャットのパスを、いまのセッションのディレクトリ基準でファイルパネルに開く。
+  const dir = state.current && state.current.directory ? state.current.directory : "";
+  const abs = chatPathAbs(path, dir);
+  if (!abs) return;
+  if ($("filebox").style.display === "none") {
+    $("filebox").style.display = "";
+    $("log").style.display = "none";
+    $("composerbox").style.display = "none";
+    $("termbox").style.display = "none";
+  }
+  $("file-jump").value = abs;
+  usageRecordServer("ui:path-open");
+  await goFilePath();
 }
 function fileRawUrl(rel) {
   let u = "/raw?path=" + encodeURIComponent(rel) + fileDirParam();
