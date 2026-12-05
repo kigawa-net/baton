@@ -96,13 +96,15 @@ check("abs-trailing", fileAbsPath("/home/a/", "site"), "/home/a/site");
 check("abs-root", fileAbsPath("/", "site"), "/site");
 check("abs-already", fileAbsPath("/home/a", "/abs/x.html"), "/abs/x.html");
 check("abs-none", fileAbsPath("", "x"), "/x");
-check("url-basic", filePreviewUrl("/home/a", "site/index.html"), "/preview/home/a/site/index.html");
-check("url-token", filePreviewUrl("/home/a", "i.html", "t1"), "/preview/home/a/i.html?token=t1");
+check("url-basic", filePreviewUrl("/home/a", "site/index.html"), "/preview/home/a/site/index.html?inject=1");
+check("url-token", filePreviewUrl("/home/a", "i.html", "t1"), "/preview/home/a/i.html?inject=1&token=t1");
 check("html-yes", isHtmlFile("a/index.html"), true);
 check("html-htm", isHtmlFile("a/index.htm"), true);
 check("html-xhtml", isHtmlFile("a/i.xhtml"), true);
 check("html-no", isHtmlFile("a/i.css"), false);
 check("html-query", isHtmlFile("i.html?x=1"), false);
+check("md-yes", isMarkdownFile("docs/a.md"), true);
+check("md-no", isMarkdownFile("a.txt"), false);
 console.log("previewpath OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

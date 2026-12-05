@@ -24,11 +24,11 @@ class ChatPathWiringTest(unittest.TestCase):
         self.assertIn("decorateCodeBlocks(qb);\n          decorateFilePaths(qb);", SOURCE)
 
     def test_open_path_handler(self):
-        for needle in ("function openChatPath(path)",
+        for needle in ("function openChatPath(path, opts)",
                        "function locateChatPath(path, dir)",
                        "function appendPathChoices(query, matches, chosen)",
                        "function openLocatedMatch(match)",
-                       "function decorateFilePaths(container)",
+                       "function decorateFilePaths(container, baseDir)",
                        'usageRecordServer("ui:path-open")',
                        'id="files"'):
             self.assertIn(needle, SOURCE)
