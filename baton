@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.163"
+VERSION = "0.10.164"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1234,7 +1234,16 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
     result = {"matches": [], "searched": False, "truncated": False}
     if not raw:
         return result
+    if raw.startswith("~/"):
+        # チャットには ~/.config/... のようなホーム相対で出ることがある。
+        raw = str(Path(raw).expanduser())
     workspace_path = Path(validate_directory(workspace)).resolve()
+    home_path = Path.home().resolve()
+    allowed_roots = (workspace_path, home_path)
+
+    def _allowed(path):
+        return any(path == root or root in path.parents for root in allowed_roots)
+
     try:
         session = Path(validate_directory(session_dir)).resolve()
     except RelayError:
@@ -1246,7 +1255,7 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
             resolved = target.resolve()
         except OSError:
             resolved = None
-        if resolved and resolved.exists() and (resolved == workspace_path or workspace_path in resolved.parents):
+        if resolved and resolved.exists() and _allowed(resolved):
             direct.append((resolved, resolved.is_dir()))
     else:
         for base in (session, workspace_path):
@@ -1258,7 +1267,7 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
                 continue
             if not candidate.exists():
                 continue
-            if candidate != workspace_path and workspace_path not in candidate.parents:
+            if not _allowed(candidate):
                 continue
             direct.append((candidate, candidate.is_dir()))
     if direct:
@@ -1275,6 +1284,9 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
             roots.append((org, 1.8, 20000))
     if all(str(root) != str(workspace_path) for root, _, _ in roots):
         roots.append((workspace_path, 2.0, LOCATE_MAX_DIRS))
+    # ワークスペースに無いもの（~/.config/... など）はホーム配下も探す。
+    if all(str(root) != str(home_path) for root, _, _ in roots):
+        roots.append((home_path, 1.5, 20000))
     found = []
     truncated = False
     now = time.monotonic()
@@ -5103,6 +5115,8 @@ const CHAT_PATH_LEAD = /^[（(「『【〈《\[\{'"“”‘’]+/;
 const CHAT_PATH_TRAIL = /[）)」』】〉》\]\},.;:!?、。：；'"“”‘’]+$/;
 // ホスト名（example.com:8080 等）をファイルと誤認しないための代表的な TLD。
 const CHAT_HOST_TLDS = /^(?:com|net|org|jp|co|io|dev|ai|app|me|local|email|example)$/i;
+// VCS・依存の内部パスはリンクにしない（開いても意味がない）。
+const CHAT_PATH_SKIP = /(?:^|\/)(?:\.git|\.hg|\.svn|node_modules|__pycache__)(?:\/|$)/;
 
 function chatPathToken(value, plain) {
   // 1 つのトークンがファイルパスなら、行番号を落としたパスを返す。違えば null。
@@ -5120,6 +5134,7 @@ function chatPathToken(value, plain) {
   if (locMatched) path = loc[1];
   if (!path || path.length > CHAT_PATH_MAX) return null;
   if (/[:*?"<>|#]/.test(path)) return null;
+  if (path.startsWith("~") && !path.startsWith("~/")) return null;
   const nonAscii = /[^\x00-\x7f]/.test(path);
   if (nonAscii && !/(?:\.[A-Za-z0-9]+|\/)$/.test(path)) return null; // 日本語パスは拡張子か / で終わるものだけ
   if (/^v?\d+(?:\.\d+)+(?:[-+][\w.]+)?$/.test(path)) return null; // バージョン
@@ -5130,7 +5145,10 @@ function chatPathToken(value, plain) {
   if (locMatched && !hasSlash && CHAT_HOST_TLDS.test(base.split(".").pop() || "")) {
     return null; // example.com:8080
   }
-  const looksFile = /^[^\s/]+\.[A-Za-z0-9_-]{1,12}$/.test(base);
+  if (CHAT_PATH_SKIP.test(path)) return null;
+  // 拡張子は英字で始まるものだけ（gpt-5.4 のようなモデル名を拾わない）。
+  const looksFile = /^[^\s/]+\.[A-Za-z][A-Za-z0-9_-]{0,11}$/.test(base)
+    || /^\.[A-Za-z0-9_][\w.-]*$/.test(base);  // .gitignore などのドットファイル
   const looksDir = path.endsWith("/");
   const dotted = path.startsWith(".") || path.includes("/.");
   const strict = plain && /^[\x00-\x7f]*$/.test(path);
@@ -5150,7 +5168,7 @@ function chatPathAbs(path, dir) {
   // チャット内の相対パスを、セッションのディレクトリ基準の絶対パスにする。
   const value = String(path || "").trim();
   if (!value) return "";
-  if (value.startsWith("/") || value.startsWith("~")) return value;
+  if (value.startsWith("/") || value.startsWith("~/")) return value;
   const base = String(dir || "").replace(/\/+$/, "");
   const rel = value.replace(/^\.\//, "");
   if (!base) return rel;
@@ -7234,10 +7252,12 @@ async function openLocatedMatch(match) {
   const parent = match.dir ? match.path : parentDir(match.path);
   try {
     await showDirAt(parent);
-    if (!match.dir) {
-      const name = parent === "/" ? match.path.slice(1) : match.path.slice(parent.length + 1);
-      await openFile(name);
+    if (match.dir) {
+      fileStatus(match.path + "（ディレクトリ）");
+      return;
     }
+    const name = parent === "/" ? match.path.slice(1) : match.path.slice(parent.length + 1);
+    await openFile(name);
   } catch (error) {
     fileStatus("失敗: " + error.message);
   }
@@ -7270,7 +7290,8 @@ async function openChatPath(path, opts) {
   }
   usageRecordServer("ui:path-open");
   $("file-jump").value = abs;
-  if (await goFilePath()) return;
+  // ~/... はサーバー側で展開するため、直接開かず検索経由にする。
+  if (!abs.startsWith("~/") && await goFilePath()) return;
   fileStatus("「" + path + "」を検索中…");
   const found = await locateChatPath(path, dir);
   const matches = (found && found.matches) || [];
