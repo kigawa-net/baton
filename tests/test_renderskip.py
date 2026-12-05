@@ -127,12 +127,12 @@ class MessageWindowWiringTest(unittest.TestCase):
         self.assertIn("以前の発言を表示", SOURCE)
 
 
-class ScrollToCurrentWiringTest(unittest.TestCase):
-    def test_scroll_to_selected(self):
-        self.assertIn("scrollToCurrent: false", SOURCE)
-        self.assertIn("state.scrollToCurrent = changed;", SOURCE)
-        self.assertIn("if (state.scrollToCurrent) {", SOURCE)
-        self.assertIn("currentEl = item;", SOURCE)
+class SessionListScrollWiringTest(unittest.TestCase):
+    def test_list_does_not_scroll_on_its_own(self):
+        # 一覧は再描画時に scrollTop を保つだけで、選択中の行へ自動スクロールしない。
+        self.assertIn("box.scrollTop = scrollTop;", SOURCE)
+        self.assertNotIn("scrollToCurrent", SOURCE)
+        self.assertNotIn("currentEl", SOURCE)
 
 
 class UnreadFilterWiringTest(unittest.TestCase):
