@@ -53,11 +53,10 @@ check("scroll-follow", messageScrollAction({ atBottom: true, stateOnly: false })
 check("scroll-follow-stateonly", messageScrollAction({ atBottom: true, stateOnly: true }), "none");
 check("scroll-empty", messageScrollAction({ empty: true, stateOnly: false }), "follow");
 check("scroll-none", messageScrollAction({}), "none");
-const um = [{time: 100}, {time: 200}, {time: 300}];
-check("unread-first", firstUnreadIndex(um, 150), 1);
-check("unread-none", firstUnreadIndex(um, 300), -1);
-check("unread-from-zero", firstUnreadIndex(um, 0), 0);
-check("unread-empty", firstUnreadIndex([], 0), -1);
+check("select-unread-bottom", selectScrollPlan(true, true, true), { restore: false, jump: true });
+check("select-read-restore", selectScrollPlan(true, false, true), { restore: true, jump: false });
+check("select-read-bottom", selectScrollPlan(true, false, false), { restore: false, jump: true });
+check("select-same", selectScrollPlan(false, true, true), { restore: false, jump: false });
 check("qpending", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: [{}, {}]}], false) !== messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: false, options: [{}, {}]}], false), true);
 check("qindex", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: []}], false) !== messagesSig([{role: "question", id: "q1", index: 1, text: "Q?", pending: true, options: []}], false), true);
 // per-message keys and sigs for incremental update
@@ -141,7 +140,8 @@ class ScrollMemoryWiringTest(unittest.TestCase):
     def test_scroll_memory(self):
         self.assertIn("function saveLogScroll", SOURCE)
         self.assertIn("logScroll: {}", SOURCE)
-        self.assertIn("state.jumpToBottom = changed && !state.restoreScrollFor;", SOURCE)
+        self.assertIn("const plan = selectScrollPlan(changed, wasUnread, state.logScroll[session.id] != null);", SOURCE)
+        self.assertIn("state.jumpToBottom = plan.jump;", SOURCE)
         self.assertIn("log.scrollTop = restoreTo;", SOURCE)
         self.assertIn("saveLogScroll();", SOURCE)
 
@@ -157,12 +157,13 @@ class NoAutoScrollOnStateChangeTest(unittest.TestCase):
 
 
 class UnreadScrollTest(unittest.TestCase):
-    def test_selecting_unread_scrolls_to_first_unread(self):
-        self.assertIn("function firstUnreadIndex(messages, since)", SOURCE)
-        self.assertIn("state.unreadFrom = (changed && wasUnread) ? {sid: session.id, time: rs[session.id] || 0} : null;", SOURCE)
-        self.assertIn("const unreadIndex = unreadJump ? firstUnreadIndex(messages, unreadJump.time) : -1;", SOURCE)
-        self.assertIn("const unreadTarget = unreadIndex < 0 ? -1 : Math.max(unreadIndex, win.start);", SOURCE)
-        self.assertIn("if (unreadEl === lastMessageEl) {", SOURCE)
+    def test_unread_selection_shows_latest_not_up(self):
+        # 未読セッションは過去（上）に戻さず、最下部（最新）を表示する。
+        self.assertIn("function selectScrollPlan(changed, wasUnread, hasSaved)", SOURCE)
+        self.assertIn("if (wasUnread) return { restore: false, jump: true };", SOURCE)
+        self.assertIn("const plan = selectScrollPlan(changed, wasUnread, state.logScroll[session.id] != null);", SOURCE)
+        self.assertNotIn("function firstUnreadIndex", SOURCE)
+        self.assertNotIn("state.unreadFrom", SOURCE)
 
 
 class SessionListNoJumpTest(unittest.TestCase):
