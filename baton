@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.145"
+VERSION = "0.10.146"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3496,24 +3496,35 @@ function countUnread(sessions, readState, currentId) {
 function hasPendingQuestion(messages) {
   return (messages || []).some((m) => m && m.role === "question" && !!m.pending);
 }
-const PENDINGQ_TTL_MS = 90 * 1000;
+const PENDINGQ_TTL_MS = 90 * 1000; // 更新があったセッションの最短再確認間隔
+const PENDINGQ_IDLE_TTL_MS = 10 * 60 * 1000; // 更新が無いセッションの再確認間隔
+const PENDINGQ_MAX_AGE_MS = 15 * 60 * 1000; // 再確認できない状態が続いたらバッジを消す上限
 function isPendingQ(sessionId) {
   const entry = state.pendingQ[sessionId];
-  return !!(entry && entry.pending && Date.now() - entry.at < PENDINGQ_TTL_MS);
+  return !!(entry && entry.pending && Date.now() - (entry.at || 0) < PENDINGQ_MAX_AGE_MS);
 }
-function setPendingQ(sessionId, pending) {
+function setPendingQ(sessionId, pending, updated) {
   const entry = state.pendingQ[sessionId];
-  if (entry && entry.pending === !!pending) {
-    entry.at = Date.now();
-    return false;
-  }
-  state.pendingQ[sessionId] = {pending: !!pending, at: Date.now()};
+  const same = !!(entry && entry.pending === !!pending);
+  state.pendingQ[sessionId] = {
+    pending: !!pending,
+    at: Date.now(),
+    updated: updated == null ? (entry ? entry.updated : null) : updated,
+  };
+  if (same) return false;
   state.pendingQVer += 1;
   return true;
 }
-function pendingQStale(sessionId) {
-  const entry = state.pendingQ[sessionId];
-  return !entry || Date.now() - entry.at >= PENDINGQ_TTL_MS;
+function pendingCheckDue(entry, sessionUpdated, now) {
+  // session.updated が変わっていなければ、回答待ちの状態も変わらない。
+  // 変化が無いセッションは長めに、変化があったセッションは短めに再確認する。
+  if (!entry) return true;
+  const changed = sessionUpdated != null && entry.updated !== sessionUpdated;
+  const ttl = changed ? PENDINGQ_TTL_MS : PENDINGQ_IDLE_TTL_MS;
+  return (now - (entry.at || 0)) >= ttl;
+}
+function pendingQStale(sessionId, sessionUpdated) {
+  return pendingCheckDue(state.pendingQ[sessionId], sessionUpdated, Date.now());
 }
 async function refreshPendingQ() {
   // 未読セッション（実行中でなくても）と、既に回答待ちと分かっているセッションを調べる。
@@ -3527,11 +3538,11 @@ async function refreshPendingQ() {
     const entry = state.pendingQ[s.id];
     const knownPending = !!(entry && entry.pending);
     if (!knownPending && !isUnread(s, readState[s.id], false)) continue;
-    if (!pendingQStale(s.id)) continue;
+    if (!pendingQStale(s.id, s.updated)) continue;
     checked += 1;
     try {
       const data = await api("/messages?sessionID=" + encodeURIComponent(s.id) + "&limit=15&tail=1");
-      if (setPendingQ(s.id, hasPendingQuestion(data.messages))) renderSessions();
+      if (setPendingQ(s.id, hasPendingQuestion(data.messages), s.updated)) renderSessions();
     } catch (error) { /* 個別の失敗は無視（TTL切れで再試行） */ }
   }
 }
@@ -4316,7 +4327,7 @@ async function loadMessages() {
   // 開いている会話が終わったら未読に戻す。終了直後のポーリングで
   // 既読が付いてしまい、あとで一覧に戻っても気づけないため（既読化より後で行う）。
   if (wasRunning && data.sessionID === state.current.id && !data.running) markSessionUnread(state.current, localStorage);
-  if (data.sessionID === state.current.id) setPendingQ(state.current.id, hasPendingQuestion(data.messages));
+  if (data.sessionID === state.current.id) setPendingQ(state.current.id, hasPendingQuestion(data.messages), state.current.updated);
   notifyCheck(data);
   renderSessions();
   updateHeader();
