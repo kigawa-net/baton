@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.155"
+VERSION = "0.10.156"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -4876,8 +4876,9 @@ const CHAT_PATH_TRAIL = /[）)」』】〉》\]\},.;:!?、。：；'"“”‘�
 // ホスト名（example.com:8080 等）をファイルと誤認しないための代表的な TLD。
 const CHAT_HOST_TLDS = /^(?:com|net|org|jp|co|io|dev|ai|app|me|local|email|example)$/i;
 
-function chatPathToken(value) {
+function chatPathToken(value, plain) {
   // 1 つのトークンがファイルパスなら、行番号を落としたパスを返す。違えば null。
+  // plain は本文向けの厳しめ判定（スラッシュ入りの普通の言葉を拾わない）。
   let raw = String(value == null ? "" : value).trim();
   if (!raw || raw.length > CHAT_PATH_MAX) return null;
   raw = raw.replace(CHAT_PATH_LEAD, "").replace(CHAT_PATH_TRAIL, "");
@@ -4901,9 +4902,14 @@ function chatPathToken(value) {
     return null; // example.com:8080
   }
   const looksFile = /^[^\s/]+\.[A-Za-z0-9_-]{1,12}$/.test(base);
-  if (!hasSlash && !looksFile) {
+  const looksDir = path.endsWith("/");
+  const dotted = path.startsWith(".") || path.includes("/.");
+  if (!hasSlash) {
     // 行番号付き（baton:4714）はファイル名だけでも拾う。時刻（10:30）は除外。
-    if (!(locMatched && /[A-Za-z_][\w.-]*$/.test(base))) return null;
+    if (!looksFile && !(locMatched && /[A-Za-z_][\w.-]*$/.test(base))) return null;
+  } else if (plain && !looksFile && !looksDir && !dotted) {
+    // 本文では windows/unix のような普通の言葉をリンクにしない。
+    return null;
   }
   return path;
 }
@@ -4937,7 +4943,7 @@ function chatPathParts(text) {
       trail = trailing[0];
       core = core.slice(0, core.length - trail.length);
     }
-    const path = core ? chatPathToken(core) : null;
+    const path = core ? chatPathToken(core, true) : null;
     if (!path) continue;
     const start = match.index;
     if (start > last) parts.push({text: source.slice(last, start), path: null});

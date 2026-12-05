@@ -64,6 +64,12 @@ check("bare-word", chatPathToken("baton"), null);
 check("home", chatPathToken("~/x.ts"), null);
 check("space", chatPathToken("a b/c.ts"), null);
 check("nonsense", chatPathToken("foo:bar/baz.ts"), null);
+check("plain-prose", chatPathToken("windows/unix", true), null);
+check("plain-dir-word", chatPathToken("apps/desktop", true), null);
+check("plain-dir-slash", chatPathToken("docs/", true), "docs/");
+check("plain-file", chatPathToken("apps/desktop/Cargo.toml", true), "apps/desktop/Cargo.toml");
+check("plain-hidden", chatPathToken(".github/workflows", true), ".github/workflows");
+check("code-prose", chatPathToken("windows/unix"), "windows/unix");
 console.log("chatpath OK");
 ''')
 
@@ -87,6 +93,7 @@ check("abs-and-url", paths("https://example.com/a と /home/a/b.ts"), ["/home/a/
 check("paren", paths("（src/b.py）"), ["src/b.py"]);
 check("japanese-adjacent", paths("詳細はsrc/a.tsを参照"), ["src/a.ts"]);
 check("line-bare", paths("baton:4714 を参照"), ["baton"]);
+check("plain-prose", paths("windows/unix と check/test と src/a.ts"), ["src/a.ts"]);
 check("japanese-rebuilt", rebuilt("詳細はsrc/a.tsを参照"), "詳細はsrc/a.tsを参照");
 check("version", paths("バージョン v0.10.154 です"), []);
 check("url-only", paths("https://example.com/a"), []);
