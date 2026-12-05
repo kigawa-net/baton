@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.166"
+VERSION = "0.10.167"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3664,7 +3664,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -4747,7 +4747,8 @@ async function selectSession(id, opts) {
     loading.textContent = "読込中…";
     cur.appendChild(loading);
   }, 250);
-  try { await loadMessages(); } catch (error) {
+  // 記憶位置の復元があるときは、先出し表示で位置がずれるため全件を待つ。
+  try { await loadMessages({fast: !cached && !state.restoreScrollFor}); } catch (error) {
     fail(error);
     if (state.current && state.current.id === id && log.querySelector(".empty") && !log.querySelector(".msg")) {
       log.textContent = "";
@@ -4831,11 +4832,26 @@ function clearSelection() {
   log.appendChild(hint);
 }
 
-async function loadMessages() {
+async function loadMessages(opts) {
   if (!state.current) return;
   const sid = state.current.id;
+  const seq = ++state.loadSeq;
+  // 初めて開くセッションは全履歴（数百件）の取得に時間がかかる。
+  // 先に最新100件だけ取って表示し、重い全件は後から差し替える。
+  if (opts && opts.fast) {
+    try {
+      const tail = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=100&tail=1");
+      if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;
+      if (tail.sessionID === sid) {
+        // 先に出せたので「読込中…」のタイマーは止める。
+        if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
+        state.messageRunning = !!tail.running;
+        renderMessages(tail.messages || []);
+      }
+    } catch (error) { /* 全件取得で挽回する */ }
+  }
   const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000");
-  if (!state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
+  if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
   let wasRunning = state.messageRunning;
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
