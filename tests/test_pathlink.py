@@ -26,7 +26,7 @@ class ChatPathWiringTest(unittest.TestCase):
     def test_open_path_handler(self):
         for needle in ("function openChatPath(path)",
                        "function locateChatPath(path, dir)",
-                       "function renderPathMatches(query, matches)",
+                       "function appendPathChoices(query, matches, chosen)",
                        "function openLocatedMatch(match)",
                        "function decorateFilePaths(container)",
                        'usageRecordServer("ui:path-open")',

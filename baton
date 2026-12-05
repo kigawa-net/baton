@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.161"
+VERSION = "0.10.162"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1131,7 +1131,7 @@ LOCATE_SKIP = {
 LOCATE_MAX_DEPTH = 9
 LOCATE_MAX_DIRS = 30000
 LOCATE_BUDGET = 2.0
-LOCATE_LIMIT = 30
+LOCATE_LIMIT = 20
 LOCATE_CACHE_TTL = 60.0
 _LOCATE_CACHE = {}
 
@@ -1206,7 +1206,9 @@ def _rank_located(matches, session_dir, limit=LOCATE_LIMIT):
             "dir": bool(is_dir),
             "mtime": mtime,
             "size": size,
-            "_key": (-prefix, 1 if is_dir else 0, str(path).count(os.sep), -mtime, str(path)),
+            # 一時 worktree（*-wt-*）は後ろに回す。
+            "_key": (-prefix, 1 if "-wt-" in str(path) else 0,
+                     1 if is_dir else 0, str(path).count(os.sep), -mtime, str(path)),
         })
     ranked.sort(key=lambda item: item["_key"])
     for item in ranked:
@@ -1254,17 +1256,33 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
     if direct:
         result["matches"] = _rank_located(direct, session, limit)
         return result
-    key = (str(workspace_path), raw)
+    roots = []
+    if session and (session == workspace_path or workspace_path in session.parents):
+        roots.append((session, 1.2, 8000))
+        org = session.parent
+        if org != session and org != workspace_path and (org == workspace_path or workspace_path in org.parents):
+            roots.append((org, 1.2, 12000))
+    if all(str(root) != str(workspace_path) for root, _, _ in roots):
+        roots.append((workspace_path, 1.5, LOCATE_MAX_DIRS))
+    found = []
+    truncated = False
     now = time.monotonic()
-    cached = _LOCATE_CACHE.get(key)
-    if cached and now - cached[0] < LOCATE_CACHE_TTL:
-        found, truncated = cached[1], cached[2]
-    else:
-        found, truncated = _locate_search(workspace_path, raw)
-        _LOCATE_CACHE[key] = (now, found, truncated)
-        if len(_LOCATE_CACHE) > 200:
-            _LOCATE_CACHE.clear()
-    result["searched"] = True
+    for base, budget, max_dirs in roots:
+        key = (str(base), raw, budget, max_dirs)
+        cached = _LOCATE_CACHE.get(key)
+        if cached and now - cached[0] < LOCATE_CACHE_TTL:
+            hits, cut = cached[1], cached[2]
+        else:
+            hits, cut = _locate_search(base, raw, budget, max_dirs)
+            _LOCATE_CACHE[key] = (now, hits, cut)
+            if len(_LOCATE_CACHE) > 200:
+                _LOCATE_CACHE.clear()
+        result["searched"] = True
+        if hits:
+            found = hits
+            truncated = cut
+            break
+        truncated = truncated or cut
     result["truncated"] = truncated
     result["matches"] = _rank_located(found, session, limit)
     return result
@@ -3086,6 +3104,7 @@ INDEX_HTML = r"""<!doctype html>
   .fnode .t { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .fnode .s { color:var(--muted); font-size:11px; flex:none; }
   .fnode .dir { color:var(--accent); }
+  #filelist .pathchoices { margin:10px 0 4px; font-size:12px; }
   .fkids { margin-left:12px; border-left:1px solid var(--line); padding-left:4px; }
   #filetext { flex:1; min-height:120px; margin:10px 14px 0; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; line-height:1.6; }
   #file-status { padding:8px 14px 12px; font-size:12px; }
@@ -7109,15 +7128,18 @@ async function locateChatPath(path, dir) {
     return {matches: []};
   }
 }
-function renderPathMatches(query, matches) {
-  // セッションの外にしか候補が無いときは、一覧から選んでもらう。
+function appendPathChoices(query, matches, chosen) {
+  // いちばん近い候補を開いたうえで、他の候補を一覧の下に出す。
   const box = $("filelist");
-  box.textContent = "";
+  if (!box) return;
+  const others = matches.filter((m) => m.path !== chosen.path).slice(0, 10);
+  if (!others.length) return;
   const head = document.createElement("div");
-  head.className = "muted";
-  head.textContent = "「" + query + "」の候補 " + matches.length + " 件（クリックで開く）";
+  head.className = "muted pathchoices";
+  head.textContent = "「" + query + "」の他の候補 "
+    + (matches.length - 1) + " 件（クリックで開く）";
   box.appendChild(head);
-  for (const match of matches) {
+  for (const match of others) {
     const row = document.createElement("button");
     row.type = "button";
     row.className = "fnode";
@@ -7129,7 +7151,6 @@ function renderPathMatches(query, matches) {
     row.onclick = () => openLocatedMatch(match);
     box.appendChild(row);
   }
-  $("file-cwd").textContent = "検索結果";
 }
 async function openLocatedMatch(match) {
   const parent = match.dir ? match.path : parentDir(match.path);
@@ -7172,16 +7193,14 @@ async function openChatPath(path) {
   // セッションのディレクトリ内に候補があればそれを優先する。
   const prefix = dir ? dir.replace(/\/+$/, "") + "/" : "";
   const local = prefix ? matches.filter((m) => m.path === dir || m.path.startsWith(prefix)) : [];
-  if (!local.length && matches.length > 1) {
-    renderPathMatches(path, matches);
-    fileStatus("「" + path + "」の候補が " + matches.length + " 件あります"
-      + (found && found.truncated ? "（一部のディレクトリのみ検索）" : ""));
-    return;
-  }
   const pool = local.length ? local : matches;
-  await openLocatedMatch(pool[0]);
+  const chosen = pool[0];
+  await openLocatedMatch(chosen);
+  if (matches.length > 1) appendPathChoices(path, matches, chosen);
   const note = [];
-  if (matches.length > 1) note.push("他に " + (matches.length - 1) + " 件の候補");
+  if (local.length && matches.length > local.length) {
+    note.push("ワークスペース内に他 " + (matches.length - local.length) + " 件");
+  }
   if (found && found.truncated) note.push("一部のディレクトリのみ検索しました");
   if (note.length) {
     fileStatus((document.getElementById("file-status").textContent || "") + " · " + note.join(" · "));
