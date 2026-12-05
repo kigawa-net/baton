@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.147"
+VERSION = "0.10.148"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3374,6 +3374,13 @@ function fmtTime(ms) {
   if (minutes < 60 * 24) return Math.round(minutes / 60) + "時間前";
   return new Date(ms).toLocaleDateString("ja-JP");
 }
+function refreshRelativeTimes(root) {
+  // 一覧の再描画を待たずに「N分前」を更新する（内容が変わらないと描画がスキップされるため）。
+  const scope = root || document;
+  for (const el of scope.querySelectorAll(".reltime[data-at]")) {
+    el.textContent = fmtTime(Number(el.dataset.at) || 0);
+  }
+}
 
 async function loadHealth() {
   try {
@@ -4012,16 +4019,23 @@ function renderSessions() {
       const meta = document.createElement("div");
       meta.className = "d";
       const active = isActiveNow(session);
-      meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
-        + (session.archived ? " · アーカイブ" : "")
-        + (active && session.busy ? " · 実行中 " + fmtElapsed(Date.now() - session.busy) : "");
+      meta.appendChild(document.createTextNode(shortDir(session.directory) + " · "));
+      const when = document.createElement("span");
+      when.className = "reltime";
+      when.dataset.at = String(session.updated || 0);
+      when.textContent = fmtTime(session.updated);
+      meta.appendChild(when);
+      const tail = [];
+      if (session.archived) tail.push("アーカイブ");
+      if (active && session.busy) tail.push("実行中 " + fmtElapsed(Date.now() - session.busy));
       const sessionCost = Number(session.cost) || 0;
-      if (sessionCost >= 0.01) meta.textContent += " · " + formatMoney(sessionCost);
-      meta.title = costTitle(session);
+      if (sessionCost >= 0.01) tail.push(formatMoney(sessionCost));
       if (session.scheduled) {
         const next = fmtSchedTime(session.scheduled.nextRun);
-        if (next) meta.textContent += " · 次回 " + next;
+        if (next) tail.push("次回 " + next);
       }
+      if (tail.length) meta.appendChild(document.createTextNode(" · " + tail.join(" · ")));
+      meta.title = costTitle(session);
       item.appendChild(title);
       item.appendChild(meta);
       item.onclick = () => {
@@ -7586,7 +7600,9 @@ $("text").addEventListener("keydown", (event) => {
   }
   state.sessionHistoryReady = true;
   });
-  setInterval(() => { if (!document.hidden) loadSessions(true); }, 15000);
+  // セッション選択中はポーリング側が15秒ごとに一覧も更新するため、ここでは二重取得しない。
+  setInterval(() => { if (!document.hidden && !state.poll) loadSessions(true); }, 15000);
+  setInterval(() => { if (!document.hidden) refreshRelativeTimes(); }, 60000);
   setInterval(() => { if (!document.hidden) loadUsageBadge(); }, 300000);
   checkClientVersion();
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);

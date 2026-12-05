@@ -192,5 +192,14 @@ class MessageCacheTest(unittest.TestCase):
         self.assertIn("MESSAGE_CACHE_MAX_MSGS", SOURCE)
 
 
+class RelativeTimeRefreshTest(unittest.TestCase):
+    def test_relative_times_refresh_without_full_render(self):
+        self.assertIn('when.className = "reltime";', SOURCE)
+        self.assertIn("when.dataset.at = String(session.updated || 0);", SOURCE)
+        self.assertIn("function refreshRelativeTimes(root)", SOURCE)
+        self.assertIn("if (!document.hidden) refreshRelativeTimes();", SOURCE)
+        self.assertIn("if (!document.hidden && !state.poll) loadSessions(true);", SOURCE)
+
+
 if __name__ == "__main__":
     unittest.main()
