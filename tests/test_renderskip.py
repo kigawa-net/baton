@@ -57,6 +57,9 @@ check("select-unread-bottom", selectScrollPlan(true, true, true), { restore: fal
 check("select-read-restore", selectScrollPlan(true, false, true), { restore: true, jump: false });
 check("select-read-bottom", selectScrollPlan(true, false, false), { restore: false, jump: true });
 check("select-same", selectScrollPlan(false, true, true), { restore: false, jump: false });
+check("anchor-keep", anchorAdjust(220, 200, 20), 0);
+check("anchor-up", anchorAdjust(120, 200, 20), -100);
+check("anchor-down", anchorAdjust(300, 200, 20), 80);
 const cache = {};
 cacheMessages(cache, "a", {at: 1}, 2);
 cacheMessages(cache, "b", {at: 2}, 2);
@@ -133,6 +136,16 @@ class SessionListScrollWiringTest(unittest.TestCase):
         self.assertIn("box.scrollTop = scrollTop;", SOURCE)
         self.assertNotIn("scrollToCurrent", SOURCE)
         self.assertNotIn("currentEl", SOURCE)
+
+    def test_visible_row_is_anchored_across_rerenders(self):
+        # 上の内容の高さが変わっても、見えている先頭の行が動かないよう補正する。
+        self.assertIn("function anchorAdjust(rowTop, containerTop, offset)", SOURCE)
+        self.assertIn("function listAnchor(box)", SOURCE)
+        self.assertIn("function applyListAnchor(box, anchor)", SOURCE)
+        self.assertIn("const anchor = listAnchor(box);", SOURCE)
+        self.assertIn("applyListAnchor(box, anchor);", SOURCE)
+        self.assertIn('row.dataset.key = "s:" + session.id;', SOURCE)
+        self.assertIn('header.dataset.key = "g:" + group.id;', SOURCE)
 
 
 class UnreadFilterWiringTest(unittest.TestCase):

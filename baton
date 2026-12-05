@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.149"
+VERSION = "0.10.150"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3848,6 +3848,33 @@ function cacheMessages(cache, sessionId, entry, max) {
 function cachedMessages(cache, sessionId) {
   return (cache && cache[sessionId]) || null;
 }
+function anchorAdjust(rowTop, containerTop, offset) {
+  // 基準にした行が元の位置に戻るためのスクロール補正量。
+  return (rowTop - containerTop) - offset;
+}
+function listAnchor(box) {
+  // 一覧の上端に見えている最初の行を基準にする。再描画で上の内容の高さが変わっても
+  // 同じ行が同じ位置に残るよう、スクロール量を後で補正する。
+  // 最上部にいるときは基準を作らない（新着が上に増えても勝手に下へ動かさない）。
+  if (!box || box.scrollTop <= 1) return null;
+  const top = box.getBoundingClientRect().top;
+  for (const el of box.querySelectorAll("[data-key]")) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > top + 1) return {key: el.dataset.key, offset: r.top - top};
+  }
+  return null;
+}
+function applyListAnchor(box, anchor) {
+  if (!box || !anchor || !anchor.key) return false;
+  const top = box.getBoundingClientRect().top;
+  for (const el of box.querySelectorAll("[data-key]")) {
+    if (el.dataset.key !== anchor.key) continue;
+    const r = el.getBoundingClientRect();
+    box.scrollTop += anchorAdjust(r.top, top, anchor.offset);
+    return true;
+  }
+  return false;
+}
 function messageScrollAction(opts) {
   const o = opts || {};
   if (o.restoreTo != null) return "restore";
@@ -3890,6 +3917,7 @@ function renderSessions() {
   state.sessionsSig = sig;
   const box = $("sessions");
   const scrollTop = box.scrollTop;
+  const anchor = listAnchor(box);
   box.textContent = "";
   let visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
@@ -3920,6 +3948,7 @@ function renderSessions() {
     if (!flat) {
     const header = document.createElement("div");
     header.className = "treenode" + (unread > 0 ? " unread" : "");
+    header.dataset.key = "g:" + group.id;
     header.title = group.directory || "";
     if (group.id !== "__other") {
       header.draggable = true;
@@ -4042,6 +4071,7 @@ function renderSessions() {
       };
       const row = document.createElement("div");
       row.className = "sessionrow";
+      row.dataset.key = "s:" + session.id;
       row.appendChild(item);
       item.addEventListener("mouseenter", () => showPeek(session, item));
       item.addEventListener("mouseleave", hidePeek);
@@ -4066,6 +4096,7 @@ function renderSessions() {
   }
   document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)), pendingTotal);
   box.scrollTop = scrollTop;
+  applyListAnchor(box, anchor);
 }
 
 function isScheduledNow(session) {
