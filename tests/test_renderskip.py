@@ -57,6 +57,15 @@ check("select-unread-bottom", selectScrollPlan(true, true, true), { restore: fal
 check("select-read-restore", selectScrollPlan(true, false, true), { restore: true, jump: false });
 check("select-read-bottom", selectScrollPlan(true, false, false), { restore: false, jump: true });
 check("select-same", selectScrollPlan(false, true, true), { restore: false, jump: false });
+const cache = {};
+cacheMessages(cache, "a", {at: 1}, 2);
+cacheMessages(cache, "b", {at: 2}, 2);
+cacheMessages(cache, "c", {at: 3}, 2);
+check("cache-trim", Object.keys(cache).sort(), ["b", "c"]);
+cacheMessages(cache, "b", {at: 4}, 2);
+check("cache-touch", Object.keys(cache).sort(), ["b", "c"]);
+check("cache-get", cachedMessages(cache, "b").at, 4);
+check("cache-miss", cachedMessages(cache, "z"), null);
 check("qpending", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: [{}, {}]}], false) !== messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: false, options: [{}, {}]}], false), true);
 check("qindex", messagesSig([{role: "question", id: "q1", index: 0, text: "Q?", pending: true, options: []}], false) !== messagesSig([{role: "question", id: "q1", index: 1, text: "Q?", pending: true, options: []}], false), true);
 // per-message keys and sigs for incremental update
@@ -172,6 +181,15 @@ class SessionListNoJumpTest(unittest.TestCase):
         self.assertIn("if (changed) state.selectedWasUnread = wasUnread ? session.id : null;", SOURCE)
         self.assertIn("unread: isNew(s) || state.selectedWasUnread === s.id", SOURCE)
         self.assertIn("state.selectedWasUnread = null;", SOURCE)
+
+
+class MessageCacheTest(unittest.TestCase):
+    def test_reopen_renders_cached_messages_first(self):
+        self.assertIn("function cacheMessages(cache, sessionId, entry, max)", SOURCE)
+        self.assertIn("const cached = cachedMessages(state.msgCache, session.id);", SOURCE)
+        self.assertIn("if (cached) renderMessages(cached.messages || []);", SOURCE)
+        self.assertIn("state.msgCache = cacheMessages(state.msgCache, sid, {", SOURCE)
+        self.assertIn("MESSAGE_CACHE_MAX_MSGS", SOURCE)
 
 
 if __name__ == "__main__":

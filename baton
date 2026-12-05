@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.146"
+VERSION = "0.10.147"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3234,7 +3234,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, scrollToCurrent: false, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null, msgCache: {} };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3824,6 +3824,23 @@ function messageWindow(total, limit) {
   const start = Math.max(0, n - lim);
   return { start, count: n - start };
 }
+const MESSAGE_CACHE_MAX = 12; // 直近に開いたセッションの会話を保持する数
+const MESSAGE_CACHE_MAX_MSGS = 400; // 1セッションあたりに保持する直近メッセージ数
+function cacheMessages(cache, sessionId, entry, max) {
+  const store = cache || {};
+  if (!sessionId) return store;
+  store[sessionId] = entry;
+  const keep = Math.max(1, Number(max) || MESSAGE_CACHE_MAX);
+  const keys = Object.keys(store);
+  if (keys.length > keep) {
+    keys.sort((a, b) => ((store[a] && store[a].at) || 0) - ((store[b] && store[b].at) || 0));
+    for (let i = 0; i < keys.length - keep; i++) delete store[keys[i]];
+  }
+  return store;
+}
+function cachedMessages(cache, sessionId) {
+  return (cache && cache[sessionId]) || null;
+}
 function messageScrollAction(opts) {
   const o = opts || {};
   if (o.restoreTo != null) return "restore";
@@ -4170,8 +4187,9 @@ async function selectSession(id) {
   if (changed) saveLogScroll();
   state.scrollToCurrent = changed;
   setChatOpen(true);
+  const cached = cachedMessages(state.msgCache, session.id);
   state.current = session;
-  state.messageRunning = false;
+  state.messageRunning = cached ? !!cached.running : false;
   state.restoreScrollFor = null;
   state.jumpToBottom = false;
   // 一覧で選んだ瞬間に未読→既読へ移動して並びが変わらないよう、選択時点の未読位置を保つ。
@@ -4186,7 +4204,7 @@ async function selectSession(id) {
   state.jumpToBottom = plan.jump;
   state.messageLimit = DEFAULT_MESSAGE_LIMIT;
   state.notifyInit = null;
-  state.inboxCount = 0;
+  state.inboxCount = cached && typeof cached.inbox === "number" ? cached.inbox : 0;
   localStorage.setItem("baton-session", session.id);
   localStorage.setItem("baton-dir", session.directory || "");
   const mode = historyMode(isNarrowScreen(), hadCurrent, !!state.sessionHistoryReady);
@@ -4217,7 +4235,9 @@ async function selectSession(id) {
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   state.messagesSig = null;
   state.messagesContentSig = null;
-  state.loadTimer = setTimeout(() => {
+  // 前回開いたときの会話があれば、通信を待たずに即表示する。
+  if (cached) renderMessages(cached.messages || []);
+  if (!cached) state.loadTimer = setTimeout(() => {
     state.loadTimer = null;
     if (!state.current || state.current.id !== id) return;
     const cur = $("log");
@@ -4321,6 +4341,12 @@ async function loadMessages() {
     state.messageRunning = !!data.running;
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
   }
+  state.msgCache = cacheMessages(state.msgCache, sid, {
+    messages: (data.messages || []).slice(-MESSAGE_CACHE_MAX_MSGS),
+    running: !!data.running,
+    inbox: data.inbox,
+    at: Date.now(),
+  }, MESSAGE_CACHE_MAX);
   renderMessages(data.messages || []);
   // 未回答の質問がある間は既読にしない（回答を促すため未読のまま残す）。
   if (!hasPendingQuestion(data.messages)) markSessionRead(state.current, localStorage);
