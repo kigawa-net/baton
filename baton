@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.150"
+VERSION = "0.10.151"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3234,7 +3234,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null, msgCache: {} };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -3852,6 +3852,13 @@ function anchorAdjust(rowTop, containerTop, offset) {
   // 基準にした行が元の位置に戻るためのスクロール補正量。
   return (rowTop - containerTop) - offset;
 }
+function revealDelta(rowTop, rowBottom, boxTop, boxBottom, pad) {
+  // 明示操作（クイック切替など）で選んだ行を、最小限だけ見える位置へ動かす量。
+  const margin = pad == null ? 8 : pad;
+  if (rowTop < boxTop + margin) return rowTop - boxTop - margin;
+  if (rowBottom > boxBottom - margin) return rowBottom - boxBottom + margin;
+  return 0;
+}
 function listAnchor(box) {
   // 一覧の上端に見えている最初の行を基準にする。再描画で上の内容の高さが変わっても
   // 同じ行が同じ位置に残るよう、スクロール量を後で補正する。
@@ -3865,12 +3872,35 @@ function listAnchor(box) {
   return null;
 }
 function applyListAnchor(box, anchor) {
-  if (!box || !anchor || !anchor.key) return false;
+  if (!box) return false;
+  if (anchor && anchor.reveal) {
+    // 明示操作で選んだ行だけ、最小限見える位置へ動かす。
+    return revealRow(box, anchor.reveal);
+  }
+  if (!anchor || !anchor.key) return false;
   const top = box.getBoundingClientRect().top;
   for (const el of box.querySelectorAll("[data-key]")) {
     if (el.dataset.key !== anchor.key) continue;
     const r = el.getBoundingClientRect();
     box.scrollTop += anchorAdjust(r.top, top, anchor.offset);
+    return true;
+  }
+  return false;
+}
+function listScrollAnchor(box, revealId) {
+  // 明示操作（revealId あり）はその行の表示、それ以外は見えている行の固定。
+  if (revealId) return {reveal: revealId};
+  return listAnchor(box);
+}
+function revealRow(box, sessionId) {
+  if (!box || !sessionId) return false;
+  const key = "s:" + sessionId;
+  for (const el of box.querySelectorAll("[data-key]")) {
+    if (el.dataset.key !== key) continue;
+    const r = el.getBoundingClientRect();
+    const b = box.getBoundingClientRect();
+    const delta = revealDelta(r.top, r.bottom, b.top, b.bottom);
+    if (delta) box.scrollTop += delta;
     return true;
   }
   return false;
@@ -3912,12 +3942,18 @@ function renderSessions() {
   const searching = !!$("search").value.trim();
   const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching, unreadOnly);
   if (sig === state.sessionsSig) {
+    if (state.revealOnRender) {
+      const only = state.revealOnRender;
+      state.revealOnRender = null;
+      revealRow($("sessions"), only);
+    }
     return;
   }
   state.sessionsSig = sig;
   const box = $("sessions");
   const scrollTop = box.scrollTop;
-  const anchor = listAnchor(box);
+  const anchor = listScrollAnchor(box, state.revealOnRender);
+  state.revealOnRender = null;
   box.textContent = "";
   let visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
@@ -4007,7 +4043,7 @@ function renderSessions() {
         if (!target) return;
         usageRecord(localStorage, "ui:q-jump");
         usageRecordServer("ui:q-jump");
-        selectSession(target.id);
+        selectSession(target.id, {reveal: true});
       };
       header.appendChild(qbadge);
     }
@@ -4212,11 +4248,12 @@ function saveLogScroll() {
   if (atBottom) delete state.logScroll[state.current.id];
   else state.logScroll[state.current.id] = log.scrollTop;
 }
-async function selectSession(id) {
+async function selectSession(id, opts) {
   const session = state.sessions.find((s) => s.id === id);
   if (!session) return;
   const hadCurrent = !!state.current;
   const changed = !state.current || state.current.id !== id;
+  if (opts && opts.reveal) state.revealOnRender = session.id;
   if (changed) saveLogScroll();
   setChatOpen(true);
   const cached = cachedMessages(state.msgCache, session.id);
@@ -5840,7 +5877,7 @@ async function gotoScheduleTarget(sessionID) {
     return;
   }
   clearSchedForm();
-  await selectSession(sessionID);
+  await selectSession(sessionID, {reveal: true});
   document.querySelector("main").scrollIntoView();
 }
 async function dropProject(dragId, targetId, after) {
@@ -7307,7 +7344,7 @@ function chooseQuick(id) {
   $("quick-dialog").close();
   usageRecord(localStorage, "ui:session-select");
   usageRecordServer("ui:session-select");
-  selectSession(id);
+  selectSession(id, {reveal: true});
 }
 function moveQuick(delta) {
   if (!quickItems.length) return;

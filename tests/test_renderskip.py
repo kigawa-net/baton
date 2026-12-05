@@ -60,6 +60,10 @@ check("select-same", selectScrollPlan(false, true, true), { restore: false, jump
 check("anchor-keep", anchorAdjust(220, 200, 20), 0);
 check("anchor-up", anchorAdjust(120, 200, 20), -100);
 check("anchor-down", anchorAdjust(300, 200, 20), 80);
+check("reveal-visible", revealDelta(220, 260, 200, 600), 0);
+check("reveal-above", revealDelta(100, 140, 200, 600), -108);
+check("reveal-below", revealDelta(620, 660, 200, 600), 68);
+check("reveal-pad", revealDelta(203, 243, 200, 600, 20), -17);
 const cache = {};
 cacheMessages(cache, "a", {at: 1}, 2);
 cacheMessages(cache, "b", {at: 2}, 2);
@@ -142,10 +146,19 @@ class SessionListScrollWiringTest(unittest.TestCase):
         self.assertIn("function anchorAdjust(rowTop, containerTop, offset)", SOURCE)
         self.assertIn("function listAnchor(box)", SOURCE)
         self.assertIn("function applyListAnchor(box, anchor)", SOURCE)
-        self.assertIn("const anchor = listAnchor(box);", SOURCE)
+        self.assertIn("const anchor = listScrollAnchor(box, state.revealOnRender);", SOURCE)
         self.assertIn("applyListAnchor(box, anchor);", SOURCE)
         self.assertIn('row.dataset.key = "s:" + session.id;', SOURCE)
         self.assertIn('header.dataset.key = "g:" + group.id;', SOURCE)
+
+    def test_explicit_actions_reveal_the_selected_row(self):
+        # クイック切替・回答待ちジャンプ・予定ジャンプだけは、選んだ行を見える位置へ動かす。
+        self.assertIn("function revealDelta(rowTop, rowBottom, boxTop, boxBottom, pad)", SOURCE)
+        self.assertIn("function revealRow(box, sessionId)", SOURCE)
+        self.assertIn("state.revealOnRender = session.id;", SOURCE)
+        self.assertIn("selectSession(id, {reveal: true});", SOURCE)
+        self.assertIn("selectSession(target.id, {reveal: true});", SOURCE)
+        self.assertIn("selectSession(sessionID, {reveal: true});", SOURCE)
 
 
 class UnreadFilterWiringTest(unittest.TestCase):

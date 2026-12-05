@@ -62,7 +62,7 @@ class PendingQWiringTest(unittest.TestCase):
         self.assertIn('"pbadge"', SOURCE)
         self.assertIn("pendingTotal", SOURCE)
         self.assertIn('isPendingQ(session.id) ? "❓ "', SOURCE)
-        self.assertIn("selectSession(target.id)", SOURCE)
+        self.assertIn("selectSession(target.id, {reveal: true})", SOURCE)
 
 
 if __name__ == "__main__":
