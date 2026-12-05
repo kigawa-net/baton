@@ -1181,6 +1181,14 @@ def _locate_search(base, rel, budget=LOCATE_BUDGET, max_dirs=LOCATE_MAX_DIRS):
     return found, truncated
 
 
+def is_temp_worktree(path):
+    """一時 worktree（baton-wt-x・.wt-x など）か。"""
+    text = str(path)
+    if any(part.startswith(".wt-") for part in text.split(os.sep)):
+        return True
+    return "-wt-" in text or "/worktrees/" in text
+
+
 def _rank_located(matches, session_dir, limit=LOCATE_LIMIT):
     """セッションのディレクトリに近い順 → 浅い順 → 新しい順に並べる。"""
     base_parts = str(session_dir or "").split(os.sep) if session_dir else []
@@ -1206,8 +1214,8 @@ def _rank_located(matches, session_dir, limit=LOCATE_LIMIT):
             "dir": bool(is_dir),
             "mtime": mtime,
             "size": size,
-            # 一時 worktree（*-wt-*）は後ろに回す。
-            "_key": (-prefix, 1 if "-wt-" in str(path) else 0,
+            # 一時 worktree（*-wt-*・.wt-*）は後ろに回す。
+            "_key": (-prefix, 1 if is_temp_worktree(path) else 0,
                      1 if is_dir else 0, str(path).count(os.sep), -mtime, str(path)),
         })
     ranked.sort(key=lambda item: item["_key"])
@@ -1256,14 +1264,17 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
     if direct:
         result["matches"] = _rank_located(direct, session, limit)
         return result
+    # セッションに近い場所から順に探し、見つかった時点で打ち切る。
+    # 空振りでも打ち切り（truncated）ならキャッシュしない。冷却直後に
+    # 「見つからない」を 60 秒引きずらないため。
     roots = []
     if session and (session == workspace_path or workspace_path in session.parents):
-        roots.append((session, 1.2, 8000))
+        roots.append((session, 1.0, 10000))
         org = session.parent
         if org != session and org != workspace_path and (org == workspace_path or workspace_path in org.parents):
-            roots.append((org, 1.2, 12000))
+            roots.append((org, 1.8, 20000))
     if all(str(root) != str(workspace_path) for root, _, _ in roots):
-        roots.append((workspace_path, 1.5, LOCATE_MAX_DIRS))
+        roots.append((workspace_path, 2.0, LOCATE_MAX_DIRS))
     found = []
     truncated = False
     now = time.monotonic()
@@ -1274,9 +1285,10 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
             hits, cut = cached[1], cached[2]
         else:
             hits, cut = _locate_search(base, raw, budget, max_dirs)
-            _LOCATE_CACHE[key] = (now, hits, cut)
-            if len(_LOCATE_CACHE) > 200:
-                _LOCATE_CACHE.clear()
+            if hits or not cut:
+                _LOCATE_CACHE[key] = (now, hits, cut)
+                if len(_LOCATE_CACHE) > 200:
+                    _LOCATE_CACHE.clear()
         result["searched"] = True
         if hits:
             found = hits
@@ -7201,7 +7213,8 @@ async function openChatPath(path) {
   if (local.length && matches.length > local.length) {
     note.push("ワークスペース内に他 " + (matches.length - local.length) + " 件");
   }
-  if (found && found.truncated) note.push("一部のディレクトリのみ検索しました");
+  // 候補が十分あるなら打ち切りの注記は出さない（ノイズになる）。
+  if (found && found.truncated && matches.length < 3) note.push("一部のディレクトリのみ検索しました");
   if (note.length) {
     fileStatus((document.getElementById("file-status").textContent || "") + " · " + note.join(" · "));
   }
