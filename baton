@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.159"
+VERSION = "0.10.160"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1121,6 +1121,153 @@ def resolve_subpath(root, rel):
     if target != base and base not in target.parents:
         raise RelayError("既定ディレクトリ配下のパスを指定してください。", 400)
     return target, str(target.relative_to(base))
+
+
+LOCATE_SKIP = {
+    ".git", "node_modules", "target", "build", "dist", ".venv", "venv",
+    "__pycache__", ".gradle", ".idea", "Pods", ".next", ".cache", ".terraform",
+    "vendor", "Vendor", "obj", "site-packages", ".m2", ".cargo", ".tmp-ktest",
+}
+LOCATE_MAX_DEPTH = 9
+LOCATE_MAX_DIRS = 30000
+LOCATE_BUDGET = 2.0
+LOCATE_LIMIT = 30
+LOCATE_CACHE_TTL = 60.0
+_LOCATE_CACHE = {}
+
+
+def _locate_search(base, rel, budget=LOCATE_BUDGET, max_dirs=LOCATE_MAX_DIRS):
+    """base 配下から rel に末尾一致するファイル・ディレクトリを探す。
+
+    浅い階層から順に見る（BFS）。件数と時間に上限を設け、重いディレクトリは除外する。
+    """
+    wanted = (rel or "").strip().strip("/")
+    if not wanted:
+        return [], False
+    parts = wanted.split("/")
+    name = parts[-1]
+    exact_only = len(parts) > 1
+    suffix = "/" + wanted
+    found = []
+    truncated = False
+    started = time.monotonic()
+    dirs = 0
+    queue = [(Path(base), 0)]
+    while queue:
+        if time.monotonic() - started > budget or dirs >= max_dirs:
+            truncated = True
+            break
+        current, depth = queue.pop(0)
+        dirs += 1
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if entry.name == name:
+                text = entry.path.replace(os.sep, "/")
+                if not exact_only or text.endswith(suffix):
+                    found.append((Path(entry.path), is_dir))
+                    if len(found) >= 200:
+                        truncated = True
+                        queue = []
+                        break
+            if is_dir and depth < LOCATE_MAX_DEPTH and entry.name not in LOCATE_SKIP:
+                queue.append((Path(entry.path), depth + 1))
+    return found, truncated
+
+
+def _rank_located(matches, session_dir, limit=LOCATE_LIMIT):
+    """セッションのディレクトリに近い順 → 浅い順 → 新しい順に並べる。"""
+    base_parts = str(session_dir or "").split(os.sep) if session_dir else []
+    ranked = []
+    for path, is_dir in matches:
+        prefix = 0
+        if base_parts:
+            try:
+                common = os.path.commonpath([str(session_dir), str(path)]).split(os.sep)
+            except (ValueError, OSError):
+                common = []
+            while prefix < min(len(base_parts), len(common)) and base_parts[prefix] == common[prefix]:
+                prefix += 1
+        try:
+            stat = path.stat()
+            mtime = int(stat.st_mtime)
+            size = stat.st_size
+        except OSError:
+            mtime = 0
+            size = 0
+        ranked.append({
+            "path": str(path),
+            "dir": bool(is_dir),
+            "mtime": mtime,
+            "size": size,
+            "_key": (-prefix, 1 if is_dir else 0, str(path).count(os.sep), -mtime, str(path)),
+        })
+    ranked.sort(key=lambda item: item["_key"])
+    for item in ranked:
+        item.pop("_key", None)
+    return ranked[:limit]
+
+
+def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
+    """チャットのパスを実在する場所に解決する。
+
+    1. セッションのディレクトリ／ワークスペース直下をそのまま試す
+    2. 見つからなければワークスペース配下を末尾一致で検索する
+    """
+    raw = (rel or "").strip()
+    result = {"matches": [], "searched": False, "truncated": False}
+    if not raw:
+        return result
+    workspace_path = Path(validate_directory(workspace)).resolve()
+    try:
+        session = Path(validate_directory(session_dir)).resolve()
+    except RelayError:
+        session = None
+    direct = []
+    target = Path(raw).expanduser()
+    if target.is_absolute():
+        try:
+            resolved = target.resolve()
+        except OSError:
+            resolved = None
+        if resolved and resolved.exists() and (resolved == workspace_path or workspace_path in resolved.parents):
+            direct.append((resolved, resolved.is_dir()))
+    else:
+        for base in (session, workspace_path):
+            if not base:
+                continue
+            try:
+                candidate = (base / raw).resolve()
+            except OSError:
+                continue
+            if not candidate.exists():
+                continue
+            if candidate != workspace_path and workspace_path not in candidate.parents:
+                continue
+            direct.append((candidate, candidate.is_dir()))
+    if direct:
+        result["matches"] = _rank_located(direct, session, limit)
+        return result
+    key = (str(workspace_path), raw)
+    now = time.monotonic()
+    cached = _LOCATE_CACHE.get(key)
+    if cached and now - cached[0] < LOCATE_CACHE_TTL:
+        found, truncated = cached[1], cached[2]
+    else:
+        found, truncated = _locate_search(workspace_path, raw)
+        _LOCATE_CACHE[key] = (now, found, truncated)
+        if len(_LOCATE_CACHE) > 200:
+            _LOCATE_CACHE.clear()
+    result["searched"] = True
+    result["truncated"] = truncated
+    result["matches"] = _rank_located(found, session, limit)
+    return result
 
 
 def list_files(root, rel):
@@ -6842,48 +6989,50 @@ async function goUpDir() {
   $("file-jump").value = fileUI.root;
   await renderFileTree();
 }
-async function goFilePath() {
-  // 入力欄のパスに直接移動する。ファイルが指定されたら親を開いてそのファイルを表示する。
-  const raw = ($("file-jump").value || "").trim();
-  if (!raw) return;
-  hideFilePreview();
-  $("filetext").value = "";
-  fileUI.root = raw;
-  fileUI.cwd = ".";
+async function showDirAt(abs) {
+  // 絶対パスのディレクトリを一覧に開く。失敗時は root を変えない。
+  const data = await api("/files?path=.&dir=" + encodeURIComponent(abs));
+  fileUI.root = data.root || abs;
+  fileUI.cwd = data.path;
   fileUI.file = null;
   fileUI.expanded = {};
+  renderFileKids($("filelist"), data.entries, data.path);
+  $("file-cwd").textContent = fileCwdLabel();
+  $("file-jump").value = fileUI.root;
+  fileStatus("");
+  return true;
+}
+async function goFilePath() {
+  // 入力欄のパスに直接移動する。ファイルが指定されたら親を開いてそのファイルを表示する。
+  // 戻り値は開けたかどうか（見つからないときの検索に使う）。
+  const raw = ($("file-jump").value || "").trim();
+  if (!raw) return false;
+  hideFilePreview();
+  $("filetext").value = "";
   try {
-    const data = await fetchFileEntries(".");
-    fileUI.cwd = data.path;
-    renderFileKids($("filelist"), data.entries, data.path);
-    $("file-cwd").textContent = fileCwdLabel();
-    $("file-jump").value = fileUI.root;
-    fileStatus("");
-    return;
+    return await showDirAt(raw);
   } catch (error) {
-    const slash = raw.replace(/\/+$/, "").lastIndexOf("/");
-    if (slash > 0 && /directory が存在しません|ファイルではありません/.test(error.message || "")) {
-      const parent = raw.slice(0, slash) || "/";
-      const rest = raw.slice(slash + 1);
-      try {
-        fileUI.root = parent;
-        fileUI.cwd = ".";
-        fileUI.file = null;
-        fileUI.expanded = {};
-        const data = await fetchFileEntries(".");
-        fileUI.cwd = data.path;
-        renderFileKids($("filelist"), data.entries, data.path);
-        $("file-cwd").textContent = fileCwdLabel();
-        $("file-jump").value = fileUI.root;
-        fileStatus("");
-        await openFile(rest);
-        return;
-      } catch (error2) {
-        fileStatus("失敗: " + error2.message);
-        return;
-      }
+    if (!/directory が存在しません|ファイルではありません|ディレクトリではありません/.test(error.message || "")) {
+      fileStatus("失敗: " + error.message);
+      return false;
     }
+  }
+  const clean = raw.replace(/\/+$/, "");
+  const slash = clean.lastIndexOf("/");
+  if (slash < 0) {
+    fileStatus("失敗: パスが不正です。");
+    return false;
+  }
+  const parent = slash === 0 ? "/" : clean.slice(0, slash);
+  const name = clean.slice(slash + 1);
+  try {
+    await showDirAt(parent);
+    fileUI.file = null;
+    await openFile(name);
+    return !!fileUI.file;
+  } catch (error) {
     fileStatus("失敗: " + error.message);
+    return false;
   }
 }
 function decorateFilePaths(container) {
@@ -6945,8 +7094,53 @@ function decorateFilePaths(container) {
     node.parentNode.replaceChild(frag, node);
   }
 }
+async function locateChatPath(path, dir) {
+  // セッションのディレクトリに無いパスでも、ワークスペース内から探して開けるようにする。
+  const query = "/locate?path=" + encodeURIComponent(path)
+    + (dir ? "&dir=" + encodeURIComponent(dir) : "");
+  try {
+    return await api(query, {}, 15000);
+  } catch (error) {
+    return {matches: []};
+  }
+}
+function renderPathMatches(query, matches) {
+  // セッションの外にしか候補が無いときは、一覧から選んでもらう。
+  const box = $("filelist");
+  box.textContent = "";
+  const head = document.createElement("div");
+  head.className = "muted";
+  head.textContent = "「" + query + "」の候補 " + matches.length + " 件（クリックで開く）";
+  box.appendChild(head);
+  for (const match of matches) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "fnode";
+    row.title = match.path;
+    const label = document.createElement("span");
+    label.className = "t";
+    label.textContent = (match.dir ? "📁 " : "📄 ") + match.path;
+    row.appendChild(label);
+    row.onclick = () => openLocatedMatch(match);
+    box.appendChild(row);
+  }
+  $("file-cwd").textContent = "検索結果";
+}
+async function openLocatedMatch(match) {
+  const parent = match.dir ? match.path : parentDir(match.path);
+  try {
+    await showDirAt(parent);
+    if (!match.dir) {
+      const name = parent === "/" ? match.path.slice(1) : match.path.slice(parent.length + 1);
+      await openFile(name);
+    }
+  } catch (error) {
+    fileStatus("失敗: " + error.message);
+  }
+}
 async function openChatPath(path) {
   // チャットのパスを、いまのセッションのディレクトリ基準でファイルパネルに開く。
+  // 見つからないときはワークスペース内を検索し、いちばん近い候補を開く。
   const dir = state.current && state.current.directory ? state.current.directory : "";
   const abs = chatPathAbs(path, dir);
   if (!abs) return;
@@ -6956,9 +7150,37 @@ async function openChatPath(path) {
     $("composerbox").style.display = "none";
     $("termbox").style.display = "none";
   }
-  $("file-jump").value = abs;
   usageRecordServer("ui:path-open");
-  await goFilePath();
+  $("file-jump").value = abs;
+  if (await goFilePath()) return;
+  fileStatus("「" + path + "」を検索中…");
+  const found = await locateChatPath(path, dir);
+  const matches = (found && found.matches) || [];
+  if (!matches.length) {
+    fileUI.file = null;
+    $("filetext").value = "";
+    fileStatus("「" + path + "」が見つかりません"
+      + (found && found.truncated ? "（一部のディレクトリのみ検索しました）" : "")
+      + "。セッションのディレクトリ: " + (dir || "(不明)"));
+    return;
+  }
+  // セッションのディレクトリ内に候補があればそれを優先する。
+  const prefix = dir ? dir.replace(/\/+$/, "") + "/" : "";
+  const local = prefix ? matches.filter((m) => m.path === dir || m.path.startsWith(prefix)) : [];
+  if (!local.length && matches.length > 1) {
+    renderPathMatches(path, matches);
+    fileStatus("「" + path + "」の候補が " + matches.length + " 件あります"
+      + (found && found.truncated ? "（一部のディレクトリのみ検索）" : ""));
+    return;
+  }
+  const pool = local.length ? local : matches;
+  await openLocatedMatch(pool[0]);
+  const note = [];
+  if (matches.length > 1) note.push("他に " + (matches.length - 1) + " 件の候補");
+  if (found && found.truncated) note.push("一部のディレクトリのみ検索しました");
+  if (note.length) {
+    fileStatus((document.getElementById("file-status").textContent || "") + " · " + note.join(" · "));
+  }
 }
 function fileRawUrl(rel) {
   let u = "/raw?path=" + encodeURIComponent(rel) + fileDirParam();
@@ -8302,6 +8524,11 @@ class Handler(BaseHTTPRequestHandler):
                         end = start + RANGE_MAX_BYTES - 1
                     self.send_file_bytes(raw[start:end + 1], mime, name, len(raw),
                                          content_range=(start, end), download=download)
+                return
+            if path == "/locate":
+                rel = (query.get("path") or [""])[0]
+                session = (query.get("dir") or [""])[0]
+                self.send_payload(200, locate_path(session, rel, self.server.directory))
                 return
             if path == "/files":
                 rel = (query.get("path") or [""])[0]

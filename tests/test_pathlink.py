@@ -1,5 +1,8 @@
+import importlib.machinery
+import importlib.util
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -7,6 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 START = "// --- chat paths (shared, testable) ---"
 END = "// --- /chat paths ---"
+loader = importlib.machinery.SourceFileLoader("baton_locate", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton_locate", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
 
 
 class ChatPathWiringTest(unittest.TestCase):
@@ -18,14 +25,89 @@ class ChatPathWiringTest(unittest.TestCase):
 
     def test_open_path_handler(self):
         for needle in ("function openChatPath(path)",
+                       "function locateChatPath(path, dir)",
+                       "function renderPathMatches(query, matches)",
+                       "function openLocatedMatch(match)",
                        "function decorateFilePaths(container)",
                        'usageRecordServer("ui:path-open")',
                        'id="files"'):
             self.assertIn(needle, SOURCE)
 
+    def test_locate_route(self):
+        self.assertIn('if path == "/locate":', SOURCE)
+        self.assertIn("def locate_path(session_dir, rel, workspace", SOURCE)
+        self.assertIn("def _locate_search(", SOURCE)
+
     def test_style(self):
         self.assertIn(".md .filepath", SOURCE)
         self.assertIn("cursor:pointer", SOURCE)
+
+
+class LocatePathTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.repo_a = self.root / "org" / "repo-a"
+        self.repo_b = self.root / "org" / "repo-b"
+        (self.repo_a / "src").mkdir(parents=True)
+        (self.repo_a / ".github" / "workflows").mkdir(parents=True)
+        (self.repo_b / "docs").mkdir(parents=True)
+        (self.repo_a / "src" / "a.ts").write_text("a", encoding="utf-8")
+        (self.repo_a / ".github" / "workflows" / "release.yml").write_text("r", encoding="utf-8")
+        (self.repo_b / "README.md").write_text("b", encoding="utf-8")
+        (self.repo_b / "docs" / "guide.md").write_text("g", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def locate(self, rel, session=None):
+        return baton.locate_path(str(session or self.repo_b), rel, str(self.root))
+
+    def test_direct_relative(self):
+        result = self.locate("README.md")
+        self.assertFalse(result["searched"])
+        self.assertEqual(result["matches"][0]["path"], str(self.repo_b / "README.md"))
+        self.assertFalse(result["matches"][0]["dir"])
+
+    def test_direct_directory(self):
+        result = self.locate("docs")
+        self.assertTrue(result["matches"][0]["dir"])
+        self.assertEqual(result["matches"][0]["path"], str(self.repo_b / "docs"))
+
+    def test_absolute_inside(self):
+        result = self.locate(str(self.repo_a / "src" / "a.ts"))
+        self.assertEqual(result["matches"][0]["path"], str(self.repo_a / "src" / "a.ts"))
+
+    def test_absolute_outside_rejected(self):
+        result = self.locate("/etc/passwd")
+        self.assertEqual(result["matches"], [])
+
+    def test_suffix_search(self):
+        # セッションのディレクトリには無いが、ワークスペース内の別リポジトリにある。
+        result = self.locate("src/a.ts")
+        self.assertTrue(result["searched"])
+        self.assertEqual(result["matches"][0]["path"], str(self.repo_a / "src" / "a.ts"))
+
+    def test_nested_suffix_search(self):
+        result = self.locate(".github/workflows/release.yml")
+        self.assertEqual(result["matches"][0]["path"],
+                         str(self.repo_a / ".github" / "workflows" / "release.yml"))
+
+    def test_basename_search_multiple(self):
+        result = self.locate("guide.md")
+        self.assertEqual(result["matches"][0]["path"], str(self.repo_b / "docs" / "guide.md"))
+
+    def test_missing(self):
+        result = self.locate("nope/never.ts")
+        self.assertEqual(result["matches"], [])
+        self.assertTrue(result["searched"])
+
+    def test_no_escape(self):
+        result = self.locate("../repo-a/src/a.ts")
+        # セッションの外だがワークスペース内なので解決してよい。
+        self.assertEqual(result["matches"][0]["path"], str(self.repo_a / "src" / "a.ts"))
+        outside = self.locate(str(self.repo_b / ".." / ".." / ".." / "etc" / "passwd"))
+        self.assertEqual(outside["matches"], [])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
