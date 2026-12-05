@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.168"
+VERSION = "0.10.169"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -891,9 +891,9 @@ def error_entry(message):
 
 
 LIVE_CHECK_SECONDS = 300
-BG_PROCESS_SECONDS = 1800
-# busy > idle がこの秒数より古ければ、OpenCode の書き損ねとみなして終了扱い。
-STALE_BUSY_SECONDS = 1800
+# /active に載るまでの猶予。busy > idle がこれより古ければ、失敗した run の
+# 書き残し（idle 未記録）とみなして終了扱いにする。
+STALE_BUSY_SECONDS = 90
 
 
 def session_has_live_work(session_id):
@@ -911,7 +911,7 @@ def session_has_live_work(session_id):
 
 
 def proc_stat_info(pid):
-    """/proc/<pid>/stat から (ppid, tty_nr)。読めなければ None。"""
+    """/proc/<pid>/stat から (ppid, tty_nr)。ゾンビ・読めないものは None。"""
     try:
         with open("/proc/{}/stat".format(pid), encoding="utf-8", errors="replace") as fp:
             text = fp.read()
@@ -919,6 +919,8 @@ def proc_stat_info(pid):
         return None
     try:
         after = text.rsplit(")", 1)[1].split()
+        if after[0] in ("Z", "X", "x"):
+            return None
         return int(after[1]), int(after[4])
     except (ValueError, IndexError):
         return None
@@ -941,6 +943,22 @@ def proc_cmdline(pid):
     except OSError:
         return ""
     return raw.decode("utf-8", "replace")
+
+
+def proc_session_id(pid):
+    """プロセスの OPENCODE_SESSION_ID。OpenCode が起動した作業プロセスだけが持つ。"""
+    try:
+        with open("/proc/{}/environ".format(pid), "rb") as fp:
+            raw = fp.read()
+    except OSError:
+        return None
+    for item in raw.split(b"\0"):
+        if item.startswith(b"OPENCODE_SESSION_ID="):
+            try:
+                return item.split(b"=", 1)[1].decode("utf-8", "replace")
+            except (IndexError, UnicodeDecodeError):
+                return None
+    return None
 
 
 def scan_processes(exclude_pids=()):
@@ -1004,27 +1022,31 @@ def is_oc_infra(cmdline):
     return any(mark in (cmdline or "") for mark in OC_INFRA_MARKERS)
 
 
-def session_has_bg_process(directory, procs, oc_pid, recent):
-    """directory 直下を cwd とする裏プロセスがあるか。
-    opencode 起動の子孫プロセスも、切り離し済みと同様に直近更新の
-    セッションに限る（置きっぱなしの開発サーバ等で永遠に実行中扱いに
-    しないため）。自前の基盤は除く。サブディレクトリのプロセスは
-    上位ディレクトリのセッションに付けない。"""
-    if not directory or not procs:
-        return False
-    if not recent:
-        return False
-    base = directory.rstrip("/") or "/"
-    for pid, (_, tty, cwd, cmd) in procs.items():
-        if cwd != base:
-            continue
+def session_live_owners(procs, oc_pid, directories, owner_of=None):
+    """各ディレクトリで動いている作業プロセスの所有セッション集合を返す。
+
+    同じディレクトリを複数のセッションが使うため、cwd の一致だけで
+    判定すると別セッションの置きっぱなしプロセスまで実行中に見える。
+    OpenCode が作業プロセスに付ける OPENCODE_SESSION_ID で正確に紐付ける。
+    所有が分からないプロセスは数えない（過検出より取りこぼしを選ぶ）。"""
+    owners = set()
+    if not procs:
+        return owners
+    dirs = {d.rstrip("/") or "/" for d in directories if d}
+    if not dirs:
+        return owners
+    owner_of = owner_of or proc_session_id
+    for pid, (_, _, cwd, cmd) in procs.items():
         if pid == oc_pid or is_oc_infra(cmd):
             continue
-        if oc_pid and is_descendant(pid, oc_pid, procs):
-            return True
-        if tty == 0:
-            return True
-    return False
+        if cwd not in dirs:
+            continue
+        if oc_pid and not is_descendant(pid, oc_pid, procs):
+            continue
+        sid = owner_of(pid)
+        if sid:
+            owners.add(sid)
+    return owners
 
 
 def disabled_model_keys():
@@ -9190,8 +9212,7 @@ class Handler(BaseHTTPRequestHandler):
                 sched_by_session.setdefault(sid, []).append(item)
         out = []
         procs = None
-        oc_pid = None
-        oc_checked = False
+        owners = None
         for session in sessions:
             running = session_is_running(session, active, now_ms)
             # OpenCode が完了を記録済みなら裏付け検査をしない
@@ -9204,20 +9225,17 @@ class Handler(BaseHTTPRequestHandler):
                 # 最近更新の停止中セッションだけ軽量検査する（sleep待機等の取りこぼし対策）。
                 if recent_msg and session_has_live_work(session.get("id")):
                     running = True
-                if not running:
-                    # バックグラウンドで動く長時間プロセス（学習等）があれば実行中とみなす。
-                    directory = (session.get("location") or {}).get("directory")
-                    if directory:
-                        if procs is None:
-                            procs = scan_processes(exclude_pids={os.getpid()})
-                        if procs:
-                            if not oc_checked:
-                                oc_checked = True
-                                oc_pid = opencode_server_pid()
-                            recent = (isinstance(updated, (int, float))
-                                      and 0 <= now_ms - updated <= BG_PROCESS_SECONDS * 1000)
-                            if session_has_bg_process(directory, procs, oc_pid, recent):
-                                running = True
+                if not running and recent_msg:
+                    # そのセッションが起動した裏プロセス（学習等）が生きていれば実行中。
+                    # 同じディレクトリの別セッションのプロセスは数えない。
+                    if owners is None:
+                        procs = scan_processes(exclude_pids={os.getpid()})
+                        oc_pid = opencode_server_pid()
+                        directories = [(s.get("location") or {}).get("directory")
+                                       for s in sessions]
+                        owners = session_live_owners(procs, oc_pid, directories)
+                    if session.get("id") in owners:
+                        running = True
             out.append(self.simplify_session(session, running, sched_by_session.get(session.get("id"))))
         return {"sessions": out}
 

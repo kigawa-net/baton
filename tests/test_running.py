@@ -166,47 +166,57 @@ class ListLiveTest(unittest.TestCase):
         import os
         import subprocess
         now_ms = int(time.time() * 1000)
+        env = dict(os.environ, OPENCODE_SESSION_ID="ses_9")
         with tempfile.TemporaryDirectory() as tmp:
             proc = subprocess.Popen(
-                ["sleep", "30"], cwd=tmp, start_new_session=True,
+                ["sleep", "30"], cwd=tmp, start_new_session=True, env=env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            orig = baton.opencode_server_pid
+            baton.opencode_server_pid = lambda: os.getpid()
             try:
                 self.assertTrue(wait_proc_cwd(proc.pid, tmp))
                 sessions = [{"id": "ses_9", "location": {"directory": tmp},
                              "time": {"busy": 0, "idle": 0,
-                                      "updated": now_ms - 10 * 60_000}}]
-                out, paths = self.run_list(sessions, [])
+                                      "updated": now_ms - 60_000}}]
+                out, _ = self.run_list(sessions, [])
                 self.assertTrue(out[0]["active"])
-                self.assertFalse(any("/message?" in p for p in paths))
             finally:
+                baton.opencode_server_pid = orig
+                proc.kill()
+                proc.wait()
+
+    def test_other_session_process_does_not_mark_running(self):
+        # 同じディレクトリで別セッションが起動したプロセスは実行中にしない。
+        import os
+        import subprocess
+        now_ms = int(time.time() * 1000)
+        env = dict(os.environ, OPENCODE_SESSION_ID="ses_other")
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                ["sleep", "30"], cwd=tmp, start_new_session=True, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            orig = baton.opencode_server_pid
+            baton.opencode_server_pid = lambda: os.getpid()
+            try:
+                self.assertTrue(wait_proc_cwd(proc.pid, tmp))
+                sessions = [{"id": "ses_9", "location": {"directory": tmp},
+                             "time": {"busy": 0, "idle": 0,
+                                      "updated": now_ms - 60_000}}]
+                out, _ = self.run_list(sessions, [])
+                self.assertFalse(out[0]["active"])
+            finally:
+                baton.opencode_server_pid = orig
                 proc.kill()
                 proc.wait()
 
     def test_old_session_orphan_does_not_mark_running(self):
-        import subprocess
-        now_ms = int(time.time() * 1000)
-        with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.Popen(
-                ["sleep", "30"], cwd=tmp, start_new_session=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                self.assertTrue(wait_proc_cwd(proc.pid, tmp))
-                sessions = [{"id": "ses_9", "location": {"directory": tmp},
-                             "time": {"busy": 0, "idle": 0,
-                                      "updated": now_ms - 3600_000}}]
-                out, _ = self.run_list(sessions, [])
-                self.assertFalse(out[0]["active"])
-            finally:
-                proc.kill()
-                proc.wait()
-
-    def test_opencode_descendant_requires_recent(self):
         import os
         import subprocess
         now_ms = int(time.time() * 1000)
+        env = dict(os.environ, OPENCODE_SESSION_ID="ses_9")
         with tempfile.TemporaryDirectory() as tmp:
             proc = subprocess.Popen(
-                ["sleep", "30"], cwd=tmp, start_new_session=True,
+                ["sleep", "30"], cwd=tmp, start_new_session=True, env=env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             orig = baton.opencode_server_pid
             baton.opencode_server_pid = lambda: os.getpid()
@@ -218,49 +228,93 @@ class ListLiveTest(unittest.TestCase):
                                       "updated": now_ms - 3600_000}}]
                 out, _ = self.run_list(sessions, [])
                 self.assertFalse(out[0]["active"])
-                # 直近更新なら従来通り実行中。
+            finally:
+                baton.opencode_server_pid = orig
+                proc.kill()
+                proc.wait()
+
+    def test_process_without_session_env_does_not_mark_running(self):
+        # OpenCode 由来と分からないプロセスは数えない。
+        import os
+        import subprocess
+        now_ms = int(time.time() * 1000)
+        env = {k: v for k, v in os.environ.items() if k != "OPENCODE_SESSION_ID"}
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                ["sleep", "30"], cwd=tmp, start_new_session=True, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            orig = baton.opencode_server_pid
+            baton.opencode_server_pid = lambda: os.getpid()
+            try:
+                self.assertTrue(wait_proc_cwd(proc.pid, tmp))
                 sessions = [{"id": "ses_9", "location": {"directory": tmp},
                              "time": {"busy": 0, "idle": 0,
                                       "updated": now_ms - 60_000}}]
                 out, _ = self.run_list(sessions, [])
-                self.assertTrue(out[0]["active"])
+                self.assertFalse(out[0]["active"])
             finally:
                 baton.opencode_server_pid = orig
                 proc.kill()
                 proc.wait()
 
 
-class BgProcessTest(unittest.TestCase):
-    def test_dir_match_exact_only(self):
-        procs = {10: (1, 0, "/a/b", ""), 11: (1, 0, "/a/b/c", ""), 12: (1, 0, "/x", "")}
-        self.assertTrue(baton.session_has_bg_process("/a/b", procs, None, True))
-        self.assertTrue(baton.session_has_bg_process("/a/b/", procs, None, True))
-        # サブディレクトリのプロセスは上位セッションに付けない（過検出の原因）。
-        self.assertFalse(baton.session_has_bg_process("/a", procs, None, True))
-        self.assertFalse(baton.session_has_bg_process("/a/bc", procs, None, True))
-        self.assertFalse(baton.session_has_bg_process(None, procs, None, True))
-        self.assertFalse(baton.session_has_bg_process("", procs, None, True))
-        self.assertFalse(baton.session_has_bg_process("/a/b", {}, None, True))
+class LiveOwnersTest(unittest.TestCase):
+    def owners(self, procs, oc_pid, dirs, mapping):
+        return baton.session_live_owners(
+            procs, oc_pid, dirs, owner_of=lambda pid: mapping.get(pid))
 
-    def test_recent_gate(self):
-        procs = {10: (1, 0, "/a/b", "")}
-        self.assertTrue(baton.session_has_bg_process("/a/b", procs, None, True))
-        self.assertFalse(baton.session_has_bg_process("/a/b", procs, None, False))
+    def test_attributes_by_env_not_directory(self):
+        procs = {100: (1, 0, "/", "init"),
+                 10: (100, 0, "/a/b", "train"),
+                 11: (100, 0, "/a/b", "docker push"),
+                 12: (100, 0, "/a/b/c", "sleep 30"),
+                 13: (100, 0, "/x", "sleep 30")}
+        mapping = {10: "ses_1", 11: "ses_2", 12: "ses_1", 13: "ses_3"}
+        # 同じディレクトリでも、所有セッションだけを返す。
+        self.assertEqual(self.owners(procs, 100, ["/a/b"], mapping),
+                         {"ses_1", "ses_2"})
+        # 末尾スラッシュは同じ扱い。
+        self.assertEqual(self.owners(procs, 100, ["/a/b/"], mapping),
+                         {"ses_1", "ses_2"})
+        # サブディレクトリのプロセスは上位ディレクトリに付けない。
+        self.assertEqual(self.owners(procs, 100, ["/a"], mapping), set())
 
-    def test_tty_gated_for_orphans(self):
-        procs = {10: (1, 5, "/a/b", "")}
-        self.assertFalse(baton.session_has_bg_process("/a/b", procs, None, True))
+    def test_unknown_owner_not_counted(self):
+        procs = {100: (1, 0, "/", "init"), 10: (100, 0, "/a", "x")}
+        self.assertEqual(self.owners(procs, 100, ["/a"], {}), set())
 
-    def test_descendant_requires_recent(self):
-        procs = {100: (1, 0, "/", "init"), 10: (100, 5, "/a/b", "train")}
-        self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, True))
-        self.assertFalse(baton.session_has_bg_process("/a/b", procs, 100, False))
+    def test_descendant_required(self):
+        procs = {100: (1, 0, "/", "init"),
+                 200: (1, 0, "/a", "x"),
+                 10: (200, 0, "/a", "x")}
+        mapping = {10: "ses_1", 200: "ses_2"}
+        self.assertEqual(self.owners(procs, 100, ["/a"], mapping), set())
+
+    def test_empty_inputs(self):
+        self.assertEqual(self.owners({}, 100, ["/a"], {}), set())
+        self.assertEqual(self.owners({10: (1, 0, "/a", "x")}, 100, [], {}), set())
+        self.assertEqual(self.owners({10: (1, 0, "/a", "x")}, 100, [None, ""], {}), set())
+
+    def test_infra_excluded(self):
+        procs = {100: (1, 0, "/", "init"),
+                 10: (100, 0, "/a", "opencode-pty helper"),
+                 11: (100, 0, "/a", "opencode serve --service"),
+                 12: (100, 0, "/a", "train")}
+        mapping = {10: "ses_1", 11: "ses_1", 12: "ses_2"}
+        self.assertEqual(self.owners(procs, 100, ["/a"], mapping), {"ses_2"})
 
     def test_stale_busy_is_not_running(self):
         now_ms = int(time.time() * 1000)
         old = now_ms - (baton.STALE_BUSY_SECONDS + 60) * 1000
         self.assertFalse(baton.session_is_running(
             {"id": "s1", "time": {"busy": old, "idle": old - 1000}}, set(), now_ms))
+
+    def test_old_busy_after_idle_is_not_running(self):
+        # 失敗した run の書き残し（10分前の busy > idle）は実行中にしない。
+        now_ms = int(time.time() * 1000)
+        self.assertFalse(baton.session_is_running(
+            {"id": "s1", "time": {"busy": now_ms - 600_000,
+                                  "idle": now_ms - 900_000}}, set(), now_ms))
 
     def test_has_finished(self):
         now_ms = int(time.time() * 1000)
@@ -271,17 +325,6 @@ class BgProcessTest(unittest.TestCase):
         self.assertFalse(baton.session_has_finished({"id": "s", "time": {}}))
         self.assertFalse(baton.session_has_finished(
             {"id": "s", "time": {"busy": "x", "idle": 1}}))
-
-    def test_oc_infra_excluded(self):
-        procs = {100: (1, 0, "/", "opencode serve"),
-                 101: (100, 0, "/a/b", "opencode-pty helper"),
-                 10: (101, 0, "/a/b", "sleep 30")}
-        # 自前の基盤（server本体・pty）は対象外。子孫のsleepは対象（直近更新に限る）。
-        self.assertTrue(baton.session_has_bg_process("/a/b", procs, 100, True))
-        self.assertFalse(baton.session_has_bg_process("/a/b", procs, 100, False))
-        procs_only_infra = {100: (1, 0, "/", "opencode serve"),
-                            101: (100, 0, "/a/b", "opencode-pty helper")}
-        self.assertFalse(baton.session_has_bg_process("/a/b", procs_only_infra, 100, True))
 
     def test_is_oc_infra(self):
         self.assertTrue(baton.is_oc_infra("/home/x/.opencode/bin/opencode serve --service"))
