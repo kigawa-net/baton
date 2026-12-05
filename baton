@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.152"
+VERSION = "0.10.153"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -732,19 +732,31 @@ RETRYABLE_HINTS = (
     ("timeout", "応答がタイムアウトしました。再送すると通ることがあります"),
     ("timed out", "応答がタイムアウトしました。再送すると通ることがあります"),
     ("overloaded", "プロバイダが混雑しています。少し待って再送してください"),
-    ("rate limit", "レート制限に達しました。少し待って再送してください"),
-    ("too many requests", "レート制限に達しました。少し待って再送してください"),
     ("econnreset", "接続が切れました。再送すると通ることがあります"),
+)
+
+# すぐには解決しない失敗。再送しても同じ結果になるため、案内だけ出す。
+BLOCKING_HINTS = (
+    ("usage limit", "利用上限に達しています。上限の回復を待つか、別のモデル・プランに切り替えてください"),
+    ("quota", "利用枠が不足しています。プランを確認してください"),
+    ("no balance", "残高が不足しています。プランを確認してください"),
+    ("insufficient", "残高・利用枠が不足しています。プランを確認してください"),
+    ("invalid api key", "APIキーが無効です。設定を確認してください"),
+    ("unauthorized", "認証に失敗しました。設定を確認してください"),
 )
 
 
 def error_hint(text, status):
     """再送で解決しうる失敗かどうかと、その案内を返す。"""
     lowered = str(text or "").lower()
+    for needle, hint in BLOCKING_HINTS:
+        if needle in lowered:
+            return False, hint
     for needle, hint in RETRYABLE_HINTS:
         if needle in lowered:
             return True, hint
-    if status in (429, 500, 502, 503, 504):
+    # 429 はレート制限・利用上限の両方があるため、文言で判断できないときだけ再送可とする。
+    if status in (500, 502, 503, 504):
         return True, "一時的なサーバーエラーの可能性があります。再送すると通ることがあります"
     return False, ""
 
@@ -5348,7 +5360,7 @@ function renderMessages(messages) {
     div.appendChild(body);
     renderAttachments(div, message);
     if (message.role === "question") appendQuestionUI(div, message);
-    if (message.role === "error" && message.retryable) {
+    if (message.role === "error" && (message.hint || message.retryable)) {
       const retry = document.createElement("div");
       retry.className = "erretry";
       if (message.hint) {
@@ -5357,12 +5369,14 @@ function renderMessages(messages) {
         hint.textContent = message.hint;
         retry.appendChild(hint);
       }
-      const btn = document.createElement("button");
-      btn.className = "secondary";
-      btn.textContent = "再送";
-      btn.title = "このエラーの直前の入力を送り直す";
-      btn.onclick = () => retryLastPrompt(message, btn);
-      retry.appendChild(btn);
+      if (message.retryable) {
+        const btn = document.createElement("button");
+        btn.className = "secondary";
+        btn.textContent = "再送";
+        btn.title = "このエラーの直前の入力を送り直す";
+        btn.onclick = () => retryLastPrompt(message, btn);
+        retry.appendChild(btn);
+      }
       div.appendChild(retry);
     }
     return div;

@@ -51,11 +51,22 @@ class ErrorHintTest(unittest.TestCase):
     def test_quota_is_not_retryable(self):
         retryable, hint = mod.error_hint("No balance", 402)
         self.assertFalse(retryable)
-        self.assertEqual(hint, "")
+        self.assertIn("残高", hint)
+
+    def test_usage_limit_is_not_retryable(self):
+        retryable, hint = mod.error_hint(
+            "OpenCode Go usage limit reached (weekly, resets in 1d 10h).", 429)
+        self.assertFalse(retryable)
+        self.assertIn("利用上限", hint)
 
     def test_overloaded(self):
         retryable, _ = mod.error_hint("Provider is overloaded", 200)
         self.assertTrue(retryable)
+
+    def test_unknown_429_has_no_retry(self):
+        retryable, hint = mod.error_hint("something odd", 429)
+        self.assertFalse(retryable)
+        self.assertEqual(hint, "")
 
 
 class ErrorEntryDisplayTest(unittest.TestCase):
@@ -76,14 +87,14 @@ class ErrorEntryDisplayTest(unittest.TestCase):
             "error": {"type": "provider.quota", "message": "No balance", "status": 402},
         })
         self.assertFalse(entry["retryable"])
-        self.assertEqual(entry["hint"], "")
+        self.assertIn("残高", entry["hint"])
         self.assertEqual(entry["detail"], "No balance")
 
 
 class RetryWiringTest(unittest.TestCase):
     def test_error_block_has_retry(self):
         self.assertIn("async function retryLastPrompt(errorMsg, button)", SOURCE)
-        self.assertIn("if (message.role === \"error\" && message.retryable)", SOURCE)
+        self.assertIn("if (message.role === \"error\" && (message.hint || message.retryable))", SOURCE)
         self.assertIn("btn.onclick = () => retryLastPrompt(message, btn);", SOURCE)
         self.assertIn('payload = {text, sessionID: state.current.id};', SOURCE)
         self.assertIn('"ui:retry": "失敗した入力の再送",', SOURCE)
