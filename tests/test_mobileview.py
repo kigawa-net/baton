@@ -71,5 +71,17 @@ console.log("mobileview OK");
         self.assertIn("mobileview OK", result.stdout)
 
 
+class MobileLayoutTest(unittest.TestCase):
+    def test_narrow_layout_does_not_widen_page(self):
+        # スマホ幅では一覧の最小幅で横に広がらない（右端がはみ出す不具合の回帰）。
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+        self.assertIn(".app { grid-template-columns:minmax(0,1fr); grid-template-rows:1fr;", source)
+        self.assertIn("aside { border-right:0; padding-bottom:env(safe-area-inset-bottom); min-width:0; }", source)
+        self.assertIn("body { overflow-x:hidden; }", source)
+        self.assertIn(".md pre { overflow-x:auto; }", source)
+        self.assertIn(".sessionrow { min-width:0; }", source)
+        self.assertIn(".composer { border-top:1px solid var(--line); padding:10px 14px 8px; display:grid; grid-template-columns:minmax(0,1fr);", source)
+
+
 if __name__ == "__main__":
     unittest.main()
