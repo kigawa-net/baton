@@ -80,6 +80,9 @@ class SessionPagingTest(unittest.TestCase):
 
 
 class MessagePagingTest(unittest.TestCase):
+    def setUp(self):
+        baton.MESSAGE_CACHE.clear()
+
     def handler(self):
         handler = object.__new__(baton.Handler)
         handler.server = SimpleNamespace(directory="/tmp")
@@ -125,6 +128,87 @@ class MessagePagingTest(unittest.TestCase):
         finally:
             baton.oc_request = orig
         self.assertEqual(len(out["messages"]), 1 + baton.MESSAGE_MAX_PAGES)
+
+class MessageCacheTest(unittest.TestCase):
+    def setUp(self):
+        baton.MESSAGE_CACHE.clear()
+
+    def handler(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        return handler
+
+    def _run(self, pages):
+        """pages: 呼び出し順のページ列（cursor 無しの呼び出しに先頭から返す）。"""
+        calls = []
+
+        def fake(method, path, body=None, timeout=120):
+            if "/message?" in path:
+                calls.append(path)
+            for needle, page in pages:
+                if needle and needle in path:
+                    return page
+            return pages[0][1]
+
+        orig = baton.oc_request
+        baton.oc_request = fake
+        try:
+            out = self.handler().list_messages({"sessionID": ["ses_1"], "limit": ["100"]})
+        finally:
+            baton.oc_request = orig
+        return out, calls
+
+    def test_second_call_fetches_head_only(self):
+        head1 = {"data": [{"type": "user", "id": "m2", "text": "b"},
+                          {"type": "user", "id": "m1", "text": "a"}],
+                 "cursor": {"next": "tok1"}}
+        tail = {"data": [{"type": "user", "id": "m0", "text": "z"}], "cursor": {}}
+        first, calls1 = self._run([("", head1), ("cursor=tok1", tail)])
+        self.assertEqual([m["id"] for m in first["messages"]], ["m0", "m1", "m2"])
+        self.assertEqual(len(calls1), 2)
+
+        # 2回目は先頭ページだけ（m2 が既知なので差分）。
+        baton.MESSAGE_CACHE.clear()
+        self._run([("", head1), ("cursor=tok1", tail)])
+        head2 = {"data": [{"type": "user", "id": "m3", "text": "c"},
+                          {"type": "user", "id": "m2", "text": "b"}],
+                 "cursor": {"next": "tok9"}}
+        second, calls2 = self._run([("", head2), ("cursor=tok1", tail), ("cursor=tok9", tail)])
+        self.assertEqual([m["id"] for m in second["messages"]], ["m0", "m1", "m2", "m3"])
+        self.assertEqual(len(calls2), 1)
+
+    def test_full_refetch_when_head_unknown(self):
+        head1 = {"data": [{"type": "user", "id": "m2", "text": "b"}],
+                 "cursor": {"next": "tok1"}}
+        tail = {"data": [{"type": "user", "id": "m1", "text": "a"}], "cursor": {}}
+        self._run([("", head1), ("cursor=tok1", tail)])
+        other = {"data": [{"type": "user", "id": "n9", "text": "x"}],
+                 "cursor": {"next": "tokA"}}
+        other_tail = {"data": [{"type": "user", "id": "n8", "text": "y"}], "cursor": {}}
+        out, calls = self._run([("", other), ("cursor=tokA", other_tail), ("cursor=tok1", tail)])
+        self.assertEqual([m["id"] for m in out["messages"]], ["n8", "n9"])
+        self.assertGreaterEqual(len(calls), 2)
+
+    def test_single_page_replaces_cache(self):
+        head1 = {"data": [{"type": "user", "id": "m2", "text": "b"}],
+                 "cursor": {"next": "tok1"}}
+        tail = {"data": [{"type": "user", "id": "m1", "text": "a"}], "cursor": {}}
+        self._run([("", head1), ("cursor=tok1", tail)])
+        shorter = {"data": [{"type": "user", "id": "m9", "text": "only"}], "cursor": {}}
+        out, _ = self._run([("", shorter)])
+        self.assertEqual([m["id"] for m in out["messages"]], ["m9"])
+
+    def test_revert_drops_cache(self):
+        cache = baton.MESSAGE_CACHE
+        cache["ses_1"] = {"messages": [], "ids": set(), "at": 0}
+        handler = self.handler()
+        orig = baton.oc_request
+        baton.oc_request = lambda *a, **k: {}
+        try:
+            handler.revert_clear("ses_1")
+        finally:
+            baton.oc_request = orig
+        self.assertNotIn("ses_1", cache)
 
 
 if __name__ == "__main__":

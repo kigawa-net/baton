@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.164"
+VERSION = "0.10.165"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -674,6 +674,105 @@ def make_dirs(root, rel):
 SESSION_MAX_PAGES = 10
 MESSAGE_MAX_PAGES = 30
 MESSAGE_ALL_MAX = 3000
+
+# --- message cache ---
+# /messages は開いている間ずっと呼ばれる。毎回全履歴（数百件×十数ページ）を
+# 取り直すと1回0.7秒かかるため、セッションごとに全履歴を保持し、
+# 先頭ページだけ取り直して差分マージする。
+MESSAGE_CACHE_MAX = 4
+MESSAGE_CACHE_TTL = 300  # 秒。古いキャッシュは全件取り直してズレを解消する
+MESSAGE_CACHE = {}
+MESSAGE_CACHE_LOCK = threading.Lock()
+
+
+def message_cache_get(session_id):
+    with MESSAGE_CACHE_LOCK:
+        entry = MESSAGE_CACHE.get(session_id)
+        return entry
+
+
+def message_cache_put(session_id, messages, full=False):
+    """重複を除いて新しい順のままキャッシュへ保存し、そのリストを返す。
+
+    full=True のとき（全件取得）だけ「全件を取り直した時刻」を更新する。
+    """
+    seen = set()
+    unique = []
+    for m in messages:
+        mid = m.get("id") if isinstance(m, dict) else None
+        if mid and mid in seen:
+            continue
+        if mid:
+            seen.add(mid)
+        unique.append(m)
+    unique = unique[:MESSAGE_ALL_MAX]
+    now = time.time()
+    with MESSAGE_CACHE_LOCK:
+        prev = MESSAGE_CACHE.get(session_id) or {}
+        MESSAGE_CACHE[session_id] = {
+            "messages": unique,
+            "ids": seen,
+            "at": now,
+            "fullAt": now if (full or not prev) else prev.get("fullAt", 0),
+        }
+        if len(MESSAGE_CACHE) > MESSAGE_CACHE_MAX:
+            order = sorted(MESSAGE_CACHE.items(), key=lambda kv: kv[1]["at"])
+            for key, _ in order[:len(MESSAGE_CACHE) - MESSAGE_CACHE_MAX]:
+                MESSAGE_CACHE.pop(key, None)
+    return unique
+
+
+def message_cache_drop(session_id):
+    with MESSAGE_CACHE_LOCK:
+        MESSAGE_CACHE.pop(session_id, None)
+
+
+def fetch_session_messages(session_id, limit):
+    """全メッセージを新しい順で返す。差分だけ取り直す。
+
+    - 先頭ページに既知の ID が混ざっていれば「追記だけ」とみなし、
+      新しい分を先頭に足して残りはキャッシュを使う。
+    - 先頭ページが丸ごと未知（巻き戻し・再生成など）なら全件取り直す。
+    """
+    params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
+    data = oc_request(
+        "GET", f"/api/session/{session_id}/message?" + params, timeout=30
+    )
+    head = list((data or {}).get("data") or [])
+    if not head:
+        return message_cache_put(session_id, [])
+    cursor = (data.get("cursor") or {}).get("next")
+    if not cursor:
+        # 次のページが無い＝全履歴がこの1ページに収まっている。
+        # 巻き戻し等で減った場合もここで正しく置き換わる。
+        return message_cache_put(session_id, head, full=True)
+    entry = message_cache_get(session_id)
+    if entry:
+        known = entry["ids"]
+        # 先頭ページのどれかが既知なら、キャッシュの先頭と連続している。
+        # 先頭ページを新しい版で置き換え、古い分はキャッシュから引き継ぐ。
+        if any(isinstance(m, dict) and m.get("id") in known for m in head):
+            # しばらく全件を取り直していないときは、取りこぼし
+            # （削除・巻き戻し）を解消するため全件取り直す。
+            fresh = time.time() - (entry.get("fullAt") or 0) < MESSAGE_CACHE_TTL
+            if fresh:
+                head_ids = {m.get("id") for m in head if isinstance(m, dict)}
+                rest = [m for m in entry["messages"] if m.get("id") not in head_ids]
+                return message_cache_put(session_id, head + rest)
+    messages = head
+    for _ in range(MESSAGE_MAX_PAGES):
+        if not cursor or len(messages) >= MESSAGE_ALL_MAX:
+            break
+        params = urllib.parse.urlencode({"limit": str(limit), "cursor": cursor})
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?" + params, timeout=30
+        )
+        page = list((data or {}).get("data") or [])
+        if not page:
+            break
+        messages.extend(page)
+        cursor = (data.get("cursor") or {}).get("next")
+    return message_cache_put(session_id, messages[:MESSAGE_ALL_MAX], full=True)
 
 
 def tool_is_live(part):
@@ -9294,12 +9393,14 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
             raise RelayError("sessionID の形式が不正です。", 400)
         oc_request("POST", f"/api/session/{session_id}/revert/commit", {}, timeout=60)
+        message_cache_drop(session_id)
         return {"sessionID": session_id, "ok": True}
 
     def revert_clear(self, session_id):
         if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
             raise RelayError("sessionID の形式が不正です。", 400)
         oc_request("DELETE", f"/api/session/{session_id}/revert", timeout=30)
+        message_cache_drop(session_id)
         return {"sessionID": session_id, "ok": True}
 
     def terminal_ws_route(self, query):
@@ -9455,28 +9556,16 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("sessionID が不正です。", 400)
         limit = int_param(query, "limit", 20, 1, 100)
         tail = bool((query.get("tail") or [""])[0])
-        params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
-        data = oc_request(
-            "GET", f"/api/session/{session_id}/message?" + params, timeout=30
-        )
-        messages = list((data or {}).get("data") or [])
-        # 100件で切れるためカーソルを辿って全件読む（無限ループ防止に上限あり）。
-        # OpenCode は cursor と order の併用を拒否するため、cursor 側には order を含めない。
-        # tail=1 のときは最新limit件だけを1ページで取り、全件は辿らない。
-        cursor = None if tail else (data.get("cursor") or {}).get("next")
-        for _ in range(MESSAGE_MAX_PAGES):
-            if not cursor or len(messages) >= MESSAGE_ALL_MAX:
-                break
-            params = urllib.parse.urlencode({"limit": str(limit), "cursor": cursor})
+        if tail:
+            # 回答待ち検知用。最新 limit 件だけを1ページで取る。
+            params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
             data = oc_request(
                 "GET", f"/api/session/{session_id}/message?" + params, timeout=30
             )
-            page = list((data or {}).get("data") or [])
-            if not page:
-                break
-            messages.extend(page)
-            cursor = (data.get("cursor") or {}).get("next")
-        messages = messages[:MESSAGE_ALL_MAX]
+            messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
+        else:
+            # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
+            messages = fetch_session_messages(session_id, limit)
         seen = set()
         unique = []
         for m in messages:
