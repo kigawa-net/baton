@@ -82,6 +82,13 @@ class LocatePathTest(unittest.TestCase):
         result = self.locate("/etc/passwd")
         self.assertEqual(result["matches"], [])
 
+    def test_absolute_wrong_hierarchy_falls_back_to_tail(self):
+        # AI が階層を間違えた絶対パスは、末尾 2 階層 → ファイル名で救済する。
+        result = self.locate("/home/nobody/organization/repo-a/src/a.ts")
+        self.assertEqual(result["matches"][0]["path"], str(self.repo_a / "src" / "a.ts"))
+        single = self.locate("/home/nobody/work/a.ts")
+        self.assertEqual(single["matches"][0]["path"], str(self.repo_a / "src" / "a.ts"))
+
     def test_suffix_search(self):
         # セッションのディレクトリには無いが、ワークスペース内の別リポジトリにある。
         result = self.locate("src/a.ts")

@@ -1372,6 +1372,16 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
     if direct:
         result["matches"] = _rank_located(direct, session, limit)
         return result
+    # 実在しない絶対パスは、AI が階層を間違えただけのことが多い。末尾 2 階層 →
+    # ファイル名だけ、の順に緩めて探す（候補は一覧に出して選べるようにする）。
+    queries = [raw]
+    if target.is_absolute():
+        parts = [part for part in target.parts if part not in ("/", "")]
+        for size in (2, 1):
+            if len(parts) >= size:
+                tail = "/".join(parts[-size:])
+                if tail not in queries:
+                    queries.append(tail)
     # セッションに近い場所から順に探し、見つかった時点で打ち切る。
     # 空振りでも打ち切り（truncated）ならキャッシュしない。冷却直後に
     # 「見つからない」を 60 秒引きずらないため。
@@ -1389,23 +1399,26 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
     found = []
     truncated = False
     now = time.monotonic()
-    for base, budget, max_dirs in roots:
-        key = (str(base), raw, budget, max_dirs)
-        cached = _LOCATE_CACHE.get(key)
-        if cached and now - cached[0] < LOCATE_CACHE_TTL:
-            hits, cut = cached[1], cached[2]
-        else:
-            hits, cut = _locate_search(base, raw, budget, max_dirs)
-            if hits or not cut:
-                _LOCATE_CACHE[key] = (now, hits, cut)
-                if len(_LOCATE_CACHE) > 200:
-                    _LOCATE_CACHE.clear()
-        result["searched"] = True
-        if hits:
-            found = hits
-            truncated = cut
+    for query in queries:
+        if found:
             break
-        truncated = truncated or cut
+        for base, budget, max_dirs in roots:
+            key = (str(base), query, budget, max_dirs)
+            cached = _LOCATE_CACHE.get(key)
+            if cached and now - cached[0] < LOCATE_CACHE_TTL:
+                hits, cut = cached[1], cached[2]
+            else:
+                hits, cut = _locate_search(base, query, budget, max_dirs)
+                if hits or not cut:
+                    _LOCATE_CACHE[key] = (now, hits, cut)
+                    if len(_LOCATE_CACHE) > 200:
+                        _LOCATE_CACHE.clear()
+            result["searched"] = True
+            if hits:
+                found = hits
+                truncated = cut
+                break
+            truncated = truncated or cut
     result["truncated"] = truncated
     result["matches"] = _rank_located(found, session, limit)
     return result
@@ -5080,8 +5093,8 @@ function renderInline(source) {
     if (/^https?:/i.test(link.href)) {
       return '<a href="' + link.href + '" target="_blank" rel="noopener noreferrer">' + link.label + "</a>";
     }
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(link.href)) {
-      // mailto: などのスキームはリンクにしない（安全のため文字列のまま）。
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i.test(link.href)) {
+      // mailto: やページ内アンカーはリンクにしない（飛び先が無く、誤クリックになる）。
       return link.label;
     }
     // 相対パスはファイルパネルで開けるリンクにする（クリック処理は decorateFilePaths）。

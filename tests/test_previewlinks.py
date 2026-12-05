@@ -69,6 +69,7 @@ const html = renderInline("[doc](sub/a.md) と [web](https://example.com/x)");
 if (html.indexOf('data-mdpath="sub/a.md"') < 0) { console.error(html); process.exit(1); }
 if (html.indexOf('href="https://example.com/x"') < 0) { console.error(html); process.exit(1); }
 if (renderInline("[m](mailto:a@b)").indexOf("mailto:") >= 0) { console.error("mailto leaked"); process.exit(1); }
+if (renderInline("[toc](#概要)").indexOf("href") >= 0) { console.error("anchor became a link"); process.exit(1); }
 console.log("inline OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
