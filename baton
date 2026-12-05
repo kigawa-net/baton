@@ -16,6 +16,7 @@ import argparse
 import base64
 import datetime
 import fcntl
+import gzip
 import hashlib
 import hmac
 import json
@@ -41,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.158"
+VERSION = "0.10.159"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -8065,6 +8066,10 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------- helpers
 
+    def accepts_gzip(self):
+        value = str(self.headers.get("Accept-Encoding") or "").lower()
+        return "gzip" in value
+
     def send_payload(self, status, payload, content_type="application/json; charset=utf-8"):
         if isinstance(payload, (dict, list)):
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -8072,16 +8077,29 @@ class Handler(BaseHTTPRequestHandler):
             raw = payload
         else:
             raw = str(payload).encode("utf-8")
+        # HTML/JSON は大きいことが多いので、対応クライアントには gzip で返す。
+        # 小さい応答は圧縮しても得しないため素のまま。
+        compressed = False
+        if len(raw) >= 1024 and self.accepts_gzip() and (
+                content_type.startswith("application/json") or content_type.startswith("text/")):
+            raw = gzip.compress(raw, 6)
+            compressed = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
+        vary = []
+        if compressed:
+            self.send_header("Content-Encoding", "gzip")
+            vary.append("Accept-Encoding")
         origin = self.headers.get("Origin")
         allowed = self.server.cors
         if origin and ("*" in allowed or origin in allowed):
             self.send_header("Access-Control-Allow-Origin", origin if origin in allowed else "*")
-            self.send_header("Vary", "Origin")
+            vary.append("Origin")
+        if vary:
+            self.send_header("Vary", ", ".join(vary))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(raw)
