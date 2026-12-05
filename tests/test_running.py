@@ -70,17 +70,27 @@ class LiveToolTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             handler.server = SimpleNamespace(directory=tmp)
             orig = baton.oc_request
+
+            def fake(active, messages):
+                def call(method, path, body=None, timeout=120):
+                    if path == "/api/session/active":
+                        return {"data": {sid: {} for sid in active}}
+                    return {"data": messages}
+                return call
+
+            stale = [{"type": "assistant", "id": "m1", "content": [tool_part()]}]
             try:
-                baton.oc_request = lambda method, path, body=None, timeout=120: {
-                    "data": [{"type": "assistant", "id": "m1",
-                              "content": [tool_part()]}]}
-                view = handler.list_messages({"sessionID": ["ses_1"]})
-                self.assertTrue(view["running"])
-                baton.oc_request = lambda method, path, body=None, timeout=120: {
-                    "data": [{"type": "assistant", "id": "m1",
-                              "content": [tool_part(status="completed", executed=True)]}]}
-                view = handler.list_messages({"sessionID": ["ses_1"]})
-                self.assertFalse(view["running"])
+                # /active に居れば実行中。
+                baton.oc_request = fake({"ses_1"}, stale)
+                self.assertTrue(handler.list_messages({"sessionID": ["ses_1"]})["running"])
+                # 終了済みでツールが running のまま残っていても実行中にしない。
+                baton.oc_request = fake(set(), stale)
+                self.assertFalse(handler.list_messages({"sessionID": ["ses_1"]})["running"])
+                # /active に居れば、ツールの状態に関係なく実行中。
+                done = [{"type": "assistant", "id": "m1",
+                         "content": [tool_part(status="completed", executed=True)]}]
+                baton.oc_request = fake({"ses_1"}, done)
+                self.assertTrue(handler.list_messages({"sessionID": ["ses_1"]})["running"])
             finally:
                 baton.oc_request = orig
 

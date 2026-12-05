@@ -90,7 +90,7 @@ class BatonTest(unittest.TestCase):
         self.fake([("/api/session/ses_test0001/message", {"data": [
             {"id": "m2", "type": "assistant", "content": [{"type": "text", "text": "reply"}]},
             {"id": "m1", "type": "user", "text": "hello", "files": []},
-        ]})])
+        ]}), ("/api/session/active", {"data": {}})])
         result = self.handler("/tmp").list_messages({"sessionID": ["ses_test0001"], "limit": ["10"]})
         self.assertEqual([m["role"] for m in result["messages"]], ["user", "assistant"])
         self.assertEqual(result["messages"][0]["text"], "hello")
@@ -100,7 +100,7 @@ class BatonTest(unittest.TestCase):
         self.fake([("/api/session/ses_test0001/message", {"data": [
             {"id": "m2", "type": "assistant", "content": [{"type": "text", "text": "reply"}]},
             {"id": "m1", "type": "user", "text": "hello", "files": [{"uri": "file:///tmp/a"}]},
-        ]})])
+        ]}), ("/api/session/active", {"data": {}})])
         result = self.handler("/tmp").list_messages({"sessionID": ["ses_test0001"], "limit": ["10"]})
         self.assertEqual(result["messages"][0]["role"], "user")
         self.assertEqual(result["messages"][0]["text"], "hello")

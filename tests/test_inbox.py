@@ -66,6 +66,8 @@ class InboxTest(unittest.TestCase):
         orig = baton.oc_request
 
         def fake(method, path, body=None, timeout=120):
+            if path == "/api/session/active":
+                return {"data": {}}
             if path.startswith("/api/session/ses_1/message"):
                 return {"data": []}
             if path == "/api/session/ses_1/inbox":
