@@ -102,6 +102,11 @@ class LocatePathTest(unittest.TestCase):
         self.assertEqual(result["matches"], [])
         self.assertTrue(result["searched"])
 
+    def test_home_relative(self):
+        # ~/... はサーバー側でホームに展開して探す。
+        result = self.locate("~/.config/opencode/NOTES.md")
+        self.assertIn("matches", result)
+
     def test_no_escape(self):
         result = self.locate("../repo-a/src/a.ts")
         # セッションの外だがワークスペース内なので解決してよい。
@@ -144,9 +149,16 @@ check("number", chatPathToken("0.10.154"), null);
 check("fraction", chatPathToken("1/2"), null);
 check("hostport", chatPathToken("example.com:8080"), null);
 check("bare-word", chatPathToken("baton"), null);
-check("home", chatPathToken("~/x.ts"), null);
+check("home", chatPathToken("~/x.ts"), "~/x.ts");
 check("space", chatPathToken("a b/c.ts"), null);
 check("nonsense", chatPathToken("foo:bar/baz.ts"), null);
+check("git-internal", chatPathToken("/home/a/.git"), null);
+check("git-head", chatPathToken(".git/HEAD"), null);
+check("node-modules", chatPathToken("node_modules/x/index.js"), null);
+check("model-name", chatPathToken("gpt-5.4"), null);
+check("model-name-plain", chatPathToken("gpt-5.4", true), null);
+check("home-rel", chatPathToken("~/.config/opencode/NOTES.md"), "~/.config/opencode/NOTES.md");
+check("dotfile", chatPathToken(".gitignore"), ".gitignore");
 check("plain-prose", chatPathToken("windows/unix", true), null);
 check("plain-dir-word", chatPathToken("apps/desktop", true), null);
 check("plain-dir-slash", chatPathToken("docs/", true), "docs/");
@@ -165,6 +177,7 @@ console.log("chatpath OK");
 check("rel", chatPathAbs("src/a.ts", "/home/u/proj"), "/home/u/proj/src/a.ts");
 check("slash", chatPathAbs("./src/a.ts", "/home/u/proj/"), "/home/u/proj/src/a.ts");
 check("abs", chatPathAbs("/abs/x", "/home/u"), "/abs/x");
+check("home", chatPathAbs("~/x.md", "/home/u"), "~/x.md");
 check("nodir", chatPathAbs("x", ""), "x");
 check("empty", chatPathAbs("", "/home/u"), "");
 console.log("chatpath OK");
