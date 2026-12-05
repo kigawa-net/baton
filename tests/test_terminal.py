@@ -172,5 +172,52 @@ console.log("termclosereason OK");
         self.assertIn("termclosereason OK", result.stdout)
 
 
+class RelayTest(unittest.TestCase):
+    def test_output_after_input_is_delivered_without_more_keys(self):
+        # 入力の直後に出る出力（コマンド結果）が、次のキー入力を待たずに届くこと。
+        # 以前は PTY 出力を1回読んだあとクライアント入力を無条件に待っていたため、
+        # 結果が次の打鍵まで届かず「ターミナルが固まった」ように見えていた。
+        import select as select_mod
+        import socket
+        import tempfile
+        import threading
+        import time
+
+        srv, cli = socket.socketpair()
+        real_spawn = baton.spawn_pty
+        baton.spawn_pty = lambda directory, argv, cols=80, rows=24: real_spawn(
+            tempfile.gettempdir(), ["/bin/sh", "-c", "read x; printf 'GOT-%s' \"$x\""]
+        )
+        thread = threading.Thread(
+            target=baton.run_terminal_session, args=(srv, tempfile.gettempdir(), 80, 24), daemon=True
+        )
+        try:
+            thread.start()
+            cli.sendall(masked_frame(0x2, b"hi\n"))
+            cli.settimeout(5)
+            data = b""
+            deadline = time.time() + 5
+            while time.time() < deadline and b"GOT-hi" not in data:
+                try:
+                    chunk = cli.recv(65536)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+            self.assertIn(b"GOT-hi", data)
+        finally:
+            baton.spawn_pty = real_spawn
+            try:
+                cli.close()
+            except OSError:
+                pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+            thread.join(timeout=3)
+
+
 if __name__ == "__main__":
     unittest.main()

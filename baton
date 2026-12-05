@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.160"
+VERSION = "0.10.161"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -2259,17 +2259,6 @@ def run_terminal_session(sock, directory, cols=80, rows=24):
     try:
         while True:
             waiting, _, _ = select.select([sock, master], [], [], 30)
-            if master in waiting:
-                try:
-                    data = os.read(master, WS_MAX_OUT)
-                except OSError:
-                    break
-                if not data:
-                    break
-                try:
-                    sock.sendall(ws_encode(0x2, data))
-                except OSError:
-                    break
             if not waiting:
                 # 誰も喋らないときは ping で生存確認する。
                 try:
@@ -2277,46 +2266,63 @@ def run_terminal_session(sock, directory, cols=80, rows=24):
                 except OSError:
                     break
             else:
-                try:
-                    opcode, payload, buf = ws_recv_frame(sock, buf)
-                except WSProtoError as error:
+                # PTY の出力を先に流す。以前はここでクライアント入力を
+                # 無条件に待っていたため、コマンド結果が次のキー入力まで
+                # 配送されず、ターミナルが固まったように見えていた。
+                if master in waiting:
                     try:
-                        sock.sendall(ws_encode(0x8, struct.pack(">H", error.code)))
-                    except OSError:
-                        pass
-                    break
-                if opcode is None or opcode == 0x8:
-                    try:
-                        sock.sendall(ws_encode(0x8, payload[:2] if payload else b""))
-                    except OSError:
-                        pass
-                    break
-                if opcode == 0x9:
-                    try:
-                        sock.sendall(ws_encode(0xA, payload))
+                        data = os.read(master, WS_MAX_OUT)
                     except OSError:
                         break
-                elif opcode == 0xA:
-                    pass
-                elif opcode == 0x1:
+                    if not data:
+                        break
                     try:
-                        control = json.loads(payload.decode("utf-8", "replace"))
-                    except ValueError:
-                        continue
-                    size = control.get("resize") if isinstance(control, dict) else None
-                    if isinstance(size, dict):
-                        cols = clamp_int(size.get("cols"), cols, 10, 300)
-                        rows = clamp_int(size.get("rows"), rows, 5, 100)
+                        sock.sendall(ws_encode(0x2, data))
+                    except OSError:
+                        break
+                # 入力があるときだけ読む（buf に残ったフレームも先に処理する）。
+                if buf or sock in waiting:
+                    try:
+                        opcode, payload, buf = ws_recv_frame(sock, buf)
+                    except WSProtoError as error:
                         try:
-                            set_winsize(master, cols, rows)
-                            os.killpg(pid, signal.SIGWINCH)
+                            sock.sendall(ws_encode(0x8, struct.pack(">H", error.code)))
                         except OSError:
                             pass
-                elif opcode == 0x2:
-                    try:
-                        os.write(master, payload)
-                    except OSError:
                         break
+                    if opcode is None or opcode == 0x8:
+                        try:
+                            sock.sendall(ws_encode(0x8, payload[:2] if payload else b""))
+                        except OSError:
+                            pass
+                        break
+                    if opcode == 0x9:
+                        try:
+                            sock.sendall(ws_encode(0xA, payload))
+                        except OSError:
+                            break
+                    elif opcode == 0xA:
+                        pass
+                    elif opcode == 0x1:
+                        try:
+                            control = json.loads(payload.decode("utf-8", "replace"))
+                        except ValueError:
+                            pass
+                        else:
+                            size = control.get("resize") if isinstance(control, dict) else None
+                            if isinstance(size, dict):
+                                cols = clamp_int(size.get("cols"), cols, 10, 300)
+                                rows = clamp_int(size.get("rows"), rows, 5, 100)
+                                try:
+                                    set_winsize(master, cols, rows)
+                                    os.killpg(pid, signal.SIGWINCH)
+                                except OSError:
+                                    pass
+                    elif opcode == 0x2:
+                        try:
+                            os.write(master, payload)
+                        except OSError:
+                            break
             # 子が死んでいたら残りを流して抜ける。
             try:
                 done, _ = os.waitpid(pid, os.WNOHANG)
@@ -6822,12 +6828,11 @@ function connectTerm() {
   disconnectTerm();
   termStatus("接続中…");
   $("term-cwd").textContent = termCwdLabel();
-  termUI.term.writeln("接続中…");
   const ws = new WebSocket(termWsUrl());
   ws.binaryType = "arraybuffer";
   termUI.ws = ws;
   ws.onopen = () => {
-    termStatus("接続中");
+    termStatus("接続済み");
     $("term-conn").textContent = "切断";
     sendTermResize();
   };
