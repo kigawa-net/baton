@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.165"
+VERSION = "0.10.166"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -5229,6 +5229,9 @@ const CHAT_PATH_TRAIL = /[）)」』】〉》\]\},.;:!?、。：；'"“”‘�
 const CHAT_HOST_TLDS = /^(?:com|net|org|jp|co|io|dev|ai|app|me|local|email|example)$/i;
 // VCS・依存の内部パスはリンクにしない（開いても意味がない）。
 const CHAT_PATH_SKIP = /(?:^|\/)(?:\.git|\.hg|\.svn|node_modules|__pycache__)(?:\/|$)/;
+// 本文でそのままファイル扱いしてよい拡張子（document.hidden のような
+// コードのプロパティを拾わないため）。
+const CHAT_FILE_EXTS = /^(?:md|markdown|txt|text|json|jsonc|json5|ya?ml|toml|ini|cfg|conf|env|ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|kt|kts|java|scala|cs|c|h|cpp|hpp|sh|bash|zsh|fish|ps1|bat|css|scss|sass|less|html?|xhtml|xml|svg|sql|proto|graphql|gql|lock|log|csv|tsv|pdf|png|jpe?g|gif|webp|avif|ico|bmp|mp4|webm|mov|mp3|wav|ogg|m4a|opus|flac|zip|gz|tgz|tar|xz|7z|dmg|exe|apk|aab|jar|wasm|gradle|properties|mod|sum|tf|tfvars|hcl|nix|vue|svelte|astro|ipynb|diff|patch|plist|service|timer|desktop|rules|cmake)$/i;
 
 function chatPathToken(value, plain) {
   // 1 つのトークンがファイルパスなら、行番号を落としたパスを返す。違えば null。
@@ -5259,8 +5262,9 @@ function chatPathToken(value, plain) {
   }
   if (CHAT_PATH_SKIP.test(path)) return null;
   // 拡張子は英字で始まるものだけ（gpt-5.4 のようなモデル名を拾わない）。
-  const looksFile = /^[^\s/]+\.[A-Za-z][A-Za-z0-9_-]{0,11}$/.test(base)
-    || /^\.[A-Za-z0-9_][\w.-]*$/.test(base);  // .gitignore などのドットファイル
+  const ext = (base.match(/\.([A-Za-z][A-Za-z0-9_-]{0,11})$/) || [])[1] || "";
+  const dottedFile = /^\.[A-Za-z0-9_][\w.-]*$/.test(base);  // .gitignore など
+  const looksFile = !!ext || dottedFile;
   const looksDir = path.endsWith("/");
   const dotted = path.startsWith(".") || path.includes("/.");
   const strict = plain && /^[\x00-\x7f]*$/.test(path);
@@ -5269,9 +5273,15 @@ function chatPathToken(value, plain) {
     if (!looksFile && !(locMatched && /[A-Za-z_][\w.-]*$/.test(base))) return null;
     // 本文の velink.app のようなドメインをファイルにしない。
     if (strict && !locMatched && CHAT_HOST_TLDS.test(base.split(".").pop() || "")) return null;
+    // 本文では既知の拡張子だけをファイルとみなす（document.hidden を除外）。
+    if (strict && ext && !locMatched && !CHAT_FILE_EXTS.test(ext)) return null;
   } else if (strict && !looksFile && !looksDir && !dotted) {
     // 本文では windows/unix のような普通の言葉をリンクにしない。
     return null;
+  } else if (strict && looksDir && !looksFile) {
+    // 末尾がスラッシュの単なる言葉（Ctrl/ など）を除く。
+    const last = path.replace(/\/+$/, "").split("/").pop() || "";
+    if (!/[._\-\d]/.test(last) && last !== last.toLowerCase()) return null;
   }
   return path;
 }

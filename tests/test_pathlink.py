@@ -176,6 +176,13 @@ check("plain-domain-ok", chatPathToken("velink.app", false), "velink.app");
 check("code-prose", chatPathToken("windows/unix", true), null);
 check("code-domain", chatPathToken("velink.app", true), null);
 check("code-endpoint", chatPathToken("/healthz", true), null);
+check("prop-hidden", chatPathToken("document.hidden", true), null);
+check("prop-ready", chatPathToken("readyState.open", true), null);
+check("ctrl-dir", chatPathToken("Ctrl/", true), null);
+check("real-dir", chatPathToken("merge/dirty/", true), "merge/dirty/");
+check("real-dir2", chatPathToken("src/app/", true), "src/app/");
+check("keep-code-icon", chatPathToken("icon.png", true), "icon.png");
+check("keep-code-web", chatPathToken("index.html", true), "index.html");
 console.log("chatpath OK");
 ''')
 
