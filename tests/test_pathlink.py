@@ -69,6 +69,8 @@ check("plain-dir-word", chatPathToken("apps/desktop", true), null);
 check("plain-dir-slash", chatPathToken("docs/", true), "docs/");
 check("plain-file", chatPathToken("apps/desktop/Cargo.toml", true), "apps/desktop/Cargo.toml");
 check("plain-hidden", chatPathToken(".github/workflows", true), ".github/workflows");
+check("plain-domain", chatPathToken("velink.app", true), null);
+check("plain-domain-ok", chatPathToken("velink.app", false), "velink.app");
 check("code-prose", chatPathToken("windows/unix"), "windows/unix");
 console.log("chatpath OK");
 ''')
