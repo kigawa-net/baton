@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.151"
+VERSION = "0.10.152"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -700,6 +700,55 @@ def message_time(message):
         return 0
 
 
+def clean_error_text(raw):
+    """プロバイダの入れ子 JSON から表示用の文言を取り出す。
+
+    OpenCode は `{"error":{"message":...}}` を文字列のまま message に入れることがある。
+    そのまま出すと読みにくいので、内側の message を数段まで剥がす。
+    """
+    text = str(raw or "").strip()
+    for _ in range(4):
+        if not text.startswith("{"):
+            break
+        try:
+            data = json.loads(text)
+        except ValueError:
+            break
+        if not isinstance(data, dict):
+            break
+        inner = data.get("error")
+        if isinstance(inner, dict) and inner.get("message"):
+            text = str(inner.get("message")).strip()
+            continue
+        if isinstance(inner, str) and inner.strip():
+            text = inner.strip()
+            continue
+        break
+    return text
+
+
+RETRYABLE_HINTS = (
+    ("did not arrive in time", "プロバイダにリクエストが届きませんでした（一時的な失敗）。再送すると通ることがあります"),
+    ("timeout", "応答がタイムアウトしました。再送すると通ることがあります"),
+    ("timed out", "応答がタイムアウトしました。再送すると通ることがあります"),
+    ("overloaded", "プロバイダが混雑しています。少し待って再送してください"),
+    ("rate limit", "レート制限に達しました。少し待って再送してください"),
+    ("too many requests", "レート制限に達しました。少し待って再送してください"),
+    ("econnreset", "接続が切れました。再送すると通ることがあります"),
+)
+
+
+def error_hint(text, status):
+    """再送で解決しうる失敗かどうかと、その案内を返す。"""
+    lowered = str(text or "").lower()
+    for needle, hint in RETRYABLE_HINTS:
+        if needle in lowered:
+            return True, hint
+    if status in (429, 500, 502, 503, 504):
+        return True, "一時的なサーバーエラーの可能性があります。再送すると通ることがあります"
+    return False, ""
+
+
 def error_entry(message):
     """失敗した応答を表示用に整形する。該当しなければ None。"""
     if not isinstance(message, dict):
@@ -722,8 +771,11 @@ def error_entry(message):
     model = message.get("model") or {}
     who = "（{}）".format(model.get("id")) if isinstance(model, dict) and model.get("id") else ""
     prefix = "[{}] ".format(err.get("status")) if err.get("status") else ""
-    return {"role": "error", "id": message.get("id"), "detail": err.get("message"),
-            "text": "{}リクエストが失敗しました{}: {}".format(prefix, who, err.get("message"))}
+    detail = clean_error_text(err.get("message"))
+    retryable, hint = error_hint(detail, err.get("status"))
+    return {"role": "error", "id": message.get("id"), "detail": detail,
+            "retryable": retryable, "hint": hint,
+            "text": "{}リクエストが失敗しました{}: {}".format(prefix, who, detail)}
 
 
 LIVE_CHECK_SECONDS = 300
@@ -2761,6 +2813,8 @@ INDEX_HTML = r"""<!doctype html>
   .msg.assistant { border-left:3px solid var(--blue); }
   .msg.question { border-left:3px solid var(--danger); }
   .msg.error { border-left:3px solid var(--danger); background:#2a1f22; }
+  .msg.error .erretry { margin-top:6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .msg.error .erretry .muted { flex:1 1 240px; font-size:12px; }
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
   .qopts button { width:auto; font-size:12px; }
   .qopts button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); background:#2b352b; }
@@ -3927,7 +3981,8 @@ function msgDivKey(m) {
 function msgDivSig(m, group) {
   const list = group || [m];
   return list.map((q) => [q.role, q.id, q.index == null ? "" : q.index, q.header || "", q.text || "",
-    q.pending ? "1" : "0", ((q.options || []).map((o) => o.label || "")).join(","),
+    q.pending ? "1" : "0", q.retryable ? "1" : "0", q.hint || "",
+    ((q.options || []).map((o) => o.label || "")).join(","),
     q.files || 0, ((q.attachments || []).map((a) => (a.name || "") + ":" + (a.mime || "") + ":" + (a.size || 0))).join(",")
   ].join("|")).join("\n");
 }
@@ -5293,6 +5348,23 @@ function renderMessages(messages) {
     div.appendChild(body);
     renderAttachments(div, message);
     if (message.role === "question") appendQuestionUI(div, message);
+    if (message.role === "error" && message.retryable) {
+      const retry = document.createElement("div");
+      retry.className = "erretry";
+      if (message.hint) {
+        const hint = document.createElement("div");
+        hint.className = "muted";
+        hint.textContent = message.hint;
+        retry.appendChild(hint);
+      }
+      const btn = document.createElement("button");
+      btn.className = "secondary";
+      btn.textContent = "再送";
+      btn.title = "このエラーの直前の入力を送り直す";
+      btn.onclick = () => retryLastPrompt(message, btn);
+      retry.appendChild(btn);
+      div.appendChild(retry);
+    }
     return div;
   }
 function attachmentUrl(sid, mid, idx) {
@@ -5524,6 +5596,40 @@ async function removeSession() {
     setStatus("削除しました");
     await loadSessions(true);
   } catch (error) { fail(error); }
+}
+
+async function retryLastPrompt(errorMsg, button) {
+  // 直前に失敗した入力（エラーより前の最後のユーザー発言）を送り直す。
+  if (!state.current) return;
+  const list = state.lastMessages || [];
+  let idx = list.findIndex((m) => m && m.role === "error" && m.id === errorMsg.id);
+  if (idx < 0) idx = list.length;
+  let text = "";
+  for (let i = idx - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m && m.role === "user" && (m.text || "").trim()) { text = m.text; break; }
+  }
+  if (!text) {
+    setStatus("再送する入力が見つかりません（本文を送信欄に入力してください）");
+    return;
+  }
+  button.disabled = true;
+  setStatus("再送中…");
+  try {
+    const payload = {text, sessionID: state.current.id};
+    if (state.current.active) payload.delivery = "queue";
+    await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
+    usageRecord(localStorage, "ui:retry");
+    usageRecordServer("ui:retry");
+    setStatus("再送しました");
+    state.jumpToBottom = true;
+    await loadMessages();
+    startPolling();
+  } catch (error) {
+    fail(error);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function send() {
@@ -6085,6 +6191,7 @@ const USAGE_LABELS = {
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成",
   "ui:quick": "セッション切替(⌘K)", "ui:collapse-all": "全プロジェクト閉じる",
   "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
+  "ui:retry": "失敗した入力の再送",
 };
 function usageRecordServer(key) {
   // サーバー保存は裏で。失敗しても操作には影響させない（赤帯も出さない）。
