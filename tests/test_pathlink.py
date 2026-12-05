@@ -54,6 +54,7 @@ check("plain-file", chatPathToken("README.md"), "README.md");
 check("dir", chatPathToken("docs/"), "docs/");
 check("punct", chatPathToken("（src/b.py）"), "src/b.py");
 check("japanese", chatPathToken("ソミック石川_PoC解析_動画解説.html"), "ソミック石川_PoC解析_動画解説.html");
+check("japanese-strict", chatPathToken("ソミック石川_PoC解析_動画解説.html", true), "ソミック石川_PoC解析_動画解説.html");
 check("url", chatPathToken("https://example.com/a"), null);
 check("scheme", chatPathToken("mailto:a@b"), null);
 check("version", chatPathToken("v0.10.154"), null);
@@ -71,7 +72,9 @@ check("plain-file", chatPathToken("apps/desktop/Cargo.toml", true), "apps/deskto
 check("plain-hidden", chatPathToken(".github/workflows", true), ".github/workflows");
 check("plain-domain", chatPathToken("velink.app", true), null);
 check("plain-domain-ok", chatPathToken("velink.app", false), "velink.app");
-check("code-prose", chatPathToken("windows/unix"), "windows/unix");
+check("code-prose", chatPathToken("windows/unix", true), null);
+check("code-domain", chatPathToken("velink.app", true), null);
+check("code-endpoint", chatPathToken("/healthz", true), null);
 console.log("chatpath OK");
 ''')
 

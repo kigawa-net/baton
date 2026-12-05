@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.157"
+VERSION = "0.10.158"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -4904,12 +4904,13 @@ function chatPathToken(value, plain) {
   const looksFile = /^[^\s/]+\.[A-Za-z0-9_-]{1,12}$/.test(base);
   const looksDir = path.endsWith("/");
   const dotted = path.startsWith(".") || path.includes("/.");
+  const strict = plain && /^[\x00-\x7f]*$/.test(path);
   if (!hasSlash) {
     // 行番号付き（baton:4714）はファイル名だけでも拾う。時刻（10:30）は除外。
     if (!looksFile && !(locMatched && /[A-Za-z_][\w.-]*$/.test(base))) return null;
     // 本文の velink.app のようなドメインをファイルにしない。
-    if (plain && !locMatched && CHAT_HOST_TLDS.test(base.split(".").pop() || "")) return null;
-  } else if (plain && !looksFile && !looksDir && !dotted) {
+    if (strict && !locMatched && CHAT_HOST_TLDS.test(base.split(".").pop() || "")) return null;
+  } else if (strict && !looksFile && !looksDir && !dotted) {
     // 本文では windows/unix のような普通の言葉をリンクにしない。
     return null;
   }
@@ -6890,7 +6891,7 @@ function decorateFilePaths(container) {
   for (const code of container.querySelectorAll("code")) {
     if (code.closest("pre")) continue;
     if (code.classList.contains("filepath")) continue;
-    const path = chatPathToken(code.textContent || "");
+    const path = chatPathToken(code.textContent || "", true);
     if (!path) continue;
     code.classList.add("filepath");
     code.title = path + " を開く";
