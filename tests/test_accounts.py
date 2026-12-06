@@ -308,6 +308,73 @@ console.log("acctpanel OK");
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("acctpanel OK", result.stdout)
 
+    @unittest.skipUnless(__import__("shutil").which("node"), "node is required")
+    def test_add_clears_input_only_on_success(self):
+        """追加に成功したら入力を空にする（二重登録防止）。失敗時は残す。"""
+        import re
+        import subprocess
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+
+        def fn(name):
+            match = re.compile(
+                r"(?:async\s+)?function\s+" + re.escape(name) + r"\([\s\S]*?\n\}\n"
+            ).search(source)
+            self.assertIsNotNone(match, name)
+            return match.group(0)
+
+        script = fn("addCredRow") + r'''
+const ACCOUNT = { providerID: "p1", name: "Prov", integrationID: "p1",
+  methods: [{ type: "key", label: "API key" }], credentials: [] };
+function el(tag) {
+  return { tag, children: [], value: "", type: "", placeholder: "", className: "",
+    disabled: false, textContent: "", autocomplete: "",
+    appendChild(c) { this.children.push(c); return c; } };
+}
+globalThis.document = { createElement: (tag) => el(tag) };
+let posted = null;
+let reloads = 0;
+globalThis.api = async (path, opts) => { posted = JSON.parse(opts.body); return {}; };
+globalThis.usageRecordServer = () => {};
+globalThis.loadAccountsPanel = async () => { reloads++; };
+globalThis.configStatus = () => {};
+
+async function run(fail) {
+  posted = null; reloads = 0;
+  const wrap = addCredRow(ACCOUNT, ACCOUNT.methods[0], null);
+  const inputs = wrap.children.filter((c) => c.tag === "input");
+  const button = wrap.children.find((c) => c.tag === "button");
+  inputs[0].value = "my-name";
+  inputs[1].value = "sk-live-key";
+  if (fail) globalThis.api = async () => { throw new Error("boom"); };
+  else globalThis.api = async (path, opts) => { posted = JSON.parse(opts.body); return {}; };
+  await button.onclick();
+  return { inputs, button, posted, reloads };
+}
+
+(async () => {
+  const ok = await run(false);
+  if (!ok.posted || ok.posted.key !== "sk-live-key" || ok.posted.label !== "my-name") {
+    console.error("wrong payload: " + JSON.stringify(ok.posted)); process.exit(1);
+  }
+  if (ok.inputs[0].value !== "" || ok.inputs[1].value !== "") {
+    console.error("inputs not cleared on success: " +
+      JSON.stringify([ok.inputs[0].value, ok.inputs[1].value])); process.exit(1);
+  }
+  if (ok.reloads !== 1) { console.error("panel not reloaded"); process.exit(1); }
+
+  const bad = await run(true);
+  if (bad.inputs[1].value !== "sk-live-key") {
+    console.error("inputs cleared on failure"); process.exit(1);
+  }
+  if (bad.button.disabled) { console.error("button stayed disabled"); process.exit(1); }
+  if (bad.reloads !== 0) { console.error("reloaded on failure"); process.exit(1); }
+  console.log("addclear OK");
+})();
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("addclear OK", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

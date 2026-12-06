@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.181"
+VERSION = "0.10.182"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -7619,6 +7619,10 @@ function addCredRow(account, method, pendingInput) {
         }),
       });
       usageRecordServer("ui:acct-add");
+      // 追加に成功したら入力を空にして、引き継ぎで残らないようにする
+      // （残すと次の追加で同じキーを二重登録しうる）。失敗時は残す。
+      label.value = "";
+      key.value = "";
       await loadAccountsPanel();
       configStatus(account.name + " にアカウントを追加しました");
     } catch (error) {
