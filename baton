@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.180"
+VERSION = "0.10.181"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -7470,7 +7470,8 @@ let cfgAccounts = null;
 
 async function loadAccountsPanel() {
   const box = $("cfg-accounts");
-  box.textContent = "読込中…";
+  // 初回だけ「読込中…」。2回目以降は再描画まで既存の入力・一覧を残す。
+  if (!cfgAccounts) box.textContent = "読込中…";
   try {
     const data = await api("/accounts");
     cfgAccounts = data.accounts || [];
@@ -7482,6 +7483,16 @@ async function loadAccountsPanel() {
 
 function renderAccountsPanel() {
   const box = $("cfg-accounts");
+  // 再描画は追加・切替・削除のたびに起きるので、入力中の値は引き継ぐ
+  // （入れた直後に消えると「APIキーを入力してください」で失敗する）。
+  const pending = {};
+  for (const row of box.querySelectorAll(".acct")) {
+    const pid = row.querySelector(".acct-head .muted");
+    const inputs = row.querySelectorAll(".keyrow input");
+    if (pid && inputs.length === 2 && (inputs[0].value || inputs[1].value)) {
+      pending[pid.textContent] = [inputs[0].value, inputs[1].value];
+    }
+  }
   box.textContent = "";
   if (!cfgAccounts) return;
   if (!cfgAccounts.length) {
@@ -7492,11 +7503,11 @@ function renderAccountsPanel() {
     return;
   }
   for (const account of cfgAccounts) {
-    box.appendChild(accountRow(account));
+    box.appendChild(accountRow(account, pending[account.providerID]));
   }
 }
 
-function accountRow(account) {
+function accountRow(account, pendingInput) {
   const row = document.createElement("div");
   row.className = "acct";
 
@@ -7532,7 +7543,7 @@ function accountRow(account) {
     hint.textContent = "環境変数 " + envMethod.env.join(", ") + " で接続します";
     row.appendChild(hint);
   }
-  if (keyMethod) row.appendChild(addCredRow(account, keyMethod));
+  if (keyMethod) row.appendChild(addCredRow(account, keyMethod, pendingInput));
   return row;
 }
 
@@ -7572,7 +7583,7 @@ function credRow(account, cred) {
   return row;
 }
 
-function addCredRow(account, method) {
+function addCredRow(account, method, pendingInput) {
   const wrap = document.createElement("div");
   wrap.className = "keyrow";
   const label = document.createElement("input");
@@ -7582,6 +7593,11 @@ function addCredRow(account, method) {
   key.type = "password";
   key.placeholder = (method.label || "APIキー");
   key.autocomplete = "off";
+  if (pendingInput) {
+    // 前回の再描画で入力途中だった値を引き継ぐ。
+    label.value = pendingInput[0] || "";
+    key.value = pendingInput[1] || "";
+  }
   const button = document.createElement("button");
   button.type = "button";
   button.className = "secondary";

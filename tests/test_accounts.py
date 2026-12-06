@@ -233,5 +233,81 @@ class HandlerRouteTest(unittest.TestCase):
         self.assertEqual(baton.load_models_file(), {"allow": ["p1/m1"]})
 
 
+class AccountsPanelJsTest(unittest.TestCase):
+    @unittest.skipUnless(__import__("shutil").which("node"), "node is required")
+    def test_retype_keeps_pending_input(self):
+        """再描画のとき、入力途中の API キーと名前を引き継ぐ。"""
+        import re
+        import subprocess
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+
+        def fn(name):
+            match = re.compile(
+                r"(?:async\s+)?function\s+" + re.escape(name) + r"\([\s\S]*?\n\}\n"
+            ).search(source)
+            self.assertIsNotNone(match, name)
+            return match.group(0)
+
+        script = (
+            fn("renderAccountsPanel") + fn("accountRow") + fn("credRow")
+            + fn("addCredRow") + r'''
+const ACCOUNTS = [{
+  providerID: "p1", name: "Prov", integrationID: "p1", activation: "auto",
+  methods: [{ type: "key", label: "API key" }],
+  credentials: [{ id: "cred_1", label: "main", active: true, type: "key", preview: "…a1b2" }],
+}];
+const box = { children: [], textContent: "",
+  appendChild(c) { this.children.push(c); return c; },
+  querySelectorAll() { return []; } };
+function $(id) { return id === "cfg-accounts" ? box : null; }
+let cfgAccounts = ACCOUNTS;
+function el(tag) {
+  return { tag, children: [], value: "", textContent: "", type: "", placeholder: "",
+    className: "", disabled: false, title: "", autocomplete: "",
+    appendChild(c) { this.children.push(c); return c; },
+    querySelectorAll(sel) { return sel === ".keyrow input" ? this._inputs || [] : []; } };
+}
+globalThis.document = { createElement: (tag) => el(tag) };
+
+// 1回目: 空欄で描画
+renderAccountsPanel();
+const row1 = box.children[0];
+const wrap1 = row1.children.find((c) => c.className === "keyrow");
+const inputs1 = wrap1.children.filter((c) => c.tag === "input");
+inputs1[0].value = "my-name";
+inputs1[1].value = "sk-secret-value";
+
+// 2回目: 引き継いだ値で描画される
+const pending = { p1: [inputs1[0].value, inputs1[1].value] };
+box.children = [];
+cfgAccounts = ACCOUNTS;
+for (const account of cfgAccounts) box.appendChild(accountRow(account, pending[account.providerID]));
+const wrap2 = box.children[0].children.find((c) => c.className === "keyrow");
+const inputs2 = wrap2.children.filter((c) => c.tag === "input");
+if (inputs2[0].value !== "my-name" || inputs2[1].value !== "sk-secret-value") {
+  console.error("pending input lost: " + JSON.stringify([inputs2[0].value, inputs2[1].value]));
+  process.exit(1);
+}
+// pending が無いときは空欄
+const wrap3 = accountRow(ACCOUNTS[0], undefined).children.find((c) => c.className === "keyrow");
+const inputs3 = wrap3.children.filter((c) => c.tag === "input");
+if (inputs3[0].value !== "" || inputs3[1].value !== "") {
+  console.error("expected empty inputs"); process.exit(1);
+}
+// 既存アカウントは末尾4文字のヒントだけを表示する（生値は credential に無い）
+const credsBox = box.children[0].children.find((c) => c.className === "acct-creds");
+const credText = JSON.stringify(credsBox);
+if (!credText.includes("…a1b2") || credText.includes("sk-secret")) {
+  console.error("credential preview wrong: " + credText.slice(0, 300));
+  process.exit(1);
+}
+console.log("acctpanel OK");
+'''
+        )
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("acctpanel OK", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
