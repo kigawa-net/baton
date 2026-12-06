@@ -1,0 +1,48 @@
+"""新規作成ダイアログ: 存在しないディレクトリなら作成を確認して再送する。"""
+
+import importlib.machinery
+import importlib.util
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+
+loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+
+
+class CreateDirectoryServerTest(unittest.TestCase):
+    def test_helper_exists(self):
+        self.assertIn("def create_directory(value):", SOURCE)
+        self.assertIn('raise RelayError(f"作成できるのは {home} の配下だけです: {target}", 400)', SOURCE)
+
+    def test_route_creates_only_when_flagged(self):
+        self.assertIn("createDirectory", SOURCE)
+        self.assertIn("directory = create_directory(raw_directory)", SOURCE)
+
+    def test_missing_directory_error_is_recognized(self):
+        # クライアントはこの文言で作成確認を出す。
+        self.assertIn("directory が存在しません", SOURCE)
+        self.assertIn("function isMissingDirectoryError(error)", SOURCE)
+
+
+class CreateSessionClientTest(unittest.TestCase):
+    def test_confirm_then_retry_with_flag(self):
+        self.assertIn('!confirm("ディレクトリが存在しません。作成しますか？\\n" + directory)', SOURCE)
+        self.assertIn("body.createDirectory = true;", SOURCE)
+        self.assertIn('data = await api("/sessions", {method: "POST", body: JSON.stringify(body)});', SOURCE)
+
+    def test_failure_keeps_dialog_open(self):
+        # 失敗時はダイアログを閉じず、理由をステータスに出す。
+        self.assertIn("} catch (error) { fail(error); }", SOURCE)
+        idx_fail = SOURCE.index("async function createSession()")
+        block = SOURCE[idx_fail:idx_fail + 1600]
+        self.assertIn("document.getElementById(\"create-dialog\").close();", block)
+        self.assertLess(block.index("create-dialog\").close()"), block.index("} catch (error) { fail(error); }"))
+
+
+if __name__ == "__main__":
+    unittest.main()

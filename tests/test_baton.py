@@ -1,6 +1,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -179,6 +180,77 @@ class BatonTest(unittest.TestCase):
         self.assertEqual(method, "GET")
         self.assertIn("project=prj_1", path)
         self.assertNotIn("directory=", path)
+
+
+class NewDirectoryTest(unittest.TestCase):
+    """新規作成ダイアログで存在しないディレクトリを指定したとき、作成してセッションを作る。"""
+
+    def setUp(self):
+        self.calls = []
+        self.original = baton.oc_request
+        self.original_home = baton.HOME
+        # 作成先の制限（ホーム配下）を一時ディレクトリにする。
+        self.tmp_home = tempfile.TemporaryDirectory()
+        baton.HOME = Path(self.tmp_home.name)
+
+    def tearDown(self):
+        baton.oc_request = self.original
+        baton.HOME = self.original_home
+        self.tmp_home.cleanup()
+
+    def fake(self, responses):
+        def call(method, path, body=None, timeout=120.0):
+            self.calls.append((method, path, body))
+            for prefix, response in responses:
+                if path.startswith(prefix):
+                    return response
+            raise AssertionError(f"unexpected request: {method} {path}")
+        baton.oc_request = call
+
+    def handler(self, directory):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory=directory)
+        return handler
+
+    def test_missing_directory_without_flag_is_rejected(self):
+        with tempfile.TemporaryDirectory(dir=self.tmp_home.name) as root:
+            missing = os.path.join(root, "newproj")
+            with self.assertRaises(baton.RelayError) as ctx:
+                self.handler(root).create_session_route({"directory": missing})
+            self.assertIn("存在しません", str(ctx.exception))
+            self.assertFalse(os.path.exists(missing))
+            self.assertEqual(self.calls, [])
+
+    def test_create_directory_flag_creates_folder(self):
+        with tempfile.TemporaryDirectory(dir=self.tmp_home.name) as root:
+            missing = os.path.join(root, "newproj")
+            self.fake([("/api/session", {"data": {
+                "id": "ses_new0001", "title": "new",
+                "time": {"created": 1, "updated": 2},
+                "location": {"directory": missing},
+            }})])
+            created = self.handler(root).create_session_route(
+                {"directory": missing, "title": "new", "createDirectory": True})
+            self.assertTrue(os.path.isdir(missing))
+            self.assertEqual(created["session"]["id"], "ses_new0001")
+            self.assertEqual(self.calls[-1][2]["location"], {"directory": missing})
+
+    def test_create_directory_is_limited_to_home(self):
+        # HOME の外は作れない。
+        with tempfile.TemporaryDirectory() as outside:
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton.create_directory(outside)
+            self.assertIn("配下だけ", str(ctx.exception))
+            self.assertFalse(os.path.exists(os.path.join(outside, "x")))
+
+    def test_create_directory_rejects_relative_path(self):
+        with self.assertRaises(baton.RelayError) as ctx:
+            baton.create_directory("relative/dir")
+        self.assertIn("絶対パス", str(ctx.exception))
+
+    def test_create_directory_ignores_existing(self):
+        with tempfile.TemporaryDirectory(dir=self.tmp_home.name) as root:
+            self.assertEqual(baton.create_directory(root), str(Path(root).resolve()))
 
 
 class SteerPromptTest(unittest.TestCase):

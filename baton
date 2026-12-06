@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.177"
+VERSION = "0.10.178"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -693,6 +693,27 @@ def validate_directory(value):
     if not path.is_dir():
         raise RelayError(f"directory が存在しません: {path}", 400)
     return str(path)
+
+
+def create_directory(value):
+    """新規作成用にディレクトリを作る（ホーム配下だけ）。"""
+    path = Path(str(value)).expanduser()
+    if not path.is_absolute():
+        raise RelayError("directory は絶対パスで指定してください。", 400)
+    home = Path(HOME).resolve()
+    try:
+        target = path.resolve()
+    except OSError as error:
+        raise RelayError(f"directory を解決できません: {error}", 400)
+    if target != home and home not in target.parents:
+        raise RelayError(f"作成できるのは {home} の配下だけです: {target}", 400)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise RelayError(f"ディレクトリを作成できません: {error}", 400)
+    if not target.is_dir():
+        raise RelayError(f"ディレクトリを作成できません: {target}", 400)
+    return str(target)
 
 
 FILE_MAX_BYTES = 50 * 1024 * 1024
@@ -6621,23 +6642,39 @@ async function loadProjects() {
   renderSessions();
 }
 async function createSession() {
+  const title = $("new-title").value.trim();
+  const directory = $("new-dir").value.trim();
+  const body = {};
+  if (title) body.title = title;
+  if (directory) body.directory = directory;
   try {
-    const body = {};
-    const title = $("new-title").value.trim();
-    let directory = $("new-dir").value.trim();
-    if (title) body.title = title;
-    if (directory) body.directory = directory;
     setStatus("セッションを作成中…");
-    const data = await api("/sessions", {method: "POST", body: JSON.stringify(body)});
+    let data;
+    try {
+      data = await api("/sessions", {method: "POST", body: JSON.stringify(body)});
+    } catch (error) {
+      // ディレクトリが無ければ新規プロジェクトとして作成してもらう。
+      if (!directory || !isMissingDirectoryError(error)
+          || !confirm("ディレクトリが存在しません。作成しますか？\n" + directory)) {
+        throw error;
+      }
+      body.createDirectory = true;
+      data = await api("/sessions", {method: "POST", body: JSON.stringify(body)});
+      setStatus("ディレクトリを作成しました: " + directory);
+    }
     $("new-title").value = "";
     $("search").value = "";
     if (body.directory) localStorage.setItem("baton-dir", body.directory);
-    setStatus("作成しました: " + (data.session.title || data.session.id));
+    setStatus((statusText() ? statusText() + " / " : "") + "作成しました: " + (data.session.title || data.session.id));
     document.getElementById("create-dialog").close();
     await loadSessions(true);
     await selectSession(data.session.id);
   } catch (error) { fail(error); }
 }
+function isMissingDirectoryError(error) {
+  return !!(error && /directory が存在しません/.test(error.message || ""));
+}
+function statusText() { return ($("status").textContent || "").trim(); }
 
 function openCreateModal() {
   if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || "";
@@ -10235,7 +10272,14 @@ class Handler(BaseHTTPRequestHandler):
         return {"order": order}
 
     def create_session_route(self, body):
-        directory = validate_directory(body.get("directory") or self.server.directory)
+        raw_directory = body.get("directory") or self.server.directory
+        try:
+            directory = validate_directory(raw_directory)
+        except RelayError:
+            # 新規プロジェクト用。存在しないディレクトリは作成してからセッションを作る。
+            if not body.get("createDirectory"):
+                raise
+            directory = create_directory(raw_directory)
         title = body.get("title")
         if title is not None and not isinstance(title, str):
             raise RelayError("title は文字列で指定してください。", 400)
