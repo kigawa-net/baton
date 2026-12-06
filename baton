@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.179"
+VERSION = "0.10.180"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -7302,9 +7302,10 @@ async function openConfig() {
     configStatus("読み込みに失敗: " + error.message);
   }
   renderUsage();
+  // OpenCode の /stats は重く（数秒）、取得中は同じサーバへの別リクエストを
+  // 待たせる。先に軽いモデル・アカウントを取り、stats は後回しにする。
+  await Promise.all([loadModelsPanel(), loadAccountsPanel()]);
   renderOpenCodeStats();
-  loadModelsPanel();
-  loadAccountsPanel();
 }
 
 // --- 設定画面: モデル（許可リスト・無効化） ---
