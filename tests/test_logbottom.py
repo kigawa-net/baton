@@ -45,7 +45,8 @@ console.log("logbottom OK");
         # ボタンはコンポーザの中に置く（#log が隠れるときはコンポーザも隠れるため）。
         self.assertIn('<button id="logbottom"', SOURCE)
         self.assertIn('$("logbottom").onclick', SOURCE)
-        self.assertIn('$("log").addEventListener("scroll", updateLogBottomBtn)', SOURCE)
+        # スクロールのたびに位置も記憶する（パネルを開いて隠したあとも位置が残る）。
+        self.assertIn('$("log").addEventListener("scroll", () => { updateLogBottomBtn(); saveLogScroll(); });', SOURCE)
 
 
 if __name__ == "__main__":

@@ -130,7 +130,9 @@ class MessageWindowWiringTest(unittest.TestCase):
         self.assertIn("function messageWindow", SOURCE)
         self.assertIn("function showOlderMessages", SOURCE)
         self.assertIn('"__older"', SOURCE)
-        self.assertIn("state.messageLimit = DEFAULT_MESSAGE_LIMIT;", SOURCE)
+        # 件数はセッションごとに記憶し、切り替えでリセットしない（位置ずれの防止）。
+        self.assertIn("state.messageLimit = state.logLimit[session.id] || DEFAULT_MESSAGE_LIMIT;", SOURCE)
+        self.assertIn("state.logLimit[state.current.id] = state.messageLimit;", SOURCE)
         self.assertIn("以前の発言を表示", SOURCE)
 
 
@@ -179,6 +181,57 @@ class ScrollMemoryWiringTest(unittest.TestCase):
         self.assertIn("state.jumpToBottom = plan.jump;", SOURCE)
         self.assertIn("log.scrollTop = restoreTo;", SOURCE)
         self.assertIn("saveLogScroll();", SOURCE)
+
+
+class HiddenLogGuardTest(unittest.TestCase):
+    """チャット本文が非表示（ファイル/ターミナル/一覧）の間のスクロール事故を防ぐ。"""
+
+    def test_log_visible_helper(self):
+        self.assertIn("function logVisible()", SOURCE)
+        self.assertIn("return !!log && log.clientHeight > 0 && log.style.display !== \"none\";", SOURCE)
+
+    def test_save_log_scroll_skips_when_hidden(self):
+        # 非表示は高さ0で最下部と誤判定し、記憶した位置を消さない。
+        self.assertIn("function saveLogScroll", SOURCE)
+        self.assertIn("if (!logVisible()) return;", SOURCE)
+
+    def test_render_does_not_consume_pending_when_hidden(self):
+        self.assertIn("const hidden = !logVisible();", SOURCE)
+        self.assertIn("if (logVisible()) state.jumpToBottom = false;", SOURCE)
+        self.assertIn("// 非表示中は scrollTop を触らない。復元・追従・初回復元の指示はそのまま残す。", SOURCE)
+        self.assertIn("if (!state.scrollRestored && !hidden) {", SOURCE)
+
+    def test_pending_scroll_reapplied_when_shown(self):
+        self.assertIn("function applyPendingLogScroll()", SOURCE)
+        # 表示に戻る経路すべてで再適用する。
+        self.assertIn("  if (on) applyPendingLogScroll();", SOURCE)  # setChatOpen(true)
+        self.assertIn("  if (!show) applyPendingLogScroll();", SOURCE)  # ターミナルを閉じた
+        self.assertEqual(SOURCE.count("  applyPendingLogScroll();"), 2)  # closeFiles / closeTerminal
+
+    def test_saved_before_hiding_log(self):
+        # パネルを開いて隠す直前と、スクロールのたびに位置を記憶する。
+        self.assertIn("if (show) saveLogScroll();", SOURCE)
+        self.assertEqual(SOURCE.count("if (show) saveLogScroll();"), 2)  # toggleFiles / toggleTerminal
+        self.assertIn("    saveLogScroll();\n    $(\"filebox\").style.display = \"\";", SOURCE)  # openChatPath
+        self.assertIn(
+            '$("log").addEventListener("scroll", () => { updateLogBottomBtn(); saveLogScroll(); });',
+            SOURCE,
+        )
+
+    def test_logtop_saved_only_when_visible(self):
+        # 非表示時に 0 を保存すると再読込でトップへ飛ぶ。
+        self.assertEqual(
+            SOURCE.count('if (logVisible()) { try { sessionStorage.setItem("baton-logtop"'),
+            2,
+        )
+
+
+class MessageLimitMemoryTest(unittest.TestCase):
+    def test_limit_kept_per_session(self):
+        # 「以前の発言を表示」で増やした件数が切り替えで消え、復元位置が別の発言を指す。
+        self.assertIn("logLimit: {},", SOURCE)
+        self.assertIn("state.messageLimit = state.logLimit[session.id] || DEFAULT_MESSAGE_LIMIT;", SOURCE)
+        self.assertIn('if (state.current) state.logLimit[state.current.id] = state.messageLimit;', SOURCE)
 
 
 class NoAutoScrollOnStateChangeTest(unittest.TestCase):

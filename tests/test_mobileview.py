@@ -31,6 +31,8 @@ const fakeDocument = {
 };
 let cleared = 0;
 function clearSelection() { cleared += 1; }
+// setChatOpen は本文の位置を再適用する。このテストの塊には含まれないためスタブを置く。
+function applyPendingLogScroll() {}
 const document = fakeDocument;
 function check(name, actual, expected) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {

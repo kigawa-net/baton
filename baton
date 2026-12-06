@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.174"
+VERSION = "0.10.175"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3923,7 +3923,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0 };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -4930,10 +4930,25 @@ function focusComposer() {
     $("text").focus({ preventScroll: true });
   } catch (error) {}
 }
+// チャット本文が実際に表示されているか。ファイル/ターミナル/一覧の下では高さ0になる。
+function logVisible() {
+  const log = $("log");
+  return !!log && log.clientHeight > 0 && log.style.display !== "none";
+}
+// 非表示中に描画で消費されずに残った位置（復元・追従・初回復元）を、表示したときに適用する。
+function applyPendingLogScroll() {
+  if (!logVisible()) return;
+  if (!(state.restoreScrollFor || state.jumpToBottom || !state.scrollRestored)) return;
+  state.messagesSig = null;
+  state.messagesContentSig = null;
+  renderMessages(state.lastMessages);
+}
 function saveLogScroll() {
   if (!state.current) return;
   const log = $("log");
   if (!log) return;
+  // 非表示は高さ0で最下部と誤判定し、記憶した位置を消してしまうので保存しない。
+  if (!logVisible()) return;
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= AT_BOTTOM_PX;
   if (atBottom) delete state.logScroll[state.current.id];
   else state.logScroll[state.current.id] = log.scrollTop;
@@ -4961,7 +4976,9 @@ async function selectSession(id, opts) {
   const plan = selectScrollPlan(changed, wasUnread, state.logScroll[session.id] != null);
   state.restoreScrollFor = plan.restore ? session.id : null;
   state.jumpToBottom = plan.jump;
-  state.messageLimit = DEFAULT_MESSAGE_LIMIT;
+  // 「以前の発言を表示」で増やした件数はセッションごとに覚えておく（showOlderMessages が保存）。
+  // ここでリセットすると復元した位置が別の発言を指し、位置が飛ぶ。
+  state.messageLimit = state.logLimit[session.id] || DEFAULT_MESSAGE_LIMIT;
   state.notifyInit = null;
   state.inboxCount = cached && typeof cached.inbox === "number" ? cached.inbox : 0;
   localStorage.setItem("baton-session", session.id);
@@ -5046,6 +5063,7 @@ function isNarrowScreen() {
 }
 function setChatOpen(on) {
   try { document.body.classList.toggle("chat-open", !!on); } catch (error) {}
+  if (on) applyPendingLogScroll();
 }
 function backToList() {
   clearSelection();
@@ -6071,11 +6089,14 @@ function renderMessages(messages) {
   const stateOnly = state.messagesContentSig === contentSig;
   state.messagesContentSig = contentSig;
   if (sig === state.messagesSig) {
-    state.jumpToBottom = false;
+    // 非表示中の再描画では位置の指示を消費せず、表示したときまで残す。
+    if (logVisible()) state.jumpToBottom = false;
     return;
   }
   state.messagesSig = sig;
   const log = $("log");
+  // 非表示（高さ0）の間は最下部判定も位置の適用もできない。DOM の更新だけして指示は残す。
+  const hidden = !logVisible();
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= AT_BOTTOM_PX;
   function buildDiv(message, qgroup) {
     const div = document.createElement("div");
@@ -6289,6 +6310,11 @@ function renderAttachments(box, message) {
   for (const el of unkeyed) el.remove();
   const restoreTo = (state.restoreScrollFor && state.current && state.current.id === state.restoreScrollFor)
     ? state.logScroll[state.current.id] : null;
+  if (hidden) {
+    // 非表示中は scrollTop を触らない。復元・追従・初回復元の指示はそのまま残す。
+    updateLogBottomBtn();
+    return;
+  }
   const action = messageScrollAction({
     restoreTo,
     jumpToBottom: state.jumpToBottom,
@@ -6304,7 +6330,7 @@ function renderAttachments(box, message) {
     // 状態（実行中/完了など）だけが変わった再描画では位置を動かさない。
     log.scrollTop = log.scrollHeight;
   }
-  if (!state.scrollRestored) {
+  if (!state.scrollRestored && !hidden) {
     state.scrollRestored = true;
     try {
       const top = sessionStorage.getItem("baton-logtop");
@@ -6322,6 +6348,7 @@ function showOlderMessages() {
   const beforeHeight = log.scrollHeight;
   const beforeTop = log.scrollTop;
   state.messageLimit = (Number(state.messageLimit) || DEFAULT_MESSAGE_LIMIT) + MESSAGE_LIMIT_STEP;
+  if (state.current) state.logLimit[state.current.id] = state.messageLimit;
   renderMessages(state.lastMessages);
   // 上に追加した分だけスクロールをずらし、読んでいた位置を保つ。
   log.scrollTop = beforeTop + (log.scrollHeight - beforeHeight);
@@ -6616,7 +6643,7 @@ async function checkClientVersion() {
       $("update-msg").textContent = "新しいバージョン v" + server + " があります。3秒後に再読み込みします…";
       $("update-banner").style.display = "";
       setTimeout(() => {
-        try { sessionStorage.setItem("baton-logtop", String($("log").scrollTop || 0)); } catch (error) {}
+        if (logVisible()) { try { sessionStorage.setItem("baton-logtop", String($("log").scrollTop || 0)); } catch (error) {} }
         location.reload();
       }, 3000);
     }
@@ -6953,7 +6980,7 @@ async function checkUpdate() {
 }
 $("update-now").onclick = () => {
   state.updateNotified = "done";
-  try { sessionStorage.setItem("baton-logtop", String($("log").scrollTop || 0)); } catch (error) {}
+  if (logVisible()) { try { sessionStorage.setItem("baton-logtop", String($("log").scrollTop || 0)); } catch (error) {} }
   location.reload();
 };
 function configStatus(text) { $("config-status").textContent = text || ""; }
@@ -7425,10 +7452,13 @@ async function openTerm() {
 }
 async function toggleTerminal() {
   const show = !termOpen();
+  // 非表示にする前に位置を記憶する（非表示中は saveLogScroll が高さ0で判定できない）。
+  if (show) saveLogScroll();
   $("termbox").style.display = show ? "" : "none";
   $("log").style.display = show ? "none" : "";
   $("composerbox").style.display = show ? "none" : "";
   $("filebox").style.display = "none";
+  if (!show) applyPendingLogScroll();
   if (show) {
     try {
       await ensureTermLibs();
@@ -7446,6 +7476,7 @@ function closeTerminal() {
   $("termbox").style.display = "none";
   $("log").style.display = "";
   $("composerbox").style.display = "";
+  applyPendingLogScroll();
   focusComposer();
 }
 let termResizeTimer = null;
@@ -7720,6 +7751,7 @@ async function openChatPath(path, opts) {
   const abs = chatPathAbs(path, dir);
   if (!abs) return;
   if ($("filebox").style.display === "none") {
+    saveLogScroll();
     $("filebox").style.display = "";
     $("log").style.display = "none";
     $("composerbox").style.display = "none";
@@ -8089,6 +8121,7 @@ async function deleteFile() {
 }
 async function toggleFiles() {
   const show = $("filebox").style.display === "none";
+  if (show) saveLogScroll();
   $("filebox").style.display = show ? "" : "none";
   $("log").style.display = show ? "none" : "";
   $("composerbox").style.display = show ? "none" : "";
@@ -8106,6 +8139,7 @@ function closeFiles() {
   $("log").style.display = "";
   $("composerbox").style.display = "";
   fileStatus("");
+  applyPendingLogScroll();
   focusComposer();
 }
 $("settings").onclick = openConfig;
@@ -8275,8 +8309,8 @@ function updateLogBottomBtn() {
   const btn = $("logbottom");
   const log = $("log");
   if (!btn || !log) return;
-  const show = logBottomAway(log.scrollHeight, log.scrollTop, log.clientHeight)
-    && log.style.display !== "none";
+  const show = logVisible()
+    && logBottomAway(log.scrollHeight, log.scrollTop, log.clientHeight);
   btn.classList.toggle("show", show);
 }
 $("logbottom").onclick = () => {
@@ -8286,7 +8320,8 @@ $("logbottom").onclick = () => {
   usageRecord(localStorage, "ui:logbottom");
   usageRecordServer("ui:logbottom");
 };
-$("log").addEventListener("scroll", updateLogBottomBtn);
+// スクロールのたびに記憶する。パネルを開く直前だけでなく、どの経路で隠れても位置が残る。
+$("log").addEventListener("scroll", () => { updateLogBottomBtn(); saveLogScroll(); });
 window.addEventListener("resize", updateLogBottomBtn);
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
