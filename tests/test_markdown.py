@@ -33,7 +33,10 @@ check("autolink", renderMarkdown("see https://example.com/x_y here"), 'href="htt
 check("autolink-target", renderMarkdown("https://example.com/"), 'target="_blank"');
 check("autolink-trail", renderMarkdown("go https://example.com/a."), ">https://example.com/a</a>.");
 check("autolink-jp", renderMarkdown("「https://example.com/」"), ">https://example.com/</a>");
-check("autolink-code", renderMarkdown("`https://example.com/`").includes("https://example.com/</a>") ? "LINKED" : "plain", "plain");
+check("autolink-code", renderMarkdown("`https://example.com/`"), '><code>https://example.com/</code></a>');
+check("autolink-jp-tight", renderMarkdown("詳細はhttps://example.com/aです"), '>https://example.com/a</a>');
+check("autolink-jp-fullwidth", renderMarkdown("https://example.com/a。"), '>https://example.com/a</a>。');
+check("code-plain", renderMarkdown("`npm i`"), "<code>npm i</code>");
 check("heading", renderMarkdown("# t"), "<h1>t</h1>");
 check("list", renderMarkdown("- a\n- b"), "<ul>");
 check("table", renderMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"), "<table>");

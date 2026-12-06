@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.170"
+VERSION = "0.10.171"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -5131,17 +5131,26 @@ function renderInline(source) {
     return "\u0000L" + (links.length - 1) + "\u0000";
   });
   const bare = [];
-  text = text.replace(/(^|[\s(「『【〈《])((?:https?:\/\/)[^\s<"']+)/g, (_, prefix, url) => {
+  // 日本語の直後（「詳細はhttps://…」）でも拾えるよう、前置きを要求しない。
+  text = text.replace(/(?:https?:\/\/)[^\s<>"']+/g, (url) => {
     let clean = url;
     let trail = "";
-    const trailing = clean.match(/[.,;:!?)\]」』】〉》]+$/);
+    // 全角の閉じ括弧・句読点も URL から外す。
+    const trailing = clean.match(/[.,;:!?)\]}」』】〉》〕）］｝、。，．：；！？]+$/);
     if (trailing) {
       trail = trailing[0];
       clean = clean.slice(0, -trail.length);
     }
-    if (!clean) return prefix + url;
+    // 本文が URL に吸い込まれるのを防ぐ（「.../pullsに作り直して」）。
+    // 直前が英数字のときだけ、末尾の日本語を外す。
+    const jp = clean.match(/[ぁ-んァ-ヶ一-龯々ーｦ-ﾟ]+$/);
+    if (jp && /[A-Za-z0-9]$/.test(clean.slice(0, -jp[0].length))) {
+      trail = jp[0] + trail;
+      clean = clean.slice(0, -jp[0].length);
+    }
+    if (!clean || !/^https?:\/\/[^/\s]/i.test(clean)) return url;
     bare.push(clean);
-    return prefix + "\u0000B" + (bare.length - 1) + "\u0000" + trail;
+    return "\u0000B" + (bare.length - 1) + "\u0000" + trail;
   });
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/(^|[^\w])__([^_]+)__(?=$|[^\w])/g, "$1<strong>$2</strong>");
@@ -5164,7 +5173,13 @@ function renderInline(source) {
     const url = bare[Number(index)];
     return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + "</a>";
   });
-  text = text.replace(/\u0000C(\d+)\u0000/g, (_, index) => "<code>" + codes[Number(index)] + "</code>");
+  text = text.replace(/\u0000C(\d+)\u0000/g, (_, index) => {
+    const code = codes[Number(index)];
+    // コードでも URL だけはリンクにする（開けないと不便なため）。
+    const m = String(code).match(/^(https?:\/\/[^\s<>"']+)$/i);
+    if (!m) return "<code>" + code + "</code>";
+    return '<a href="' + code + '" target="_blank" rel="noopener noreferrer"><code>' + code + "</code></a>";
+  });
   return text;
 }
 
