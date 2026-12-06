@@ -1248,32 +1248,232 @@ def disabled_model_keys():
     return {key for key, disabled in state.items() if disabled}
 
 
+MODELS_FILE_KEYS = ("allow", "disabled")
+# キーは "providerID/id"。id の側にもスラッシュを含むことがある
+# （commandcode/deepseek/deepseek-v4.1-flash など）ので、先頭と末尾が
+# 空白・スラッシュでないことだけを見る。
+MODEL_KEY_RE = re.compile(r"^\S+/\S+$")
+
+
+def load_models_file():
+    """models.json を読む。{"allow": [...], "disabled": [...]}。
+
+    旧形式（配列そのもの）は allow として扱う。無いキー・壊れたファイルは省く。
+    """
+    try:
+        data = json.loads(MODELS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if isinstance(data, list):
+        return {"allow": [item.strip() for item in data
+                          if isinstance(item, str) and item.strip()]}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for key in MODELS_FILE_KEYS:
+        items = data.get(key)
+        if isinstance(items, list):
+            out[key] = [item.strip() for item in items
+                        if isinstance(item, str) and item.strip()]
+    return out
+
+
+def save_models_file(data):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    temporary = MODELS_FILE.with_suffix(".tmp")
+    temporary.write_text(raw, encoding="utf-8")
+    os.replace(temporary, MODELS_FILE)
+
+
+def validate_model_keys(value, field):
+    """models.json 用のキー配列を検証する。"providerID/id" 形式のみ。"""
+    if not isinstance(value, list):
+        raise RelayError(f"{field} は文字列の配列で指定してください。", 400)
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not MODEL_KEY_RE.match(item.strip()):
+            raise RelayError(
+                f"{field} は 'providerID/id' 形式で指定してください: {item!r}", 400)
+        key = item.strip()
+        if key not in out:
+            out.append(key)
+    return out
+
+
 def load_model_allowlist():
     """models.json の allow を読む。無い/空/壊れているときは None（全件表示）。
 
     形式: {"allow": ["providerID/id", ...]}
     指定したモデルだけを選択肢に残す。空リストは「絞り込みなし」とみなす。
     """
-    try:
-        data = json.loads(MODELS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    items = data.get("allow") if isinstance(data, dict) else data
-    if not isinstance(items, list):
-        return None
-    keys = {item.strip() for item in items
-            if isinstance(item, str) and item.strip()}
+    keys = set(load_models_file().get("allow") or [])
     return keys or None
 
 
-def list_models():
+def load_model_disabled():
+    """models.json の disabled を読む。無ければ空集合。"""
+    return set(load_models_file().get("disabled") or [])
+
+
+def update_models_config(body):
+    """models.json の allow / disabled を更新する。渡したキーだけ書き換える。"""
+    if not isinstance(body, dict):
+        raise RelayError("JSON オブジェクトで指定してください。", 400)
+    unknown = [key for key in body if key not in MODELS_FILE_KEYS]
+    if unknown:
+        raise RelayError(f"更新できないキーです: {', '.join(unknown)}", 400)
+    data = load_models_file()
+    for key in MODELS_FILE_KEYS:
+        if key in body:
+            data[key] = validate_model_keys(body[key], key)
+    if not any(key in body for key in MODELS_FILE_KEYS):
+        raise RelayError("更新内容を指定してください。", 400)
+    save_models_file(data)
+    return {"config": data}
+
+
+# ---------------------------------------------------- アカウント（プロバイダ接続）
+# OpenCode の統合（integration）に保存された認証情報を扱う。
+# シークレットは OpenCode にも保存されるが、Baton からは決して返さない
+# （末尾4文字のヒントだけを渡す）。
+CREDENTIAL_ID_RE = re.compile(r"^cred_[0-9A-Za-z_-]+$")
+CREDENTIAL_KEY_MAX = 4096
+
+
+def _credential_preview(value):
+    """シークレットを画面に出さないための短いヒント。"""
+    if not isinstance(value, dict):
+        return ""
+    if value.get("type") == "key":
+        key = str(value.get("key") or "")
+        return ("…" + key[-4:]) if len(key) >= 4 else "••••"
+    metadata = value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
+    for name in ("email", "account", "user", "orgName"):
+        if metadata.get(name):
+            return str(metadata[name])[:60]
+    return ""
+
+
+def _integration_methods(integration):
+    out = []
+    for method in (integration or {}).get("methods") or []:
+        if not isinstance(method, dict):
+            continue
+        out.append({"type": method.get("type"),
+                    "label": method.get("label") or method.get("type") or "",
+                    "env": [str(n) for n in (method.get("names") or []) if isinstance(n, str)]})
+    return out
+
+
+def list_accounts():
+    """プロバイダごとのアカウント（認証情報）一覧。シークレットは返さない。"""
+    providers = oc_request("GET", "/api/provider", timeout=30)
+    integrations = oc_request("GET", "/api/integration", timeout=30)
+    credentials = oc_request("GET", "/api/credential", timeout=30)
+
+    def rows(data):
+        if isinstance(data, dict):
+            data = data.get("data")
+        return data if isinstance(data, list) else []
+
+    integration_by_id = {item.get("id"): item for item in rows(integrations)
+                         if isinstance(item, dict)}
+    cred_by_integration = {}
+    for cred in rows(credentials):
+        if not isinstance(cred, dict):
+            continue
+        value = cred.get("value") if isinstance(cred.get("value"), dict) else {}
+        cred_by_integration.setdefault(cred.get("integrationID"), []).append({
+            "id": cred.get("id"),
+            "label": cred.get("label") or "",
+            "active": bool(cred.get("active")),
+            "type": value.get("type") or "",
+            "preview": _credential_preview(value),
+        })
+
+    out = []
+    for provider in rows(providers):
+        if not isinstance(provider, dict):
+            continue
+        integration_id = provider.get("integrationID") or provider.get("id")
+        integration = integration_by_id.get(integration_id)
+        if integration is None:
+            continue
+        out.append({
+            "providerID": provider.get("id"),
+            "name": provider.get("name") or provider.get("id"),
+            "integrationID": integration_id,
+            "activation": provider.get("activation") or "",
+            "methods": _integration_methods(integration),
+            "credentials": cred_by_integration.get(integration_id, []),
+        })
+    out.sort(key=lambda item: item["name"].lower())
+    return {"accounts": out}
+
+
+def create_account(body):
+    """APIキーでアカウント（認証情報）を追加する。追加後は有効になる。"""
+    if not isinstance(body, dict):
+        raise RelayError("JSON オブジェクトで指定してください。", 400)
+    integration_id = str(body.get("integrationID") or "").strip()
+    if not integration_id:
+        raise RelayError("integrationID を指定してください。", 400)
+    key = str(body.get("key") or "").strip()
+    if not key:
+        raise RelayError("APIキーを入力してください。", 400)
+    if len(key) > CREDENTIAL_KEY_MAX:
+        raise RelayError("APIキーが長すぎます。", 400)
+    label = str(body.get("label") or "").strip() or integration_id
+    if len(label) > 120:
+        raise RelayError("label が長すぎます（120文字まで）。", 400)
+    data = oc_request("POST", "/api/credential", {
+        "integrationID": integration_id,
+        "label": label,
+        "value": {"type": "key", "key": key},
+        "activate": True,
+    }, timeout=30)
+    created = (data or {}).get("data") if isinstance(data, dict) else None
+    if not isinstance(created, dict) or not created.get("id"):
+        raise RelayError("アカウントを追加できませんでした。", 502)
+    return {"credential": {"id": created.get("id"),
+                           "integrationID": integration_id,
+                           "label": created.get("label") or label,
+                           "active": bool(created.get("active")),
+                           "type": "key"}}
+
+
+def _check_credential_id(credential_id):
+    if not isinstance(credential_id, str) or not CREDENTIAL_ID_RE.match(credential_id):
+        raise RelayError("アカウント ID の形式が不正です。", 400)
+
+
+def activate_account(credential_id):
+    """そのアカウントを有効（使用中）にする。"""
+    _check_credential_id(credential_id)
+    oc_request("POST", f"/api/credential/{credential_id}/activate", timeout=30)
+    return {"ok": True, "id": credential_id}
+
+
+def delete_account(credential_id):
+    """アカウント（認証情報）を削除する。"""
+    _check_credential_id(credential_id)
+    oc_request("DELETE", f"/api/credential/{credential_id}", timeout=30)
+    return {"ok": True, "id": credential_id}
+
+
+def list_models(all_models=False):
     """利用可能なモデル一覧。[{providerID, id, name}]。
 
     無効化したモデル（enabled=false / status=deprecated / 設定で disabled）は
     選択肢に出さない。models.json に allow があればそれだけに絞る。
+    all_models=True なら絞らず、代わりに allowed / disabled を各項目に付ける
+    （設定画面で許可リストを編集するための全件一覧）。
     """
     data = oc_request("GET", "/api/model", timeout=30)
-    disabled = disabled_model_keys()
+    disabled = set(disabled_model_keys())
+    disabled |= {(key.partition("/")[0], key.partition("/")[2])
+                 for key in load_model_disabled()}
     allow = load_model_allowlist()
     out = []
     for m in (data or {}).get("data") or []:
@@ -1281,14 +1481,20 @@ def list_models():
             continue
         if m.get("enabled") is False or m.get("status") == "deprecated":
             continue
-        if (m.get("providerID"), m.get("id")) in disabled:
-            continue
-        if allow is not None and f"{m.get('providerID')}/{m.get('id')}" not in allow:
-            continue
+        key = f"{m.get('providerID')}/{m.get('id')}"
+        is_disabled = (m.get("providerID"), m.get("id")) in disabled
+        if not all_models:
+            if is_disabled:
+                continue
+            if allow is not None and key not in allow:
+                continue
         item = {"providerID": m.get("providerID"), "id": m.get("id"),
                 "name": m.get("name") or m.get("id")}
         if is_model_limited(m.get("providerID"), m.get("id")):
             item["limited"] = True
+        if all_models:
+            item["allowed"] = allow is None or key in allow
+            item["disabled"] = is_disabled
         out.append(item)
     return {"models": out}
 
@@ -3390,6 +3596,31 @@ INDEX_HTML = r"""<!doctype html>
   #config-detail label { font-size:12px; color:var(--muted); }
   #config-detail input[type=text], #config-detail input:not([type]), #config-detail input[type=password], #config-detail select { width:100%; }
   #config-detail .schedrow button { width:auto; }
+  #config-detail .cfgsec { display:grid; gap:6px; border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  #config-detail .cfgsec > .muted { margin:0; }
+  #config-detail .chiprow { display:flex; flex-wrap:wrap; gap:6px; }
+  #config-detail .chip { display:inline-flex; align-items:center; gap:6px; background:var(--input); border:1px solid var(--line); border-radius:999px; padding:2px 4px 2px 10px; font-size:12px; max-width:100%; }
+  #config-detail .chip span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #config-detail .chip button { width:auto; padding:0 6px; border:none; background:none; color:var(--muted); font-size:13px; line-height:1.6; }
+  #config-detail .chip button:hover { color:var(--danger); }
+  #config-detail .chip.off { opacity:.55; text-decoration:line-through; }
+  #config-detail .chip.on { border-color:var(--accent); }
+  #config-detail .addrow { display:flex; gap:6px; align-items:center; }
+  #config-detail .addrow select { flex:1; min-width:0; }
+  #config-detail .addrow button { flex:none; width:auto; }
+  #config-detail .acct { border-top:1px solid var(--line); padding-top:6px; display:grid; gap:5px; }
+  #config-detail .acct:first-child { border-top:0; padding-top:0; }
+  #config-detail .acct-head { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:600; }
+  #config-detail .acct-head .muted { font-weight:400; }
+  #config-detail .acct-creds { display:grid; gap:4px; }
+  #config-detail .cred { display:flex; align-items:center; gap:8px; font-size:12px; }
+  #config-detail .cred .name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #config-detail .cred .mark { color:var(--accent); font-weight:600; }
+  #config-detail .cred .off { color:var(--muted); }
+  #config-detail .cred button { flex:none; width:auto; padding:2px 7px; font-size:11px; }
+  #config-detail .keyrow { display:flex; gap:6px; }
+  #config-detail .keyrow input { flex:1; min-width:0; }
+  #config-detail .keyrow button { flex:none; width:auto; }
   .schedrow { display:flex; gap:8px; align-items:center; }
   .schedrow > * { flex:1; min-width:0; }
   .schedrow button { flex:1; }
@@ -3728,6 +3959,10 @@ INDEX_HTML = r"""<!doctype html>
         <button id="config-restart" class="secondary">保存して再起動</button>
       </div>
       <div id="config-status" class="muted"></div>
+      <h3><span>モデル（許可リスト・無効化）</span><button id="models-reload" class="secondary">再読込</button></h3>
+      <div id="cfg-models" class="muted">読込中…</div>
+      <h3><span>アカウント（プロバイダ接続）</span><button id="accounts-reload" class="secondary">再読込</button></h3>
+      <div id="cfg-accounts" class="muted">読込中…</div>
       <h3><span>利用状況（この端末のみ）</span><button id="usage-reset" class="secondary">リセット</button></h3>
       <div id="cfg-usage" class="muted">集計中…</div>
       <h3><span>利用統計・上限（OpenCode）</span></h3>
@@ -7031,6 +7266,346 @@ async function openConfig() {
   }
   renderUsage();
   renderOpenCodeStats();
+  loadModelsPanel();
+  loadAccountsPanel();
+}
+
+// --- 設定画面: モデル（許可リスト・無効化） ---
+let cfgModels = null;   // {config: {allow, disabled}, models: [...]}
+
+async function loadModelsPanel() {
+  const box = $("cfg-models");
+  box.textContent = "読込中…";
+  try {
+    const [conf, all] = await Promise.all([api("/models/config"), api("/models?all=1")]);
+    cfgModels = {config: conf.config || {}, models: all.models || []};
+    renderModelsPanel();
+  } catch (error) {
+    box.textContent = "読み込みに失敗: " + error.message;
+  }
+}
+
+function modelChip(key, removable, cls) {
+  const chip = document.createElement("span");
+  chip.className = "chip" + (cls ? " " + cls : "");
+  const label = document.createElement("span");
+  label.textContent = key;
+  label.title = key;
+  chip.appendChild(label);
+  if (removable) {
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "✕";
+    del.title = "外す";
+    del.onclick = () => removeModelKey(removable, key);
+    chip.appendChild(del);
+  }
+  return chip;
+}
+
+function modelSelect(models, placeholder) {
+  const select = document.createElement("select");
+  const head = document.createElement("option");
+  head.value = "";
+  head.textContent = placeholder;
+  select.appendChild(head);
+  for (const m of models) {
+    const opt = document.createElement("option");
+    opt.value = m.providerID + "/" + m.id;
+    opt.textContent = (m.name || m.id) + " [" + m.providerID + "]" + (m.limited ? "（上限中）" : "");
+    select.appendChild(opt);
+  }
+  if (!models.length) head.textContent = "追加できるモデルがありません";
+  return select;
+}
+
+function addRow(models, placeholder, onAdd) {
+  const row = document.createElement("div");
+  row.className = "addrow";
+  const select = modelSelect(models, placeholder);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary";
+  button.textContent = "追加";
+  button.onclick = () => {
+    if (!select.value) return;
+    onAdd(select.value);
+  };
+  row.appendChild(select);
+  row.appendChild(button);
+  return row;
+}
+
+function sectionBox(title, note) {
+  const box = document.createElement("div");
+  box.className = "cfgsec";
+  const head = document.createElement("div");
+  head.className = "muted";
+  head.textContent = title;
+  box.appendChild(head);
+  if (note) {
+    const hint = document.createElement("div");
+    hint.className = "muted";
+    hint.textContent = note;
+    box.appendChild(hint);
+  }
+  return box;
+}
+
+function renderModelsPanel() {
+  const box = $("cfg-models");
+  box.textContent = "";
+  if (!cfgModels) return;
+  const allow = cfgModels.config.allow || [];
+  const disabled = cfgModels.config.disabled || [];
+  const all = cfgModels.models;
+  const allowSet = new Set(allow);
+  const disSet = new Set(disabled);
+
+  const allowBox = sectionBox(
+    allow.length
+      ? "許可リスト（この中のモデルだけを選択肢に出す）"
+      : "許可リスト（絞り込みなし・全モデル）",
+    allow.length ? "" : "1つ追加すると絞り込みが始まります");
+  const allowChips = document.createElement("div");
+  allowChips.className = "chiprow";
+  if (!allow.length) {
+    const none = document.createElement("span");
+    none.className = "muted";
+    none.textContent = "未設定";
+    allowChips.appendChild(none);
+  }
+  for (const key of allow) allowChips.appendChild(modelChip(key, "allow"));
+  allowBox.appendChild(allowChips);
+  allowBox.appendChild(addRow(
+    all.filter((m) => !allowSet.has(m.providerID + "/" + m.id)),
+    "追加するモデル…",
+    (value) => saveModelsField("allow", allow.concat([value]))));
+  box.appendChild(allowBox);
+
+  const disBox = sectionBox(
+    "無効化（選択肢に出さないモデル）",
+    "OpenCode 側で無効にしたモデルもここに表示されます");
+  const disChips = document.createElement("div");
+  disChips.className = "chiprow";
+  if (!disabled.length) {
+    const none = document.createElement("span");
+    none.className = "muted";
+    none.textContent = "無効化なし";
+    disChips.appendChild(none);
+  }
+  // OpenCode 設定由来の無効は models.json に無いので、全件一覧から拾う。
+  const derived = all.filter((m) => m.disabled && !disSet.has(m.providerID + "/" + m.id));
+  for (const m of derived) disChips.appendChild(modelChip(m.providerID + "/" + m.id, null, "off"));
+  for (const key of disabled) disChips.appendChild(modelChip(key, "disabled"));
+  disBox.appendChild(disChips);
+  disBox.appendChild(addRow(
+    all.filter((m) => !m.disabled && !disSet.has(m.providerID + "/" + m.id)),
+    "無効化するモデル…",
+    (value) => saveModelsField("disabled", disabled.concat([value]))));
+  box.appendChild(disBox);
+}
+
+async function saveModelsField(field, value) {
+  try {
+    const data = await api("/models/config", {
+      method: "PATCH",
+      body: JSON.stringify({[field]: value}),
+    });
+    usageRecordServer(field === "allow" ? "ui:model-allow" : "ui:model-disable");
+    cfgModels.config = data.config || {};
+    renderModelsPanel();
+    modelCache = null;  // 選択肢のキャッシュを捨てる
+    if (state.current) syncComposerModel();
+  } catch (error) {
+    $("cfg-models").textContent = "保存に失敗: " + error.message;
+  }
+}
+
+function removeModelKey(field, key) {
+  const list = (cfgModels.config[field] || []).filter((item) => item !== key);
+  saveModelsField(field, list);
+}
+
+// --- 設定画面: アカウント（プロバイダ接続） ---
+let cfgAccounts = null;
+
+async function loadAccountsPanel() {
+  const box = $("cfg-accounts");
+  box.textContent = "読込中…";
+  try {
+    const data = await api("/accounts");
+    cfgAccounts = data.accounts || [];
+    renderAccountsPanel();
+  } catch (error) {
+    box.textContent = "読み込みに失敗: " + error.message;
+  }
+}
+
+function renderAccountsPanel() {
+  const box = $("cfg-accounts");
+  box.textContent = "";
+  if (!cfgAccounts) return;
+  if (!cfgAccounts.length) {
+    const none = document.createElement("div");
+    none.className = "muted";
+    none.textContent = "接続できるプロバイダが見つかりません（OpenCode が応答しません）";
+    box.appendChild(none);
+    return;
+  }
+  for (const account of cfgAccounts) {
+    box.appendChild(accountRow(account));
+  }
+}
+
+function accountRow(account) {
+  const row = document.createElement("div");
+  row.className = "acct";
+
+  const head = document.createElement("div");
+  head.className = "acct-head";
+  const name = document.createElement("span");
+  name.textContent = account.name;
+  head.appendChild(name);
+  const pid = document.createElement("span");
+  pid.className = "muted";
+  pid.textContent = account.providerID;
+  head.appendChild(pid);
+  row.appendChild(head);
+
+  const creds = document.createElement("div");
+  creds.className = "acct-creds";
+  if (!account.credentials.length) {
+    const none = document.createElement("div");
+    none.className = "cred off";
+    none.textContent = "未接続";
+    creds.appendChild(none);
+  }
+  for (const cred of account.credentials) {
+    creds.appendChild(credRow(account, cred));
+  }
+  row.appendChild(creds);
+
+  const keyMethod = (account.methods || []).find((m) => m.type === "key");
+  const envMethod = (account.methods || []).find((m) => m.type === "env" && m.env && m.env.length);
+  if (envMethod && !keyMethod) {
+    const hint = document.createElement("div");
+    hint.className = "muted";
+    hint.textContent = "環境変数 " + envMethod.env.join(", ") + " で接続します";
+    row.appendChild(hint);
+  }
+  if (keyMethod) row.appendChild(addCredRow(account, keyMethod));
+  return row;
+}
+
+function credRow(account, cred) {
+  const row = document.createElement("div");
+  row.className = "cred";
+  const mark = document.createElement("span");
+  mark.className = cred.active ? "mark" : "off";
+  mark.textContent = cred.active ? "●" : "○";
+  mark.title = cred.active ? "使用中" : "未使用";
+  row.appendChild(mark);
+  const name = document.createElement("span");
+  name.className = "name";
+  name.textContent = cred.label || cred.id;
+  name.title = cred.label || cred.id;
+  row.appendChild(name);
+  if (cred.preview) {
+    const preview = document.createElement("span");
+    preview.className = "muted";
+    preview.textContent = cred.preview;
+    row.appendChild(preview);
+  }
+  if (!cred.active) {
+    const use = document.createElement("button");
+    use.type = "button";
+    use.className = "secondary";
+    use.textContent = "使用中にする";
+    use.onclick = () => activateCred(account, cred, use);
+    row.appendChild(use);
+  }
+  const del = document.createElement("button");
+  del.type = "button";
+  del.className = "secondary";
+  del.textContent = "削除";
+  del.onclick = () => deleteCred(account, cred, del);
+  row.appendChild(del);
+  return row;
+}
+
+function addCredRow(account, method) {
+  const wrap = document.createElement("div");
+  wrap.className = "keyrow";
+  const label = document.createElement("input");
+  label.type = "text";
+  label.placeholder = "名前（省略可）";
+  const key = document.createElement("input");
+  key.type = "password";
+  key.placeholder = (method.label || "APIキー");
+  key.autocomplete = "off";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "secondary";
+  button.textContent = "追加";
+  button.onclick = async () => {
+    if (!key.value.trim()) {
+      configStatus("APIキーを入力してください");
+      key.focus();
+      return;
+    }
+    button.disabled = true;
+    try {
+      await api("/accounts", {
+        method: "POST",
+        body: JSON.stringify({
+          integrationID: account.integrationID,
+          label: label.value.trim(),
+          key: key.value.trim(),
+        }),
+      });
+      usageRecordServer("ui:acct-add");
+      await loadAccountsPanel();
+      configStatus(account.name + " にアカウントを追加しました");
+    } catch (error) {
+      configStatus("追加に失敗: " + error.message);
+      button.disabled = false;
+    }
+  };
+  wrap.appendChild(label);
+  wrap.appendChild(key);
+  wrap.appendChild(button);
+  return wrap;
+}
+
+async function activateCred(account, cred, button) {
+  button.disabled = true;
+  try {
+    await api("/accounts/" + encodeURIComponent(cred.id) + "/activate", {method: "POST"});
+    usageRecordServer("ui:acct-switch");
+    await loadAccountsPanel();
+    configStatus(account.name + " の使用中アカウントを切り替えました");
+  } catch (error) {
+    configStatus("切り替えに失敗: " + error.message);
+    button.disabled = false;
+  }
+}
+
+function deleteCred(account, cred, button) {
+  const label = cred.label || cred.id;
+  if (!confirm("アカウント「" + label + "」（" + account.name + "）を削除しますか？\n削除すると元に戻せません。")) return;
+  button.disabled = true;
+  (async () => {
+    try {
+      await api("/accounts/" + encodeURIComponent(cred.id), {method: "DELETE"});
+      usageRecordServer("ui:acct-del");
+      await loadAccountsPanel();
+      configStatus(account.name + " のアカウントを削除しました");
+    } catch (error) {
+      configStatus("削除に失敗: " + error.message);
+      button.disabled = false;
+    }
+  })();
 }
 const USAGE_LABELS = {
   "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
@@ -7041,6 +7616,8 @@ const USAGE_LABELS = {
   "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
   "ui:file-del": "ファイル削除", "ui:file-preview": "HTMLプレビュー切替", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
+  "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
+  "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
@@ -8244,6 +8821,8 @@ document.getElementById("config-detail").addEventListener("click", (event) => {
 document.getElementById("config-detail").addEventListener("close", () => configStatus(""));
 $("config-save").onclick = () => saveConfig(false);
 $("config-restart").onclick = () => saveConfig(true);
+$("models-reload").onclick = () => loadModelsPanel();
+$("accounts-reload").onclick = () => loadAccountsPanel();
 $("create").onclick = createSession;
 $("open-create").onclick = () => {
   usageRecord(localStorage, "ui:session-create");
@@ -9180,7 +9759,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, self.list_sessions(query))
                 return
             if path == "/models":
-                self.send_payload(200, list_models())
+                all_models = (query.get("all") or [""])[0] in ("1", "true", "yes")
+                self.send_payload(200, list_models(all_models=all_models))
+                return
+            if path == "/models/config":
+                self.send_payload(200, {"config": load_models_file()})
+                return
+            if path == "/accounts":
+                self.send_payload(200, list_accounts())
                 return
             if path == "/projects":
                 self.send_payload(200, self.list_projects_route())
@@ -9420,6 +10006,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_payload(200, self.revert_commit(parts[1]))
                 return
+            if path == "/accounts":
+                self.send_payload(200, create_account(body))
+                return
+            if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "activate":
+                self.send_payload(200, activate_account(parts[1]))
+                return
             if path == "/update/check":
                 restart = True
                 if isinstance(body, dict) and "restart" in body:
@@ -9449,6 +10041,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/config":
                 self.send_payload(200, self.update_config(self.read_body()))
                 return
+            if path == "/models/config":
+                self.send_payload(200, update_models_config(self.read_body()))
+                return
         except Exception as error:  # noqa: BLE001
             self.send_error_json(error)
             return
@@ -9474,6 +10069,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, {"ok": True, "total": 0})
                 return
             parts = path.strip("/").split("/")
+            if len(parts) == 2 and parts[0] == "accounts":
+                self.send_payload(200, delete_account(parts[1]))
+                return
             if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "inbox":
                 if not SESSION_RE.match(parts[1]):
                     self.send_payload(404, {"error": f"not found: {path}"})

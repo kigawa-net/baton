@@ -1,0 +1,237 @@
+import importlib.machinery
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+
+
+class ModelsConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.orig_file = baton.MODELS_FILE
+        baton.MODELS_FILE = Path(self.tmp.name) / "models.json"
+        self.addCleanup(setattr, baton, "MODELS_FILE", self.orig_file)
+
+    def write(self, raw):
+        baton.MODELS_FILE.write_text(raw, encoding="utf-8")
+
+    def test_missing_file_is_empty(self):
+        self.assertEqual(baton.load_models_file(), {})
+        self.assertIsNone(baton.load_model_allowlist())
+        self.assertEqual(baton.load_model_disabled(), set())
+
+    def test_legacy_list_becomes_allow(self):
+        self.write('["p1/m1", "p2/m2"]')
+        self.assertEqual(baton.load_models_file(),
+                         {"allow": ["p1/m1", "p2/m2"]})
+        self.assertEqual(baton.load_model_allowlist(), {"p1/m1", "p2/m2"})
+
+    def test_allow_and_disabled(self):
+        self.write(json.dumps({"allow": ["p1/m1"], "disabled": ["p1/m2"]}))
+        self.assertEqual(baton.load_model_allowlist(), {"p1/m1"})
+        self.assertEqual(baton.load_model_disabled(), {"p1/m2"})
+
+    def test_broken_file_is_empty(self):
+        self.write("{broken")
+        self.assertEqual(baton.load_models_file(), {})
+        self.assertIsNone(baton.load_model_allowlist())
+
+    def test_validate_rejects_bad_keys(self):
+        # provider/id と、id 側にスラッシュを含むキーはどちらも許容。
+        self.assertEqual(baton.validate_model_keys(
+            ["p1/m1", "commandcode/deepseek/deepseek-v4.1-flash"], "allow"),
+            ["p1/m1", "commandcode/deepseek/deepseek-v4.1-flash"])
+        for bad in ["nosh", 123, ["ok/x", "bad key"], [""], ["/x"], ["x/"]]:
+            with self.assertRaises(baton.RelayError, msg=repr(bad)):
+                baton.validate_model_keys(bad, "allow")
+        self.assertEqual(baton.validate_model_keys([" p1/m1 ", "p1/m1"], "allow"),
+                         ["p1/m1"])
+
+    def test_update_partial(self):
+        self.write(json.dumps({"allow": ["p1/m1"], "disabled": ["p1/m2"]}))
+        out = baton.update_models_config({"disabled": ["p1/m3"]})
+        self.assertEqual(out["config"], {"allow": ["p1/m1"], "disabled": ["p1/m3"]})
+        self.assertEqual(baton.load_models_file()["allow"], ["p1/m1"])
+
+    def test_update_rejects_unknown_and_empty(self):
+        with self.assertRaises(baton.RelayError):
+            baton.update_models_config({"nope": []})
+        with self.assertRaises(baton.RelayError):
+            baton.update_models_config({})
+        with self.assertRaises(baton.RelayError):
+            baton.update_models_config({"allow": "p1/m1"})
+        with self.assertRaises(baton.RelayError):
+            baton.update_models_config({"allow": ["bad key"]})
+
+
+class ListModelsAllTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.orig_file = baton.MODELS_FILE
+        self.orig_oc = baton.oc_request
+        baton.MODELS_FILE = Path(self.tmp.name) / "models.json"
+        self.addCleanup(setattr, baton, "MODELS_FILE", self.orig_file)
+        self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+
+    def patch(self, models, config=None, models_file=None):
+        if models_file is not None:
+            baton.MODELS_FILE.write_text(json.dumps(models_file), encoding="utf-8")
+
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/model":
+                return {"data": models}
+            if path == "/api/config":
+                return config if config is not None else []
+            raise AssertionError(f"unexpected: {method} {path}")
+        baton.oc_request = fake
+
+    def test_all_models_marks_allowed_and_disabled(self):
+        self.patch([
+            {"providerID": "p1", "id": "m1", "name": "M1"},
+            {"providerID": "p1", "id": "m2", "name": "M2"},
+            {"providerID": "p2", "id": "m3", "name": "M3"},
+        ], models_file={"allow": ["p1/m1"], "disabled": ["p1/m2"]})
+        out = baton.list_models(all_models=True)["models"]
+        self.assertEqual([(m["providerID"], m["id"]) for m in out],
+                         [("p1", "m1"), ("p1", "m2"), ("p2", "m3")])
+        self.assertEqual([m.get("allowed") for m in out], [True, False, False])
+        self.assertEqual([m.get("disabled") for m in out], [False, True, False])
+
+    def test_filtered_still_hides_disabled(self):
+        self.patch(
+            [{"providerID": "p1", "id": "m1"}, {"providerID": "p1", "id": "m2"}],
+            models_file={"allow": ["p1/m1", "p1/m2"], "disabled": ["p1/m2"]})
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
+
+
+class AccountsTest(unittest.TestCase):
+    PROVIDERS = {"data": [
+        {"id": "p1", "name": "Prov One", "integrationID": "p1"},
+        {"id": "p2", "name": "Prov Two"},
+        {"id": "p3", "name": "No Integration", "integrationID": "ghost"},
+    ]}
+    INTEGRATIONS = {"data": [
+        {"id": "p1", "name": "Prov One",
+         "methods": [{"type": "key", "label": "API key"},
+                     {"type": "env", "names": ["P1_KEY"]}]},
+        {"id": "p2", "name": "Prov Two",
+         "methods": [{"type": "env", "names": ["P2_KEY"]}]},
+    ]}
+    CREDENTIALS = {"data": [
+        {"id": "cred_abc123", "integrationID": "p1", "label": "main",
+         "active": True, "value": {"type": "key", "key": "sk-secret1234"}},
+        {"id": "cred_def456", "integrationID": "p1", "label": "old",
+         "active": False, "value": {"type": "key", "key": "sk-other9999"}},
+        {"id": "cred_ghi789", "integrationID": "p1", "label": "oauth",
+         "active": False, "value": {"type": "oauth",
+                                    "metadata": {"email": "a@b.c"}}},
+    ]}
+
+    def setUp(self):
+        self.orig_oc = baton.oc_request
+        self.calls = []
+        self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+
+    def patch(self, providers=None, integrations=None, credentials=None):
+        providers = providers if providers is not None else self.PROVIDERS
+        integrations = integrations if integrations is not None else self.INTEGRATIONS
+        credentials = credentials if credentials is not None else self.CREDENTIALS
+
+        def fake(method, path, body=None, timeout=120):
+            self.calls.append((method, path, body))
+            if path == "/api/provider":
+                return providers
+            if path == "/api/integration":
+                return integrations
+            if path == "/api/credential":
+                if method == "GET":
+                    return credentials
+                return {"data": {"id": "cred_new1", "integrationID": "p1",
+                                 "label": body.get("label"), "active": True}}
+            if path == "/api/credential/cred_new1/activate":
+                return {"data": {}}
+            if path.startswith("/api/credential/"):
+                return None
+            raise AssertionError(f"unexpected: {method} {path}")
+        baton.oc_request = fake
+
+    def test_list_skips_missing_integration(self):
+        self.patch()
+        out = baton.list_accounts()["accounts"]
+        self.assertEqual([a["providerID"] for a in out], ["p1", "p2"])
+        self.assertEqual(out[0]["credentials"][0]["label"], "main")
+        self.assertTrue(out[0]["credentials"][0]["active"])
+        self.assertEqual(out[1]["credentials"], [])
+
+    def test_secret_never_returned(self):
+        self.patch()
+        raw = json.dumps(baton.list_accounts(), ensure_ascii=False)
+        self.assertNotIn("sk-secret1234", raw)
+        self.assertNotIn("sk-other9999", raw)
+        self.assertNotIn("refresh", raw)
+        # 末尾4文字のヒントだけは出す。
+        self.assertIn("…1234", raw)
+        self.assertIn("a@b.c", raw)
+
+    def test_create_sends_key_and_activates(self):
+        self.patch()
+        out = baton.create_account({"integrationID": "p1", "label": "new",
+                                    "key": "sk-fresh"})
+        self.assertEqual(out["credential"]["id"], "cred_new1")
+        post = [c for c in self.calls if c[1] == "/api/credential" and c[0] == "POST"][0]
+        self.assertEqual(post[2]["value"], {"type": "key", "key": "sk-fresh"})
+        self.assertTrue(post[2]["activate"])
+        self.assertEqual(post[2]["label"], "new")
+
+    def test_create_validation(self):
+        self.patch()
+        for bad in [{}, {"integrationID": "p1"}, {"integrationID": "", "key": "x"},
+                    {"integrationID": "p1", "key": "  "},
+                    {"integrationID": "p1", "key": "x" * 5000},
+                    {"integrationID": "p1", "key": "x", "label": "y" * 200}]:
+            with self.assertRaises(baton.RelayError, msg=repr(bad)):
+                baton.create_account(bad)
+
+    def test_activate_and_delete_ids(self):
+        self.patch()
+        baton.activate_account("cred_abc123")
+        self.assertIn(("POST", "/api/credential/cred_abc123/activate", None),
+                      self.calls)
+        baton.delete_account("cred_abc123")
+        self.assertIn(("DELETE", "/api/credential/cred_abc123", None), self.calls)
+        for bad in ["", "abc", "cred_bad id", "../x", "cred_abc123/../../y"]:
+            with self.assertRaises(baton.RelayError, msg=repr(bad)):
+                baton.activate_account(bad)
+            with self.assertRaises(baton.RelayError, msg=repr(bad)):
+                baton.delete_account(bad)
+
+
+class HandlerRouteTest(unittest.TestCase):
+    def handler(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        return handler
+
+    def test_models_config_module_function(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        orig = baton.MODELS_FILE
+        baton.MODELS_FILE = Path(tmp.name) / "models.json"
+        self.addCleanup(setattr, baton, "MODELS_FILE", orig)
+        out = baton.update_models_config({"allow": ["p1/m1"]})
+        self.assertEqual(out["config"], {"allow": ["p1/m1"]})
+        self.assertEqual(baton.load_models_file(), {"allow": ["p1/m1"]})
+
+
+if __name__ == "__main__":
+    unittest.main()
