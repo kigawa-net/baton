@@ -27,6 +27,14 @@ if (renderMarkdown("<img src=x onerror=1>").includes("<img")) {
   process.exit(1);
 }
 check("code", renderMarkdown("```js\nconst x = 1 < 2;\n```"), '<pre><code class="language-js">');
+// コードブロック中の URL もクリックできる（コピー・選択の文字列は変わらない）。
+check("fence-autolink", renderMarkdown("```bash\ncurl https://example.com/a -H 'X: 1'\n```"),
+  '<a href="https://example.com/a" target="_blank" rel="noopener noreferrer">https://example.com/a</a>');
+check("fence-plain", renderMarkdown("```js\nconst x = 1 < 2;\n```"), "const x = 1 &lt; 2;");
+check("fence-escape", renderMarkdown("```html\n<script>x</script>\n```"), "&lt;script&gt;x&lt;/script&gt;");
+check("fence-wildcard", renderMarkdown("```\nhttps://exkes-*.example.com/x\n```"),
+  "https://exkes-*.example.com/x</code>");
+check("fence-escape-only", linkifyCodeBlock("a < b & c"), "a &lt; b &amp; c");
 check("link", renderMarkdown("[a](https://e/x_y)"), 'href="https://e/x_y"');
 check("link-title", renderMarkdown('[a](https://e/x_y "ttl")'), '>a</a>');
 check("autolink", renderMarkdown("see https://example.com/x_y here"), 'href="https://example.com/x_y"');
