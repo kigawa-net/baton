@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.172"
+VERSION = "0.10.173"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -3277,7 +3277,13 @@ INDEX_HTML = r"""<!doctype html>
   #update-banner { border-top:1px solid var(--line); background:#2f3828; padding:10px 16px; display:flex; gap:8px; align-items:center; font-size:13px; }
   #update-banner button { flex:none; }
   /* 暗黙のグリッド列は中身の最小幅で広がるため、明示してはみ出しを防ぐ。 */
-  .composer { border-top:1px solid var(--line); padding:10px 14px 8px; display:grid; grid-template-columns:minmax(0,1fr); gap:6px; }
+  .composer { border-top:1px solid var(--line); padding:10px 14px 8px; display:grid; grid-template-columns:minmax(0,1fr); gap:6px; position:relative; }
+  /* 最下部から離れているときだけ、送信欄の上に「一番下へ」を浮かべる */
+  #logbottom { position:absolute; right:12px; bottom:calc(100% + 10px); display:none; z-index:30;
+    background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:16px;
+    padding:6px 12px; font-size:12px; cursor:pointer; box-shadow:0 6px 18px rgba(0,0,0,.35); }
+  #logbottom.show { display:block; }
+  #logbottom:hover { color:var(--accent); border-color:var(--accent); }
   .composer > textarea { min-height:56px; max-height:40vh; }
   .chips { display:flex; flex-wrap:wrap; gap:6px; }
   .chips:empty { display:none; }
@@ -3558,6 +3564,7 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="composer" id="composerbox">
+      <button id="logbottom" type="button" title="最新のメッセージの位置へ移動">⬇ 最新</button>
       <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。画像の貼り付け可。先頭が /review なら定型プロンプトに展開"></textarea>
       <div class="chips recent" id="recent"></div>
       <div class="chips" id="chips"></div>
@@ -4800,6 +4807,7 @@ async function selectSession(id, opts) {
       empty.className = "empty";
       empty.textContent = "読み込みに失敗しました";
       log.appendChild(empty);
+      updateLogBottomBtn();
     }
   } finally {
     if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
@@ -4874,6 +4882,7 @@ function clearSelection() {
   hint.className = "empty";
   hint.textContent = "セッションを選んでください";
   log.appendChild(hint);
+  updateLogBottomBtn();
 }
 
 async function loadMessages(opts) {
@@ -5830,6 +5839,14 @@ async function submitGroupAnswers(card, qgroup, button) {
   await answerQuestion(qgroup[0].id, combined.text, button);
 }
 
+// --- log bottom button (shared, testable) ---
+// 最下部から AT_BOTTOM_PX より離れている（＝新しいメッセージに追従していない）ときだけ
+// 「一番下へ」を出す。最下部にいれば表示しない。
+function logBottomAway(scrollHeight, scrollTop, clientHeight) {
+  return scrollHeight - scrollTop - clientHeight > AT_BOTTOM_PX;
+}
+// --- /log bottom button ---
+
 function renderMessages(messages) {
   state.lastMessages = messages;
   const active = !!(state.current && isActiveNow(state.current));
@@ -6081,6 +6098,7 @@ function renderAttachments(box, message) {
       }
     } catch (error) {}
   }
+  updateLogBottomBtn();
 }
 
 function showOlderMessages() {
@@ -8033,6 +8051,25 @@ $("usage-reset").onclick = async () => {
   renderUsage();
 };
 $("send").onclick = send;
+
+// 「一番下へ」: 最下部から離れているときだけ送信欄の上に表示する。
+function updateLogBottomBtn() {
+  const btn = $("logbottom");
+  const log = $("log");
+  if (!btn || !log) return;
+  const show = logBottomAway(log.scrollHeight, log.scrollTop, log.clientHeight)
+    && log.style.display !== "none";
+  btn.classList.toggle("show", show);
+}
+$("logbottom").onclick = () => {
+  const log = $("log");
+  try { log.scrollTo({top: log.scrollHeight, behavior: "smooth"}); }
+  catch (error) { log.scrollTop = log.scrollHeight; }
+  usageRecord(localStorage, "ui:logbottom");
+  usageRecordServer("ui:logbottom");
+};
+$("log").addEventListener("scroll", updateLogBottomBtn);
+window.addEventListener("resize", updateLogBottomBtn);
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
