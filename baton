@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.173"
+VERSION = "0.10.174"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -208,6 +208,149 @@ def opencode_usage_limits():
     if isinstance(data, dict):
         return data.get("data", data)
     return None
+
+
+# ------------------------------------------- 利用上限と自動モデル切り替え
+# サブスクの週次上限に達すると OpenCode は 429 を返し、そのまま止まる。
+# 送信前に制限を知っていれば、許可リスト（models.json）から別モデルへ
+# 切り替えて続けることができる。状態は次の2つから集める。
+#   - /usage/limits（go.weekly.limited など）→ プロバイダ単位
+#   - 失敗メッセージ（usage limit / quota）→ 失敗したモデルまたはプロバイダ
+LIMIT_STATE_TTL = 60  # 秒。usage/limits を取り直す間隔
+LIMIT_DEFAULT_MS = 6 * 3600 * 1000  # 解除時刻が読めないときの既定（6時間）
+LIMIT_RESET_RE = re.compile(r"resets at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z?)", re.IGNORECASE)
+LIMIT_ERROR_TYPES = {
+    "provider.quota", "provider.go-limit", "provider.free-limit",
+    "provider.budget-limit", "provider.model-budget-limit",
+}
+LIMIT_TEXT_MARKERS = ("usage limit", "weekly usage", "free usage limit", "quota exceeded")
+_limit_state = {"providers": {}, "models": {}}
+_limit_checked_at = 0.0
+LIMIT_LOCK = threading.Lock()
+
+
+def _parse_reset_ms(text):
+    """失敗文面の 'resets at <ISO8601>' を epoch ms に変換する。無ければ 0。"""
+    match = LIMIT_RESET_RE.search(str(text or ""))
+    if not match:
+        return 0
+    raw = match.group(1)
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        return int(datetime.datetime.fromisoformat(raw).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def limit_state():
+    """有効な制限だけを返す（期限切れは捨てる）。"""
+    now = int(time.time() * 1000)
+    with LIMIT_LOCK:
+        for bucket in ("providers", "models"):
+            for key in [k for k, v in _limit_state[bucket].items() if v <= now]:
+                del _limit_state[bucket][key]
+        return {"providers": dict(_limit_state["providers"]),
+                "models": dict(_limit_state["models"])}
+
+
+def limits_active():
+    state = limit_state()
+    return bool(state["providers"] or state["models"])
+
+
+def is_model_limited(provider_id, model_id=None):
+    state = limit_state()
+    if provider_id in state["providers"]:
+        return True
+    return bool(model_id and f"{provider_id}/{model_id}" in state["models"])
+
+
+def note_usage_limits(limits):
+    """/usage/limits の結果から、制限中のプロバイダを記録する。"""
+    if not isinstance(limits, dict):
+        return
+    go = limits.get("go")
+    if not isinstance(go, dict):
+        return
+    now = int(time.time() * 1000)
+    until = 0
+    for meter in go.values():
+        if isinstance(meter, dict) and meter.get("limited"):
+            try:
+                until = max(until, int(meter.get("resetsAt") or 0))
+            except (TypeError, ValueError):
+                pass
+    with LIMIT_LOCK:
+        if until > now:
+            # Go の上限は全モデルに効くのでプロバイダ単位で避ける。
+            if until > _limit_state["providers"].get("opencode-go", 0):
+                _limit_state["providers"]["opencode-go"] = until
+        else:
+            _limit_state["providers"].pop("opencode-go", None)
+
+
+def refresh_limit_state(force=False):
+    """利用上限を取り直す（TTL付き）。取れても取れなくても送信は止めない。"""
+    global _limit_checked_at
+    now = time.time()
+    with LIMIT_LOCK:
+        if not force and now - _limit_checked_at < LIMIT_STATE_TTL:
+            return
+        _limit_checked_at = now
+    # opencode_usage_limits は RelayError を握って None を返す。
+    # テストの fake が別の例外を投げてくることもあるので、ここでは握る
+    # （制限の取得失敗で送信が止まるほうが害が大きい）。
+    try:
+        note_usage_limits(opencode_usage_limits())
+    except Exception:  # noqa: BLE001 - 制限の取得失敗で送信を止めない
+        return
+
+
+def note_limit_text(text, provider_id, model_id=None, etype=""):
+    """失敗文面から利用制限を記録する。制限系だと分かれば True。"""
+    lowered = str(text or "").lower()
+    if etype not in LIMIT_ERROR_TYPES and not any(m in lowered for m in LIMIT_TEXT_MARKERS):
+        if "rate limit" not in lowered:
+            return False
+    if not provider_id:
+        return False
+    now = int(time.time() * 1000)
+    if "rate limit" in lowered and "usage limit" not in lowered:
+        # 一時的なレート制限。プロバイダごと長く避けない。
+        if model_id:
+            with LIMIT_LOCK:
+                _limit_state["models"][f"{provider_id}/{model_id}"] = now + 120_000
+        return True
+    until = _parse_reset_ms(text) or (now + LIMIT_DEFAULT_MS)
+    with LIMIT_LOCK:
+        if etype == "provider.model-budget-limit" and model_id:
+            key = f"{provider_id}/{model_id}"
+            if until > _limit_state["models"].get(key, 0):
+                _limit_state["models"][key] = until
+        else:
+            # 週次上限はプラン単位なので、プロバイダ全体を避ける。
+            if until > _limit_state["providers"].get(provider_id, 0):
+                _limit_state["providers"][provider_id] = until
+    return True
+
+
+def looks_like_limit(text):
+    """失敗文面が利用上限によるものなら True。"""
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in LIMIT_TEXT_MARKERS)
+
+
+def note_limit_error(message):
+    """失敗メッセージから利用制限を記録する。"""
+    if not isinstance(message, dict):
+        return False
+    err = message.get("error")
+    if not isinstance(err, dict):
+        return False
+    model = message.get("model") if isinstance(message.get("model"), dict) else {}
+    return note_limit_text(err.get("message"), model.get("providerID"),
+                           model.get("id"), str(err.get("type") or ""))
 
 
 def message_peek_text(message):
@@ -400,6 +543,11 @@ def create_session(directory, title=None, agent=None, model=None):
     resolved = model if isinstance(model, dict) else (parse_model(model) if model else None)
     resolved = resolved or default_model()
     if resolved:
+        # 作成時も上限に当たったモデルは避ける（明示指定でも同じ）。
+        if is_model_limited(resolved.get("providerID"), resolved.get("id")):
+            alt = fallback_model(exclude=f"{resolved.get('providerID')}/{resolved.get('id')}")
+            if alt:
+                resolved = {"providerID": alt["providerID"], "id": alt["id"]}
         body["model"] = resolved
     data = oc_request("POST", "/api/session", body)
     session = (data or {}).get("data") or {}
@@ -1137,8 +1285,11 @@ def list_models():
             continue
         if allow is not None and f"{m.get('providerID')}/{m.get('id')}" not in allow:
             continue
-        out.append({"providerID": m.get("providerID"), "id": m.get("id"),
-                    "name": m.get("name") or m.get("id")})
+        item = {"providerID": m.get("providerID"), "id": m.get("id"),
+                "name": m.get("name") or m.get("id")}
+        if is_model_limited(m.get("providerID"), m.get("id")):
+            item["limited"] = True
+        out.append(item)
     return {"models": out}
 
 
@@ -1146,9 +1297,13 @@ def session_model(session_id):
     data = oc_request("GET", f"/api/session/{session_id}", timeout=20)
     info = (data or {}).get("data") or {}
     model = info.get("model") or {}
-    return {"sessionID": session_id, "agent": info.get("agent"),
-            "model": {"providerID": model.get("providerID"), "id": model.get("id"),
-                      "variant": model.get("variant")} if model.get("id") else None}
+    if not model.get("id"):
+        return {"sessionID": session_id, "agent": info.get("agent"), "model": None}
+    out = {"providerID": model.get("providerID"), "id": model.get("id"),
+           "variant": model.get("variant")}
+    if is_model_limited(out["providerID"], out["id"]):
+        out["limited"] = True
+    return {"sessionID": session_id, "agent": info.get("agent"), "model": out}
 
 
 def switch_session_model(session_id, provider_id, model_id):
@@ -1160,6 +1315,59 @@ def switch_session_model(session_id, provider_id, model_id):
                {"model": {"providerID": provider_id, "id": model_id}}, timeout=30)
     return {"sessionID": session_id,
             "model": {"providerID": provider_id, "id": model_id}}
+
+
+def fallback_model(exclude=None):
+    """制限中でない代替モデルを許可リストの順に1つ返す。無ければ None。
+
+    制限が何も無ければ呼び出し側が切り替えないので None にはならない。
+    同じモデルは候補から外す（exclude は "provider/id"）。
+    """
+    try:
+        models = list_models().get("models") or []
+    except RelayError:
+        return None
+    allow = load_model_allowlist()
+    if allow:
+        # 許可リストの並びが優先順位なので、それに従って候補を並べ替える。
+        rank = {key: i for i, key in enumerate(allow)}
+        models = sorted(models, key=lambda m: rank.get(
+            f"{m['providerID']}/{m['id']}", len(rank)))
+    for m in models:
+        key = f"{m['providerID']}/{m['id']}"
+        if key == exclude:
+            continue
+        if is_model_limited(m["providerID"], m["id"]):
+            continue
+        return m
+    return None
+
+
+def switch_if_limited(session_id):
+    """セッションのモデルが制限中なら、許可リストから代替へ切り替える。
+
+    戻り値は {"from": "p/m", "to": "p/m"} か None。切れないときは None。
+    """
+    refresh_limit_state()
+    if not limits_active():
+        return None
+    try:
+        current = session_model(session_id).get("model")
+    except RelayError:
+        return None
+    if not current or not current.get("id"):
+        return None
+    current_key = f"{current['providerID']}/{current['id']}"
+    if not is_model_limited(current["providerID"], current["id"]):
+        return None
+    alt = fallback_model(exclude=current_key)
+    if not alt:
+        return None
+    try:
+        switch_session_model(session_id, alt["providerID"], alt["id"])
+    except RelayError:
+        return None
+    return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}"}
 
 
 def attachment_meta(f, index):
@@ -6276,12 +6484,14 @@ async function send() {
       state.histDraft = "";
       renderRecent(state.hist);
     }
+    const switchedTo = data.modelSwitched && data.modelSwitched.to
+      ? "利用上限のため " + data.modelSwitched.to + " に切り替えました。" : "";
     if (data.steered) {
-      setStatus("実行中のセッションに割り込みました");
+      setStatus(switchedTo + "実行中のセッションに割り込みました");
     } else if (state.current.active && !delivery) {
-      setStatus("送信しました。実行中のため、返答は現在の実行が終わってから出ます（すぐ割り込むなら「割り込む」）");
+      setStatus(switchedTo + "送信しました。実行中のため、返答は現在の実行が終わってから出ます（すぐ割り込むなら「割り込む」）");
     } else {
-      setStatus("送信しました" + (data.expanded ? "（/" + data.expanded + " を展開）" : ""));
+      setStatus(switchedTo + "送信しました" + (data.expanded ? "（/" + data.expanded + " を展開）" : ""));
     }
     state.jumpToBottom = true;
     await loadMessages();
@@ -8121,7 +8331,9 @@ function fillModelSelect(select, models, cur) {
     for (const m of byProvider[pid]) {
       const opt = document.createElement("option");
       opt.value = modelKey(m);
-      opt.textContent = m.name || m.id;
+      // 利用上限に当たったモデルは選べないようにする（自動切り替えの対象）。
+      opt.textContent = (m.name || m.id) + (m.limited ? "（上限中）" : "");
+      opt.disabled = !!m.limited;
       if (cur && cur.providerID === m.providerID && cur.id === m.id) {
         opt.selected = true;
         matched = true;
@@ -8383,7 +8595,9 @@ async function openModelDialog() {
     setStatus("読込中…");
     const [models, current] = await Promise.all([loadModels(true), api("/sessions/" + state.current.id + "/model")]);
     const cur = current.model || {};
-    $("model-current").textContent = cur.id ? ("現在: " + cur.providerID + "/" + cur.id) : "現在: 不明";
+    $("model-current").textContent = cur.id
+      ? ("現在: " + cur.providerID + "/" + cur.id + (cur.limited ? "（上限中）" : ""))
+      : "現在: 不明";
     fillModelSelect($("model-select"), models, cur);
     setStatus("");
     document.getElementById("model-dialog").showModal();
@@ -8922,7 +9136,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, {"usage": usage_stats()})
                 return
             if path == "/usage/limits":
-                self.send_payload(200, {"limits": opencode_usage_limits()})
+                limits = opencode_usage_limits()
+                note_usage_limits(limits)
+                self.send_payload(200, {"limits": limits})
                 return
             if path == "/stats":
                 self.send_payload(200, {"stats": opencode_stats()})
@@ -9764,11 +9980,14 @@ class Handler(BaseHTTPRequestHandler):
                         result.append(entry)
                 entry = error_entry(message)
                 if entry is not None:
+                    note_limit_error(message)
                     entry["time"] = created
                     result.append(entry)
             elif kind == "idle":
                 # 直前が同じ失敗の表示なら重複表示しない（detail で判定）。
                 entry = error_entry(message)
+                if entry is not None:
+                    note_limit_error(message)
                 if entry is not None and not (
                         result and result[-1].get("role") == "error"
                         and result[-1].get("detail") == entry.get("detail")):
@@ -9817,6 +10036,13 @@ class Handler(BaseHTTPRequestHandler):
             model=body.get("model"),
         )
 
+        # サブスク上限に当たったモデルなら、送信前に許可リストの別モデルへ替える。
+        switched = None
+        try:
+            switched = switch_if_limited(session_id)
+        except RelayError:
+            switched = None
+
         payload = {"text": text}
         if files:
             payload["files"] = files
@@ -9840,7 +10066,7 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(body.get("skills"), list):
             payload["skills"] = body["skills"]
 
-        data = oc_request("POST", f"/api/session/{session_id}/prompt", payload)
+        data, switched = self.prompt_with_fallback(session_id, payload, switched)
         item = (data or {}).get("data") or {}
         return {
             "sessionID": session_id,
@@ -9850,7 +10076,36 @@ class Handler(BaseHTTPRequestHandler):
             "files": len(files),
             "textLength": len(text),
             "steered": steered,
+            "modelSwitched": switched,
         }
+
+    def prompt_with_fallback(self, session_id, payload, switched):
+        """プロンプトを送る。利用上限で失敗したらモデルを替えて1回だけ再送する。
+
+        戻り値は (応答, 切り替え情報)。切替えたときは modelSwitched を更新する。
+        """
+        try:
+            return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+        except RelayError as error:
+            if switched or not looks_like_limit(str(error)):
+                raise
+            # 送信時に上限へ当たった。モデルを記録して替えて、1回だけ再送する。
+            try:
+                current = session_model(session_id).get("model") or {}
+            except RelayError:
+                raise error
+            note_limit_text(str(error), current.get("providerID"), current.get("id"))
+            current_key = (f"{current['providerID']}/{current['id']}"
+                           if current.get("id") else None)
+            alt = fallback_model(exclude=current_key)
+            if not alt:
+                raise error
+            try:
+                switch_session_model(session_id, alt["providerID"], alt["id"])
+            except RelayError:
+                raise error
+            switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}"}
+            return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
 
 
 def main(argv):
