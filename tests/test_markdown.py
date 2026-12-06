@@ -37,6 +37,10 @@ check("autolink-code", renderMarkdown("`https://example.com/`"), '><code>https:/
 check("autolink-jp-tight", renderMarkdown("詳細はhttps://example.com/aです"), '>https://example.com/a</a>');
 check("autolink-jp-fullwidth", renderMarkdown("https://example.com/a。"), '>https://example.com/a</a>。');
 check("code-plain", renderMarkdown("`npm i`"), "<code>npm i</code>");
+// URL の直後にインラインコードが続いても、プレースホルダをまたいでリンクが壊れないこと。
+check("autolink-adj-code", renderMarkdown("https://a.example/x`https://b.example/y`"), '>https://a.example/x</a><a href="https://b.example/y"');
+check("link-label-code", renderMarkdown("[`https://a.example/x`](https://b.example/y)"), '<a href="https://b.example/y"');
+check("link-href-code", renderMarkdown("[a](`code`)"), "[a](");
 check("heading", renderMarkdown("# t"), "<h1>t</h1>");
 check("list", renderMarkdown("- a\n- b"), "<ul>");
 check("table", renderMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"), "<table>");
