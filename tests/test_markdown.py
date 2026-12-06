@@ -41,6 +41,19 @@ check("code-plain", renderMarkdown("`npm i`"), "<code>npm i</code>");
 check("autolink-adj-code", renderMarkdown("https://a.example/x`https://b.example/y`"), '>https://a.example/x</a><a href="https://b.example/y"');
 check("link-label-code", renderMarkdown("[`https://a.example/x`](https://b.example/y)"), '<a href="https://b.example/y"');
 check("link-href-code", renderMarkdown("[a](`code`)"), "[a](");
+check("autolink-quoted", renderMarkdown('参照 "https://example.com/a" です'),
+  '&quot;<a href="https://example.com/a"');
+check("autolink-eq", renderMarkdown("apiBase=https://example.com/a"),
+  'href="https://example.com/a"');
+check("autolink-fullwidth-paren", renderMarkdown("（https://example.com/a）"),
+  ">https://example.com/a</a>）");
+check("autolink-code-bare", renderMarkdown("`https://`"), "<code>https://</code>");
+check("autolink-html-escaped", renderMarkdown('<a href="https://example.com/">x</a>'),
+  "&lt;a href=");
+check("autolink-bold", renderMarkdown("**https://example.com/a**"),
+  '<strong><a href="https://example.com/a"');
+check("autolink-wildcard", renderMarkdown("`https://exkes-*.example.com/x`"),
+  "<code>https://exkes-*.example.com/x</code>");
 check("heading", renderMarkdown("# t"), "<h1>t</h1>");
 check("list", renderMarkdown("- a\n- b"), "<ul>");
 check("table", renderMarkdown("| a | b |\n| --- | --- |\n| 1 | 2 |"), "<table>");
