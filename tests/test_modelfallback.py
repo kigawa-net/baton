@@ -143,6 +143,19 @@ class FallbackModelTest(unittest.TestCase):
         baton._limit_state["models"]["p2/m2"] = 9_999_999_999_999
         self.assertIsNone(baton.fallback_model(exclude="p2/m2"))
 
+    def test_fallback_picks_cheapest(self):
+        # 切り替え先はコスパ順（価格の安い順）。
+        self.patch_models([
+            {"providerID": "p1", "id": "dear", "cost": [{"input": 5, "output": 15}]},
+            {"providerID": "p2", "id": "cheap", "cost": [{"input": 0.1, "output": 0.2}]},
+            {"providerID": "p3", "id": "mid", "cost": [{"input": 1, "output": 1}]},
+        ])
+        self.allow(["p1/dear", "p2/cheap", "p3/mid"])
+        self.assertEqual(baton.fallback_model()["id"], "cheap")
+        # 上限中のものは飛ばして次の安い方へ。
+        baton._limit_state["models"]["p2/cheap"] = 9_999_999_999_999
+        self.assertEqual(baton.fallback_model()["id"], "mid")
+
 
 class HandlerBits(unittest.TestCase):
     def setUp(self):
@@ -391,7 +404,7 @@ class FillModelSelectLimitedJsTest(unittest.TestCase):
             self.assertIsNotNone(match, name)
             return match.group(0)
 
-        script = fn("modelKey") + fn("fillModelSelect") + r'''
+        script = fn("modelKey") + fn("modelPriceLabel") + fn("fillModelSelect") + r'''
 function el(tag) {
   return { tag, children: [], value: "", textContent: "", label: "", selected: false,
     disabled: false,
@@ -404,11 +417,11 @@ fillModelSelect(sel, [
   { providerID: "p1", id: "m2", name: "M2" },
 ], {});
 const opts = sel.children[1].children;
-if (opts[0].textContent !== "M1（上限中）") {
+if (opts[0].textContent !== "M1 · 無料（上限中）") {
   console.error("limited label failed: " + opts[0].textContent); process.exit(1);
 }
 if (opts[0].disabled !== true) { console.error("limited not disabled"); process.exit(1); }
-if (opts[1].disabled !== false || opts[1].textContent !== "M2") {
+if (opts[1].disabled !== false || opts[1].textContent !== "M2 · 無料") {
   console.error("normal option changed"); process.exit(1);
 }
 console.log("limitedselect OK");

@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.182"
+VERSION = "0.10.183"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -1322,13 +1322,26 @@ def validate_model_keys(value, field):
     return out
 
 
+def load_model_allowlist_order():
+    """許可リストの記載順（重複なし）。
+
+    コスパ同額のときの順位付けに使う。load_model_allowlist は集合なので
+    順番が保たれない。
+    """
+    keys = []
+    for item in load_models_file().get("allow") or []:
+        if isinstance(item, str) and item.strip() and item.strip() not in keys:
+            keys.append(item.strip())
+    return keys
+
+
 def load_model_allowlist():
     """models.json の allow を読む。無い/空/壊れているときは None（全件表示）。
 
     形式: {"allow": ["providerID/id", ...]}
     指定したモデルだけを選択肢に残す。空リストは「絞り込みなし」とみなす。
     """
-    keys = set(load_models_file().get("allow") or [])
+    keys = set(load_model_allowlist_order())
     return keys or None
 
 
@@ -1483,8 +1496,28 @@ def delete_account(credential_id):
     return {"ok": True, "id": credential_id}
 
 
+def model_price(model):
+    """モデルの $/M トークンの目安（入力+出力）。
+
+    複数ティアの場合は先頭（標準コンテキスト）の価格を使う。価格が無いモデル
+    （ローカル・社内モデル等）は 0（無料）として扱う。
+    """
+    cost = model.get("cost")
+    if not isinstance(cost, list) or not cost or not isinstance(cost[0], dict):
+        return 0.0
+    entry = cost[0]
+    input_cost = entry.get("input")
+    output_cost = entry.get("output")
+    if not isinstance(input_cost, (int, float)) or not isinstance(output_cost, (int, float)):
+        return 0.0
+    return round(float(input_cost) + float(output_cost), 6)
+
+
 def list_models(all_models=False):
-    """利用可能なモデル一覧。[{providerID, id, name}]。
+    """利用可能なモデル一覧。[{providerID, id, name, price}]。
+
+    並びはコスパ順（価格の安い順、無料を含む）。同額のときは許可リストの
+    順、それ以外は OpenCode が返した順（安定ソートで維持）。
 
     無効化したモデル（enabled=false / status=deprecated / 設定で disabled）は
     選択肢に出さない。models.json に allow があればそれだけに絞る。
@@ -1510,13 +1543,20 @@ def list_models(all_models=False):
             if allow is not None and key not in allow:
                 continue
         item = {"providerID": m.get("providerID"), "id": m.get("id"),
-                "name": m.get("name") or m.get("id")}
+                "name": m.get("name") or m.get("id"), "price": model_price(m)}
         if is_model_limited(m.get("providerID"), m.get("id")):
             item["limited"] = True
         if all_models:
             item["allowed"] = allow is None or key in allow
             item["disabled"] = is_disabled
         out.append(item)
+    # コスパ順（価格の安い順）。同額のときは許可リストの記載順、それ以外は
+    # 元の順（安定ソートなので同値は上書きしない）。
+    allow_rank = {key: i for i, key in enumerate(load_model_allowlist_order())}
+    out.sort(key=lambda item: (
+        item["price"],
+        allow_rank.get(f"{item['providerID']}/{item['id']}", len(allow_rank)),
+    ))
     return {"models": out}
 
 
@@ -1545,21 +1585,16 @@ def switch_session_model(session_id, provider_id, model_id):
 
 
 def fallback_model(exclude=None):
-    """制限中でない代替モデルを許可リストの順に1つ返す。無ければ None。
+    """コスパ順に並んだ候補から、制限中でない代替モデルを1つ返す。無ければ None。
 
-    制限が何も無ければ呼び出し側が切り替えないので None にはならない。
+    list_models が価格の安い順（同額は許可リスト順）で返すので、そのまま先頭を
+    返す。制限が何も無ければ呼び出し側が切り替えないので None にはならない。
     同じモデルは候補から外す（exclude は "provider/id"）。
     """
     try:
         models = list_models().get("models") or []
     except RelayError:
         return None
-    allow = load_model_allowlist()
-    if allow:
-        # 許可リストの並びが優先順位なので、それに従って候補を並べ替える。
-        rank = {key: i for i, key in enumerate(allow)}
-        models = sorted(models, key=lambda m: rank.get(
-            f"{m['providerID']}/{m['id']}", len(rank)))
     for m in models:
         key = f"{m['providerID']}/{m['id']}"
         if key == exclude:
@@ -7350,7 +7385,8 @@ function modelSelect(models, placeholder) {
   for (const m of models) {
     const opt = document.createElement("option");
     opt.value = m.providerID + "/" + m.id;
-    opt.textContent = (m.name || m.id) + " [" + m.providerID + "]" + (m.limited ? "（上限中）" : "");
+    opt.textContent = (m.name || m.id) + " [" + m.providerID + "] · " + modelPriceLabel(m)
+      + (m.limited ? "（上限中）" : "");
     select.appendChild(opt);
   }
   if (!models.length) head.textContent = "追加できるモデルがありません";
@@ -9073,6 +9109,12 @@ async function loadModels(force) {
 }
 function modelLabel(m) { return (m.name || m.id) + " [" + m.providerID + "]"; }
 function modelKey(m) { return m.providerID + "/" + m.id; }
+// コスパ順で並べるための価格表示。$/M トークン（入力+出力）。
+function modelPriceLabel(m) {
+  const price = Number(m && m.price);
+  if (!isFinite(price) || price <= 0) return "無料";
+  return "$" + price.toFixed(2) + "/M";
+}
 function fillModelSelect(select, models, cur) {
   select.textContent = "";
   // 先頭は未選択のプレースホルダー。現在のモデルが無効化されて一覧から
@@ -9100,7 +9142,8 @@ function fillModelSelect(select, models, cur) {
       const opt = document.createElement("option");
       opt.value = modelKey(m);
       // 利用上限に当たったモデルは選べないようにする（自動切り替えの対象）。
-      opt.textContent = (m.name || m.id) + (m.limited ? "（上限中）" : "");
+      opt.textContent = (m.name || m.id) + " · " + modelPriceLabel(m)
+        + (m.limited ? "（上限中）" : "");
       opt.disabled = !!m.limited;
       if (cur && cur.providerID === m.providerID && cur.id === m.id) {
         opt.selected = true;

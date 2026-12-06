@@ -42,8 +42,8 @@ class ListModelsTest(unittest.TestCase):
         ])
         out = baton.list_models()
         self.assertEqual(out["models"], [
-            {"providerID": "p1", "id": "m1", "name": "M1"},
-            {"providerID": "p2", "id": "m2", "name": "m2"}
+            {"providerID": "p1", "id": "m1", "name": "M1", "price": 0.0},
+            {"providerID": "p2", "id": "m2", "name": "m2", "price": 0.0}
         ])
 
     def test_skip_disabled_and_deprecated(self):
@@ -127,6 +127,49 @@ class ListModelsTest(unittest.TestCase):
         self.patch([{"providerID": "p1", "id": "m1", "name": "M1"}])
         baton.MODELS_FILE.write_text("{broken", encoding="utf-8")
         self.assertEqual([m["id"] for m in baton.list_models()["models"]], ["m1"])
+
+    def test_price_sort_cheap_first(self):
+        # コスパ順（価格の安い順、無料を含む）。価格は入力+出力の合計。
+        self.patch([
+            {"providerID": "p1", "id": "dear", "name": "Dear",
+             "cost": [{"input": 1.0, "output": 5.0}]},
+            {"providerID": "p1", "id": "cheap", "name": "Cheap",
+             "cost": [{"input": 0.1, "output": 0.2}]},
+            {"providerID": "p2", "id": "free", "name": "Free", "cost": []},
+        ])
+        out = baton.list_models()["models"]
+        self.assertEqual([m["id"] for m in out], ["free", "cheap", "dear"])
+        self.assertEqual([m["price"] for m in out], [0.0, 0.3, 6.0])
+
+    def test_price_uses_first_tier(self):
+        # コンテキスト長で価格が変わるモデルは先頭（標準）のティアを使う。
+        self.patch([{"providerID": "p1", "id": "m1", "name": "M1",
+                     "cost": [{"input": 1, "output": 5},
+                              {"tier": {"type": "context", "size": 272000},
+                               "input": 2, "output": 7.5}]}])
+        self.assertEqual(baton.list_models()["models"][0]["price"], 6.0)
+
+    def test_price_tie_uses_allow_order(self):
+        self.patch([
+            {"providerID": "p1", "id": "a", "name": "A"},
+            {"providerID": "p2", "id": "b", "name": "B"},
+            {"providerID": "p3", "id": "c", "name": "C"},
+        ])
+        # 許可リストは集合で返るため、記載順を取りに行く（順位が安定する）。
+        self.write_allow({"allow": ["p3/c", "p1/a", "p2/b"]})
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]],
+                         ["c", "a", "b"])
+
+    def test_price_beats_allow_order(self):
+        self.patch([
+            {"providerID": "p1", "id": "dear", "name": "Dear",
+             "cost": [{"input": 2, "output": 2}]},
+            {"providerID": "p2", "id": "cheap", "name": "Cheap",
+             "cost": [{"input": 0.1, "output": 0.1}]},
+        ])
+        self.write_allow({"allow": ["p1/dear", "p2/cheap"]})
+        self.assertEqual([m["id"] for m in baton.list_models()["models"]],
+                         ["cheap", "dear"])
 
 
 class LastUserMessageTest(unittest.TestCase):
@@ -317,7 +360,7 @@ class ModelSelectJsTest(unittest.TestCase):
             self.assertIsNotNone(match, name)
             return match.group(0)
 
-        script = fn("modelKey") + fn("fillModelSelect") + r'''
+        script = fn("modelKey") + fn("modelPriceLabel") + fn("fillModelSelect") + r'''
 function check(name, actual, expected) {
   const a = JSON.stringify(actual);
   const e = JSON.stringify(expected);
@@ -332,7 +375,7 @@ const sel = el("select");
 fillModelSelect(sel, [{ providerID: "p1", id: "m1", name: "M1" }], {});
 check("head", [sel.children[0].tag, sel.children[0].value, sel.children[0].textContent], ["option", "", "モデル"]);
 check("group", sel.children[1].label, "p1");
-check("opt", [sel.children[1].children[0].value, sel.children[1].children[0].textContent], ["p1/m1", "M1"]);
+check("opt", [sel.children[1].children[0].value, sel.children[1].children[0].textContent], ["p1/m1", "M1 · 無料"]);
 check("none-selected", sel.children[1].children[0].selected, false);
 const sel2 = el("select");
 fillModelSelect(sel2, [{ providerID: "p1", id: "m1", name: "M1" }], { providerID: "p1", id: "m1" });
