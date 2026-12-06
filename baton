@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.178"
+VERSION = "0.10.179"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -7975,6 +7975,79 @@ async function restartServer() {
     setTimeout(() => location.reload(), 5000);
   }
 }
+// --- terminal links (shared, testable) ---
+// ターミナル中の URL をクリックで別タブで開く。チャット本文と同じ判定
+// （linkableUrl）を使うので、ワイルドカードや `https://` 単体は対象外。
+const TERM_LINK_RE = /(^|[^\w])(https?:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+)/g;
+const TERM_LINK_TRAIL = /[.,!?*)\]]+$/;
+
+function terminalLinksIn(line) {
+  // 1 行からリンク候補を拾う。start/end は文字インデックス（end は含まない）。
+  const out = [];
+  if (!line) return out;
+  TERM_LINK_RE.lastIndex = 0;
+  let match;
+  while ((match = TERM_LINK_RE.exec(line))) {
+    const prefix = match[1] || "";
+    const url = match[2];
+    const clean = url.replace(TERM_LINK_TRAIL, "");
+    if (linkableUrl(clean)) {
+      const start = match.index + prefix.length;
+      out.push({text: clean, start, end: start + clean.length});
+    }
+    // 句読点を除いた分まで進める（同じ URL を二度拾わない）。
+    TERM_LINK_RE.lastIndex = match.index + prefix.length + clean.length;
+  }
+  return out;
+}
+
+function terminalColumnOf(line, charIndex) {
+  // 文字インデックスをセル列（1始まり）へ。全角文字は 2 セル分なので、
+  // 空セル（全角の後続）を数えずに進める。
+  let col = 0;
+  let seen = 0;
+  while (seen < charIndex) {
+    const cell = line.getCell(col);
+    if (!cell) break;
+    if (cell.getChars() === "") { col += 1; continue; }
+    seen += 1;
+    col += 1;
+  }
+  return col + 1;
+}
+
+function registerTermLinks(term) {
+  if (!term || typeof term.registerLinkProvider !== "function") return false;
+  term.registerLinkProvider({
+    provideLinks(row, callback) {
+      let links;
+      try {
+        const line = term.buffer.active.getLine(row - 1);
+        if (!line) { callback(undefined); return; }
+        const found = terminalLinksIn(line.translateToString(true));
+        links = found.map((entry) => {
+          const x1 = terminalColumnOf(line, entry.start);
+          const x2 = terminalColumnOf(line, entry.end - 1);
+          return {
+            text: entry.text,
+            // xterm 5.x の range は {start:{x,y}, end:{x,y}}（1始まり）。
+            range: {start: {x: x1, y: row}, end: {x: x2, y: row}},
+            activate: () => {
+              try { window.open(entry.text, "_blank", "noopener"); } catch (error) {}
+            },
+          };
+        });
+        if (!links.length) links = undefined;
+      } catch (error) {
+        links = undefined;
+      }
+      callback(links);
+    },
+  });
+  return true;
+}
+// --- /terminal links ---
+
 // --- Web ターミナル ---
 const termUI = { term: null, fit: null, ws: null, libs: false };
 function loadScriptOnce(src) {
@@ -8073,6 +8146,7 @@ async function openTerm() {
     termUI.fit = new FitAddon.FitAddon();
     termUI.term.loadAddon(termUI.fit);
     termUI.term.open($("term"));
+    registerTermLinks(termUI.term);
     termUI.term.onData((data) => {
       if (termConnected()) termUI.ws.send(new TextEncoder().encode(data));
     });
