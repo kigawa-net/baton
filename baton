@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.200"
+VERSION = "0.10.201"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -7491,6 +7491,10 @@ async function send() {
     setStatus("本文か添付を入れてください");
     return;
   }
+  // ボタン・Enter どちらの送信もここで数える（クリック側の重複を避けるため
+  // 下の汎用ループから "send" は外してある）。
+  usageRecord(localStorage, "ui:send");
+  usageRecordServer("ui:send");
   $("send").disabled = true;
   setStatus("送信中…");
   try {
@@ -9696,7 +9700,7 @@ $("files").addEventListener("input", renderAttachTags);
 $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
 // 操作の利用率を端末内に記録する（レイアウト判断の材料）。
-for (const id of ["send", "attach", "rewind", "reserve-toggle", "reserve-save", "stop",
+for (const id of ["attach", "rewind", "reserve-toggle", "reserve-save", "stop",
     "inbox", "model", "rename", "move", "fork", "copyall", "link", "archive",
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",

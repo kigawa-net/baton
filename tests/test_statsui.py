@@ -101,5 +101,78 @@ console.log("listkeys OK");
         self.assertIn("listkeys OK", result.stdout)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class ListKeysDomTest(unittest.TestCase):
+    def test_wiring_with_stub_dom(self):
+        script = ("var state = {kbId: null};\n"
+                  "var selected = [];\n"
+                  "function $(id) { return {value: '', focus: function () {}}; }\n"
+                  "function usageRecord() {}\n"
+                  "function usageRecordServer() {}\n"
+                  "function selectSession(id) { selected.push(id); }\n"
+                  "var localStorage = {getItem: function () { return null; }, setItem: function () {}};\n"
+                  "function makeRow(id) {\n"
+                  "  const set = new Set();\n"
+                  "  const row = {dataset: {key: 's:' + id}, _set: set, _scrolled: false,\n"
+                  "    classList: {add: function (c) { set.add(c); },\n"
+                  "      remove: function (c) { set.delete(c); }},\n"
+                  "    scrollIntoView: function () { this._scrolled = true; }};\n"
+                  "  row._btn = {click: function () { selectSession(row.dataset.key.slice(2)); }};\n"
+                  "  return row;\n"
+                  "}\n"
+                  "var rows = [makeRow('a'), makeRow('b'), makeRow('c')];\n"
+                  "var box = {\n"
+                  "  querySelectorAll: function (sel) {\n"
+                  "    if (sel === '.sessionrow.kb-active')\n"
+                  "      return rows.filter((r) => r._set.has('kb-active'));\n"
+                  "    if (sel === '#sessions [data-key^=\"s:\"]') return rows;\n"
+                  "    return [];\n"
+                  "  },\n"
+                  "  querySelector: function (sel) {\n"
+                  "    const m = /\\[data-key=\"s:([^\"]+)\"\\]/.exec(sel);\n"
+                  "    const row = m && rows.find((r) => r.dataset.key === 's:' + m[1]);\n"
+                  "    if (!row) return null;\n"
+                  "    if (/button\\.session$/.test(sel)) return row._btn;\n"
+                  "    return row;\n"
+                  "  }};\n"
+                  "var document = {\n"
+                  "  getElementById: function (id) { return id === 'sessions' ? box : null; },\n"
+                  "  querySelectorAll: function (sel) { return box.querySelectorAll(sel); },\n"
+                  "  querySelector: function (sel) { return box.querySelector(sel); }};\n"
+                  + extract("kbMoveIndex") + extract("paintKbActive")
+                  + extract("moveKbSelection") + extract("activateKbSelection") + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+moveKbSelection(1);
+check("first", state.kbId, "a");
+check("highlight", rows[0]._set.has("kb-active"), true);
+check("scrolled", rows[0]._scrolled, true);
+moveKbSelection(1);
+check("second", state.kbId, "b");
+check("moved-class", [rows[0]._set.has("kb-active"), rows[1]._set.has("kb-active")], [false, true]);
+moveKbSelection(1); moveKbSelection(1);
+check("clamp", state.kbId, "c");
+moveKbSelection(-1);
+check("up", state.kbId, "b");
+// 再描画で行が作り直されても位置を復元できる
+rows = [makeRow("a"), makeRow("b"), makeRow("c")];
+state.kbId = "b";
+paintKbActive(box);
+check("repaint", rows[1]._set.has("kb-active"), true);
+const ok = activateKbSelection();
+check("activated", ok, true);
+check("selected", selected, ["b"]);
+state.kbId = "zzz";
+check("missing", activateKbSelection(), false);
+console.log("listkeys-dom OK");
+''')
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("listkeys-dom OK", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
