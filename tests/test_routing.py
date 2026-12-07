@@ -316,6 +316,137 @@ class AutoReturnTest(unittest.TestCase):
         self.assertEqual(entry["until"], FAR)
 
 
+class QuotaExhaustedTest(unittest.TestCase):
+    """"quota exhausted" は "quota exceeded" と同じく利用上限として扱う。
+
+    OpenCode は枯渇を quota exhausted と言うことがあり、旧マーカーの
+    quota exceeded だけでは見逃して切り替えも再送もされなかった。
+    """
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        self.orig_oc = baton.oc_request
+        baton._limit_state = {"providers": {}, "models": {}}
+        self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+
+    def test_looks_like_limit(self):
+        self.assertTrue(baton.looks_like_limit("AI.Error: quota exhausted"))
+        self.assertTrue(baton.looks_like_limit("OpenCode POST が 429 を返しました: quota exhausted"))
+
+    def test_records_provider_limit_without_etype(self):
+        # 送信失敗の RelayError には etype が付かない。文面だけで記録する。
+        self.assertTrue(baton.note_limit_text(
+            "OpenCode POST /api/session/ses_1/prompt が 429 を返しました: quota exhausted",
+            "xiaomi-token-plan-sgp", "mimo-v2.6-flash"))
+        self.assertTrue(baton.is_model_limited("xiaomi-token-plan-sgp", "mimo-v2.6-flash"))
+        self.assertIn("xiaomi-token-plan-sgp", baton.limit_state()["providers"])
+
+    def test_prompt_retries_on_quota_exhausted(self):
+        attempts = []
+
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/session/active":
+                return {"data": {}}
+            if path.startswith("/api/session?"):
+                return {"data": [{"id": "ses_1", "time": {"updated": 1}}]}
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "xiaomi-token-plan-sgp",
+                                           "id": "mimo-v2.6-flash"}}}
+            if path == "/api/model":
+                return {"data": [{"providerID": "xiaomi-token-plan-sgp",
+                                  "id": "mimo-v2.6-flash"},
+                                 {"providerID": "opencode-go",
+                                  "id": "deepseek-v4.1-flash"}]}
+            if path == "/api/config":
+                return []
+            if path == "/api/session/ses_1/model":
+                return {"data": {}}
+            if path == "/api/session/ses_1/prompt":
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise baton.RelayError(
+                        "OpenCode POST /api/session/ses_1/prompt が 429 を返しました: "
+                        "quota exhausted", 429)
+                return {"data": {"id": "msg_1"}}
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        out = handler.prompt({"text": "hi", "sessionID": "ses_1"})
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(out["modelSwitched"]["to"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(out["itemID"], "msg_1")
+
+
+class StaleMessageTest(unittest.TestCase):
+    """古い失敗メッセージで今の制限状態を上書きしない。
+
+    明示の解除時刻が無い記録は既定6時間の推測でしかない。履歴の走査で
+    古い文面から推測を更新し続けると、終わった制限が上限中のまま残る。
+    明示の将来の解除時刻があるものは古くても有効とする。
+    """
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        baton._limit_state = {"providers": {}, "models": {}}
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+
+    def message(self, text, etype="provider.quota", provider="xiaomi-token-plan-sgp",
+                model="mimo-v2.6-flash", age_ms=None):
+        err = {"type": etype, "message": text}
+        msg = {"type": "assistant", "model": {"providerID": provider, "id": model},
+               "error": err}
+        if age_ms is not None:
+            msg["time"] = {"created": int(time.time() * 1000) - age_ms}
+        return msg
+
+    def test_stale_quota_exhausted_is_ignored(self):
+        old = 15 * 3600 * 1000
+        msg = self.message("quota exhausted", age_ms=old)
+        self.assertFalse(baton.note_limit_error(msg))
+        self.assertFalse(baton.limits_active())
+        self.assertEqual(baton.limit_state(), {"providers": {}, "models": {}})
+
+    def test_fresh_quota_exhausted_is_recorded(self):
+        msg = self.message("quota exhausted", age_ms=60_000)
+        self.assertTrue(baton.note_limit_error(msg))
+        self.assertTrue(baton.is_model_limited("xiaomi-token-plan-sgp", "mimo-v2.6-flash"))
+
+    def test_old_message_with_future_reset_is_honored(self):
+        old = 28 * 3600 * 1000
+        text = ("You've reached your weekly usage limit for your plan. "
+                "Your limit resets at 2026-12-10T15:08:20.970Z. Please wait.")
+        msg = self.message(text, provider="commandcode",
+                           model="deepseek/deepseek-v4.1-flash", age_ms=old)
+        self.assertTrue(baton.note_limit_error(msg))
+        self.assertTrue(baton.is_model_limited("commandcode", "anything"))
+
+    def test_stale_rate_limit_is_ignored(self):
+        old = 2 * 3600 * 1000
+        msg = self.message("Rate limit exceeded. Please try again later.",
+                           age_ms=old)
+        self.assertFalse(baton.note_limit_error(msg))
+        self.assertFalse(baton.limits_active())
+
+    def test_fresh_rate_limit_is_model_only_and_short(self):
+        msg = self.message("Rate limit exceeded. Please try again later.",
+                           age_ms=60_000)
+        self.assertTrue(baton.note_limit_error(msg))
+        state = baton.limit_state()
+        self.assertNotIn("xiaomi-token-plan-sgp", state["providers"])
+        until = state["models"].get("xiaomi-token-plan-sgp/mimo-v2.6-flash")
+        self.assertIsNotNone(until)
+        self.assertLess(until - int(time.time() * 1000), 600_000)
+
+    def test_live_failure_without_timestamp_is_recorded(self):
+        # 送信時の失敗には観測時刻が無い。常に記録する。
+        self.assertTrue(baton.note_limit_text(
+            "quota exhausted", "opencode-go", "deepseek-v4.1-flash"))
+        self.assertTrue(baton.is_model_limited("opencode-go", "deepseek-v4.1-flash"))
+
+
 def extract(name):
     source = (ROOT / "baton").read_text(encoding="utf-8")
     match = re.compile(

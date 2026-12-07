@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.191"
+VERSION = "0.10.192"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -277,7 +277,13 @@ LIMIT_ERROR_TYPES = {
     "provider.quota", "provider.go-limit", "provider.free-limit",
     "provider.budget-limit", "provider.model-budget-limit",
 }
-LIMIT_TEXT_MARKERS = ("usage limit", "weekly usage", "free usage limit", "quota exceeded")
+LIMIT_TEXT_MARKERS = ("usage limit", "weekly usage", "free usage limit",
+                      "quota exceeded", "quota exhausted")
+# メッセージ走査で拾う失敗は、古いものほど「今も制限中」の証拠にならない。
+# 明示の解除時刻が無い記録は既定6時間で、それを古いメッセージで延々と
+# 更新し続けると、制限が終わっても上限中表示が消えない（phantom limit）。
+# 観測時刻が無い live の失敗（送信時の再送経路）は常に記録する。
+LIMIT_MESSAGE_STALE_MS = 3600 * 1000  # これより古い文面は既定値で記録しない
 _limit_state = {"providers": {}, "models": {}}
 _limit_checked_at = 0.0
 LIMIT_LOCK = threading.Lock()
@@ -392,8 +398,14 @@ def refresh_limit_state(force=False):
         return
 
 
-def note_limit_text(text, provider_id, model_id=None, etype=""):
-    """失敗文面から利用制限を記録する。制限系だと分かれば True。"""
+def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None):
+    """失敗文面から利用制限を記録する。制限系だと分かれば True。
+
+    observed_ms は文面の観測時刻（epoch ms）。メッセージ走査では
+    message.time.created を渡す。明示の解除時刻が読めない記録は既定6時間の
+    推測なので、古い文面では更新しない（でないと終わった制限が永遠に
+    上限中表示になる）。live の失敗は observed_ms=None で常に記録する。
+    """
     lowered = str(text or "").lower()
     if etype not in LIMIT_ERROR_TYPES and not any(m in lowered for m in LIMIT_TEXT_MARKERS):
         if "rate limit" not in lowered:
@@ -401,13 +413,21 @@ def note_limit_text(text, provider_id, model_id=None, etype=""):
     if not provider_id:
         return False
     now = int(time.time() * 1000)
+    explicit = _parse_reset_ms(text)
+    if not explicit and observed_ms:
+        try:
+            age = now - int(observed_ms)
+        except (TypeError, ValueError):
+            age = 0
+        if age > LIMIT_MESSAGE_STALE_MS:
+            return False  # 古い推測で今の状態を上書きしない
     if "rate limit" in lowered and "usage limit" not in lowered:
         # 一時的なレート制限。プロバイダごと長く避けない。
         if model_id:
             with LIMIT_LOCK:
                 _limit_state["models"][f"{provider_id}/{model_id}"] = now + 120_000
         return True
-    until = _parse_reset_ms(text) or (now + LIMIT_DEFAULT_MS)
+    until = explicit or (now + LIMIT_DEFAULT_MS)
     with LIMIT_LOCK:
         if etype == "provider.model-budget-limit" and model_id:
             key = f"{provider_id}/{model_id}"
@@ -434,8 +454,11 @@ def note_limit_error(message):
     if not isinstance(err, dict):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
+    observed = (message.get("time") or {}).get("created") \
+        if isinstance(message.get("time"), dict) else None
     return note_limit_text(err.get("message"), model.get("providerID"),
-                           model.get("id"), str(err.get("type") or ""))
+                           model.get("id"), str(err.get("type") or ""),
+                           observed_ms=observed)
 
 
 def message_peek_text(message):
