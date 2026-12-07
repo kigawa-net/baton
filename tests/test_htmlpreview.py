@@ -14,6 +14,11 @@ loader = importlib.machinery.SourceFileLoader("baton_html", str(ROOT / "baton"))
 spec = importlib.util.spec_from_loader("baton_html", loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
+baton.ROUTING_PERSIST = False  # テストは実ファイルに書かない
+baton._limit_state = {"providers": {}, "models": {}}
+baton._avoid_until = {}
+baton.AUTO_RETURN.clear()
+baton._limit_cache = {"at": 0.0, "limits": None}
 
 PATH_START = "// --- file path (shared, testable) ---"
 PATH_END = "// --- /file path ---"

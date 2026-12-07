@@ -11,7 +11,11 @@ loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
 spec = importlib.util.spec_from_loader("baton", loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
-baton.ROUTING_PERSIST = False  # 永続化のテスト以外は実ファイルに書かない
+baton.ROUTING_PERSIST = False  # テストは実ファイルに書かない
+baton._limit_state = {"providers": {}, "models": {}}
+baton._avoid_until = {}
+baton.AUTO_RETURN.clear()
+baton._limit_cache = {"at": 0.0, "limits": None}
 
 WEEKLY = ("You've reached your weekly usage limit for your plan. "
           "Your limit resets at 2026-12-10T15:08:20.970Z. Please wait.")

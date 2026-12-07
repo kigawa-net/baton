@@ -9,6 +9,11 @@ _loader = importlib.machinery.SourceFileLoader("baton_erreta_mod", str(ROOT / "b
 _spec = importlib.util.spec_from_loader("baton_erreta_mod", _loader)
 mod = importlib.util.module_from_spec(_spec)
 _loader.exec_module(mod)
+mod.ROUTING_PERSIST = False  # テストは実ファイルに書かない
+mod._limit_state = {"providers": {}, "models": {}}
+mod._avoid_until = {}
+mod.AUTO_RETURN.clear()
+mod._limit_cache = {"at": 0.0, "limits": None}
 
 NESTED = (
     '{"error":{"message":"The request body did not arrive in time.",'

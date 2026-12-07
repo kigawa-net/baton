@@ -11,6 +11,11 @@ loader = importlib.machinery.SourceFileLoader("baton_previewlinks", str(ROOT / "
 spec = importlib.util.spec_from_loader("baton_previewlinks", loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
+baton.ROUTING_PERSIST = False  # テストは実ファイルに書かない
+baton._limit_state = {"providers": {}, "models": {}}
+baton._avoid_until = {}
+baton.AUTO_RETURN.clear()
+baton._limit_cache = {"at": 0.0, "limits": None}
 
 
 class InjectPreviewLinksTest(unittest.TestCase):
