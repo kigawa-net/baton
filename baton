@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.183"
+VERSION = "0.10.184"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -188,15 +188,60 @@ def opencode_health():
         return {"ok": False, "error": str(error)}
 
 
-def opencode_stats():
-    """OpenCode の集計統計（実験API）。取れなければ None。"""
-    try:
-        data = oc_request("GET", "/api/experimental/session/stats?tools=summary", timeout=30)
-    except RelayError:
-        return None
+# OpenCode の集計 API は重い（10秒前後）。取得中は同じ OpenCode への別
+# リクエストも待たされるので、結果をキャッシュして古い値も先に返す
+# （stale-while-revalidate）。初回だけ取得を待つ。
+STATS_TTL = 60  # 秒。これ以内の値はそのまま返す
+STATS_WAIT = 60  # 秒。初回取得の待ちはここまでの上限
+STATS_CACHE = {"at": 0.0, "data": None}
+STATS_REFRESHING = False
+STATS_COND = threading.Condition()
+
+
+def _stats_fetch():
+    data = oc_request("GET", "/api/experimental/session/stats?tools=summary", timeout=30)
     if isinstance(data, dict):
         return data.get("data", data)
     return None
+
+
+def _stats_refresh():
+    """取得してキャッシュを更新する。失敗しても古い値は消さない。"""
+    global STATS_REFRESHING
+    try:
+        data = _stats_fetch()
+    except Exception:  # noqa: BLE001 - 統計はおまけ。取れなくても会話は動く
+        data = None
+    with STATS_COND:
+        if data is not None:
+            STATS_CACHE["data"] = data
+            STATS_CACHE["at"] = time.time()
+        STATS_REFRESHING = False
+        STATS_COND.notify_all()
+    return data
+
+
+def opencode_stats():
+    """OpenCode の集計統計（実験API）。取れなければ None。"""
+    global STATS_REFRESHING
+    with STATS_COND:
+        cached = STATS_CACHE["data"]
+        if cached is not None and time.time() - STATS_CACHE["at"] <= STATS_TTL:
+            return cached
+        if not STATS_REFRESHING:
+            STATS_REFRESHING = True
+            threading.Thread(target=_stats_refresh, daemon=True).start()
+        if cached is not None:
+            # 古い値を先に返し、裏で取り直す。
+            return cached
+        # 初回だけ完了を待つ。
+        limit = time.time() + STATS_WAIT
+        while STATS_CACHE["data"] is None and STATS_REFRESHING:
+            remaining = limit - time.time()
+            if remaining <= 0:
+                break
+            STATS_COND.wait(min(1.0, remaining))
+        return STATS_CACHE["data"]
 
 
 def opencode_usage_limits():
@@ -10998,6 +11043,8 @@ def main(argv):
     scheduler.start()
     updater = threading.Thread(target=update_loop, daemon=True)
     updater.start()
+    # 統計は重いので起動時に先行取得しておく（設定画面の初回表示を速くする）。
+    threading.Thread(target=opencode_stats, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
     try:
         url, _, _ = read_service()
