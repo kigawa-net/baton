@@ -15,6 +15,7 @@ loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
 spec = importlib.util.spec_from_loader("baton", loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
+baton.ROUTING_PERSIST = False  # 永続化のテスト以外は実ファイルに書かない
 
 FAR = 9_999_999_999_999
 
@@ -105,12 +106,15 @@ class NoFallbackDeadlineTest(unittest.TestCase):
         self.orig_state = dict(baton._limit_state)
         self.orig_file = baton.MODELS_FILE
         baton._limit_state = {"providers": {}, "models": {}}
+        self.orig_cache = dict(baton._limit_cache)
+        baton._limit_cache = {"at": 0.0, "limits": None}
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         baton.MODELS_FILE = Path(tmp.name) / "models.json"
         self.addCleanup(setattr, baton, "MODELS_FILE", self.orig_file)
         self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
         self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(setattr, baton, "_limit_cache", self.orig_cache)
 
     def handler(self):
         handler = object.__new__(baton.Handler)
@@ -155,6 +159,8 @@ class AutoReturnTest(unittest.TestCase):
         self.orig_file = baton.MODELS_FILE
         self.orig_checked = baton._limit_checked_at
         baton._limit_state = {"providers": {}, "models": {}}
+        self.orig_cache = dict(baton._limit_cache)
+        baton._limit_cache = {"at": 0.0, "limits": None}
         baton._limit_checked_at = time.time()  # refresh をスキップ
         baton.AUTO_RETURN.clear()
         tmp = tempfile.TemporaryDirectory()
@@ -165,6 +171,7 @@ class AutoReturnTest(unittest.TestCase):
         self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
         self.addCleanup(setattr, baton, "_limit_checked_at", self.orig_checked)
         self.addCleanup(baton.AUTO_RETURN.clear)
+        self.addCleanup(setattr, baton, "_limit_cache", self.orig_cache)
 
     def patch(self, models, current, allow=None, prompt_ok=True):
         """OpenCode をフェイクし、モデルの現在値を self.current で追跡する。"""
@@ -331,8 +338,11 @@ class QuotaExhaustedTest(unittest.TestCase):
         self.orig_state = dict(baton._limit_state)
         self.orig_oc = baton.oc_request
         baton._limit_state = {"providers": {}, "models": {}}
+        self.orig_cache = dict(baton._limit_cache)
+        baton._limit_cache = {"at": 0.0, "limits": None}
         self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
         self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(setattr, baton, "_limit_cache", self.orig_cache)
 
     def test_looks_like_limit(self):
         self.assertTrue(baton.looks_like_limit("AI.Error: quota exhausted"))
@@ -462,6 +472,8 @@ class BlockEscapeTest(unittest.TestCase):
         self.orig_file = baton.MODELS_FILE
         self.orig_avoid = dict(baton._avoid_until)
         baton._limit_state = {"providers": {}, "models": {}}
+        self.orig_cache = dict(baton._limit_cache)
+        baton._limit_cache = {"at": 0.0, "limits": None}
         baton._avoid_until = {}
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -470,6 +482,7 @@ class BlockEscapeTest(unittest.TestCase):
         self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
         self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
         self.addCleanup(setattr, baton, "_avoid_until", self.orig_avoid)
+        self.addCleanup(setattr, baton, "_limit_cache", self.orig_cache)
 
     def test_looks_like_block(self):
         self.assertTrue(baton.looks_like_block("Provider blocked the response",
@@ -870,6 +883,98 @@ class PreferredRoutingTest(unittest.TestCase):
         out = self.handler().prompt({"text": "hi", "sessionID": "ses_1"})
         self.assertEqual(out["modelSwitched"]["to"], "opencode-go/deepseek-v4.1-flash")
         self.assertEqual(out["modelSwitched"]["reason"], "restored")
+
+
+class RoutingPersistenceTest(unittest.TestCase):
+    """再起動（デプロイ・自動更新）で制限・復帰・回避・上限キャッシュを引き継ぐ。"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.orig_file = baton.ROUTING_FILE
+        self.orig_persist = baton.ROUTING_PERSIST
+        self.orig_state = dict(baton._limit_state)
+        self.orig_avoid = dict(baton._avoid_until)
+        self.orig_return = dict(baton.AUTO_RETURN)
+        self.orig_cache = dict(baton._limit_cache)
+        baton.ROUTING_FILE = Path(tmp.name) / "routing.json"
+        baton.ROUTING_PERSIST = True
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton._avoid_until = {}
+        baton.AUTO_RETURN.clear()
+        baton._limit_cache = {"at": 0.0, "limits": None}
+        self.addCleanup(setattr, baton, "ROUTING_FILE", self.orig_file)
+        self.addCleanup(setattr, baton, "ROUTING_PERSIST", self.orig_persist)
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(setattr, baton, "_avoid_until", self.orig_avoid)
+        self.addCleanup(baton.AUTO_RETURN.clear)
+        self.addCleanup(setattr, baton, "AUTO_RETURN", self.orig_return)
+        self.addCleanup(setattr, baton, "_limit_cache", self.orig_cache)
+
+    def wipe_memory(self):
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton._avoid_until = {}
+        baton.AUTO_RETURN.clear()
+        baton._limit_cache = {"at": 0.0, "limits": None}
+
+    def test_round_trip(self):
+        future = int(time.time() * 1000) + 3600 * 1000
+        baton.note_limit_text("quota exhausted", "p1", "m1", etype="provider.quota")
+        baton.note_avoid("p2", "m2")
+        baton._limit_state["providers"]["p9"] = 9_999_999_999_999
+        baton.note_auto_return("ses_1", "p9/m9", "p2/m2")
+        baton._limit_cache = {"at": time.time(), "limits": {"go": {"weekly": {}}}}
+        baton.save_routing_state()
+        self.assertTrue(baton.ROUTING_FILE.exists())
+        self.wipe_memory()
+        baton.load_routing_state()
+        self.assertIn("p9", baton.limit_state()["providers"])
+        self.assertTrue(baton.is_avoided("p2", "m2"))
+        entry = baton.AUTO_RETURN.get("ses_1")
+        self.assertEqual((entry["from"], entry["to"]), ("p9/m9", "p2/m2"))
+        self.assertEqual(baton._limit_cache["limits"], {"go": {"weekly": {}}})
+
+    def test_expired_entries_dropped(self):
+        past = int(time.time() * 1000) - 1000
+        baton.ROUTING_FILE.write_text(json.dumps({
+            "providers": {"p1": past}, "models": {"p2/m2": past},
+            "avoid": {"p3/m3": past}, "auto_return": {},
+            "limits_cache": {"at": 0, "limits": None},
+        }), encoding="utf-8")
+        baton.load_routing_state()
+        self.assertEqual(baton.limit_state(), {"providers": {}, "models": {}})
+        self.assertFalse(baton.is_avoided("p3", "m3"))
+
+    def test_stale_auto_return_dropped(self):
+        old = time.time() - 8 * 24 * 3600
+        baton.ROUTING_FILE.write_text(json.dumps({
+            "providers": {}, "models": {},
+            "auto_return": {"ses_old": {"from": "p1/m1", "to": "p2/m2",
+                                        "until": 9_999_999_999_999, "at": old}},
+            "avoid": {}, "limits_cache": {"at": 0, "limits": None},
+        }), encoding="utf-8")
+        baton.load_routing_state()
+        self.assertNotIn("ses_old", baton.AUTO_RETURN)
+
+    def test_corrupt_and_missing_file(self):
+        baton.ROUTING_FILE.write_text("not json{", encoding="utf-8")
+        baton.load_routing_state()  # raise しない
+        self.assertEqual(baton.AUTO_RETURN, {})
+        baton.ROUTING_FILE.unlink()
+        baton.load_routing_state()  # raise しない
+
+    def test_save_disabled(self):
+        baton.ROUTING_PERSIST = False
+        baton.note_limit_text("quota exhausted", "p1", "m1")
+        self.assertFalse(baton.ROUTING_FILE.exists())
+
+    def test_save_failure_is_silent(self):
+        blocker = baton.ROUTING_FILE.parent / "blocker"
+        blocker.write_text("x", encoding="utf-8")
+        baton.ROUTING_FILE = blocker / "routing.json"
+        baton.note_limit_text("quota exhausted", "p1", "m1")
+        # 例外が出ず、メモリの記録は残る。
+        self.assertTrue(baton.is_model_limited("p1", "m1"))
 
 
 def extract(name):

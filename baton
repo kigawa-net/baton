@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.196"
+VERSION = "0.10.197"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -58,6 +58,13 @@ SESSION_RE = re.compile(r"^ses[0-9A-Za-z_-]+$")
 SCHEDULES_FILE = CONFIG_DIR / "schedules.json"
 SCHED_ID_RE = re.compile(r"^sch[0-9A-Za-z_-]+$")
 SCHED_LOCK = threading.Lock()
+
+# ルーティング記録の永続化先。再起動（デプロイ・自動更新）でメモリが消えても、
+# 制限・自動復帰・回避・上限キャッシュを引き継ぐ。無ければ作る。
+STATE_DIR = HOME / ".local/state/baton"
+ROUTING_FILE = STATE_DIR / "routing.json"
+# テストは実ファイルに書かない（各テストファイルの先頭で False にする）。
+ROUTING_PERSIST = True
 ORDER_FILE = CONFIG_DIR / "projects-order.json"
 MODELS_FILE = CONFIG_DIR / "models.json"
 
@@ -389,6 +396,7 @@ def note_usage_limits(limits):
                 _limit_state["providers"]["opencode-go"] = until
         else:
             _limit_state["providers"].pop("opencode-go", None)
+    save_routing_state()
 
 
 def refresh_limit_state(force=False):
@@ -567,6 +575,7 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
         if model_id:
             with LIMIT_LOCK:
                 _limit_state["models"][f"{provider_id}/{model_id}"] = now + 120_000
+            save_routing_state()
         return True
     until = explicit or (now + LIMIT_DEFAULT_MS)
     with LIMIT_LOCK:
@@ -583,6 +592,7 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
                     # 診断用（phantom limit の出所特定）。通常は稀。
                     print(f"baton limit: providers[{provider_id}] until default "
                           f"etype={etype} text={str(text)[:100]!r}", file=sys.stderr)
+    save_routing_state()
     return True
 
 
@@ -610,6 +620,7 @@ def note_avoid(provider_id, model_id, duration_ms=AVOID_BLOCK_MS):
         return
     with AVOID_LOCK:
         _avoid_until[f"{provider_id}/{model_id}"] = int(time.time() * 1000) + duration_ms
+    save_routing_state()
 
 
 def is_avoided(provider_id, model_id=None):
@@ -1937,6 +1948,7 @@ def note_auto_return(session_id, from_key, to_key):
     if not session_id or not from_key or not to_key:
         return
     now = time.time()
+    changed = False
     with AUTO_RETURN_LOCK:
         existing = AUTO_RETURN.get(session_id)
         if existing and existing.get("to") == from_key:
@@ -1944,19 +1956,23 @@ def note_auto_return(session_id, from_key, to_key):
             # その解除期限を維持し、行き先だけ差し替える。
             existing["to"] = to_key
             existing["at"] = now
-            return
-        provider_id, _, model_id = from_key.partition("/")
-        until = limit_until(provider_id, model_id or None)
-        if not until:
-            return  # 解除時刻が読めないときは戻さない
-        stale = [sid for sid, value in AUTO_RETURN.items()
-                 if now - value.get("at", 0) > AUTO_RETURN_STALE]
-        for sid in stale:
-            AUTO_RETURN.pop(sid, None)
-        AUTO_RETURN[session_id] = {"from": from_key, "to": to_key,
-                                   "until": until, "at": now}
-        while len(AUTO_RETURN) > AUTO_RETURN_MAX:
-            AUTO_RETURN.pop(next(iter(AUTO_RETURN)))
+            changed = True
+        else:
+            provider_id, _, model_id = from_key.partition("/")
+            until = limit_until(provider_id, model_id or None)
+            if until:
+                stale = [sid for sid, value in AUTO_RETURN.items()
+                         if now - value.get("at", 0) > AUTO_RETURN_STALE]
+                for sid in stale:
+                    AUTO_RETURN.pop(sid, None)
+                AUTO_RETURN[session_id] = {"from": from_key, "to": to_key,
+                                           "until": until, "at": now}
+                while len(AUTO_RETURN) > AUTO_RETURN_MAX:
+                    AUTO_RETURN.pop(next(iter(AUTO_RETURN)))
+                changed = True
+            # 解除時刻が読めないときは記録しない（勝手に戻さない）。
+    if changed:
+        save_routing_state()
 
 
 def maybe_return_model(session_id):
@@ -1981,24 +1997,33 @@ def maybe_return_model(session_id):
                    if current.get("id") else None)
     if current_key != entry["to"]:
         with AUTO_RETURN_LOCK:
-            if AUTO_RETURN.get(session_id) is entry:
+            dropped = AUTO_RETURN.get(session_id) is entry
+            if dropped:
                 AUTO_RETURN.pop(session_id, None)
+        if dropped:
+            save_routing_state()
         return None
     provider_id, _, model_id = entry["from"].partition("/")
     if is_model_limited(provider_id, model_id or None):
         return None  # 記録の期限が古い。状態を見直して次回戻す
     if not model_selectable(entry["from"]):
         with AUTO_RETURN_LOCK:
-            if AUTO_RETURN.get(session_id) is entry:
+            dropped = AUTO_RETURN.get(session_id) is entry
+            if dropped:
                 AUTO_RETURN.pop(session_id, None)
+        if dropped:
+            save_routing_state()
         return None  # 許可リストから外れた／無効化された
     try:
         switch_session_model(session_id, provider_id, model_id)
     except Exception:  # noqa: BLE001 - 戻る試行が失敗しても送信は止めない
         return None  # 失敗しても記録は消さず、次回再試行する
     with AUTO_RETURN_LOCK:
-        if AUTO_RETURN.get(session_id) is entry:
+        dropped = AUTO_RETURN.get(session_id) is entry
+        if dropped:
             AUTO_RETURN.pop(session_id, None)
+    if dropped:
+        save_routing_state()
     return {"from": entry["to"], "to": entry["from"], "reason": "restored",
             "retryAt": 0, "retryAfterMs": 0}
 
@@ -2056,6 +2081,92 @@ def switch_if_blocked(session_id):
         return None
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
             "reason": "blocked", "retryAt": 0, "retryAfterMs": 0}
+
+
+def save_routing_state():
+    """制限・復帰・回避・上限キャッシュをファイルへ（再起動で消さないため）。
+
+    変更があったときだけ呼ぶ。書き込み失敗は握る（送信を止めない）。
+    テストは ROUTING_PERSIST=False で実ファイルに書かない。
+    """
+    if not ROUTING_PERSIST:
+        return
+    try:
+        with LIMIT_LOCK:
+            providers = dict(_limit_state["providers"])
+            models = dict(_limit_state["models"])
+            cache = {"at": _limit_cache["at"], "limits": _limit_cache["limits"]}
+        with AUTO_RETURN_LOCK:
+            auto_return = {sid: dict(value) for sid, value in AUTO_RETURN.items()}
+        with AVOID_LOCK:
+            avoid = dict(_avoid_until)
+        raw = json.dumps({"version": 1, "providers": providers, "models": models,
+                          "auto_return": auto_return, "avoid": avoid,
+                          "limits_cache": cache}, ensure_ascii=False)
+    except (TypeError, ValueError) as error:
+        print(f"baton routing save: {error}", file=sys.stderr)
+        return
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        temporary = ROUTING_FILE.with_suffix(".tmp")
+        temporary.write_text(raw, encoding="utf-8")
+        os.replace(temporary, ROUTING_FILE)
+    except OSError as error:
+        print(f"baton routing save: {error}", file=sys.stderr)
+
+
+def load_routing_state():
+    """起動時にファイルから戻す。期限切れは捨てる。壊れていても空で始める。"""
+    try:
+        raw = ROUTING_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return
+    if not isinstance(data, dict):
+        return
+    now_s = time.time()
+    now_ms = int(now_s * 1000)
+    try:
+        with LIMIT_LOCK:
+            for key, value in (data.get("providers") or {}).items():
+                if isinstance(value, (int, float)) and value > now_ms:
+                    _limit_state["providers"][key] = int(value)
+            for key, value in (data.get("models") or {}).items():
+                if isinstance(value, (int, float)) and value > now_ms:
+                    _limit_state["models"][key] = int(value)
+            cache = data.get("limits_cache") or {}
+            if isinstance(cache.get("limits"), dict):
+                _limit_cache["at"] = float(cache.get("at") or 0)
+                _limit_cache["limits"] = cache["limits"]
+        with AUTO_RETURN_LOCK:
+            for sid, value in (data.get("auto_return") or {}).items():
+                if not isinstance(value, dict):
+                    continue
+                if not value.get("from") or not value.get("to"):
+                    continue
+                try:
+                    at = float(value.get("at", 0) or 0)
+                    until = int(value.get("until", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if now_s - at > AUTO_RETURN_STALE:
+                    continue
+                AUTO_RETURN[sid] = {"from": value["from"], "to": value["to"],
+                                    "until": until, "at": at}
+                while len(AUTO_RETURN) > AUTO_RETURN_MAX:
+                    AUTO_RETURN.pop(next(iter(AUTO_RETURN)))
+        with AVOID_LOCK:
+            for key, value in (data.get("avoid") or {}).items():
+                if isinstance(value, (int, float)) and value > now_ms:
+                    _avoid_until[key] = int(value)
+    except (TypeError, ValueError, AttributeError):
+        return
+
+
+load_routing_state()
 
 
 def switch_if_limited(session_id):
