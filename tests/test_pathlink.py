@@ -74,6 +74,20 @@ class LocatePathTest(unittest.TestCase):
         self.assertTrue(result["matches"][0]["dir"])
         self.assertEqual(result["matches"][0]["path"], str(self.repo_b / "docs"))
 
+    def test_missing_session_dir(self):
+        # dir 省略（セッションにディレクトリが無い等）でも例外を出さず、
+        # ワークスペースから探す。None を Path に渡すと TypeError で 500 になる。
+        for session in ("", None):
+            result = baton.locate_path(session, "README.md", str(self.root))
+            self.assertTrue(result["searched"], session)
+            self.assertTrue(result["matches"], session)
+            self.assertEqual(result["matches"][0]["path"],
+                             str(self.repo_b / "README.md"), session)
+
+    def test_missing_session_dir_not_found(self):
+        result = baton.locate_path("", "no-such-file-xyz.md", str(self.root))
+        self.assertEqual(result["matches"], [])
+
     def test_absolute_inside(self):
         result = self.locate(str(self.repo_a / "src" / "a.ts"))
         self.assertEqual(result["matches"][0]["path"], str(self.repo_a / "src" / "a.ts"))
