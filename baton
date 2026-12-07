@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.187"
+VERSION = "0.10.188"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -5180,7 +5180,10 @@ function isScheduledNow(session) {
 function isActiveNow(session) {
   // 一覧の active 判定に加え、開いているセッションのメッセージ内に
   // 実行中ツール（/active に載らない実行を含む）があれば実行中とみなす。
+  // ただし回答待ちの質問がある間は停止中扱いにする。OpenCode の /active は
+  // 質問待ちでも drain を保持するため、そのままでは「止まっているのに実行中」と見える。
   if (!session) return false;
+  if (session.id && isPendingQ(session.id)) return false;
   if (session.active) return true;
   return !!(state.current && state.current.id === session.id && state.messageRunning);
 }
@@ -5474,6 +5477,7 @@ async function loadMessages(opts) {
         // 先に出せたので「読込中…」のタイマーは止める。
         if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
         state.messageRunning = !!tail.running;
+        if (state.current && state.current.id === sid) setPendingQ(sid, hasPendingQuestion(tail.messages), state.current.updated);
         renderMessages(tail.messages || []);
       }
     } catch (error) { /* 全件取得で挽回する */ }
@@ -5491,13 +5495,16 @@ async function loadMessages(opts) {
     inbox: data.inbox,
     at: Date.now(),
   }, MESSAGE_CACHE_MAX);
+  // 回答待ちは pendingQ に先に反映してから描画する（描画後に回すと
+  // 質問待ちの初回表示で実行中バナーが1回出てしまう）。
+  const pendingNow = hasPendingQuestion(data.messages);
+  if (data.sessionID === state.current.id) setPendingQ(state.current.id, pendingNow, state.current.updated);
   renderMessages(data.messages || []);
   // 未回答の質問がある間は既読にしない（回答を促すため未読のまま残す）。
-  if (!hasPendingQuestion(data.messages)) markSessionRead(state.current, localStorage);
+  if (!pendingNow) markSessionRead(state.current, localStorage);
   // 開いている会話が終わったら未読に戻す。終了直後のポーリングで
   // 既読が付いてしまい、あとで一覧に戻っても気づけないため（既読化より後で行う）。
   if (wasRunning && data.sessionID === state.current.id && !data.running) markSessionUnread(state.current, localStorage);
-  if (data.sessionID === state.current.id) setPendingQ(state.current.id, hasPendingQuestion(data.messages), state.current.updated);
   notifyCheck(data);
   renderSessions();
   updateHeader();
@@ -6454,7 +6461,9 @@ function logBottomAway(scrollHeight, scrollTop, clientHeight) {
 
 function renderMessages(messages) {
   state.lastMessages = messages;
-  const active = !!(state.current && isActiveNow(state.current));
+  // 回答待ちの質問がある間は実行中バナーを出さない（/active は質問待ちでも載るため）。
+  const pendingNow = hasPendingQuestion(messages);
+  const active = !!(state.current && isActiveNow(state.current) && !pendingNow);
   const sig = messagesSig(messages, active, state.messageLimit);
   const contentSig = messagesContentSig(messages);
   const stateOnly = state.messagesContentSig === contentSig;
@@ -6633,7 +6642,7 @@ function renderAttachments(box, message) {
     items.push({key: msgDivKey(message), sig: msgDivSig(message, qgroup), message, qgroup});
     if (qgroup) mi += qgroup.length - 1;
   }
-  if (state.current && isActiveNow(state.current)) items.push({key: "__running", sig: "run"});
+  if (state.current && isActiveNow(state.current) && !hasPendingQuestion(messages)) items.push({key: "__running", sig: "run"});
   // 差分更新：変わっていない発言の要素は使い回す（動画の再生継続・入力保持・チラつき防止）。
   // キーのない要素（読み込み表示など）は今回の描画で置き換える。
   const old = new Map();
