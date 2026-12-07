@@ -65,11 +65,38 @@ console.log("usagepercent OK");
 class StatsUiWiringTest(unittest.TestCase):
     def test_elements_present(self):
         for marker in ('id="quick-open"', 'id="quick-dialog"', 'id="quick-input"',
-                       'id="quick-list"', 'id="collapse-all"', 'id="expand-all"'):
+                       'id="quick-list"', 'id="collapse-all"', 'id="expand-all"',
+                       'id="search"', 'kbMoveIndex', 'paintKbActive',
+                       'moveKbSelection', 'activateKbSelection', 'ui:listkey',
+                       '.sessionrow.kb-active', '"kb-active"'):
             self.assertIn(marker, SOURCE)
         self.assertIn("usagerow", SOURCE)
         self.assertIn("openQuickSwitch", SOURCE)
         self.assertIn("setAllCollapsed", SOURCE)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class ListKeysTest(unittest.TestCase):
+    def test_move_index(self):
+        script = extract("kbMoveIndex") + r'''
+function check(name, actual, expected) {
+  if (actual !== expected) { console.error(name + " failed: got " + actual + " want " + expected); process.exit(1); }
+}
+check("empty", kbMoveIndex([], -1, 1), -1);
+check("null", kbMoveIndex(null, -1, 1), -1);
+check("first-down", kbMoveIndex(["a", "b", "c"], -1, 1), 0);
+check("first-up", kbMoveIndex(["a", "b", "c"], -1, -1), 0);
+check("step-down", kbMoveIndex(["a", "b", "c"], 0, 1), 1);
+check("step-up", kbMoveIndex(["a", "b", "c"], 2, -1), 1);
+check("clamp-bottom", kbMoveIndex(["a", "b", "c"], 2, 1), 2);
+check("clamp-top", kbMoveIndex(["a", "b", "c"], 0, -1), 0);
+check("out-of-range", kbMoveIndex(["a", "b"], 9, 1), 1);
+check("single", kbMoveIndex(["a"], -1, 1), 0);
+console.log("listkeys OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("listkeys OK", result.stdout)
 
 
 if __name__ == "__main__":
