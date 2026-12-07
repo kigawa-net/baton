@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.197"
+VERSION = "0.10.198"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -10405,6 +10405,26 @@ def index_html():
     return INDEX_HTML.replace("__BATON_VERSION__", VERSION)
 
 
+class Server(ThreadingHTTPServer):
+    """切断由来の benign エラーは journal を汚さない。
+
+    ブラウザが動画・ファイルの Range 取得を中断すると
+    ConnectionResetError / BrokenPipeError がスレッドから上がり、
+    socketserver の既定 handle_error が毎回 Traceback を出す。
+    使い手の操作ではないので黙って捨て、それ以外は従来通り出す。
+    """
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            try:
+                request.close()
+            except Exception:  # noqa: BLE001 - 後始末の失敗は無視する
+                pass
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"baton/{VERSION}"
 
@@ -11725,7 +11745,7 @@ def main(argv):
         "repo": str(config.get("repo") or (HOME / "dev/kigawa-net/baton")),
     })
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = Server((host, port), Handler)
     server.daemon_threads = True
     server.token = token
     server.require_email = require_email
