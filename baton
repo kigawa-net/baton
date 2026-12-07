@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.195"
+VERSION = "0.10.196"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -487,6 +487,15 @@ def cheapest_usable_model(provider_id=None):
     return None
 
 
+def _current_managed(current_key):
+    """寄せの対象になるモデルか。許可リスト外（ローカル等）は対象外。
+
+    許可リストが無い（絞り込みなし）ときは全て対象。
+    """
+    allow = load_model_allowlist()
+    return allow is None or current_key in allow
+
+
 def switch_if_preferred(session_id):
     """期限の近いサブスクへ寄せる（送信ごとの自動ルーティング）。
 
@@ -515,6 +524,10 @@ def _switch_if_preferred(session_id):
     if current["providerID"] == provider:
         return None
     current_key = f"{current['providerID']}/{current['id']}"
+    if not _current_managed(current_key):
+        # 許可リスト外（ローカル等）は寄せの対象外。普段使いの表明が無い
+        # モデルを勝手に動かさない（上限・ブロック時の回避は別経路）。
+        return None
     alt = cheapest_usable_model(provider)
     if not alt:
         return None

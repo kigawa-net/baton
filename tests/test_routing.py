@@ -819,6 +819,23 @@ class PreferredRoutingTest(unittest.TestCase):
         self.assertIsNone(baton.preferred_provider())
         self.assertIsNone(baton.switch_if_preferred("ses_1"))
 
+    def test_unmanaged_model_is_left_alone(self):
+        # 許可リスト外（ローカル等）は寄せの対象外。勝手に動かさない。
+        self.preset_cache()
+        self.patch(["production", "production-llm"],
+                   allow=["xiaomi-token-plan-sgp/mimo-v2.6-flash",
+                          "opencode-go/muse-spark-1.3-contributor"])
+        self.assertIsNone(baton.switch_if_preferred("ses_1"))
+        self.assertNotIn(("POST", "/api/session/ses_1/model"), self.calls)
+
+    def test_no_allowlist_manages_everything(self):
+        # 許可リストが無いときは全て対象（絞り込みなし）。
+        self.preset_cache()
+        self.patch(["production", "production-llm"])
+        out = baton.switch_if_preferred("ses_1")
+        self.assertEqual(out["to"], "opencode-go/muse-spark-1.3-contributor")
+        self.assertEqual(out["reason"], "preferred")
+
     def test_prompt_moves_to_preferred(self):
         self.preset_cache()
         self.patch(["xiaomi-token-plan-sgp", "mimo-v2.6-flash"])
