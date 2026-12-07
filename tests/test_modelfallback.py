@@ -204,7 +204,11 @@ class HandlerBits(unittest.TestCase):
         # TTL を跨ぐと usage/limits を取り直す。
         baton._limit_checked_at = 0.0
         out = baton.switch_if_limited("ses_1")
-        self.assertEqual(out, {"from": "opencode-go/a", "to": "p2/b"})
+        self.assertEqual(out["from"], "opencode-go/a")
+        self.assertEqual(out["to"], "p2/b")
+        # 元のモデルの解除期限が付く（いつ戻れるか）。
+        self.assertEqual(out["retryAt"], 9_999_999_999_999)
+        self.assertGreater(out["retryAfterMs"], 0)
         self.assertIn(("POST", "/api/session/ses_1/model",
                        {"model": {"providerID": "p2", "id": "b"}}), calls)
 
@@ -236,7 +240,9 @@ class HandlerBits(unittest.TestCase):
 
         baton.oc_request = fake
         out = self.handler().prompt({"text": "hi", "sessionID": "ses_1"})
-        self.assertEqual(out["modelSwitched"], {"from": "opencode-go/a", "to": "p2/b"})
+        self.assertEqual(out["modelSwitched"]["from"], "opencode-go/a")
+        self.assertEqual(out["modelSwitched"]["to"], "p2/b")
+        self.assertEqual(out["modelSwitched"]["retryAt"], 9_999_999_999_999)
         self.assertEqual(calls[-1][1], "/api/session/ses_1/prompt")
 
     def test_prompt_retries_once_when_send_hits_limit(self):

@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.188"
+VERSION = "0.10.189"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -318,6 +318,37 @@ def is_model_limited(provider_id, model_id=None):
     if provider_id in state["providers"]:
         return True
     return bool(model_id and f"{provider_id}/{model_id}" in state["models"])
+
+
+def limit_until(provider_id, model_id=None):
+    """そのモデルが使えるようになる時刻（epoch ms）。制限中でなければ 0。
+
+    モデル固有の制限があればそれを、無ければプロバイダ全体の制限を返す。
+    期限切れは limit_state() が捨てるので、ここではそのまま読む。
+    """
+    state = limit_state()
+    if model_id:
+        until = state["models"].get(f"{provider_id}/{model_id}")
+        if until:
+            return until
+    return state["providers"].get(provider_id, 0)
+
+
+def earliest_limit_reset():
+    """記録中の制限のうち、最も早く解除される時刻（epoch ms）。無ければ 0。"""
+    state = limit_state()
+    candidates = list(state["providers"].values()) + list(state["models"].values())
+    return min(candidates) if candidates else 0
+
+
+def format_until(ms):
+    """epoch ms を「M/D HH:MM」（サーバの現地時刻）にする。0 なら空文字。"""
+    if not ms:
+        return ""
+    try:
+        return datetime.datetime.fromtimestamp(ms / 1000).strftime("%-m/%-d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
 
 
 def note_usage_limits(limits):
@@ -1600,6 +1631,7 @@ def list_models(all_models=False):
                 "name": m.get("name") or m.get("id"), "price": model_price(m)}
         if is_model_limited(m.get("providerID"), m.get("id")):
             item["limited"] = True
+            item["limitedUntil"] = limit_until(m.get("providerID"), m.get("id"))
         if all_models:
             item["allowed"] = allow is None or key in allow
             item["disabled"] = is_disabled
@@ -1624,6 +1656,7 @@ def session_model(session_id):
            "variant": model.get("variant")}
     if is_model_limited(out["providerID"], out["id"]):
         out["limited"] = True
+        out["limitedUntil"] = limit_until(out["providerID"], out["id"])
     return {"sessionID": session_id, "agent": info.get("agent"), "model": out}
 
 
@@ -1662,7 +1695,10 @@ def fallback_model(exclude=None):
 def switch_if_limited(session_id):
     """セッションのモデルが制限中なら、許可リストから代替へ切り替える。
 
-    戻り値は {"from": "p/m", "to": "p/m"} か None。切れないときは None。
+    戻り値は {"from": "p/m", "to": "p/m", "retryAfterMs": 期限までのms,
+    "retryAt": 解除時刻の epoch ms} か None。切れないときは None。
+    retryAt は元のモデルが使えるようになる目安（UI が「いつ戻れるか」を
+    出すために使う）。手動選択の尊重: 制限中でなければ何もしない。
     """
     refresh_limit_state()
     if not limits_active():
@@ -1683,7 +1719,11 @@ def switch_if_limited(session_id):
         switch_session_model(session_id, alt["providerID"], alt["id"])
     except RelayError:
         return None
-    return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}"}
+    now = int(time.time() * 1000)
+    until = limit_until(current["providerID"], current["id"])
+    return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+            "retryAfterMs": max(0, until - now) if until else 0,
+            "retryAt": until}
 
 
 def attachment_meta(f, index):
@@ -4744,6 +4784,14 @@ function setAllCollapsed(collapsed) {
   try { localStorage.setItem("baton-tree", JSON.stringify(next)); } catch (error) {}
   renderSessions();
 }
+function switchedMessage(switched) {
+  if (!switched || !switched.to) return "";
+  let text = "利用上限のため " + switched.to + " に切り替えました。";
+  if (switched.retryAt) {
+    text += "（" + switched.from + " は " + limitResetText(switched.retryAt) + " に解除）";
+  }
+  return text;
+}
 // --- /quick session switch ---
 // --- running filter (shared, testable) ---
 function countActive(sessions, isActive) {
@@ -6907,8 +6955,7 @@ async function send() {
       state.histDraft = "";
       renderRecent(state.hist);
     }
-    const switchedTo = data.modelSwitched && data.modelSwitched.to
-      ? "利用上限のため " + data.modelSwitched.to + " に切り替えました。" : "";
+    const switchedTo = switchedMessage(data.modelSwitched);
     if (data.steered) {
       setStatus(switchedTo + "実行中のセッションに割り込みました");
     } else if (state.current.active && !delivery) {
@@ -9210,8 +9257,9 @@ function fillModelSelect(select, models, cur) {
       const opt = document.createElement("option");
       opt.value = modelKey(m);
       // 利用上限に当たったモデルは選べないようにする（自動切り替えの対象）。
+      // 解除期限が分かれば併記する（いつ戻れるかが見える）。
       opt.textContent = (m.name || m.id) + " · " + modelPriceLabel(m)
-        + (m.limited ? "（上限中）" : "");
+        + (m.limited ? "（上限中" + (m.limitedUntil ? "・" + limitResetText(m.limitedUntil) + "解除" : "") + "）" : "");
       opt.disabled = !!m.limited;
       if (cur && cur.providerID === m.providerID && cur.id === m.id) {
         opt.selected = true;
@@ -11006,12 +11054,23 @@ class Handler(BaseHTTPRequestHandler):
                            if current.get("id") else None)
             alt = fallback_model(exclude=current_key)
             if not alt:
+                # 切り替え先が無い。最も早く解除される期限を添えて諦める。
+                soonest = earliest_limit_reset()
+                if soonest:
+                    raise RelayError(
+                        f"{error}（切り替え先がありません。最も早い解除は "
+                        f"{format_until(soonest)} です）",
+                        getattr(error, "status", 429) or 429)
                 raise error
             try:
                 switch_session_model(session_id, alt["providerID"], alt["id"])
             except RelayError:
                 raise error
-            switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}"}
+            now = int(time.time() * 1000)
+            until = limit_until(current.get("providerID"), current.get("id"))
+            switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+                        "retryAfterMs": max(0, until - now) if until else 0,
+                        "retryAt": until}
             return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
 
 
