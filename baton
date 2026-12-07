@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.192"
+VERSION = "0.10.193"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -437,6 +437,11 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
             # 週次上限はプラン単位なので、プロバイダ全体を避ける。
             if until > _limit_state["providers"].get(provider_id, 0):
                 _limit_state["providers"][provider_id] = until
+                if not explicit:
+                    # 推測の既定値で止めた記録。解除時刻が読めなかった文面の
+                    # 診断用（phantom limit の出所特定）。通常は稀。
+                    print(f"baton limit: providers[{provider_id}] until default "
+                          f"etype={etype} text={str(text)[:100]!r}", file=sys.stderr)
     return True
 
 
