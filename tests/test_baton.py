@@ -75,6 +75,8 @@ class BatonTest(unittest.TestCase):
                     "location": {"directory": directory},
                 }]}),
                 ("/api/session/ses_test0001/prompt", {"data": {"id": "msg_test0001"}}),
+                ("/api/session/ses_test0001/message", {"data": []}),
+                ("/api/session/ses_test0001", {"data": {"model": {"providerID": "p1", "id": "m1"}}}),
             ])
             result = self.handler(directory).prompt({
                 "text": "/review 追加",
@@ -270,6 +272,10 @@ class SteerPromptTest(unittest.TestCase):
                 if not interrupt_ok:
                     raise baton.RelayError("busy", 500)
                 return {"data": {"interrupted": True}}
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "p1", "id": "m1"}}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             if path == "/api/session/ses_1/prompt":
                 return {"data": {"id": "msg_new"}}
             raise AssertionError(f"unexpected request: {method} {path}")

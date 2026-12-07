@@ -239,6 +239,8 @@ class HandlerBits(unittest.TestCase):
                 return {"data": {}}
             if path == "/api/session/ses_1/prompt":
                 return {"data": {"id": "msg_1"}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             raise AssertionError(f"unexpected: {method} {path}")
 
         baton.oc_request = fake
@@ -272,6 +274,8 @@ class HandlerBits(unittest.TestCase):
                         "OpenCode POST /api/session/ses_1/prompt が 429 を返しました: "
                         + WEEKLY, 429)
                 return {"data": {"id": "msg_1"}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             raise AssertionError(f"unexpected: {method} {path}")
 
         baton.oc_request = fake
@@ -302,6 +306,8 @@ class HandlerBits(unittest.TestCase):
                 attempts.append(1)
                 raise baton.RelayError(
                     "OpenCode POST が 429 を返しました: " + WEEKLY, 429)
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             raise AssertionError(f"unexpected: {method} {path}")
 
         baton.oc_request = fake
@@ -321,6 +327,10 @@ class HandlerBits(unittest.TestCase):
             if path == "/api/session/ses_1/prompt":
                 attempts.append(1)
                 raise baton.RelayError("OpenCode POST が 500 を返しました: boom", 502)
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "p1", "id": "m1"}}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             raise AssertionError(f"unexpected: {method} {path}")
 
         baton.oc_request = fake

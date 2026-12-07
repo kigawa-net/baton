@@ -135,6 +135,8 @@ class NoFallbackDeadlineTest(unittest.TestCase):
                 return {"data": {}}
             if path == "/api/session/ses_1/prompt":
                 raise baton.RelayError("OpenCode POST が 429 を返しました: usage limit", 429)
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             raise AssertionError(f"unexpected: {method} {path}")
 
         baton.oc_request = fake
@@ -192,6 +194,8 @@ class AutoReturnTest(unittest.TestCase):
                 return {"data": {}}
             if path.startswith("/api/session?"):
                 return {"data": [{"id": "ses_1", "time": {"updated": 1}}]}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             raise AssertionError(f"unexpected: {method} {path}")
 
         baton.oc_request = fake
@@ -369,6 +373,8 @@ class QuotaExhaustedTest(unittest.TestCase):
                         "OpenCode POST /api/session/ses_1/prompt が 429 を返しました: "
                         "quota exhausted", 429)
                 return {"data": {"id": "msg_1"}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             raise AssertionError(f"unexpected: {method} {path}")
 
         baton.oc_request = fake
@@ -447,6 +453,262 @@ class StaleMessageTest(unittest.TestCase):
         self.assertTrue(baton.is_model_limited("opencode-go", "deepseek-v4.1-flash"))
 
 
+class BlockEscapeTest(unittest.TestCase):
+    """プロバイダのブロックでも別プロバイダへ逃がす（上限とは別枠）。"""
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        self.orig_oc = baton.oc_request
+        self.orig_file = baton.MODELS_FILE
+        self.orig_avoid = dict(baton._avoid_until)
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton._avoid_until = {}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        baton.MODELS_FILE = Path(tmp.name) / "models.json"
+        self.addCleanup(setattr, baton, "MODELS_FILE", self.orig_file)
+        self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(setattr, baton, "_avoid_until", self.orig_avoid)
+
+    def test_looks_like_block(self):
+        self.assertTrue(baton.looks_like_block("Provider blocked the response",
+                                               "provider.content-filter"))
+        self.assertTrue(baton.looks_like_block("Provider blocked the response"))
+        self.assertTrue(baton.looks_like_block("content filter matched"))
+        self.assertFalse(baton.looks_like_block("quota exhausted", "provider.quota"))
+        self.assertFalse(baton.looks_like_block("boom"))
+        self.assertFalse(baton.looks_like_block(None))
+
+    def test_avoid_expires(self):
+        baton.note_avoid("p1", "m1", duration_ms=50)
+        self.assertTrue(baton.is_avoided("p1", "m1"))
+        self.assertFalse(baton.is_avoided("p1", "other"))
+        self.assertFalse(baton.is_avoided("p1"))
+        baton._avoid_until["p1/m1"] = int(time.time() * 1000) - 1000
+        self.assertFalse(baton.is_avoided("p1", "m1"))
+        self.assertNotIn("p1/m1", baton._avoid_until)
+        baton.note_avoid("", "m1")
+        baton.note_avoid("p1", "")
+        self.assertEqual(baton._avoid_until, {})
+
+    def test_fallback_prefers_other_provider_on_block(self):
+        # 同額でも別プロバイダ（同じモデレーションを避ける）を選ぶ。
+        baton.oc_request = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("no fetch expected")) if False else None
+        models = [
+            {"providerID": "xiaomi-token-plan-sgp", "id": "flash", "cost": []},
+            {"providerID": "xiaomi-token-plan-sgp", "id": "pro", "cost": []},
+            {"providerID": "opencode-go", "id": "a", "cost": [{"input": 1, "output": 1}]},
+        ]
+
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/model":
+                return {"data": models}
+            if path == "/api/config":
+                return []
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake
+        baton.MODELS_FILE.write_text(json.dumps({"allow": [
+            "xiaomi-token-plan-sgp/flash", "xiaomi-token-plan-sgp/pro",
+            "opencode-go/a"]}), encoding="utf-8")
+        out = baton.fallback_model(exclude="xiaomi-token-plan-sgp/flash",
+                                   exclude_provider="xiaomi-token-plan-sgp")
+        self.assertEqual((out["providerID"], out["id"]), ("opencode-go", "a"))
+        # プロバイダ指定なしなら従来通り同プロバイダの別モデル。
+        out = baton.fallback_model(exclude="xiaomi-token-plan-sgp/flash")
+        self.assertEqual((out["providerID"], out["id"]),
+                         ("xiaomi-token-plan-sgp", "pro"))
+
+    def test_avoided_model_skipped(self):
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/model":
+                return {"data": [{"providerID": "p1", "id": "m1"},
+                                 {"providerID": "p2", "id": "m2"}]}
+            if path == "/api/config":
+                return []
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake
+        baton.note_avoid("p1", "m1")
+        out = baton.fallback_model()
+        self.assertEqual((out["providerID"], out["id"]), ("p2", "m2"))
+
+    def test_prompt_retries_once_on_block(self):
+        attempts = []
+
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/session/active":
+                return {"data": {}}
+            if path.startswith("/api/session?"):
+                return {"data": [{"id": "ses_1", "time": {"updated": 1}}]}
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "xiaomi-token-plan-sgp",
+                                           "id": "mimo-v2.6-flash"}}}
+            if path == "/api/model":
+                return {"data": [{"providerID": "xiaomi-token-plan-sgp",
+                                  "id": "mimo-v2.6-flash"},
+                                 {"providerID": "xiaomi-token-plan-sgp",
+                                  "id": "mimo-v2.6-pro"},
+                                 {"providerID": "opencode-go",
+                                  "id": "deepseek-v4.1-flash"}]}
+            if path == "/api/config":
+                return []
+            if path == "/api/session/ses_1/model":
+                return {"data": {}}
+            if path == "/api/session/ses_1/prompt":
+                attempts.append(1)
+                if len(attempts) == 1:
+                    raise baton.RelayError(
+                        "OpenCode POST /api/session/ses_1/prompt が 400 を返しました: "
+                        "Provider blocked the response", 400)
+                return {"data": {"id": "msg_1"}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        out = handler.prompt({"text": "hi", "sessionID": "ses_1"})
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(out["modelSwitched"]["to"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(out["modelSwitched"]["reason"], "blocked")
+        self.assertEqual(out["itemID"], "msg_1")
+        # ブロックは上限として記録しない（上限表示に出ない）。
+        self.assertFalse(baton.limits_active())
+        # 逃げ元は回避期間に入る（同じモデレーションに当たらない）。
+        self.assertTrue(baton.is_avoided("xiaomi-token-plan-sgp", "mimo-v2.6-flash"))
+        # 自動復帰の対象にしない（解除期限が無いため）。
+        self.assertEqual(baton.AUTO_RETURN, {})
+
+    def test_prompt_does_not_retry_block_twice(self):
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/session/active":
+                return {"data": {}}
+            if path.startswith("/api/session?"):
+                return {"data": [{"id": "ses_1", "time": {"updated": 1}}]}
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "p1", "id": "m1"}}}
+            if path == "/api/model":
+                return {"data": [{"providerID": "p1", "id": "m1"}]}
+            if path == "/api/config":
+                return []
+            if path == "/api/session/ses_1/model":
+                return {"data": {}}
+            if path == "/api/session/ses_1/prompt":
+                raise baton.RelayError("OpenCode POST が 400 を返しました: "
+                                       "Provider blocked the response", 400)
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        with self.assertRaises(baton.RelayError):
+            handler.prompt({"text": "hi", "sessionID": "ses_1"})
+
+
+class SwitchIfBlockedTest(unittest.TestCase):
+    """送信前に直前のブロック失敗を見て逃がす。"""
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        self.orig_oc = baton.oc_request
+        self.orig_file = baton.MODELS_FILE
+        self.orig_avoid = dict(baton._avoid_until)
+        self.orig_return = dict(baton.AUTO_RETURN)
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton._avoid_until = {}
+        baton.AUTO_RETURN.clear()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        baton.MODELS_FILE = Path(tmp.name) / "models.json"
+        self.addCleanup(setattr, baton, "MODELS_FILE", self.orig_file)
+        self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(setattr, baton, "_avoid_until", self.orig_avoid)
+        self.addCleanup(baton.AUTO_RETURN.clear)
+        self.addCleanup(setattr, baton, "AUTO_RETURN", self.orig_return)
+
+    def patch(self, newest, current=("xiaomi-token-plan-sgp", "mimo-v2.6-flash")):
+        self.calls = []
+
+        def fake(method, path, body=None, timeout=120):
+            self.calls.append((method, path))
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": current[0], "id": current[1]}}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": [newest] if newest else []}
+            if path == "/api/model":
+                return {"data": [{"providerID": "xiaomi-token-plan-sgp",
+                                  "id": "mimo-v2.6-flash"},
+                                 {"providerID": "opencode-go",
+                                  "id": "deepseek-v4.1-flash"}]}
+            if path == "/api/config":
+                return []
+            if path == "/api/session/ses_1/model":
+                return {"data": {}}
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake
+
+    def block_msg(self, provider="xiaomi-token-plan-sgp", model="mimo-v2.6-flash"):
+        return {"type": "assistant",
+                "model": {"providerID": provider, "id": model},
+                "error": {"type": "provider.content-filter",
+                          "message": "Provider blocked the response"}}
+
+    def test_switches_to_other_provider(self):
+        self.patch(self.block_msg())
+        out = baton.switch_if_blocked("ses_1")
+        self.assertEqual(out["from"], "xiaomi-token-plan-sgp/mimo-v2.6-flash")
+        self.assertEqual(out["to"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(out["reason"], "blocked")
+        self.assertIn(("POST", "/api/session/ses_1/model"), self.calls)
+        self.assertTrue(baton.is_avoided("xiaomi-token-plan-sgp", "mimo-v2.6-flash"))
+        self.assertFalse(baton.limits_active())
+        self.assertEqual(baton.AUTO_RETURN, {})
+
+    def test_no_error_no_switch(self):
+        self.patch({"type": "user", "text": "hi"})
+        self.assertIsNone(baton.switch_if_blocked("ses_1"))
+        self.assertNotIn(("POST", "/api/session/ses_1/model"), self.calls)
+
+    def test_block_on_other_model_means_manual(self):
+        # 使い手が既に変えたなら触らない。
+        self.patch(self.block_msg(), current=("opencode-go", "deepseek-v4.1-flash"))
+        self.assertIsNone(baton.switch_if_blocked("ses_1"))
+        self.assertNotIn(("POST", "/api/session/ses_1/model"), self.calls)
+
+    def test_aborted_is_ignored(self):
+        msg = self.block_msg()
+        msg["error"] = {"type": "aborted", "message": "Step interrupted"}
+        self.patch(msg)
+        self.assertIsNone(baton.switch_if_blocked("ses_1"))
+
+    def test_limit_error_goes_through_limit_path(self):
+        msg = {"type": "assistant",
+               "model": {"providerID": "xiaomi-token-plan-sgp",
+                         "id": "mimo-v2.6-flash"},
+               "error": {"type": "provider.quota", "message": "quota exhausted"}}
+        self.patch(msg)
+        out = baton.switch_if_blocked("ses_1")
+        # 制限として記録され、解除期限付きで切り替わる。
+        self.assertTrue(baton.is_model_limited("xiaomi-token-plan-sgp",
+                                               "mimo-v2.6-flash"))
+        self.assertEqual(out["to"], "opencode-go/deepseek-v4.1-flash")
+        self.assertIn("retryAt", out)
+        self.assertIn("ses_1", baton.AUTO_RETURN)
+
+    def test_no_alternative(self):
+        baton._limit_state["providers"]["opencode-go"] = 9_999_999_999_999
+        self.patch(self.block_msg())
+        self.assertIsNone(baton.switch_if_blocked("ses_1"))
+
+
 def extract(name):
     source = (ROOT / "baton").read_text(encoding="utf-8")
     match = re.compile(
@@ -493,6 +755,15 @@ console.log("ok");
         self.run_script(r'''
 const text = switchedMessage({ from: "p2/m2", to: "p1/m1", reason: "restored" });
 if (text !== "制限が解除されたので p1/m1 に戻しました。") {
+  console.error(text); process.exit(1);
+}
+console.log("ok");
+''')
+
+    def test_blocked_message(self):
+        self.run_script(r'''
+const text = switchedMessage({ from: "p1/m1", to: "p2/m2", reason: "blocked" });
+if (text !== "プロバイダのブロックのため p2/m2 に切り替えました。") {
   console.error(text); process.exit(1);
 }
 console.log("ok");

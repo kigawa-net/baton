@@ -129,6 +129,8 @@ class AnswerRouteTest(unittest.TestCase):
 
     def fake_oc(self, messages):
         def call(method, path, body=None, timeout=120):
+            if method == "GET" and path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "p1", "id": "m1"}}}
             if path.startswith("/api/session/ses_1/message"):
                 return {"data": messages}
             if path.startswith("/api/session/ses_1/inbox"):

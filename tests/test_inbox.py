@@ -107,6 +107,10 @@ class ResendTest(unittest.TestCase):
                 return {"data": [{"id": "msg_a", "type": "user",
                                    "time": {"created": 1000},
                                    "payload": {"text": "hello again"}}]}
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "p1", "id": "m1"}}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             if path == "/api/session/ses_1/interrupt":
                 return {"data": {"interrupted": False}}
             if path == "/api/session/ses_1/inbox/msg_a":
@@ -158,6 +162,10 @@ class ResendTest(unittest.TestCase):
         def fake(method, path, body=None, timeout=120):
             if path == "/api/session/active":
                 return {"data": {}}
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "p1", "id": "m1"}}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
             if path == "/api/session/ses_1/inbox":
                 return {"data": [{"id": "msg_a", "type": "user",
                                    "time": {"created": 1000},

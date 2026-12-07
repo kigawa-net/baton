@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.193"
+VERSION = "0.10.194"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -284,6 +284,16 @@ LIMIT_TEXT_MARKERS = ("usage limit", "weekly usage", "free usage limit",
 # 更新し続けると、制限が終わっても上限中表示が消えない（phantom limit）。
 # 観測時刻が無い live の失敗（送信時の再送経路）は常に記録する。
 LIMIT_MESSAGE_STALE_MS = 3600 * 1000  # これより古い文面は既定値で記録しない
+
+# プロバイダのブロック（モデレーション等）。上限ではないので制限としては
+# 記録しないが、同じ内容を同じモデルへ送り直しても通らない。直前の応答が
+# これで失敗していたら、別プロバイダへ逃がしてから送る（「ブロック時も逃がす」）。
+# 上限表示は出さず、フォールバック候補から一定時間だけ外す。
+BLOCK_ERROR_TYPES = {"provider.content-filter"}
+BLOCK_TEXT_MARKERS = ("blocked the response", "content filter")
+AVOID_BLOCK_MS = 10 * 60 * 1000  # ブロック回避の期間
+_avoid_until = {}  # "provider/id" -> epoch ms
+AVOID_LOCK = threading.Lock()
 _limit_state = {"providers": {}, "models": {}}
 _limit_checked_at = 0.0
 LIMIT_LOCK = threading.Lock()
@@ -449,6 +459,39 @@ def looks_like_limit(text):
     """失敗文面が利用上限によるものなら True。"""
     lowered = str(text or "").lower()
     return any(marker in lowered for marker in LIMIT_TEXT_MARKERS)
+
+
+def looks_like_block(text, etype=""):
+    """プロバイダのブロック（モデレーション等）による失敗なら True。
+
+    上限ではないので制限としては記録しない。同じモデルへの再送は
+    通らないため、別プロバイダへ逃がす判断に使う。
+    """
+    if (etype or "") in BLOCK_ERROR_TYPES:
+        return True
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in BLOCK_TEXT_MARKERS)
+
+
+def note_avoid(provider_id, model_id, duration_ms=AVOID_BLOCK_MS):
+    """モデルを一定時間だけフォールバック候補から外す（上限表示はしない）。"""
+    if not provider_id or not model_id:
+        return
+    with AVOID_LOCK:
+        _avoid_until[f"{provider_id}/{model_id}"] = int(time.time() * 1000) + duration_ms
+
+
+def is_avoided(provider_id, model_id=None):
+    """回避期間中なら True。期限切れは捨てる。"""
+    if not provider_id or not model_id:
+        return False
+    key = f"{provider_id}/{model_id}"
+    with AVOID_LOCK:
+        until = _avoid_until.get(key, 0)
+        if until and until <= int(time.time() * 1000):
+            _avoid_until.pop(key, None)
+            return False
+        return bool(until)
 
 
 def note_limit_error(message):
@@ -1707,12 +1750,15 @@ def switch_session_model(session_id, provider_id, model_id):
             "model": {"providerID": provider_id, "id": model_id}}
 
 
-def fallback_model(exclude=None):
+def fallback_model(exclude=None, exclude_provider=None):
     """コスパ順に並んだ候補から、制限中でない代替モデルを1つ返す。無ければ None。
 
     list_models が価格の安い順（同額は許可リスト順）で返すので、そのまま先頭を
     返す。制限が何も無ければ呼び出し側が切り替えないので None にはならない。
     同じモデルは候補から外す（exclude は "provider/id"）。
+    プロバイダのブロックで逃がすときは exclude_provider にそのプロバイダを
+    渡す（同じモデレーションに再び当たらないよう、別プロバイダから選ぶ）。
+    回避期間中のモデル（ブロック直後等）も候補から外す。
     """
     try:
         models = list_models().get("models") or []
@@ -1722,7 +1768,11 @@ def fallback_model(exclude=None):
         key = f"{m['providerID']}/{m['id']}"
         if key == exclude:
             continue
+        if exclude_provider and m["providerID"] == exclude_provider:
+            continue
         if is_model_limited(m["providerID"], m["id"]):
+            continue
+        if is_avoided(m["providerID"], m["id"]):
             continue
         return m
     return None
@@ -1820,6 +1870,61 @@ def maybe_return_model(session_id):
             AUTO_RETURN.pop(session_id, None)
     return {"from": entry["to"], "to": entry["from"], "reason": "restored",
             "retryAt": 0, "retryAfterMs": 0}
+
+
+def switch_if_blocked(session_id):
+    """直前の応答がプロバイダにブロックされていたら、別プロバイダへ替える。
+
+    ブロック（モデレーション等）は上限ではないので制限として記録しない。
+    同じ内容を同じモデルへ送り直しても通らないため、別プロバイダの
+    モデルへ替えてから送る。戻り値は switched 辞書か None。
+    手動選択の尊重: ブロックされたのが現在のモデルでない
+    （= 使い手が既に変えた）ときは何もしない。
+    上限系の失敗が最新なら、そちらを記録して通常の制限経路へ渡す。
+    """
+    try:
+        current = session_model(session_id).get("model") or {}
+    except RelayError:
+        return None
+    if not current.get("id"):
+        return None
+    current_key = f"{current['providerID']}/{current['id']}"
+    try:
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
+                {"limit": "1", "order": "desc"}), timeout=15)
+    except RelayError:
+        return None
+    items = (data or {}).get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+        return None
+    newest = items[0]
+    err = newest.get("error") if isinstance(newest.get("error"), dict) else None
+    if not err or not err.get("message"):
+        return None
+    if (err.get("type") or "") == "aborted" or "interrupt" in str(err.get("message") or "").lower():
+        return None  # 割り込みの残骸は失敗ではない
+    mdl = newest.get("model") if isinstance(newest.get("model"), dict) else {}
+    err_key = (f"{mdl['providerID']}/{mdl['id']}" if mdl.get("id") else None)
+    if err_key != current_key:
+        return None  # 別のモデルでの失敗。手動で変えたなら触らない。
+    if looks_like_limit(str(err.get("message") or "")):
+        # 上限系は制限として記録し、通常の制限経路（解除期限・自動復帰付き）へ。
+        note_limit_error(newest)
+        return switch_if_limited(session_id)
+    if not looks_like_block(err.get("message"), err.get("type")):
+        return None
+    note_avoid(current["providerID"], current["id"])
+    alt = fallback_model(exclude=current_key,
+                         exclude_provider=current["providerID"])
+    if not alt:
+        return None
+    try:
+        switch_session_model(session_id, alt["providerID"], alt["id"])
+    except RelayError:
+        return None
+    return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+            "reason": "blocked", "retryAt": 0, "retryAfterMs": 0}
 
 
 def switch_if_limited(session_id):
@@ -4919,6 +5024,9 @@ function switchedMessage(switched) {
   if (!switched || !switched.to) return "";
   if (switched.reason === "restored") {
     return "制限が解除されたので " + switched.to + " に戻しました。";
+  }
+  if (switched.reason === "blocked") {
+    return "プロバイダのブロックのため " + switched.to + " に切り替えました。";
   }
   let text = "利用上限のため " + switched.to + " に切り替えました。";
   if (switched.retryAt) {
@@ -11197,6 +11305,12 @@ class Handler(BaseHTTPRequestHandler):
         except RelayError:
             switched = None
         if switched is None:
+            # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
+            try:
+                switched = switch_if_blocked(session_id)
+            except RelayError:
+                switched = None
+        if switched is None:
             # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
             # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
             try:
@@ -11241,45 +11355,79 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def prompt_with_fallback(self, session_id, payload, switched):
-        """プロンプトを送る。利用上限で失敗したらモデルを替えて1回だけ再送する。
+        """プロンプトを送る。利用上限・ブロックで失敗したら替えて1回だけ再送する。
 
         戻り値は (応答, 切り替え情報)。切替えたときは modelSwitched を更新する。
         """
         try:
             return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
         except RelayError as error:
-            if switched or not looks_like_limit(str(error)):
+            if switched:
                 raise
-            # 送信時に上限へ当たった。モデルを記録して替えて、1回だけ再送する。
-            try:
-                current = session_model(session_id).get("model") or {}
-            except RelayError:
-                raise error
-            note_limit_text(str(error), current.get("providerID"), current.get("id"))
-            current_key = (f"{current['providerID']}/{current['id']}"
-                           if current.get("id") else None)
-            alt = fallback_model(exclude=current_key)
-            if not alt:
-                # 切り替え先が無い。最も早く解除される期限を添えて諦める。
-                soonest = earliest_limit_reset()
-                if soonest:
-                    raise RelayError(
-                        f"{error}（切り替え先がありません。最も早い解除は "
-                        f"{format_until(soonest)} です）",
-                        getattr(error, "status", 429) or 429)
-                raise error
-            try:
-                switch_session_model(session_id, alt["providerID"], alt["id"])
-            except RelayError:
-                raise error
-            now = int(time.time() * 1000)
-            until = limit_until(current.get("providerID"), current.get("id"))
-            note_auto_return(session_id, current_key,
-                             f"{alt['providerID']}/{alt['id']}")
-            switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
-                        "retryAfterMs": max(0, until - now) if until else 0,
-                        "retryAt": until}
-            return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+            if looks_like_limit(str(error)):
+                return self.prompt_retry_limited(session_id, payload, error)
+            if looks_like_block(str(error)):
+                return self.prompt_retry_blocked(session_id, payload, error)
+            raise
+
+    def prompt_retry_limited(self, session_id, payload, error):
+        """送信時に上限へ当たった。モデルを記録して替えて、1回だけ再送する。"""
+        try:
+            current = session_model(session_id).get("model") or {}
+        except RelayError:
+            raise error
+        note_limit_text(str(error), current.get("providerID"), current.get("id"))
+        current_key = (f"{current['providerID']}/{current['id']}"
+                       if current.get("id") else None)
+        alt = fallback_model(exclude=current_key)
+        if not alt:
+            # 切り替え先が無い。最も早く解除される期限を添えて諦める。
+            soonest = earliest_limit_reset()
+            if soonest:
+                raise RelayError(
+                    f"{error}（切り替え先がありません。最も早い解除は "
+                    f"{format_until(soonest)} です）",
+                    getattr(error, "status", 429) or 429)
+            raise error
+        try:
+            switch_session_model(session_id, alt["providerID"], alt["id"])
+        except RelayError:
+            raise error
+        now = int(time.time() * 1000)
+        until = limit_until(current.get("providerID"), current.get("id"))
+        note_auto_return(session_id, current_key,
+                         f"{alt['providerID']}/{alt['id']}")
+        switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+                    "retryAfterMs": max(0, until - now) if until else 0,
+                    "retryAt": until}
+        return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+
+    def prompt_retry_blocked(self, session_id, payload, error):
+        """送信時にプロバイダにブロックされた。別プロバイダへ逃がして1回だけ再送する。
+
+        ブロックは上限ではないので制限として記録せず、自動復帰の対象にも
+        しない（解除期限が無いため）。同じモデレーションに再び当たらない
+        よう、別プロバイダから選び直す。
+        """
+        try:
+            current = session_model(session_id).get("model") or {}
+        except RelayError:
+            raise error
+        current_key = (f"{current['providerID']}/{current['id']}"
+                       if current.get("id") else None)
+        if current.get("id"):
+            note_avoid(current["providerID"], current["id"])
+        alt = fallback_model(exclude=current_key,
+                             exclude_provider=(current.get("providerID") or None))
+        if not alt:
+            raise error
+        try:
+            switch_session_model(session_id, alt["providerID"], alt["id"])
+        except RelayError:
+            raise error
+        switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+                    "reason": "blocked", "retryAt": 0, "retryAfterMs": 0}
+        return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
 
 
 def main(argv):
