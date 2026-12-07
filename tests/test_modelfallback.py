@@ -163,6 +163,9 @@ class HandlerBits(unittest.TestCase):
         self.orig_state = dict(baton._limit_state)
         self.orig_file = baton.MODELS_FILE
         baton._limit_state = {"providers": {}, "models": {}}
+        # 自動復帰の記録がテストを跨いで漏れないようにする。
+        baton.AUTO_RETURN.clear()
+        self.addCleanup(baton.AUTO_RETURN.clear)
         # 実機の models.json（許可リスト）を読まないよう一時ファイルへ向ける。
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

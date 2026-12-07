@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.189"
+VERSION = "0.10.190"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -627,17 +627,25 @@ def create_session(directory, title=None, agent=None, model=None):
         body["agent"] = agent
     resolved = model if isinstance(model, dict) else (parse_model(model) if model else None)
     resolved = resolved or default_model()
+    requested = (f"{resolved.get('providerID')}/{resolved.get('id')}"
+                 if isinstance(resolved, dict) and resolved.get("id") else None)
+    substituted = False
     if resolved:
         # 作成時も上限に当たったモデルは避ける（明示指定でも同じ）。
         if is_model_limited(resolved.get("providerID"), resolved.get("id")):
             alt = fallback_model(exclude=f"{resolved.get('providerID')}/{resolved.get('id')}")
             if alt:
                 resolved = {"providerID": alt["providerID"], "id": alt["id"]}
+                substituted = True
         body["model"] = resolved
     data = oc_request("POST", "/api/session", body)
     session = (data or {}).get("data") or {}
     if not session.get("id"):
         raise RelayError("セッションを作成できませんでした。", 502)
+    if substituted and requested:
+        # 上限で避けていた。解除が来たら指定した（既定の）モデルに戻す。
+        note_auto_return(session["id"], requested,
+                         f"{resolved['providerID']}/{resolved['id']}")
     return session
 
 
@@ -1692,6 +1700,100 @@ def fallback_model(exclude=None):
     return None
 
 
+# 制限で自動的に逃がしたモデルと、その解除期限。期限が来たら元のモデルに
+# 戻す（サブスクの制限までの期限をルーティングに使う）。手動でモデルを
+# 変えられたセッションは次回送信時に記録を捨てるだけなので、勝手に触らない。
+AUTO_RETURN = {}  # session_id -> {"from", "to", "until", "at"}
+AUTO_RETURN_LOCK = threading.Lock()
+AUTO_RETURN_MAX = 256
+AUTO_RETURN_STALE = 7 * 24 * 3600  # 秒。これより古い記録は捨てる
+
+
+def model_selectable(key):
+    """許可リスト・無効化を通過していれば True（OpenCode 側の確認はしない）。"""
+    allow = load_model_allowlist()
+    if allow is not None and key not in allow:
+        return False
+    if key in load_model_disabled():
+        return False
+    return True
+
+
+def note_auto_return(session_id, from_key, to_key):
+    """自動切替を記録する。解除期限が来たら元のモデルに戻すために使う。
+
+    解除期限が読めないときは記録しない（勝手に戻さない）。
+    連鎖で逃がしたときは最初の元モデルとその期限を維持する。
+    """
+    if not session_id or not from_key or not to_key:
+        return
+    now = time.time()
+    with AUTO_RETURN_LOCK:
+        existing = AUTO_RETURN.get(session_id)
+        if existing and existing.get("to") == from_key:
+            # 代替先がさらに制限された → 元のモデル（最初の from）と
+            # その解除期限を維持し、行き先だけ差し替える。
+            existing["to"] = to_key
+            existing["at"] = now
+            return
+        provider_id, _, model_id = from_key.partition("/")
+        until = limit_until(provider_id, model_id or None)
+        if not until:
+            return  # 解除時刻が読めないときは戻さない
+        stale = [sid for sid, value in AUTO_RETURN.items()
+                 if now - value.get("at", 0) > AUTO_RETURN_STALE]
+        for sid in stale:
+            AUTO_RETURN.pop(sid, None)
+        AUTO_RETURN[session_id] = {"from": from_key, "to": to_key,
+                                   "until": until, "at": now}
+        while len(AUTO_RETURN) > AUTO_RETURN_MAX:
+            AUTO_RETURN.pop(next(iter(AUTO_RETURN)))
+
+
+def maybe_return_model(session_id):
+    """自動切替したモデルの解除期限が来ていれば元のモデルに戻す。
+
+    手動選択の尊重: 現在のモデルが切替時の「行き先」でなければ
+    （= 使い手が変えた）記録を捨てるだけで、モデルは触らない。
+    戻り値は {"from": 送信先, "to": 戻り先, "reason": "restored"} か None。
+    """
+    with AUTO_RETURN_LOCK:
+        entry = AUTO_RETURN.get(session_id)
+    if not entry:
+        return None
+    if int(time.time() * 1000) < entry["until"]:
+        # まだ解除されていない。ここでは API を呼ばない（送信ごとの遅延を増やさない）。
+        return None
+    try:
+        current = session_model(session_id).get("model") or {}
+    except Exception:  # noqa: BLE001 - 戻る試送が失敗しても送信は止めない
+        return None
+    current_key = (f"{current['providerID']}/{current['id']}"
+                   if current.get("id") else None)
+    if current_key != entry["to"]:
+        with AUTO_RETURN_LOCK:
+            if AUTO_RETURN.get(session_id) is entry:
+                AUTO_RETURN.pop(session_id, None)
+        return None
+    provider_id, _, model_id = entry["from"].partition("/")
+    if is_model_limited(provider_id, model_id or None):
+        return None  # 記録の期限が古い。状態を見直して次回戻す
+    if not model_selectable(entry["from"]):
+        with AUTO_RETURN_LOCK:
+            if AUTO_RETURN.get(session_id) is entry:
+                AUTO_RETURN.pop(session_id, None)
+        return None  # 許可リストから外れた／無効化された
+    try:
+        switch_session_model(session_id, provider_id, model_id)
+    except Exception:  # noqa: BLE001 - 戻る試行が失敗しても送信は止めない
+        return None  # 失敗しても記録は消さず、次回再試行する
+    with AUTO_RETURN_LOCK:
+        if AUTO_RETURN.get(session_id) is entry:
+            AUTO_RETURN.pop(session_id, None)
+    return {"from": entry["to"], "to": entry["from"], "reason": "restored",
+            "retryAt": 0, "retryAfterMs": 0}
+
+
 def switch_if_limited(session_id):
     """セッションのモデルが制限中なら、許可リストから代替へ切り替える。
 
@@ -1721,6 +1823,7 @@ def switch_if_limited(session_id):
         return None
     now = int(time.time() * 1000)
     until = limit_until(current["providerID"], current["id"])
+    note_auto_return(session_id, current_key, f"{alt['providerID']}/{alt['id']}")
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
             "retryAfterMs": max(0, until - now) if until else 0,
             "retryAt": until}
@@ -4786,6 +4889,9 @@ function setAllCollapsed(collapsed) {
 }
 function switchedMessage(switched) {
   if (!switched || !switched.to) return "";
+  if (switched.reason === "restored") {
+    return "制限が解除されたので " + switched.to + " に戻しました。";
+  }
   let text = "利用上限のため " + switched.to + " に切り替えました。";
   if (switched.retryAt) {
     text += "（" + switched.from + " は " + limitResetText(switched.retryAt) + " に解除）";
@@ -10997,6 +11103,13 @@ class Handler(BaseHTTPRequestHandler):
             switched = switch_if_limited(session_id)
         except RelayError:
             switched = None
+        if switched is None:
+            # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
+            # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
+            try:
+                switched = maybe_return_model(session_id)
+            except RelayError:
+                switched = None
 
         payload = {"text": text}
         if files:
@@ -11068,6 +11181,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise error
             now = int(time.time() * 1000)
             until = limit_until(current.get("providerID"), current.get("id"))
+            note_auto_return(session_id, current_key,
+                             f"{alt['providerID']}/{alt['id']}")
             switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
                         "retryAfterMs": max(0, until - now) if until else 0,
                         "retryAt": until}

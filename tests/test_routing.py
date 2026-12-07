@@ -144,6 +144,178 @@ class NoFallbackDeadlineTest(unittest.TestCase):
         self.assertIn("解除", str(ctx.exception))
 
 
+class AutoReturnTest(unittest.TestCase):
+    """解除期限が来たら、自動的に逃がした元のモデルに戻す。"""
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        self.orig_oc = baton.oc_request
+        self.orig_file = baton.MODELS_FILE
+        self.orig_checked = baton._limit_checked_at
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton._limit_checked_at = time.time()  # refresh をスキップ
+        baton.AUTO_RETURN.clear()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        baton.MODELS_FILE = Path(tmp.name) / "models.json"
+        self.addCleanup(setattr, baton, "MODELS_FILE", self.orig_file)
+        self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(setattr, baton, "_limit_checked_at", self.orig_checked)
+        self.addCleanup(baton.AUTO_RETURN.clear)
+
+    def patch(self, models, current, allow=None, prompt_ok=True):
+        """OpenCode をフェイクし、モデルの現在値を self.current で追跡する。"""
+        self.current = list(current)
+        self.calls = []
+        if allow is not None:
+            baton.MODELS_FILE.write_text(json.dumps({"allow": allow}),
+                                         encoding="utf-8")
+
+        def fake(method, path, body=None, timeout=120):
+            self.calls.append((method, path, body))
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": self.current[0],
+                                           "id": self.current[1]}}}
+            if path == "/api/session/ses_1/model":
+                self.current[:] = [body["model"]["providerID"], body["model"]["id"]]
+                return {"data": {}}
+            if path == "/api/session/ses_1/prompt":
+                if not prompt_ok:
+                    raise baton.RelayError("OpenCode POST が 429 を返しました: usage limit", 429)
+                return {"data": {"id": "msg_1"}}
+            if path == "/api/model":
+                return {"data": models}
+            if path == "/api/config":
+                return []
+            if path == "/api/session/active":
+                return {"data": {}}
+            if path.startswith("/api/session?"):
+                return {"data": [{"id": "ses_1", "time": {"updated": 1}}]}
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake
+
+    def handler(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        return handler
+
+    def entry(self, from_key, to_key, until, at=None):
+        baton.AUTO_RETURN["ses_1"] = {"from": from_key, "to": to_key,
+                                      "until": until,
+                                      "at": at if at is not None else time.time()}
+
+    def test_switch_records_and_returns_after_deadline(self):
+        baton._limit_state["providers"]["opencode-go"] = FAR
+        self.patch([{"providerID": "opencode-go", "id": "a"},
+                    {"providerID": "p2", "id": "b"}], ["opencode-go", "a"])
+        out = baton.switch_if_limited("ses_1")
+        self.assertEqual(out["to"], "p2/b")
+        self.assertEqual(self.current, ["p2", "b"])
+        entry = baton.AUTO_RETURN["ses_1"]
+        self.assertEqual(entry["from"], "opencode-go/a")
+        self.assertEqual(entry["until"], FAR)
+        # 期限が来ていないので戻さない。ここで API を呼ぶと送信ごとに
+        # 遅延になるので、呼び出し回数も増やさない。
+        calls_before = len(self.calls)
+        self.assertIsNone(baton.maybe_return_model("ses_1"))
+        self.assertEqual(len(self.calls), calls_before)
+        self.assertEqual(self.current, ["p2", "b"])
+        # 解除された（制限記録を消す）＋期限到来。
+        baton._limit_state["providers"] = {}
+        entry["until"] = int(time.time() * 1000) - 1000
+        out = baton.maybe_return_model("ses_1")
+        self.assertEqual(out["reason"], "restored")
+        self.assertEqual(out["to"], "opencode-go/a")
+        self.assertEqual(self.current, ["opencode-go", "a"])
+        self.assertNotIn("ses_1", baton.AUTO_RETURN)
+
+    def test_manual_change_drops_entry(self):
+        self.entry("opencode-go/a", "p2/b", 1)
+        self.patch([{"providerID": "p3", "id": "z"}], ["p3", "z"])
+        self.assertIsNone(baton.maybe_return_model("ses_1"))
+        self.assertNotIn("ses_1", baton.AUTO_RETURN)
+        self.assertEqual(self.current, ["p3", "z"])  # 触らない
+
+    def test_still_limited_keeps_entry(self):
+        self.entry("opencode-go/a", "p2/b", 1)
+        baton._limit_state["providers"]["opencode-go"] = FAR
+        self.patch([{"providerID": "p2", "id": "b"}], ["p2", "b"])
+        self.assertIsNone(baton.maybe_return_model("ses_1"))
+        self.assertIn("ses_1", baton.AUTO_RETURN)  # 次回見直す
+        self.assertEqual(self.current, ["p2", "b"])
+
+    def test_removed_from_allowlist_drops_entry(self):
+        self.entry("opencode-go/a", "p2/b", 1)
+        self.patch([{"providerID": "opencode-go", "id": "a"},
+                    {"providerID": "p2", "id": "b"}], ["p2", "b"],
+                   allow=["p2/b"])
+        self.assertIsNone(baton.maybe_return_model("ses_1"))
+        self.assertNotIn("ses_1", baton.AUTO_RETURN)
+        self.assertEqual(self.current, ["p2", "b"])
+
+    def test_no_record_without_deadline(self):
+        # 解除時刻が読めないときは戻さない（勝手に触らない）。
+        baton.note_auto_return("ses_1", "p9/m", "p2/b")
+        self.assertNotIn("ses_1", baton.AUTO_RETURN)
+        baton.note_auto_return(None, "p9/m", "p2/b")
+        baton.note_auto_return("ses_1", "", "p2/b")
+        self.assertEqual(baton.AUTO_RETURN, {})
+
+    def test_chained_switch_keeps_original(self):
+        self.entry("opencode-go/a", "p2/b", FAR)
+        baton.note_auto_return("ses_1", "p2/b", "p3/c")
+        entry = baton.AUTO_RETURN["ses_1"]
+        # 元のモデルとその解除期限を維持し、行き先だけ差し替える。
+        self.assertEqual(entry["from"], "opencode-go/a")
+        self.assertEqual(entry["to"], "p3/c")
+        self.assertEqual(entry["until"], FAR)
+
+    def test_prompt_returns_model_when_deadline_passed(self):
+        self.entry("opencode-go/a", "p2/b", int(time.time() * 1000) - 1000)
+        self.patch([{"providerID": "opencode-go", "id": "a"},
+                    {"providerID": "p2", "id": "b"}], ["p2", "b"])
+        out = self.handler().prompt({"text": "hi", "sessionID": "ses_1"})
+        self.assertEqual(out["modelSwitched"]["reason"], "restored")
+        self.assertEqual(out["modelSwitched"]["to"], "opencode-go/a")
+        self.assertEqual(self.current, ["opencode-go", "a"])
+        self.assertEqual(out["itemID"], "msg_1")
+        self.assertNotIn("ses_1", baton.AUTO_RETURN)
+
+    def test_create_session_records_return(self):
+        # 作成時に既定モデルが上限中で避けていたなら、解除後に戻せる。
+        baton._limit_state["providers"]["opencode-go"] = FAR
+        self.patch([{"providerID": "opencode-go", "id": "a"},
+                    {"providerID": "p2", "id": "b"}], ["opencode-go", "a"])
+        orig_cfg = baton.load_config
+        bodies = []
+
+        def fake_post(method, path, body=None, timeout=120):
+            if path == "/api/model":
+                return {"data": [{"providerID": "opencode-go", "id": "a"},
+                                 {"providerID": "p2", "id": "b"}]}
+            if path == "/api/config":
+                return []
+            if path == "/api/session":
+                bodies.append(body)
+                return {"data": {"id": "ses_new"}}
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake_post
+        try:
+            baton.load_config = lambda: {"default_model": "opencode-go/a"}
+            with tempfile.TemporaryDirectory() as tmp:
+                out = baton.create_session(tmp, "T", None, None)
+        finally:
+            baton.load_config = orig_cfg
+        self.assertEqual(bodies[0]["model"], {"providerID": "p2", "id": "b"})
+        entry = baton.AUTO_RETURN[out["id"]]
+        self.assertEqual(entry["from"], "opencode-go/a")
+        self.assertEqual(entry["to"], "p2/b")
+        self.assertEqual(entry["until"], FAR)
+
+
 def extract(name):
     source = (ROOT / "baton").read_text(encoding="utf-8")
     match = re.compile(
@@ -183,6 +355,15 @@ if (!text.startsWith("利用上限のため p2/m2 に切り替えました。（
   console.error(text); process.exit(1);
 }
 if (!text.endsWith(" に解除）")) { console.error(text); process.exit(1); }
+console.log("ok");
+''')
+
+    def test_restored_message(self):
+        self.run_script(r'''
+const text = switchedMessage({ from: "p2/m2", to: "p1/m1", reason: "restored" });
+if (text !== "制限が解除されたので p1/m1 に戻しました。") {
+  console.error(text); process.exit(1);
+}
 console.log("ok");
 ''')
 
