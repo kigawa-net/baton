@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.190"
+VERSION = "0.10.191"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -4415,7 +4415,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0 };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -5097,6 +5097,34 @@ function revealRow(box, sessionId) {
   }
   return false;
 }
+function logAnchor(box) {
+  // チャットの上端に見えている最初の発言を基準にする。追従しない再描画で
+  // 上や下の内容の高さが変わっても（実行中バナーの消滅・表示窓のずれ）、
+  // 同じ発言が同じ位置に残るよう、スクロール量を後で補正する。
+  if (!box) return null;
+  const top = box.getBoundingClientRect().top;
+  for (const el of box.querySelectorAll("[data-mk]")) {
+    if (!el || el.dataset.mk === "__running") continue;
+    const r = el.getBoundingClientRect();
+    if (r.bottom > top + 1) return {key: el.dataset.mk, offset: r.top - top};
+  }
+  return null;
+}
+function applyLogAnchor(box, anchor, keepTop) {
+  if (box && anchor && anchor.key) {
+    const top = box.getBoundingClientRect().top;
+    for (const el of box.querySelectorAll("[data-mk]")) {
+      if (el.dataset.mk !== anchor.key) continue;
+      const r = el.getBoundingClientRect();
+      box.scrollTop += anchorAdjust(r.top, top, anchor.offset);
+      return true;
+    }
+  }
+  // 基準の発言が表示窓から外れたときは px を保つ。下側の縮小でブラウザが
+  // scrollTop を詰めていても戻し、追従判定が誤発火しないようにする。
+  if (box && keepTop != null && box.scrollTop !== keepTop) box.scrollTop = keepTop;
+  return false;
+}
 function messageScrollAction(opts) {
   const o = opts || {};
   if (o.restoreTo != null) return "restore";
@@ -5448,6 +5476,26 @@ function applyPendingLogScroll() {
   state.messagesSig = null;
   state.messagesContentSig = null;
   renderMessages(state.lastMessages);
+}
+function cancelPendingScroll() {
+  // 選択時に決めた移動（復元・最下部）が残っていれば取り消す。
+  // 読み込み中にユーザーが自発的に動いた後に適用すると「戻される」になる。
+  if (state.restoreScrollFor || state.jumpToBottom) {
+    state.restoreScrollFor = null;
+    state.jumpToBottom = false;
+    return true;
+  }
+  return false;
+}
+function noteLogScroll(currentTop) {
+  // #log のスクロールを記録する。直前のプログラム的な移動の反響なら
+  // 保留中の移動指示を残し、ユーザーの操作なら取り消して位置を記憶する。
+  if (state.expectTop != null && Math.abs(currentTop - state.expectTop) <= 1) state.expectTop = null;
+  else {
+    state.expectTop = null;
+    cancelPendingScroll();
+  }
+  saveLogScroll();
 }
 function saveLogScroll() {
   if (!state.current) return;
@@ -6613,8 +6661,9 @@ function logBottomAway(scrollHeight, scrollTop, clientHeight) {
 }
 // --- /log bottom button ---
 
-function renderMessages(messages) {
+function renderMessages(messages, opts) {
   state.lastMessages = messages;
+  const noAnchor = !!(opts && opts.anchor === false);
   // 回答待ちの質問がある間は実行中バナーを出さない（/active は質問待ちでも載るため）。
   const pendingNow = hasPendingQuestion(messages);
   const active = !!(state.current && isActiveNow(state.current) && !pendingNow);
@@ -6632,6 +6681,20 @@ function renderMessages(messages) {
   // 非表示（高さ0）の間は最下部判定も位置の適用もできない。DOM の更新だけして指示は残す。
   const hidden = !logVisible();
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight <= AT_BOTTOM_PX;
+  const restoreTo = (state.restoreScrollFor && state.current && state.current.id === state.restoreScrollFor)
+    ? state.logScroll[state.current.id] : null;
+  const action = messageScrollAction({
+    restoreTo,
+    jumpToBottom: state.jumpToBottom,
+    atBottom,
+    empty: !messages.length,
+    stateOnly,
+  });
+  // 追従しない再描画では読んでいた発言を基準に位置を保つ。下側の縮小
+  // （実行中バナーの消滅・表示窓のずれ）でブラウザが scrollTop を詰めても戻す。
+  // 以前の発言を表示する側で補正するときは二重になるので付けない。
+  const keepTop = action === "none" && !hidden && !noAnchor ? log.scrollTop : null;
+  const anchor = action === "none" && !hidden && !noAnchor ? logAnchor(log) : null;
   function buildDiv(message, qgroup) {
     const div = document.createElement("div");
     div.className = "msg " + message.role;
@@ -6842,27 +6905,24 @@ function renderAttachments(box, message) {
   }
   for (const [key, el] of old) if (!seen.has(key)) el.remove();
   for (const el of unkeyed) el.remove();
-  const restoreTo = (state.restoreScrollFor && state.current && state.current.id === state.restoreScrollFor)
-    ? state.logScroll[state.current.id] : null;
   if (hidden) {
     // 非表示中は scrollTop を触らない。復元・追従・初回復元の指示はそのまま残す。
     updateLogBottomBtn();
     return;
   }
-  const action = messageScrollAction({
-    restoreTo,
-    jumpToBottom: state.jumpToBottom,
-    atBottom,
-    empty: !messages.length,
-    stateOnly,
-  });
   state.jumpToBottom = false;
   if (action === "restore") {
     state.restoreScrollFor = null;
     log.scrollTop = restoreTo;
+    state.expectTop = restoreTo;
   } else if (action === "jump" || action === "follow") {
     // 状態（実行中/完了など）だけが変わった再描画では位置を動かさない。
     log.scrollTop = log.scrollHeight;
+    state.expectTop = log.scrollTop;
+  } else if (anchor || keepTop != null) {
+    // 追従しない再描画では読んでいた発言の位置を保つ。
+    applyLogAnchor(log, anchor, keepTop);
+    state.expectTop = log.scrollTop;
   }
   if (!state.scrollRestored && !hidden) {
     state.scrollRestored = true;
@@ -6870,6 +6930,7 @@ function renderAttachments(box, message) {
       const top = sessionStorage.getItem("baton-logtop");
       if (top !== null) {
         log.scrollTop = parseInt(top, 10) || 0;
+        state.expectTop = log.scrollTop;
         sessionStorage.removeItem("baton-logtop");
       }
     } catch (error) {}
@@ -6883,9 +6944,11 @@ function showOlderMessages() {
   const beforeTop = log.scrollTop;
   state.messageLimit = (Number(state.messageLimit) || DEFAULT_MESSAGE_LIMIT) + MESSAGE_LIMIT_STEP;
   if (state.current) state.logLimit[state.current.id] = state.messageLimit;
-  renderMessages(state.lastMessages);
+  // 自前で補正するので renderMessages 側のアンカーは付けない（二重になる）。
+  renderMessages(state.lastMessages, {anchor: false});
   // 上に追加した分だけスクロールをずらし、読んでいた位置を保つ。
   log.scrollTop = beforeTop + (log.scrollHeight - beforeHeight);
+  state.expectTop = log.scrollTop;
 }
 
 async function loadProjects() {
@@ -9305,13 +9368,15 @@ function updateLogBottomBtn() {
 }
 $("logbottom").onclick = () => {
   const log = $("log");
+  cancelPendingScroll();
+  state.expectTop = log.scrollHeight;
   try { log.scrollTo({top: log.scrollHeight, behavior: "smooth"}); }
   catch (error) { log.scrollTop = log.scrollHeight; }
   usageRecord(localStorage, "ui:logbottom");
   usageRecordServer("ui:logbottom");
 };
 // スクロールのたびに記憶する。パネルを開く直前だけでなく、どの経路で隠れても位置が残る。
-$("log").addEventListener("scroll", () => { updateLogBottomBtn(); saveLogScroll(); });
+$("log").addEventListener("scroll", () => { updateLogBottomBtn(); noteLogScroll($("log").scrollTop); });
 window.addEventListener("resize", updateLogBottomBtn);
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;

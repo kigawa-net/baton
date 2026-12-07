@@ -214,7 +214,7 @@ class HiddenLogGuardTest(unittest.TestCase):
         self.assertEqual(SOURCE.count("if (show) saveLogScroll();"), 2)  # toggleFiles / toggleTerminal
         self.assertIn("    saveLogScroll();\n    $(\"filebox\").style.display = \"\";", SOURCE)  # openChatPath
         self.assertIn(
-            '$("log").addEventListener("scroll", () => { updateLogBottomBtn(); saveLogScroll(); });',
+            '$("log").addEventListener("scroll", () => { updateLogBottomBtn(); noteLogScroll($("log").scrollTop); });',
             SOURCE,
         )
 
