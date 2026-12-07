@@ -68,8 +68,10 @@ class StatsUiWiringTest(unittest.TestCase):
                        'id="quick-list"', 'id="collapse-all"', 'id="expand-all"',
                        'id="search"', 'kbMoveIndex', 'paintKbActive',
                        'moveKbSelection', 'activateKbSelection', 'ui:listkey',
-                       '.sessionrow.kb-active', '"kb-active"'):
+                       '.sessionrow.kb-active', '"kb-active"',
+                       'baton-keys-hint', 'j/k で移動'):
             self.assertIn(marker, SOURCE)
+        self.assertIn('"ui:listkey": "一覧のキー操作"', SOURCE)
         self.assertIn("usagerow", SOURCE)
         self.assertIn("openQuickSwitch", SOURCE)
         self.assertIn("setAllCollapsed", SOURCE)

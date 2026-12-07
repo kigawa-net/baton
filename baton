@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.199"
+VERSION = "0.10.200"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -8396,7 +8396,8 @@ const USAGE_LABELS = {
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成",
-  "ui:quick": "セッション切替(⌘K)", "ui:collapse-all": "全プロジェクト閉じる",
+  "ui:quick": "セッション切替(⌘K)", "ui:listkey": "一覧のキー操作",
+  "ui:collapse-all": "全プロジェクト閉じる",
   "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
 };
@@ -10452,6 +10453,15 @@ $("text").addEventListener("keydown", (event) => {
   });
   // セッション選択中はポーリング側が15秒ごとに一覧も更新するため、ここでは二重取得しない。
   setInterval(() => { if (!document.hidden && !state.poll) loadSessions(true); }, 15000);
+  try {
+    // キー操作の案内は一度だけ。j/k// が未使用ならここで初めて知る。
+    if (!localStorage.getItem("baton-keys-hint")) {
+      localStorage.setItem("baton-keys-hint", "1");
+      setStatus("一覧は j/k で移動・Enter で開く・/ で検索できます");
+      usageRecord(localStorage, "ui:keyshint");
+      usageRecordServer("ui:keyshint");
+    }
+  } catch (error) {}
   setInterval(() => { if (!document.hidden) refreshRelativeTimes(); }, 60000);
   setInterval(() => { if (!document.hidden) loadUsageBadge(); }, 300000);
   checkClientVersion();
