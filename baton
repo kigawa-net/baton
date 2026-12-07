@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.194"
+VERSION = "0.10.195"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -403,9 +403,127 @@ def refresh_limit_state(force=False):
     # テストの fake が別の例外を投げてくることもあるので、ここでは握る
     # （制限の取得失敗で送信が止まるほうが害が大きい）。
     try:
-        note_usage_limits(opencode_usage_limits())
+        limits = opencode_usage_limits()
+        note_usage_limits(limits)
+        # 期限順ルーティング用に生の上限も置いておく（同じ取得を使い回す）。
+        with LIMIT_LOCK:
+            _limit_cache["at"] = time.time()
+            _limit_cache["limits"] = limits
     except Exception:  # noqa: BLE001 - 制限の取得失敗で送信を止めない
         return
+
+
+# 期限順ルーティング用の上限キャッシュ。refresh_limit_state が送信のたびに
+# （最大60秒間隔で）更新する。長く送信が無ければここで取り直す。
+_limit_cache = {"at": 0.0, "limits": None}
+LIMIT_CACHE_TTL = 300  # 秒
+
+
+def cached_usage_limits():
+    """上限を取り直さずに読む。古ければ取り直す。取れなければ None。"""
+    now = time.time()
+    with LIMIT_LOCK:
+        cached = _limit_cache["limits"]
+        fresh = bool(cached) and now - _limit_cache["at"] <= LIMIT_CACHE_TTL
+    if fresh:
+        return cached
+    try:
+        limits = opencode_usage_limits()
+    except Exception:  # noqa: BLE001 - 取れなければ期限順は諦める
+        return None
+    if limits is None:
+        return None
+    with LIMIT_LOCK:
+        _limit_cache["at"] = time.time()
+        _limit_cache["limits"] = limits
+    return limits
+
+
+def preferred_provider():
+    """期限の近いサブスクを返す。(provider_id, deadline_ms) か None。
+
+    期限が読めるのは /usage/limits の go.*（= opencode-go）だけ。
+    他のサブスクに期限情報は無いので、期限順では opencode-go が先になる。
+    使える候補が無い・期限が読めないときは None（寄せない）。
+    """
+    limits = cached_usage_limits()
+    if not isinstance(limits, dict):
+        return None
+    go = limits.get("go")
+    if not isinstance(go, dict):
+        return None
+    now = int(time.time() * 1000)
+    soonest = 0
+    for meter in go.values():
+        if not isinstance(meter, dict):
+            continue
+        try:
+            resets_at = int(meter.get("resetsAt") or 0)
+        except (TypeError, ValueError):
+            continue
+        if resets_at > now and (not soonest or resets_at < soonest):
+            soonest = resets_at
+    if not soonest:
+        return None
+    if cheapest_usable_model("opencode-go") is None:
+        return None
+    return ("opencode-go", soonest)
+
+
+def cheapest_usable_model(provider_id=None):
+    """指定プロバイダ（無指定なら全体）でいちばん安い使えるモデル。無ければ None。"""
+    try:
+        models = list_models().get("models") or []
+    except RelayError:
+        return None
+    for m in models:
+        if provider_id and m["providerID"] != provider_id:
+            continue
+        if is_model_limited(m["providerID"], m["id"]):
+            continue
+        if is_avoided(m["providerID"], m["id"]):
+            continue
+        return m
+    return None
+
+
+def switch_if_preferred(session_id):
+    """期限の近いサブスクへ寄せる（送信ごとの自動ルーティング）。
+
+    現在が既に優先プロバイダなら何もしない。上限・ブロック・自動復帰の
+    あとに呼ぶ（それらが発動したらそちらを優先する）。
+    ルーティングの失敗で送信を止めないため、例外は握って None を返す。
+    """
+    try:
+        return _switch_if_preferred(session_id)
+    except Exception as error:  # noqa: BLE001 - 寄せられなくても送る
+        print(f"baton preferred routing: {error}", file=sys.stderr)
+        return None
+
+
+def _switch_if_preferred(session_id):
+    pref = preferred_provider()
+    if not pref:
+        return None
+    provider, _deadline = pref
+    try:
+        current = session_model(session_id).get("model") or {}
+    except RelayError:
+        return None
+    if not current.get("id"):
+        return None
+    if current["providerID"] == provider:
+        return None
+    current_key = f"{current['providerID']}/{current['id']}"
+    alt = cheapest_usable_model(provider)
+    if not alt:
+        return None
+    try:
+        switch_session_model(session_id, alt["providerID"], alt["id"])
+    except RelayError:
+        return None
+    return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+            "reason": "preferred", "retryAt": 0, "retryAfterMs": 0}
 
 
 def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None):
@@ -5027,6 +5145,9 @@ function switchedMessage(switched) {
   }
   if (switched.reason === "blocked") {
     return "プロバイダのブロックのため " + switched.to + " に切り替えました。";
+  }
+  if (switched.reason === "preferred") {
+    return "期限の近いサブスクを使うため " + switched.to + " に切り替えました。";
   }
   let text = "利用上限のため " + switched.to + " に切り替えました。";
   if (switched.retryAt) {
@@ -11315,6 +11436,13 @@ class Handler(BaseHTTPRequestHandler):
             # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
             try:
                 switched = maybe_return_model(session_id)
+            except RelayError:
+                switched = None
+        if switched is None:
+            # 期限の近いサブスクへ寄せる（送信ごとの自動ルーティング）。
+            # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
+            try:
+                switched = switch_if_preferred(session_id)
             except RelayError:
                 switched = None
 

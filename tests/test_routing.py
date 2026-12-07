@@ -709,6 +709,152 @@ class SwitchIfBlockedTest(unittest.TestCase):
         self.assertIsNone(baton.switch_if_blocked("ses_1"))
 
 
+class PreferredRoutingTest(unittest.TestCase):
+    """送信ごとに期限の近いサブスクへ寄せる（「送信ごとに寄せる」）。"""
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        self.orig_oc = baton.oc_request
+        self.orig_file = baton.MODELS_FILE
+        self.orig_cache = dict(baton._limit_cache)
+        self.orig_avoid = dict(baton._avoid_until)
+        self.orig_return = dict(baton.AUTO_RETURN)
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton._avoid_until = {}
+        baton.AUTO_RETURN.clear()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        baton.MODELS_FILE = Path(tmp.name) / "models.json"
+        self.addCleanup(setattr, baton, "MODELS_FILE", self.orig_file)
+        self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(setattr, baton, "_avoid_until", self.orig_avoid)
+        self.addCleanup(baton.AUTO_RETURN.clear)
+        self.addCleanup(setattr, baton, "AUTO_RETURN", self.orig_return)
+        self.addCleanup(setattr, baton, "_limit_cache", self.orig_cache)
+
+    def preset_cache(self, limits=None):
+        if limits is None:
+            now = int(time.time() * 1000)
+            limits = {"go": {
+                "rolling": {"percent": 6, "limited": False,
+                            "resetsAt": now + 3600 * 1000},
+                "weekly": {"percent": 2, "limited": False,
+                           "resetsAt": now + 7 * 24 * 3600 * 1000},
+                "monthly": {"percent": 51, "limited": False,
+                            "resetsAt": now + 25 * 24 * 3600 * 1000},
+            }}
+        baton._limit_cache = {"at": time.time(), "limits": limits}
+
+    def patch(self, current, models=None, allow=None):
+        self.calls = []
+        if allow is not None:
+            baton.MODELS_FILE.write_text(json.dumps({"allow": allow}),
+                                         encoding="utf-8")
+        models = models if models is not None else [
+            {"providerID": "xiaomi-token-plan-sgp", "id": "mimo-v2.6-flash"},
+            {"providerID": "xiaomi-token-plan-sgp", "id": "mimo-v2.6-pro"},
+            {"providerID": "opencode-go", "id": "muse-spark-1.3-contributor"},
+            {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"},
+        ]
+
+        def fake(method, path, body=None, timeout=120):
+            self.calls.append((method, path))
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": current[0], "id": current[1]}}}
+            if path == "/api/session/ses_1/message?limit=1&order=desc":
+                return {"data": []}
+            if path == "/api/model":
+                return {"data": models}
+            if path == "/api/config":
+                return []
+            if path == "/api/session/ses_1/model":
+                return {"data": {}}
+            if path == "/api/session/ses_1/prompt":
+                return {"data": {"id": "msg_1"}}
+            if path == "/api/session/active":
+                return {"data": {}}
+            if path.startswith("/api/session?"):
+                return {"data": [{"id": "ses_1", "time": {"updated": 1}}]}
+            raise AssertionError(f"unexpected: {method} {path}")
+
+        baton.oc_request = fake
+
+    def handler(self):
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        return handler
+
+    def test_prefers_nearest_deadline_provider(self):
+        self.preset_cache()
+        self.patch(["xiaomi-token-plan-sgp", "mimo-v2.6-flash"])
+        provider, deadline = baton.preferred_provider()
+        self.assertEqual(provider, "opencode-go")
+        # rolling がいちばん近い期限。将来であることだけ見る（絶対値は流動的）。
+        now_ms = int(time.time() * 1000)
+        self.assertGreater(deadline, now_ms)
+        self.assertLess(deadline, now_ms + 2 * 3600 * 1000)
+        out = baton.switch_if_preferred("ses_1")
+        self.assertEqual(out["from"], "xiaomi-token-plan-sgp/mimo-v2.6-flash")
+        # provier 内ではいちばん安いモデルへ。
+        self.assertEqual(out["to"], "opencode-go/muse-spark-1.3-contributor")
+        self.assertEqual(out["reason"], "preferred")
+
+    def test_no_move_when_already_preferred(self):
+        self.preset_cache()
+        self.patch(["opencode-go", "deepseek-v4.1-flash"])
+        self.assertIsNone(baton.switch_if_preferred("ses_1"))
+        self.assertNotIn(("POST", "/api/session/ses_1/model"), self.calls)
+
+    def test_no_move_when_preferred_limited(self):
+        self.preset_cache()
+        baton._limit_state["providers"]["opencode-go"] = 9_999_999_999_999
+        self.patch(["xiaomi-token-plan-sgp", "mimo-v2.6-flash"])
+        self.assertIsNone(baton.preferred_provider())
+        self.assertIsNone(baton.switch_if_preferred("ses_1"))
+
+    def test_no_move_without_limits_data(self):
+        baton._limit_cache = {"at": time.time(), "limits": None}
+        self.patch(["xiaomi-token-plan-sgp", "mimo-v2.6-flash"])
+        self.assertIsNone(baton.preferred_provider())
+        self.assertIsNone(baton.switch_if_preferred("ses_1"))
+
+    def test_prompt_moves_to_preferred(self):
+        self.preset_cache()
+        self.patch(["xiaomi-token-plan-sgp", "mimo-v2.6-flash"])
+        out = self.handler().prompt({"text": "hi", "sessionID": "ses_1"})
+        self.assertEqual(out["modelSwitched"]["to"],
+                         "opencode-go/muse-spark-1.3-contributor")
+        self.assertEqual(out["modelSwitched"]["reason"], "preferred")
+        self.assertEqual(out["itemID"], "msg_1")
+        # 期限順の寄せでは自動復帰の記録を作らない。
+        self.assertEqual(baton.AUTO_RETURN, {})
+
+    def test_limit_path_wins_over_preferred(self):
+        # 上限中なら制限経路（解除期限・自動復帰付き）が先に発動する。
+        self.preset_cache()
+        baton._limit_state["providers"]["xiaomi-token-plan-sgp"] = 9_999_999_999_999
+        baton._limit_checked_at = time.time()
+        self.patch(["xiaomi-token-plan-sgp", "mimo-v2.6-flash"])
+        out = self.handler().prompt({"text": "hi", "sessionID": "ses_1"})
+        self.assertIn("retryAt", out["modelSwitched"])
+        self.assertNotEqual(out["modelSwitched"].get("reason"), "preferred")
+        self.assertIn("ses_1", baton.AUTO_RETURN)
+
+    def test_return_path_wins_over_preferred(self):
+        # 解除期限が来た自動復帰は、寄せより先に「元のモデル」へ戻す。
+        # 寄せならいちばん安い muse になるところ、復帰は deepseek に戻す。
+        self.preset_cache()
+        baton.AUTO_RETURN["ses_1"] = {
+            "from": "opencode-go/deepseek-v4.1-flash",
+            "to": "xiaomi-token-plan-sgp/mimo-v2.6-flash",
+            "until": int(time.time() * 1000) - 1000, "at": time.time()}
+        self.patch(["xiaomi-token-plan-sgp", "mimo-v2.6-flash"])
+        out = self.handler().prompt({"text": "hi", "sessionID": "ses_1"})
+        self.assertEqual(out["modelSwitched"]["to"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(out["modelSwitched"]["reason"], "restored")
+
+
 def extract(name):
     source = (ROOT / "baton").read_text(encoding="utf-8")
     match = re.compile(
@@ -764,6 +910,15 @@ console.log("ok");
         self.run_script(r'''
 const text = switchedMessage({ from: "p1/m1", to: "p2/m2", reason: "blocked" });
 if (text !== "プロバイダのブロックのため p2/m2 に切り替えました。") {
+  console.error(text); process.exit(1);
+}
+console.log("ok");
+''')
+
+    def test_preferred_message(self):
+        self.run_script(r'''
+const text = switchedMessage({ from: "p1/m1", to: "p2/m2", reason: "preferred" });
+if (text !== "期限の近いサブスクを使うため p2/m2 に切り替えました。") {
   console.error(text); process.exit(1);
 }
 console.log("ok");
