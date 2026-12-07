@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.186"
+VERSION = "0.10.187"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -7969,15 +7969,16 @@ async function renderOpenCodeStats() {
   if (!box) return;
   box.textContent = "集計中…";
   try {
-    const [statsData, limitsData] = await Promise.all([
-      api("/stats").catch(() => ({})),
-      api("/usage/limits").catch(() => ({})),
-    ]);
-    const limits = limitsData.limits || state.usageLimits || null;
-    if (limits) {
-      state.usageLimits = limits;
-      renderUsageBadge(limits);
-    }
+    // /usage/limits は OpenCode が集計中（stats の計算は10秒ほど）だと
+    // 塞がれ、20秒近く待たされることがある。stats は先に描画し、
+    // limits は届き次第で更新する（待たせない）。
+    const statsData = await api("/stats").catch(() => ({}));
+    renderOpenCodeStatsBox(box, statsData.stats || null, state.usageLimits || null, state.sessions);
+    const limitsData = await api("/usage/limits").catch(() => ({}));
+    const limits = limitsData.limits || null;
+    if (!limits) return;
+    state.usageLimits = limits;
+    renderUsageBadge(limits);
     renderOpenCodeStatsBox(box, statsData.stats || null, limits, state.sessions);
   } catch (error) {
     box.textContent = "取得できませんでした";
@@ -9754,7 +9755,9 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { $("running").checked = isRunningOnly(); });
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
   await safe(loadHealth);
-  await safe(loadUsageBadge);
+  // /usage/limits は OpenCode の集計中だと最大20秒塞がる。起動処理
+  // （セッション一覧・自動選択）を待たせないため、ここでは待たない。
+  safe(loadUsageBadge);
   await safe(loadShortcuts);
   await safe(async () => loadSessions(true));
   await safe(loadProjects);
