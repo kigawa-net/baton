@@ -14,18 +14,30 @@ loader.exec_module(baton)
 
 class StatsCacheTest(unittest.TestCase):
     def setUp(self):
+        # 前のテストの取得スレッドがまだ動いていると、今回の状態を書き換える
+        # （キャッシュを差し替えてもスレッドはグローバルを参照して書く）。
+        # 先に終わるのを待ってから初期化する。
+        self.wait_idle(timeout=10.0)
         self.orig_oc = baton.oc_request
         self.orig_cache = dict(baton.STATS_CACHE)
         self.orig_refreshing = baton.STATS_REFRESHING
+        self.orig_event = baton.STATS_EVENT
         baton.STATS_CACHE = {"at": 0.0, "data": None}
         baton.STATS_REFRESHING = False
+        baton.STATS_EVENT = None
         self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
         self.addCleanup(setattr, baton, "STATS_CACHE", self.orig_cache)
         self.addCleanup(setattr, baton, "STATS_REFRESHING", self.orig_refreshing)
+        self.addCleanup(setattr, baton, "STATS_EVENT", self.orig_event)
+        self.addCleanup(self.wait_idle, 10.0)
 
     def wait_idle(self, timeout=5.0):
         deadline = time.time() + timeout
-        while baton.STATS_REFRESHING and time.time() < deadline:
+        while time.time() < deadline:
+            with baton.STATS_COND:
+                busy = baton.STATS_REFRESHING and baton.STATS_EVENT is not None
+            if not busy:
+                return
             time.sleep(0.02)
 
     def test_fresh_cache_skips_fetch(self):

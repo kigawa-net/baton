@@ -42,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.185"
+VERSION = "0.10.186"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -195,6 +195,7 @@ STATS_TTL = 60  # 秒。これ以内の値はそのまま返す
 STATS_WAIT = 60  # 秒。初回取得の待ちはここまでの上限
 STATS_CACHE = {"at": 0.0, "data": None}
 STATS_REFRESHING = False
+STATS_EVENT = None  # 実行中の取得が終わると立つ（呼び出し元はこれを待つ）
 STATS_COND = threading.Condition()
 
 
@@ -205,9 +206,9 @@ def _stats_fetch():
     return None
 
 
-def _stats_refresh():
+def _stats_refresh(event):
     """取得してキャッシュを更新する。失敗しても古い値は消さない。"""
-    global STATS_REFRESHING
+    global STATS_REFRESHING, STATS_EVENT
     try:
         data = _stats_fetch()
     except Exception:  # noqa: BLE001 - 統計はおまけ。取れなくても会話は動く
@@ -216,31 +217,39 @@ def _stats_refresh():
         if data is not None:
             STATS_CACHE["data"] = data
             STATS_CACHE["at"] = time.time()
-        STATS_REFRESHING = False
+        # 自分が最後の取得のときだけフラグを下げる（取り消された実行に
+        # 後から始まった実行のフラグを落とさないため）。
+        if STATS_EVENT is event:
+            STATS_REFRESHING = False
+            STATS_EVENT = None
         STATS_COND.notify_all()
+    event.set()
     return data
 
 
 def opencode_stats():
     """OpenCode の集計統計（実験API）。取れなければ None。"""
-    global STATS_REFRESHING
+    global STATS_REFRESHING, STATS_EVENT
     with STATS_COND:
         cached = STATS_CACHE["data"]
         if cached is not None and time.time() - STATS_CACHE["at"] <= STATS_TTL:
             return cached
+        event = STATS_EVENT
         if not STATS_REFRESHING:
             STATS_REFRESHING = True
-            threading.Thread(target=_stats_refresh, daemon=True).start()
+            event = threading.Event()
+            STATS_EVENT = event
+            threading.Thread(target=_stats_refresh, args=(event,), daemon=True).start()
         if cached is not None:
             # 古い値を先に返し、裏で取り直す。
             return cached
-        # 初回だけ完了を待つ。
-        limit = time.time() + STATS_WAIT
-        while STATS_CACHE["data"] is None and STATS_REFRESHING:
-            remaining = limit - time.time()
-            if remaining <= 0:
-                break
-            STATS_COND.wait(min(1.0, remaining))
+    # 初回だけ、自分が知った取得の完了を待つ。共通フラグではなくイベントを
+    # 待つので、別の実行が終了しても誤って起きたり待ったりしない。
+    if event is None:
+        with STATS_COND:
+            return STATS_CACHE["data"]
+    event.wait(STATS_WAIT)
+    with STATS_COND:
         return STATS_CACHE["data"]
 
 
