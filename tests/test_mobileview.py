@@ -84,6 +84,15 @@ class MobileLayoutTest(unittest.TestCase):
         self.assertIn(".sessionrow { min-width:0; }", source)
         self.assertIn(".composer { border-top:1px solid var(--line); padding:10px 14px 8px; display:grid; grid-template-columns:minmax(0,1fr);", source)
 
+    def test_touch_and_scroll_tuning(self):
+        # タップ応答（ダブルタップズーム待ちの抑止）と引っ張りリロードの抑止。
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+        self.assertIn("touch-action: manipulation;", source)
+        self.assertIn("-webkit-tap-highlight-color: transparent;", source)
+        self.assertIn("overscroll-behavior: contain;", source)
+        self.assertIn(".sendrow #send { min-height:44px; flex:1 1 100%; }", source)
+        self.assertIn('<textarea id="text" enterkeyhint="send"', source)
+
 
 if __name__ == "__main__":
     unittest.main()

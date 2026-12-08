@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.203"
+VERSION = "0.10.204"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -4794,6 +4794,18 @@ INDEX_HTML = r"""<!doctype html>
     body:not(.chat-open) main { display:none; }
     body:not(.chat-open) aside { height:100vh; height:100dvh; }
     body.chat-open #backlist { display:inline-block; }
+    /* タップ操作の応答性（ダブルタップズーム待ち・300ms遅延の抑止） */
+    button, summary, select, input[type=checkbox], .session, .treenode, .fnode {
+      touch-action: manipulation;
+    }
+    * { -webkit-tap-highlight-color: transparent; }
+    /* 縦スクロール領域で引っ張ってもページ全体のリロードに繋げない */
+    .log, .sessions, #filelist, #filepreview, #schedules,
+    dialog[open], #quick-list, #move-list, #new-list {
+      overscroll-behavior: contain;
+    }
+    /* 送信ボタンは親指で押しやすく */
+    .sendrow #send { min-height:44px; flex:1 1 100%; }
     /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
     input, textarea, select { font-size:16px; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
@@ -5028,7 +5040,7 @@ INDEX_HTML = r"""<!doctype html>
 
     <div class="composer" id="composerbox">
       <button id="logbottom" type="button" title="最新のメッセージの位置へ移動">⬇ 最新</button>
-      <textarea id="text" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。画像の貼り付け可。先頭が /review なら定型プロンプトに展開"></textarea>
+      <textarea id="text" enterkeyhint="send" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。画像の貼り付け可。先頭が /review なら定型プロンプトに展開"></textarea>
       <div class="chips recent" id="recent"></div>
       <div class="chips" id="chips"></div>
       <div class="attachtags" id="attachtags"></div>
