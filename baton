@@ -38,11 +38,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.202"
+VERSION = "0.10.203"
 HOME = Path.home()
 SERVICE_FILE = HOME / ".local/state/opencode/service.json"
 CONFIG_DIR = HOME / ".config/baton"
@@ -4443,6 +4444,14 @@ INDEX_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1d211e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Baton">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>Baton</title>
 <style>
   :root { color-scheme: dark; --bg:#1d211e; --panel:#242924; --fg:#e2ded1; --muted:#a2aba0; --line:#3c433c; --accent:#a7c080; --blue:#8ab4c7; --danger:#e67e80; --input:#272d27; }
@@ -6414,6 +6423,19 @@ window.addEventListener("popstate", () => {
   if (state.sessions.some((s) => s.id === sid)) selectSession(sid);
 });
 // --- /mobile view ---
+// --- pwa (shared, testable) ---
+function registerServiceWorker() {
+  // ホーム画面追加・全画面表示用。失敗しても通常のタブ利用には影響させない。
+  try {
+    if (!("serviceWorker" in navigator)) return;
+  } catch (error) { return; }
+  window.addEventListener("load", () => {
+    try {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    } catch (error) {}
+  });
+}
+// --- /pwa ---
 function clearSelection() {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
@@ -11270,6 +11292,7 @@ $("text").addEventListener("keydown", (event) => {
 (async function init() {
   const safe = async (fn) => { try { await fn(); } catch (error) { console.error(error); } };
   await safe(async () => { syncNotifyButton(); });
+  await safe(registerServiceWorker);
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });
@@ -11319,6 +11342,156 @@ $("text").addEventListener("keydown", (event) => {
 </body>
 </html>
 """
+
+
+# ------------------------------------------------------------------ PWA
+# ホーム画面追加・全画面表示のための最小構成（manifest / icon / service worker）。
+# アイコンは標準ライブラリだけ（zlib + struct）で PNG を描く。依存は増やさない。
+
+PWA_THEME = "#1d211e"
+
+_PWA_ICON_CACHE = {}
+
+
+def _pwa_pixels(base):
+    """base px の RGB ピクセル列を作る。中央に斜めのバトン（受け渡しの棒）。"""
+    bg = (29, 33, 30)
+    acc = (167, 192, 128)
+    # 軸方向（右上がり45度）と寸法（中心を原点とする単位座標系）。
+    dx, dy = 0.70710678, -0.70710678
+    half_len, radius = 0.24, 0.105
+    bands = (-0.10, 0.08)
+    band_half = 0.024
+    ends = ((dx * half_len, dy * half_len), (-dx * half_len, -dy * half_len))
+    out = []
+    for y in range(base):
+        row = bytearray()
+        uy = (y + 0.5) / base - 0.5
+        for x in range(base):
+            ux = (x + 0.5) / base - 0.5
+            along = ux * dx + uy * dy
+            perp = abs(ux * dy - uy * dx)
+            inside = abs(along) <= half_len and perp <= radius
+            if not inside:
+                for ex, ey in ends:
+                    if (ux - ex) ** 2 + (uy - ey) ** 2 <= radius ** 2:
+                        inside = True
+                        break
+            if inside and any(abs(along - b) <= band_half for b in bands):
+                inside = False
+            color = acc if inside else bg
+            row += bytes(color)
+        out.append(bytes(row))
+    return out
+
+
+def _pwa_downscale(pixels, base, size):
+    """面積平均で縮小する（192 / 180 用）。"""
+    if size >= base:
+        return pixels
+    out = []
+    scale = base / size
+    for y in range(size):
+        row = bytearray()
+        y0, y1 = int(y * scale), min(base, int((y + 1) * scale))
+        for x in range(size):
+            x0, x1 = int(x * scale), min(base, int((x + 1) * scale))
+            rs = gs = bs = n = 0
+            for sy in range(y0, max(y0 + 1, y1)):
+                prow = pixels[sy]
+                for sx in range(x0, max(x0 + 1, x1)):
+                    o = sx * 3
+                    rs += prow[o]
+                    gs += prow[o + 1]
+                    bs += prow[o + 2]
+                    n += 1
+            row += bytes((rs // n, gs // n, bs // n))
+        out.append(bytes(row))
+    return out
+
+
+def _png_encode(size, rows):
+    """8bit RGB の PNG を作る。"""
+    def chunk(kind, data):
+        head = struct.pack(">I", len(data)) + kind + data
+        return head + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + row for row in rows)
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 6))
+            + chunk(b"IEND", b""))
+
+
+def pwa_icon_png(size):
+    """PWA 用アイコンの PNG。size は 512 / 192 / 180 を想定（結果はキャッシュ）。"""
+    if size not in _PWA_ICON_CACHE:
+        base = 512
+        pixels = _pwa_pixels(base)
+        if size != base:
+            pixels = _pwa_downscale(pixels, base, size)
+        _PWA_ICON_CACHE[size] = _png_encode(size, pixels)
+    return _PWA_ICON_CACHE[size]
+
+
+def pwa_manifest():
+    return {
+        "id": "/",
+        "name": "Baton",
+        "short_name": "Baton",
+        "description": "OpenCode のセッションにプロンプトを送る",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "orientation": "portrait",
+        "theme_color": PWA_THEME,
+        "background_color": PWA_THEME,
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+        ],
+    }
+
+
+SW_JS = r"""// baton service worker (__BATON_VERSION__). App shell だけをキャッシュし、
+// API などの動的リクエストは素通しする。オフライン時は開いた画面の骨格を返す。
+const CACHE = "baton-__BATON_VERSION__";
+const CORE = [
+  "/", "/manifest.webmanifest",
+  "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png",
+  "/vendor/xterm.js", "/vendor/xterm.css", "/vendor/fit.js",
+];
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches.open(CACHE).then((cache) => cache.addAll(CORE)).then(() => self.skipWaiting())
+  );
+});
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  if (event.request.method !== "GET" || url.origin !== self.location.origin) return;
+  const staticPath = url.pathname === "/" || url.pathname === "/manifest.webmanifest"
+    || url.pathname === "/apple-touch-icon.png"
+    || url.pathname.startsWith("/vendor/") || url.pathname.startsWith("/icon-");
+  if (!staticPath) return; // API・ファイルなどの動的取得はキャッシュしない
+  event.respondWith(
+    fetch(event.request).then((response) => {
+      const copy = response.clone();
+      caches.open(CACHE).then((cache) => cache.put(event.request, copy));
+      return response;
+    }).catch(() => caches.match(event.request).then((hit) => hit || caches.match("/")))
+  );
+});
+"""
+
+
+def sw_js():
+    return SW_JS.replace("__BATON_VERSION__", VERSION)
 
 
 def index_html():
@@ -11437,6 +11610,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(raw)
 
+    def send_static_bytes(self, raw, content_type):
+        """アイコン等の静的バイト列の配信（認証なし・長めにキャッシュ）。"""
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "public, max-age=86400")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(raw)
+
     def authorized(self, query):
         token = self.server.token
         email = self.server.require_email
@@ -11513,7 +11697,23 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 return
             if path == "/favicon.ico":
-                self.send_payload(204, b"")
+                self.send_static_bytes(pwa_icon_png(192), "image/png")
+                return
+            if path == "/manifest.webmanifest":
+                self.send_payload(200, pwa_manifest(), "application/manifest+json; charset=utf-8")
+                return
+            if path == "/sw.js":
+                # 更新検出のため SW 自体はキャッシュしない（send_payload は no-store）。
+                self.send_payload(200, sw_js(), "application/javascript; charset=utf-8")
+                return
+            if path == "/icon-192.png":
+                self.send_static_bytes(pwa_icon_png(192), "image/png")
+                return
+            if path == "/icon-512.png":
+                self.send_static_bytes(pwa_icon_png(512), "image/png")
+                return
+            if path == "/apple-touch-icon.png":
+                self.send_static_bytes(pwa_icon_png(180), "image/png")
                 return
             if path == "/vendor/xterm.js":
                 self.send_vendor(XTERM_JS, "application/javascript; charset=utf-8")
