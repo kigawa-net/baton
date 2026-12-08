@@ -152,6 +152,12 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
 | `DELETE` | `/sessions/{id}` | セッション削除 |
 | `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
+| `GET` | `/mcp` | MCPサーバーの一覧（設定＋稼働状態） |
+| `POST` | `/mcp` | MCPサーバーの追加（`name`, `config`） |
+| `PATCH` | `/mcp/{name}` | MCPサーバーの更新（`config`, `newName`） |
+| `DELETE` | `/mcp/{name}` | MCPサーバーの削除 |
+| `POST` | `/mcp/{name}/connect` | MCPサーバーの接続（ランタイム＋有効化） |
+| `POST` | `/mcp/{name}/disconnect` | MCPサーバーの切断（ランタイム＋無効化） |
 
 ## プロジェクト（v0.9.0、ツリー表示は v0.9.1、未読表示は v0.10.8）
 
@@ -251,6 +257,25 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - **シークレットは決して返さない**。画面に出るのはラベルと末尾4文字のヒント（`…a1b2`）だけ。OAuth の場合はメールアドレス
 - API: `GET /accounts`、`POST /accounts`（`{integrationID, label, key}`）、`POST /accounts/{credID}/activate`、`DELETE /accounts/{credID}`
 - OAuth（ブラウザ認証）の追加は OpenCode 側の画面で行う（Baton からはキー方式だけ追加できる）
+
+### MCPサーバー（v0.10.202）
+
+設定画面の「MCPサーバー」で、OpenCode のグローバル設定（`~/.config/opencode/opencode.json` の `mcp.servers`）をその場で編集できる。
+
+- 一覧は設定ファイル＋稼働状態（`connected` / `failed` / `disabled` 等）を合わせて表示。失敗時はエラー文も出す
+- 「有効にする／無効にする」で `disabled` を切り替え（ファイルに保存＋ランタイム反映）
+- 「再接続／切断」はランタイム操作（切断すると `disabled: true` として保存）
+- 新規追加・編集・削除・リネーム（編集時の名前変更）に対応。`local` は `command`（1行1引数）・`cwd`・`environment`（`KEY=VALUE`）、`remote` は `url`・`headers`（`KEY=VALUE`）を編集。`oauth` は保持のみ（OpenCode 側で設定）
+- 保存前に既存ファイルは `.bak` に退避。JSONC のコメントは除去されて JSON として保存される
+- API: `GET /mcp`、`POST /mcp`（`{name, config}`）、`PATCH /mcp/{name}`（`{config, newName}`）、`DELETE /mcp/{name}`、`POST /mcp/{name}/connect`、`POST /mcp/{name}/disconnect`
+
+### プロジェクトのパスブラウズ（v0.10.202）
+
+新規セッションと移動ダイアログで、パスを直接入力せずフォルダを辿って選べる。
+
+- 新規セッション: プロジェクト一覧から選ぶか、フォルダ一覧（📁）をクリックして移動。「↑ 上へ」「開く」、パス直接入力（Enter）にも対応。プロジェクト一覧が更新されたら開いている間も選択肢に反映
+- 移動: 「その他」を選ぶとフォルダ一覧が出る（従来どおり）。`/` からでも辿れる
+- 一覧は `GET /files?path=.&dir=<絶対パス>` を使用。存在しないパスはエラーを表示
 
 ## 定期送信（GUI）
 
