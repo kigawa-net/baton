@@ -5212,7 +5212,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0 };
+const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -8141,10 +8141,6 @@ async function send() {
     return;
   }
   const text = $("text").value;
-  if (/^\s*\/run(\s|$)/.test(text)) {
-    await runCommand(text);
-    return;
-  }
   const files = lines($("files").value);
   const urls = lines($("urls").value);
   const clipboard = $("clip").checked;
@@ -8152,13 +8148,21 @@ async function send() {
     setStatus("本文か添付を入れてください");
     return;
   }
+  // Enter 連打・ボタン連打での二重送信を防ぐ。/run もここを通るため対象。
+  if (state.sending) return;
+  state.sending = true;
   // ボタン・Enter どちらの送信もここで数える（クリック側の重複を避けるため
   // 下の汎用ループから "send" は外してある）。
   usageRecord(localStorage, "ui:send");
   usageRecordServer("ui:send");
   $("send").disabled = true;
+  $("send").textContent = "送信中…";
   setStatus("送信中…");
   try {
+    if (/^\s*\/run(\s|$)/.test(text)) {
+      await runCommand(text);
+      return;
+    }
     const delivery = $("delivery").value;
     const payload = {text, sessionID: state.current.id, files, urls, clipboard};
     if (delivery) payload.delivery = delivery;
@@ -8191,12 +8195,17 @@ async function send() {
       setStatus(switchedTo + "送信しました" + (data.expanded ? "（/" + data.expanded + " を展開）" : ""));
     }
     state.jumpToBottom = true;
+    // 連続送信しやすくするため、デスクトップでは入力欄に戻す。
+    // スマホではキーボードが自動で出て履歴が読めなくなるため抑止する。
+    if (!isNarrowScreen()) focusComposer();
     await loadMessages();
     startPolling();
   } catch (error) {
     fail(error);
   } finally {
+    state.sending = false;
     $("send").disabled = false;
+    $("send").textContent = "送信 ↵";
   }
 }
 
