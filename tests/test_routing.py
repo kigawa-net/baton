@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import datetime
 import json
 import re
 import shutil
@@ -436,8 +437,12 @@ class StaleMessageTest(unittest.TestCase):
 
     def test_old_message_with_future_reset_is_honored(self):
         old = 28 * 3600 * 1000
+        # ハードコードした解除時刻は日が経つと過去になり、期限切れとして捨てられる。
+        # テストの意図（古い文面でも将来の解除時刻は有効）を保つため実行時に組み立てる。
+        reset = (datetime.datetime.now(datetime.timezone.utc)
+                 + datetime.timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         text = ("You've reached your weekly usage limit for your plan. "
-                "Your limit resets at 2026-12-10T15:08:20.970Z. Please wait.")
+                f"Your limit resets at {reset}. Please wait.")
         msg = self.message(text, provider="commandcode",
                            model="deepseek/deepseek-v4.1-flash", age_ms=old)
         self.assertTrue(baton.note_limit_error(msg))

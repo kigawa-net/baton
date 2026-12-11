@@ -1,7 +1,9 @@
 import importlib.machinery
 import importlib.util
+import datetime
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,8 +19,15 @@ baton._avoid_until = {}
 baton.AUTO_RETURN.clear()
 baton._limit_cache = {"at": 0.0, "limits": None}
 
+def _future_reset_iso(hours=6):
+    # ハードコードした解除時刻は日が経つと過去になり、期限切れとして捨てられる。
+    # テストの意図（将来の解除）を保つため、実行時に組み立てる。
+    dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=hours)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
 WEEKLY = ("You've reached your weekly usage limit for your plan. "
-          "Your limit resets at 2026-12-10T15:08:20.970Z. Please wait.")
+          f"Your limit resets at {_future_reset_iso()}. Please wait.")
 
 
 def assistant_fail(message, provider="opencode-go", model="deepseek-v4.1-flash",
@@ -44,8 +53,8 @@ class LimitStateTest(unittest.TestCase):
         self.assertTrue(baton.is_model_limited("opencode-go", "anything"))
         state = baton.limit_state()
         self.assertIn("opencode-go", state["providers"])
-        # 解時刻は文面の resets at から取る。
-        self.assertGreater(state["providers"]["opencode-go"], 1796600000000)
+        # 解時刻は文面の resets at から取る（実行時より未来のはず）。
+        self.assertGreater(state["providers"]["opencode-go"], int(time.time() * 1000))
 
     def test_model_budget_limit_marks_only_model(self):
         baton.note_limit_error(assistant_fail(
