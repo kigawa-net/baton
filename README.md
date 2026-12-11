@@ -71,9 +71,12 @@ python3 baton --help
 
 - コマンドラインの `--host` / `--port` / `--token` / `--cors` が設定より優先
 - 環境変数 `BATON_TOKEN` / `PROMPTD_TOKEN` でもトークンを指定できる
-- `OPENCODE_URL` と `OPENCODE_PASSWORD` を**両方**設定したときだけ、その接続先を使う
-  （片方だけのときは `service.json`。`OPENCODE_SERVER_PASSWORD` が環境に残っていても、
-  共有サービスのパスワードを優先する）
+- `OPENCODE_URL` と `OPENCODE_PASSWORD` を**両方**設定したときは、その接続先を使う
+- `OPENCODE_URL` だけのときは URL だけ上書きし、パスワードは `service.json` から読む
+  （pod 版 backend のように `service.json` の url が baton から届かない場合。
+  パスワードは backend 起動のたびに変わるが、リクエストごとに読み直すので追従する）
+- `OPENCODE_PASSWORD` だけのときは `service.json`（`OPENCODE_SERVER_PASSWORD` が環境に
+  残っていても、共有サービスのパスワードを優先する）
 - 旧 `opencode-promptd` の `~/.config/opencode/promptd.json` と
   `prompt-shortcuts.json` も、新パスが無いときだけ読む
 

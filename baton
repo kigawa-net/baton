@@ -115,17 +115,16 @@ class RelayError(Exception):
 def read_service():
     """OpenCode の URL とパスワードを返す。
 
-    OPENCODE_URL と OPENCODE_PASSWORD を両方設定したときだけ、その接続先を使う。
-    片方だけのときは service.json を使う（OPENCODE_SERVER_PASSWORD が環境に残っていても
-    共有サービスのパスワードを優先するため）。
+    OPENCODE_URL と OPENCODE_PASSWORD を両方設定したときは、その接続先を使う。
+    OPENCODE_URL だけのときは URL だけ上書きし、パスワードは service.json から読む。
+    OPENCODE_PASSWORD だけのときは service.json を使う（OPENCODE_SERVER_PASSWORD が
+    環境に残っていても共有サービスのパスワードを優先するため）。
     """
     env_url = os.environ.get("OPENCODE_URL", "").rstrip("/")
     env_pw = os.environ.get("OPENCODE_PASSWORD") or os.environ.get("OPENCODE_SERVER_PASSWORD") or ""
     username = os.environ.get("OPENCODE_USERNAME") or "opencode"
 
-    if env_url:
-        if not env_pw:
-            raise RelayError("OPENCODE_URL を指定するときは OPENCODE_PASSWORD も設定してください。", 500)
+    if env_url and env_pw:
         return env_url, username, env_pw
 
     try:
@@ -137,7 +136,9 @@ def read_service():
     except (OSError, ValueError) as error:
         raise RelayError(f"service.json を読めません: {error}", 503)
 
-    url = str(info.get("url") or "").rstrip("/")
+    # OPENCODE_URL だけのときは URL だけ差し替える（pod 版 backend など、service.json の
+    # url が baton から届かない場合。パスワードは起動ごとに変わるので service.json から読む）。
+    url = env_url or str(info.get("url") or "").rstrip("/")
     password = str(info.get("password") or "")
     if not url:
         raise RelayError("service.json に url がありません。opencode を再起動してください。", 503)
