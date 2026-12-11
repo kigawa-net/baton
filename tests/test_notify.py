@@ -61,7 +61,7 @@ class PendingQWiringTest(unittest.TestCase):
         self.assertIn("回答待ちの質問を開く", SOURCE)
         self.assertIn('"pbadge"', SOURCE)
         self.assertIn("pendingTotal", SOURCE)
-        self.assertIn('isPendingQ(session.id) ? "❓ "', SOURCE)
+        self.assertIn('"❓ "', SOURCE)
         self.assertIn("selectSession(target.id, {reveal: true})", SOURCE)
 
 

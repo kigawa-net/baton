@@ -4552,19 +4552,30 @@ INDEX_HTML = r"""<!doctype html>
   button.secondary { background:var(--input); width:auto; padding:5px 9px; font-size:12px; }
   button.danger { color:var(--danger); }
   button:disabled { opacity:.45; cursor:default; }
-  .filter { padding:0 14px 10px; display:flex; gap:8px; align-items:center; }
+  .filter { padding:0 14px 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .filter input { flex:1; min-width:0; }
+  .searchwrap { position:relative; flex:1 1 160px; min-width:0; display:flex; }
+  .searchwrap input { flex:1; min-width:0; padding-right:28px; }
+  #search-clear { position:absolute; right:4px; top:50%; transform:translateY(-50%); width:auto; min-height:0; padding:2px 8px; font-size:13px; background:transparent; border:0; color:var(--muted); cursor:pointer; border-radius:4px; }
+  #search-clear:hover { color:var(--fg); background:var(--input); }
+  #filter-count { flex:none; font-size:11px; color:var(--muted); white-space:nowrap; }
+  #filter-count:empty { display:none; }
   #projbox { padding:0 14px 10px; }
   #projbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:2px 0; }
   #projects { display:grid; gap:6px; margin-top:6px; max-height:24vh; overflow:auto; }
   .treenode { display:flex; align-items:center; gap:6px; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); cursor:pointer; }
   .treenode:hover { background:var(--input); }
+  .treenode:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .treenode .caret { color:var(--muted); font-size:10px; width:14px; flex:none; cursor:move; }
   .treenode.dragging { opacity:.4; }
   .treenode.dragover { outline:2px dashed var(--accent); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .treenode .gcost { margin-left:auto; flex:none; padding-left:6px; font-size:11px; font-weight:600; color:var(--muted); }
-  .treenode .pbadge { flex:none; margin-left:4px; padding:0 3px; font-size:11px; font-weight:700; color:var(--accent); cursor:pointer; }
+  .treenode .pbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--accent); cursor:pointer; background:transparent; border:1px solid var(--line); border-radius:4px; width:auto; min-height:0; }
+  .treenode .pbadge:hover { border-color:var(--accent); }
+  .treenode .fbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--muted); cursor:pointer; background:transparent; border:1px solid transparent; border-radius:4px; width:auto; min-height:0; }
+  .treenode .fbadge:hover { color:var(--fg); border-color:var(--line); }
+  .treenode .fbadge.on { color:var(--accent); border-color:var(--accent); }
   .treenode.unread .t { color:var(--accent); }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
   .proj { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
@@ -4575,10 +4586,12 @@ INDEX_HTML = r"""<!doctype html>
   .check { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap; }
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 8px 10px; }
   .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 10px; margin:3px 0; color:var(--fg); }
+  .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .sessionrow { position:relative; }
   .sessionrow .session { padding-right:40px; }
   .sessionmove { position:absolute; right:6px; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; }
-  .sessionrow:hover .sessionmove, .sessionmove:focus { opacity:1; }
+  .sessionrow:hover .sessionmove, .sessionmove:focus, .sessionrow:focus-within .sessionmove { opacity:1; }
+  .sessionmove:focus-visible { outline:2px solid var(--accent); outline-offset:-1px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
 .sessionrow.kb-active > .session { outline:2px solid var(--accent); outline-offset:-2px; }
@@ -4864,12 +4877,13 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="filter">
-      <input id="search" type="text" placeholder="タイトルで検索（/）">
+      <span class="searchwrap"><input id="search" type="text" placeholder="タイトルで検索（/）"><button id="search-clear" type="button" title="検索をクリア" style="display:none">×</button></span>
       <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
       <label class="check"><input id="flat" type="checkbox"> フラット</label>
       <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
       <label class="check"><input id="unread" type="checkbox"> 未読</label>
+      <span id="filter-count" class="muted" title="表示件数"></span>
     </div>
 
     <div id="sessions" class="sessions"><div class="empty">読込中…</div></div>
@@ -5952,6 +5966,51 @@ function msgDivSig(m, group) {
 }
 // --- /render skip ---
 
+// --- session list UX (shared, testable) ---
+function filterCountText(visible, total) {
+  const v = Math.max(0, Number(visible) || 0);
+  const t = Math.max(0, Number(total) || 0);
+  if (!t) return "";
+  if (v === t) return t + "件";
+  return v + "件 / 全" + t + "件";
+}
+function listEmptyKind(total, searching, runningOnly, unreadOnly) {
+  if (!total) return "none";
+  if (searching) return "search";
+  if (unreadOnly) return "unread";
+  if (runningOnly) return "running";
+  return "none";
+}
+function listEmptyText(kind) {
+  if (kind === "search") return "条件に合うセッションがありません";
+  if (kind === "unread") return "未読のセッションはありません";
+  if (kind === "running") return "実行中のセッションはありません";
+  return "セッションがありません";
+}
+function hasListFilter(searching, runningOnly, unreadOnly) {
+  return !!(searching || runningOnly || unreadOnly);
+}
+function sessionAriaLabel(session, flags) {
+  const title = (session && (session.title || session.id)) || "";
+  const bits = [];
+  if (flags && flags.pending) bits.push("回答待ち");
+  else if (flags && flags.unread) bits.push("未読");
+  if (flags && flags.active) bits.push("実行中");
+  if (session && session.archived) bits.push("アーカイブ済み");
+  const when = session && session.updated ? fmtTime(session.updated) : "";
+  if (when) bits.push(when);
+  const dir = session && session.directory ? shortDir(session.directory) : "";
+  if (dir) bits.push(dir);
+  return bits.length ? title + "（" + bits.join("・") + "）" : title;
+}
+function projectHeaderLabel(name, count, unread, running) {
+  let label = (name || "") + " (" + (count || 0) + "件)";
+  if (unread > 0) label += "、未読 " + unread + "件";
+  if (running > 0) label += "、実行中 " + running + "件";
+  return label;
+}
+// --- /session list UX ---
+
 function renderSessions() {
   const readState = loadReadState(localStorage);
   const currentId = state.current ? state.current.id : null;
@@ -5973,17 +6032,34 @@ function renderSessions() {
   const scrollTop = box.scrollTop;
   const anchor = listScrollAnchor(box, state.revealOnRender);
   state.revealOnRender = null;
+  const totalCount = (state.sessions || []).length;
+  const countEl = $("filter-count");
+  if (countEl && countEl.textContent !== undefined) {
+    countEl.textContent = filterCountText(0, 0); // 一旦消し、後で確定値を入れる
+  }
+  const clearBtn = $("search-clear");
+  if (clearBtn && clearBtn.style) {
+    clearBtn.style.display = searching ? "" : "none";
+  }
   box.textContent = "";
   let visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
+  if (countEl) countEl.textContent = filterCountText(visible.length, totalCount);
   if (!visible.length) {
+    const kind = listEmptyKind(totalCount, searching, runningOnly, unreadOnly);
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = !state.sessions.length ? "セッションがありません"
-      : unreadOnly ? "未読のセッションはありません"
-      : runningOnly ? "実行中のセッションはありません"
-      : "セッションがありません";
+    empty.textContent = listEmptyText(kind);
     box.appendChild(empty);
+    if (hasListFilter(searching, runningOnly, unreadOnly) && totalCount) {
+      const clear = document.createElement("button");
+      clear.type = "button";
+      clear.className = "secondary";
+      clear.textContent = "条件をクリア";
+      clear.style.marginTop = "8px";
+      clear.onclick = () => clearListFilters();
+      box.appendChild(clear);
+    }
     document.title = "Baton";
     return;
   }
@@ -6004,7 +6080,11 @@ function renderSessions() {
     const header = document.createElement("div");
     header.className = "treenode" + (unread > 0 ? " unread" : "");
     header.dataset.key = "g:" + group.id;
-    header.title = group.directory || "";
+    header.title = (group.directory || "") + "（クリックで折りたたみ/展開）";
+    header.setAttribute("role", "button");
+    header.setAttribute("tabindex", "0");
+    header.setAttribute("aria-expanded", String(!collapsed));
+    header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running));
     if (group.id !== "__other") {
       header.draggable = true;
       header.addEventListener("dragstart", (event) => {
@@ -6037,6 +6117,13 @@ function renderSessions() {
       usageRecordServer("ui:project-toggle");
       renderSessions();
     };
+    header.addEventListener("keydown", (event) => {
+      if (event.target !== header) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        header.click();
+      }
+    });
     const caret = document.createElement("span");
     caret.className = "caret";
     caret.textContent = collapsed ? "▶" : "▼";
@@ -6048,11 +6135,46 @@ function renderSessions() {
     };
     const label = document.createElement("span");
     label.className = "t";
-    label.textContent = group.name + " (" + group.sessions.length + ")" + (unread > 0 ? " ●" + unread : "") + (running > 0 ? " ▶" + running : "");
+    label.textContent = group.name + " (" + group.sessions.length + ")";
     header.appendChild(caret);
     header.appendChild(label);
+    if (unread > 0) {
+      const ubadge = document.createElement("button");
+      ubadge.type = "button";
+      ubadge.className = "fbadge" + (isUnreadOnly() ? " on" : "");
+      ubadge.textContent = "●" + unread;
+      ubadge.title = "未読のみに絞り込む / 解除";
+      ubadge.setAttribute("aria-pressed", String(isUnreadOnly()));
+      ubadge.onclick = (event) => {
+        event.stopPropagation();
+        const next = !$("unread").checked;
+        $("unread").checked = next;
+        setUnreadOnly(next);
+        usageRecord(localStorage, "ui:unread");
+        usageRecordServer("ui:unread");
+        renderSessions();
+      };
+      header.appendChild(ubadge);
+    }
+    if (running > 0) {
+      const rbadge = document.createElement("button");
+      rbadge.type = "button";
+      rbadge.className = "fbadge" + (isRunningOnly() ? " on" : "");
+      rbadge.textContent = "▶" + running;
+      rbadge.title = "実行中のみに絞り込む / 解除";
+      rbadge.setAttribute("aria-pressed", String(isRunningOnly()));
+      rbadge.onclick = (event) => {
+        event.stopPropagation();
+        const next = !$("running").checked;
+        $("running").checked = next;
+        setRunningOnly(next);
+        renderSessions();
+      };
+      header.appendChild(rbadge);
+    }
     if (pendingCount > 0) {
-      const qbadge = document.createElement("span");
+      const qbadge = document.createElement("button");
+      qbadge.type = "button";
       qbadge.className = "pbadge";
       qbadge.textContent = "❓" + pendingCount;
       qbadge.title = "回答待ちの質問を開く";
@@ -6082,14 +6204,17 @@ function renderSessions() {
     for (const session of group.sessions) {
       const unread = isUnread(session, readState[session.id], state.current && state.current.id === session.id);
       if (unread) hasUnread = true;
+      const flags = { unread, active: isActiveNow(session), pending: isPendingQ(session.id) };
       const item = document.createElement("button");
       item.className = "session"
         + (state.current && state.current.id === session.id ? " selected" : "")
         + (session.archived ? " archived" : "")
         + (unread ? " unread" : "");
+      item.setAttribute("aria-label", sessionAriaLabel(session, flags));
+      if (state.current && state.current.id === session.id) item.setAttribute("aria-current", "true");
       const title = document.createElement("div");
       title.className = "t";
-      title.textContent = (isPendingQ(session.id) ? "❓ " : "") + (unread ? "● " : "") + (isActiveNow(session) ? "▶ " : "") + (session.title || session.id);
+      title.textContent = (flags.pending ? "❓ " : "") + (unread ? "● " : "") + (flags.active ? "▶ " : "") + (session.title || session.id);
       if (isScheduledNow(session)) {
         const badge = document.createElement("span");
         badge.className = "schedbadge";
@@ -6099,7 +6224,7 @@ function renderSessions() {
       }
       const meta = document.createElement("div");
       meta.className = "d";
-      const active = isActiveNow(session);
+      const active = flags.active;
       meta.appendChild(document.createTextNode(shortDir(session.directory) + " · "));
       const when = document.createElement("span");
       when.className = "reltime";
@@ -6138,6 +6263,7 @@ function renderSessions() {
       moveBtn.className = "sessionmove secondary";
       moveBtn.textContent = "↔";
       moveBtn.title = "このセッションを別のプロジェクトへ移動";
+      moveBtn.setAttribute("aria-label", "「" + (session.title || session.id) + "」を別のプロジェクトへ移動");
       moveBtn.onclick = (event) => {
         event.stopPropagation();
         event.preventDefault();
@@ -11249,7 +11375,31 @@ $("file-close").onclick = closeFiles;
 $("term-close").onclick = closeTerminal;
 $("search").addEventListener("input", () => {
   clearTimeout(state.searchTimer);
+  const clearBtn = $("search-clear");
+  if (clearBtn && clearBtn.style) clearBtn.style.display = $("search").value ? "" : "none";
   state.searchTimer = setTimeout(() => loadSessions(true), 300);
+});
+function clearListFilters(focusSearch) {
+  try { $("search").value = ""; } catch (error) {}
+  const clearBtn = $("search-clear");
+  if (clearBtn && clearBtn.style) clearBtn.style.display = "none";
+  try {
+    if ($("running").checked) { $("running").checked = false; setRunningOnly(false); }
+    if ($("unread").checked) { $("unread").checked = false; setUnreadOnly(false); }
+  } catch (error) {}
+  state.sessionsSig = null;
+  renderSessions();
+  loadSessions(true);
+  if (focusSearch) {
+    try { $("search").focus({ preventScroll: true }); } catch (error) {}
+  }
+}
+$("search-clear").onclick = () => clearListFilters(false);
+$("search").addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && $("search").value) {
+    event.preventDefault();
+    clearListFilters(false);
+  }
 });
 $("archived").addEventListener("change", () => loadSessions(true));
 $("flat").addEventListener("change", () => {
