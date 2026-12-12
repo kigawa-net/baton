@@ -117,6 +117,15 @@ class BackendsTest(unittest.TestCase):
         posts = [c for c in self.calls if c[1] == "POST" and c[2] == "/api/credential"]
         self.assertEqual({c[0] for c in posts}, {"http://main", "http://b:1", "http://c:1"})
 
+    def test_credential_readd_replaces_same_label(self):
+        self.creds["http://main"] = [{"id": "old-m", "integrationID": "opencode", "label": "Personal"},
+                                     {"id": "keep-m", "integrationID": "opencode", "label": "Other"}]
+        self.creds["http://b:1"] = [{"id": "old-b", "integrationID": "opencode", "label": "Personal"}]
+        self.creds["http://c:1"] = []  # c には、まだ無い
+        baton.oc_request("POST", "/api/credential", {"integrationID": "opencode", "label": "Personal", "value": {}})
+        dels = {c[2] for c in self.calls if c[1] == "DELETE"}
+        self.assertEqual(dels, {"/api/credential/old-m", "/api/credential/old-b"})
+
     def test_credential_activate_and_delete_follow_by_label(self):
         for url in ("http://main", "http://b:1", "http://c:1"):
             self.creds[url] = [{"id": "id-" + url.split("//")[1].replace(":", "_"), "integrationID": "opencode", "label": "Personal"}]

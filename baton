@@ -322,14 +322,34 @@ def _credential_fanout(cfg, method, base, body, timeout):
         for item in listing:
             if isinstance(item, dict) and item.get("id") == cred_id:
                 target_key = _credential_key(item)
-    result = _oc_request_to(default_conn, method, base, body, timeout)
+    add_key = (body.get("integrationID"), body.get("label")) if (not cred_id and isinstance(body, dict)) else None
+
+    def stale_ids(conn):
+        """追加の前から有るアカウントのうち、同じ (integrationID, label) のもの。"""
+        listing = (_oc_request_to(conn, "GET", "/api/credential", None, timeout) or {}).get("data") or []
+        return [str(i["id"]) for i in listing if isinstance(i, dict) and _credential_key(i) == add_key]
+
+    def add_replacing(conn):
+        # 追加が成功してから、古い同名のアカウントを消す(再追加で、重複させず、置き換える)。
+        old_ids = stale_ids(conn) if add_key else []
+        created = _oc_request_to(conn, method, base, body, timeout)
+        new_id = (((created or {}).get("data")) or {}).get("id")
+        for old in old_ids:
+            if old != new_id:
+                try:
+                    _oc_request_to(conn, "DELETE", "/api/credential/" + old, None, timeout)
+                except RelayError:
+                    pass
+        return created
+
+    result = add_replacing(default_conn) if not cred_id else _oc_request_to(default_conn, method, base, body, timeout)
     for name in cfg["order"]:
         if name == default:
             continue
         try:
             conn = backend_conn(cfg["backends"][name])
             if not cred_id:  # 追加
-                _oc_request_to(conn, method, base, body, timeout)
+                add_replacing(conn)
                 continue
             if target_key is None:
                 continue
@@ -7056,8 +7076,25 @@ async function stageRewind(messageID) {
     fail(error);
   }
 }
+// --- double-submit guard (shared, testable) ---
+function lockButton(button, busyLabel) {
+  // 二重実行防止のため、処理中はボタンを無効化して表示を変える。
+  // 戻り値は元に戻す関数。既に無効なボタンのときは null を返すので、
+  // 呼び出し側は `if (!unlock) return;` で二重実行を抑止する。
+  if (!button || button.disabled) return null;
+  const prevLabel = button.textContent;
+  button.disabled = true;
+  if (busyLabel != null) button.textContent = busyLabel;
+  return () => {
+    button.disabled = false;
+    if (busyLabel != null) button.textContent = prevLabel;
+  };
+}
+// --- /double-submit guard ---
 async function forkFromHere() {
   if (!state.current || !rewindSelected) return;
+  const unlock = lockButton($("rewind-fork"), "フォーク中…");
+  if (!unlock) return;
   const wasActive = isActiveNow(state.current);
   try {
     await cancelRewind();
@@ -7071,10 +7108,14 @@ async function forkFromHere() {
     await selectSession(data.sessionID);
   } catch (error) {
     fail(error);
+  } finally {
+    unlock();
   }
 }
 async function commitRewind() {
   if (!state.current || !rewindStaged) return;
+  const unlock = lockButton($("rewind-commit"), "巻き戻し中…");
+  if (!unlock) return;
   try {
     setStatus("巻き戻し中…");
     await api("/sessions/" + state.current.id + "/revert/commit", { method: "POST", body: "{}" });
@@ -7085,6 +7126,8 @@ async function commitRewind() {
     await loadSessions(true);
   } catch (error) {
     fail(error);
+  } finally {
+    unlock();
   }
 }
 async function cancelRewind() {
@@ -8212,6 +8255,9 @@ async function createSession() {
   const body = {};
   if (title) body.title = title;
   if (directory) body.directory = directory;
+  // 連打で同じセッションが複数作られるのを防ぐ。
+  const unlock = lockButton($("create"), "作成中…");
+  if (!unlock) return;
   try {
     setStatus("セッションを作成中…");
     let data;
@@ -8234,7 +8280,7 @@ async function createSession() {
     document.getElementById("create-dialog").close();
     await loadSessions(true);
     await selectSession(data.session.id);
-  } catch (error) { fail(error); }
+  } catch (error) { fail(error); } finally { unlock(); }
 }
 function isMissingDirectoryError(error) {
   return !!(error && /directory が存在しません/.test(error.message || ""));
