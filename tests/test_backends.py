@@ -1,0 +1,137 @@
+"""複数バックエンド: directory / セッション ID / 一覧合成の振り分け。"""
+import importlib.machinery
+import importlib.util
+import json
+import pathlib
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+loader = importlib.machinery.SourceFileLoader("baton_be", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton_be", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+
+CFG = {
+    "default": "main",
+    "backends": [
+        {"name": "main"},
+        {"name": "b", "url": "http://b:1", "password": "pw",
+         "directories": ["/dev/proj-b"]},
+        {"name": "c", "url": "http://c:1", "password": "pw",
+         "directories": ["/dev/proj-b/sub"]},
+    ],
+}
+
+
+class BackendsTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.f = pathlib.Path(self.d.name) / "backends.json"
+        self.f.write_text(json.dumps(CFG), encoding="utf-8")
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+        baton.SESSION_BACKEND.clear()
+        self.calls = []
+        self.owner = {}   # session id -> backend url
+        self.lists = {}   # url -> list of pages
+
+        def fake(conn, method, path, body=None, timeout=1):
+            url = conn[0] if conn else "http://main"
+            self.calls.append((url, method, path))
+            base, _, qs = path.partition("?")
+            if base.startswith("/api/session/ses") and method == "GET" and base.count("/") == 3:
+                if self.owner.get(base.rsplit("/", 1)[1]) != url:
+                    raise baton.RelayError("nf", 404)
+                return {"data": {}}
+            if base == "/api/session" and method == "GET":
+                pages = self.lists.get(url, [[]])
+                cur = dict(x.split("=") for x in qs.split("&") if "=" in x).get("cursor")
+                i = int(cur) if cur else 0
+                out = {"data": pages[i]}
+                if i + 1 < len(pages):
+                    out["cursor"] = {"next": str(i + 1)}
+                return out
+            if base == "/api/session/active":
+                return {"data": {("act-" + url): {}}}
+            if base == "/api/session" and method == "POST":
+                return {"data": {"id": "ses_new_" + url[-1]}}
+            return {"data": url}
+
+        self.patches = [
+            mock.patch.object(baton, "BACKENDS_FILE", self.f),
+            mock.patch.object(baton, "_oc_request_to", side_effect=fake),
+            mock.patch.object(baton, "read_service", return_value=("http://main", "u", "p")),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.d.cleanup()
+
+    def test_no_file_is_legacy(self):
+        self.f.unlink()
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+        baton.oc_request("GET", "/api/info")
+        self.assertEqual(self.calls, [("http://main", "GET", "/api/info")])
+
+    def test_new_session_longest_prefix(self):
+        for dire, want in (("/dev/proj-b/x", "http://b:1"), ("/dev/proj-b/sub/y", "http://c:1"),
+                           ("/dev/other", "http://main")):
+            self.calls.clear()
+            baton.oc_request("POST", "/api/session", {"location": {"directory": dire}})
+            self.assertEqual(self.calls[0][0], want)
+
+    def test_session_routed_by_owner_and_cached(self):
+        self.owner["ses_x"] = "http://c:1"
+        r = baton.oc_request("POST", "/api/session/ses_x/prompt", {})
+        self.assertEqual(r["data"], "http://c:1")
+        self.calls.clear()
+        baton.oc_request("POST", "/api/session/ses_x/interrupt", {})
+        self.assertEqual(len(self.calls), 1)  # 2回目は問い合わせなし
+
+    def test_unknown_session_falls_back_to_default(self):
+        r = baton.oc_request("POST", "/api/session/ses_zzz/prompt", {})
+        self.assertEqual(r["data"], "http://main")
+
+    def test_other_paths_go_default(self):
+        self.assertEqual(baton.oc_request("GET", "/api/config")["data"], "http://main")
+
+    def test_list_merged_sorted_with_cursors(self):
+        mk = lambda i, t: {"id": i, "time": {"updated": t}}
+        self.lists = {"http://main": [[mk("ses_a", 10)], [mk("ses_a2", 5)]],
+                      "http://b:1": [[mk("ses_b", 30)]], "http://c:1": [[]]}
+        d = baton.oc_request("GET", "/api/session?limit=50&order=desc")
+        self.assertEqual([x["id"] for x in d["data"]], ["ses_b", "ses_a"])
+        nxt = d["cursor"]["next"]
+        self.assertEqual(json.loads(nxt), {"main": "1"})
+        d2 = baton.oc_request("GET", "/api/session?limit=50&cursor=" + urllib_quote(nxt))
+        self.assertEqual([x["id"] for x in d2["data"]], ["ses_a2"])
+        self.assertNotIn("cursor", d2)
+        self.assertEqual(baton.SESSION_BACKEND["ses_b"], "b")
+
+    def test_active_merged(self):
+        d = baton.oc_request("GET", "/api/session/active")
+        self.assertEqual(set(d["data"]), {"act-http://main", "act-http://b:1", "act-http://c:1"})
+
+    def test_one_backend_down_still_lists(self):
+        orig = baton._oc_request_to.side_effect
+
+        def flaky(conn, *a, **k):
+            if conn and conn[0] == "http://b:1":
+                raise baton.RelayError("down", 503)
+            return orig(conn, *a, **k)
+        baton._oc_request_to.side_effect = flaky
+        d = baton.oc_request("GET", "/api/session")
+        self.assertEqual(d["data"], [])
+
+
+def urllib_quote(s):
+    import urllib.parse
+    return urllib.parse.quote(s, safe="")
+
+
+if __name__ == "__main__":
+    unittest.main()

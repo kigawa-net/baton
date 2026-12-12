@@ -150,9 +150,177 @@ def auth_header(username: str, password: str) -> str:
     return "Basic " + base64.b64encode(raw).decode("ascii")
 
 
+# ---- 複数バックエンド（プロジェクトごとの pod）----
+# BATON_BACKENDS_FILE（既定 ~/.config/baton/backends.json）があるときだけ有効。無ければ従来の単一接続。
+#   {"default": "main",
+#    "backends": [
+#      {"name": "main"},                                   # url なし = 従来の read_service()
+#      {"name": "baton", "url": "http://host:30081", "password_file": "/path/service.json",
+#       "directories": ["/home/kigawa/dev/kigawa-net/baton"]}]}
+# 振り分け: 新規セッションは directory の最長一致、/api/session/<id>/... は ID の持ち主、
+# 一覧(/api/session, /api/session/active)は全バックエンドを合成、それ以外は default。
+BACKENDS_FILE = Path(os.environ.get("BATON_BACKENDS_FILE") or (HOME / ".config/baton/backends.json"))
+_BACKENDS_CACHE = {"key": None, "value": None}
+SESSION_BACKEND = {}  # セッション ID -> バックエンド名
+_SESSION_PATH_RE = re.compile(r"^/api/session/(ses[0-9A-Za-z_-]+)")
+
+
+def load_backends():
+    """設定ファイルからバックエンド定義を返す。無ければ None（従来の単一接続）。"""
+    try:
+        st = BACKENDS_FILE.stat()
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    if _BACKENDS_CACHE["key"] == key:
+        return _BACKENDS_CACHE["value"]
+    try:
+        raw = json.loads(BACKENDS_FILE.read_text(encoding="utf-8"))
+        items = [b for b in (raw.get("backends") or []) if isinstance(b, dict) and b.get("name")]
+    except (OSError, ValueError, AttributeError) as error:
+        raise RelayError(f"backends.json を読めません: {error}", 503)
+    value = None
+    if items:
+        names = [b["name"] for b in items]
+        default = raw.get("default") or names[0]
+        if default not in names:
+            raise RelayError(f"backends.json の default が backends にありません: {default}", 503)
+        value = {"default": default, "backends": {b["name"]: b for b in items}, "order": names}
+    _BACKENDS_CACHE.update(key=key, value=value)
+    return value
+
+
+def backend_conn(backend):
+    """バックエンド定義から (url, username, password)。url が無ければ従来の read_service()。"""
+    url = str(backend.get("url") or "").rstrip("/")
+    if not url:
+        return read_service()
+    username = backend.get("username") or "opencode"
+    password = str(backend.get("password") or "")
+    pfile = backend.get("password_file")
+    if not password and pfile:
+        try:
+            info = json.loads(Path(pfile).expanduser().read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise RelayError(f"password_file を読めません（{backend['name']}）: {error}", 503)
+        password = str(info.get("password") or "")
+    return url, username, password
+
+
+def backend_for_directory(cfg, directory):
+    """directory に最長一致する directories を持つバックエンド名。無ければ default。"""
+    best, best_len = cfg["default"], -1
+    target = (directory or "").rstrip("/")
+    for name in cfg["order"]:
+        for d in cfg["backends"][name].get("directories") or []:
+            d = d.rstrip("/")
+            if target and (target == d or target.startswith(d + "/")) and len(d) > best_len:
+                best, best_len = name, len(d)
+    return best
+
+
+def backend_for_session(cfg, session_id):
+    """セッション ID の持ち主。未知なら各バックエンドに問い合わせて覚える。"""
+    name = SESSION_BACKEND.get(session_id)
+    if name in cfg["backends"]:
+        return name
+    for cand in cfg["order"]:
+        try:
+            _oc_request_to(backend_conn(cfg["backends"][cand]), "GET",
+                           "/api/session/" + session_id, None, 5.0)
+        except RelayError:
+            continue
+        SESSION_BACKEND[session_id] = cand
+        return cand
+    return cfg["default"]
+
+
+def _merge_session_lists(cfg, method, path, body, timeout):
+    """全バックエンドの /api/session を合成する。カーソルはバックエンドごとの値をまとめて持つ。"""
+    base, _, qs = path.partition("?")
+    params = dict(urllib.parse.parse_qsl(qs))
+    cursors = {}
+    if params.get("cursor"):
+        try:
+            cursors = json.loads(params["cursor"])
+        except ValueError:
+            cursors = {}
+    merged, next_cursors, ok = [], {}, 0
+    last_error = None
+    for name in cfg["order"]:
+        if params.get("cursor") and name not in cursors:
+            continue
+        sub = dict(params)
+        sub.pop("cursor", None)
+        if name in cursors:
+            sub["cursor"] = cursors[name]
+        try:
+            data = _oc_request_to(backend_conn(cfg["backends"][name]), method,
+                                  base + "?" + urllib.parse.urlencode(sub), None, timeout)
+        except RelayError as error:
+            last_error = error
+            continue
+        ok += 1
+        for item in (data or {}).get("data") or []:
+            if isinstance(item, dict) and item.get("id"):
+                SESSION_BACKEND[item["id"]] = name
+            merged.append(item)
+        nxt = ((data or {}).get("cursor") or {}).get("next") if isinstance((data or {}).get("cursor"), dict) else None
+        if nxt:
+            next_cursors[name] = nxt
+    if not ok and last_error:
+        raise last_error
+    merged.sort(key=lambda x: ((x.get("time") or {}).get("updated") or 0) if isinstance(x, dict) else 0,
+                reverse=params.get("order", "desc") != "asc")
+    out = {"data": merged}
+    if next_cursors:
+        out["cursor"] = {"next": json.dumps(next_cursors, separators=(",", ":"))}
+    return out
+
+
+def _merge_active(cfg, timeout):
+    merged, ok, last_error = {}, 0, None
+    for name in cfg["order"]:
+        try:
+            data = _oc_request_to(backend_conn(cfg["backends"][name]), "GET", "/api/session/active", None, timeout)
+        except RelayError as error:
+            last_error = error
+            continue
+        ok += 1
+        merged.update((data or {}).get("data") or {})
+        for sid in ((data or {}).get("data") or {}):
+            SESSION_BACKEND[sid] = name
+    if not ok and last_error:
+        raise last_error
+    return {"data": merged}
+
+
 def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
-    """OpenCode の HTTP API を呼ぶ。"""
-    url, username, password = read_service()
+    """OpenCode の HTTP API を呼ぶ。バックエンドが複数あれば振り分ける。"""
+    cfg = load_backends()
+    if not cfg:
+        return _oc_request_to(None, method, path, body, timeout)
+    base = path.split("?", 1)[0]
+    if method == "GET" and base == "/api/session":
+        return _merge_session_lists(cfg, method, path, body, timeout)
+    if method == "GET" and base == "/api/session/active":
+        return _merge_active(cfg, timeout)
+    if method == "POST" and base == "/api/session":
+        name = backend_for_directory(
+            cfg, ((body or {}).get("location") or {}).get("directory") or (body or {}).get("directory"))
+        data = _oc_request_to(backend_conn(cfg["backends"][name]), method, path, body, timeout)
+        sid = (((data or {}).get("data")) or {}).get("id")
+        if sid:
+            SESSION_BACKEND[sid] = name
+        return data
+    m = _SESSION_PATH_RE.match(base)
+    name = backend_for_session(cfg, m.group(1)) if m else cfg["default"]
+    return _oc_request_to(backend_conn(cfg["backends"][name]), method, path, body, timeout)
+
+
+def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120.0):
+    """指定の接続先 (url, username, password) へ送る。conn が None なら従来の read_service()。"""
+    url, username, password = conn if conn else read_service()
     data = None
     headers = {
         "Accept": "application/json",
@@ -7571,6 +7739,9 @@ async function submitGroupAnswers(card, qgroup, button) {
   // 同じ呼び出しの複数質問を1通にまとめて回答する。opencode の質問ツールは
   // 呼び出し単位で応答を受け付けるため、1件ずつ送ると2件目が 409 になる。
   if (!state.current) return;
+  // 「まとめて回答」ボタンは .qopts/.qfree の外にあるため、answerQuestion 側の
+  // 無効化では抑止できない。連打で二重送信（2件目が 409）になるのでここで守る。
+  if (button && button.disabled) return;
   const items = card && card.querySelectorAll
     ? Array.from(card.querySelectorAll(":scope > .qitem")) : [];
   const answers = [];
@@ -7590,7 +7761,18 @@ async function submitGroupAnswers(card, qgroup, button) {
     setStatus("すべての質問に回答してください");
     return;
   }
-  await answerQuestion(qgroup[0].id, combined.text, button);
+  if (button) {
+    button.disabled = true;
+    button.textContent = "回答中…";
+  }
+  try {
+    await answerQuestion(qgroup[0].id, combined.text, button);
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "まとめて回答";
+    }
+  }
 }
 
 // --- log bottom button (shared, testable) ---
