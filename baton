@@ -1366,7 +1366,10 @@ UPLOAD_MAX_BYTES = 50 * 1024 * 1024
 
 
 def upload_dir():
-    dest = Path(tempfile.gettempdir()) / "baton-uploads"
+    # /tmp は tmpfs で容量・クォータが小さく、満杯だと "Disk quota exceeded" で保存できない。
+    # ディスク上のキャッシュに置く。
+    base = os.environ.get("XDG_CACHE_HOME") or str(HOME / ".cache")
+    dest = Path(base) / "baton" / "uploads"
     dest.mkdir(parents=True, exist_ok=True)
     return dest
 
