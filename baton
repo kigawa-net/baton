@@ -1033,6 +1033,17 @@ def resolve_attachments(items, directory: str):
             raise RelayError(f"パスを解決できません: {item}（{error}）", 400)
         if not path.exists():
             raise RelayError(f"ファイルが見つかりません: {item}", 400)
+        dev_root = HOME / "dev"
+        if path.is_file() and dev_root not in path.parents:
+            # pod 版 OpenCode からは、ホストの /tmp(アップロード置き場)などが見えない。
+            # pod と共有している ~/dev の外は、中身を data: URI にして送る。
+            size = path.stat().st_size
+            if size > UPLOAD_MAX_BYTES:
+                raise RelayError(f"添付が大きすぎます（{UPLOAD_MAX_BYTES // (1024 * 1024)}MBまで）: {path.name}", 413)
+            mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            files.append({"uri": f"data:{mime};base64,{encoded}", "name": path.name})
+            continue
         uri = "file://" + urllib.parse.quote(str(path), safe="/")
         files.append({"uri": uri, "name": path.name})
     return files
@@ -12040,6 +12051,10 @@ class Handler(BaseHTTPRequestHandler):
         return "gzip" in value
 
     def send_payload(self, status, payload, content_type="application/json; charset=utf-8"):
+        if status >= 400 and status != 401 and isinstance(payload, dict) and payload.get("error"):
+            # 失敗の理由が、アクセスログ(ステータスだけ)に残らないため、標準エラーに出す。
+            print(f"baton: {getattr(self, 'command', '?')} {str(getattr(self, 'path', '?'))[:120]} "
+                  f"-> {status}: {str(payload['error'])[:300]}", file=sys.stderr)
         if isinstance(payload, (dict, list)):
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         elif isinstance(payload, bytes):

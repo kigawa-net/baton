@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -59,16 +60,22 @@ class BatonTest(unittest.TestCase):
         self.assertEqual(baton.expand_shortcut("/nope hello", "/tmp"), ("/nope hello", None))
 
     def test_attachments(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "a.txt"
+        with tempfile.TemporaryDirectory() as home:
+            directory = Path(home) / "dev"  # ~/dev の中は file: URI
+            directory.mkdir()
+            path = directory / "a.txt"
             path.write_text("hello", encoding="utf-8")
-            files = baton.resolve_attachments(["a.txt"], directory)
-            self.assertEqual(files[0]["uri"], "file://" + str(path))
-            with self.assertRaises(baton.RelayError):
-                baton.resolve_attachments(["missing.txt"], directory)
+            with mock.patch.object(baton, "HOME", Path(home)):
+                files = baton.resolve_attachments(["a.txt"], str(directory))
+                self.assertEqual(files[0]["uri"], "file://" + str(path))
+                with self.assertRaises(baton.RelayError):
+                    baton.resolve_attachments(["missing.txt"], str(directory))
 
     def test_prompt_payload(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as home, \
+                mock.patch.object(baton, "HOME", Path(home)):
+            (Path(home) / "dev").mkdir()
+            directory = str(Path(home) / "dev")
             path = Path(directory) / "a.txt"
             path.write_text("hello", encoding="utf-8")
             self.fake([
