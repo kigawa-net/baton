@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.216"
+VERSION = "0.10.217"
 HOME = Path.home()
 
 
@@ -450,6 +450,169 @@ def assign_directory_backend(directory, backend):
     return write_backends_file(raw)
 
 
+# ---- Secrets (pod ごとのファイル保存。GUI から入力) ----
+# pod は /nfs/state を main ホストの ~/.local/state/opencode にマウントしているため、
+# POD_PASSWORD_BASE/<short>/secrets/<name> に書いたファイルは pod 内から
+# /nfs/state/pods/<short>/secrets/<name> で読める。エージェント用の API キーや
+# トークン等を GUI から記録するための置き場所（値の表示・上書き・削除も GUI）。
+SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+SECRET_VALUE_MAX = 64 * 1024  # bytes。鍵ファイル等を想定した上限
+
+
+def secret_base_dir(short):
+    """main ホスト上のシークレット置き場。"""
+    return POD_PASSWORD_BASE / short / "secrets"
+
+
+def secret_pod_dir(short):
+    """pod 内から見えるシークレット置き場。"""
+    return f"/nfs/state/pods/{short}/secrets"
+
+
+def _check_secret_backend(short):
+    name = str(short or "")
+    cfg = load_backends()
+    known = list(cfg["order"]) if cfg else ["main"]
+    if not name:
+        return cfg["default"] if cfg else "main"
+    if not BACKEND_NAME_RE.match(name) or name not in known:
+        raise RelayError(f"backend がありません: {name}", 404)
+    return name
+
+
+def _check_secret_name(name):
+    s = str(name or "")
+    if not SECRET_NAME_RE.match(s) or s in (".", ".."):
+        raise RelayError("シークレット名は英数・_.-（128文字まで）で指定してください。", 400)
+    return s
+
+
+def _read_secret_value(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise RelayError(f"シークレットを読めません: {error}", 500)
+
+
+def _write_secret_file(path, value):
+    if not isinstance(value, str) or not value:
+        raise RelayError("値を入力してください。", 400)
+    data = value.encode("utf-8")
+    if len(data) > SECRET_VALUE_MAX:
+        raise RelayError("値が大きすぎます（64KBまで）。", 400)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / (path.name + f".tmp-{secrets.token_hex(4)}")
+        tmp.write_text(value, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as error:
+        raise RelayError(f"シークレットを保存できません: {error}", 500)
+
+
+def list_secrets(backend=None):
+    """シークレットの一覧（値は返さない）。"""
+    short = _check_secret_backend(backend)
+    cfg = load_backends()
+    base = secret_base_dir(short)
+    out = []
+    try:
+        entries = sorted(base.iterdir(), key=lambda p: p.name) if base.is_dir() else []
+    except OSError as error:
+        raise RelayError(f"シークレットを読めません: {error}", 500)
+    for p in entries:
+        if not p.is_file() or not SECRET_NAME_RE.match(p.name) or p.name in (".", ".."):
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        out.append({"name": p.name, "size": st.st_size, "mtime": int(st.st_mtime)})
+    return {"backend": short, "backends": list(cfg["order"]) if cfg else ["main"],
+            "dir": str(base), "podDir": secret_pod_dir(short), "secrets": out}
+
+
+def get_secret(backend, name):
+    """シークレットの値を取得する（編集・コピー用。認証済み利用者向け）。"""
+    short = _check_secret_backend(backend)
+    key = _check_secret_name(name)
+    path = secret_base_dir(short) / key
+    if not path.is_file():
+        raise RelayError(f"シークレットがありません: {key}", 404)
+    value = _read_secret_value(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = len(value.encode("utf-8"))
+    return {"backend": short, "name": key, "value": value, "size": size,
+            "podPath": secret_pod_dir(short) + "/" + key}
+
+
+def create_secret(body):
+    """シークレットの新規作成。同名があれば 409（上書きは PATCH）。"""
+    if not isinstance(body, dict):
+        raise RelayError("JSON オブジェクトで指定してください。", 400)
+    short = _check_secret_backend(body.get("backend"))
+    key = _check_secret_name(body.get("name"))
+    path = secret_base_dir(short) / key
+    if path.exists():
+        raise RelayError(f"同名のシークレットがあります: {key}", 409)
+    _write_secret_file(path, body.get("value"))
+    return {"ok": True, "backend": short, "name": key,
+            "podPath": secret_pod_dir(short) + "/" + key}
+
+
+def update_secret(name, body):
+    """シークレットの上書き・リネーム。"""
+    if not isinstance(body, dict):
+        raise RelayError("JSON オブジェクトで指定してください。", 400)
+    short = _check_secret_backend(body.get("backend"))
+    key = _check_secret_name(name)
+    path = secret_base_dir(short) / key
+    if not path.is_file():
+        raise RelayError(f"シークレットがありません: {key}", 404)
+    new_name = body.get("newName", key)
+    if new_name != key:
+        new_name = _check_secret_name(new_name)
+        dest = secret_base_dir(short) / new_name
+        if dest.exists():
+            raise RelayError(f"同名のシークレットがあります: {new_name}", 409)
+        if "value" in body:
+            _write_secret_file(dest, body.get("value"))
+        else:
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dest)
+                os.chmod(dest, 0o600)
+            except OSError as error:
+                raise RelayError(f"シークレットを変更できません: {error}", 500)
+        try:
+            path.unlink()
+        except OSError as error:
+            raise RelayError(f"シークレットを変更できません: {error}", 500)
+        key = new_name
+    elif "value" in body:
+        _write_secret_file(path, body.get("value"))
+    else:
+        raise RelayError("value か newName を指定してください。", 400)
+    return {"ok": True, "backend": short, "name": key,
+            "podPath": secret_pod_dir(short) + "/" + key}
+
+
+def delete_secret(name, backend=None):
+    """シークレットの削除。"""
+    short = _check_secret_backend(backend)
+    key = _check_secret_name(name)
+    path = secret_base_dir(short) / key
+    if not path.is_file():
+        raise RelayError(f"シークレットがありません: {key}", 404)
+    try:
+        path.unlink()
+    except OSError as error:
+        raise RelayError(f"シークレットを削除できません: {error}", 500)
+    return {"ok": True, "backend": short, "name": key}
+
+
 # ---- Pod 管理 (Kubernetes: opencode-backend pod の作成・起動/停止・削除) ----
 # baton は main ホスト上で動き、`kubectl --context prod` で k8s を操作できる。
 # pod 実体 (Deployment/Service/PVC) を作り、backends.json へ自動登録する。
@@ -465,6 +628,10 @@ POD_NODE_HOST = os.environ.get("BATON_NODE_HOST") or "192.168.1.242"
 # main ホスト上のパス。pod 内からは /nfs/state/... で同じ場所が見える。
 POD_PASSWORD_BASE = Path(os.environ.get("BATON_POD_PASSWORD_BASE")
                          or str(HOME / ".local/state/opencode/pods"))
+# gh CLI の認証 (~/.config/gh/hosts.yml) を pod と共有する。
+# main ホストで一度 `gh auth login` すれば、全 pod の gh が使える。
+GH_CONFIG_HOST_DIR = str(HOME / ".config/gh")
+GH_MOUNT_PATH = "/home/kigawa/.config/gh"
 PODS_CACHE_TTL = 20  # 秒。kubectl 呼び出しを間引く
 PODS_CACHE = {"at": 0.0, "data": None}
 
@@ -718,6 +885,11 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
                       .get("containers") or []):
                 if isinstance(c, dict):
                     c["image"] = image
+    # gh 認証の共有マウントを保証する（複製元が古い定義でも付く）。
+    ref_deploy = ensure_gh_mount(ref_deploy)
+    if not gh_auth_present():
+        warnings.append("gh の認証が main ホストにありません（先に gh auth login を実行）。"
+                        "pod 内の gh は未認証になります")
     # 作成は停止状態で作り、Service を付けてから起動する。
     try:
         ref_deploy["spec"]["replicas"] = 0
@@ -863,6 +1035,8 @@ def _pod_template_spec(short, node_port=None):
                                 {"name": "state", "mountPath": "/nfs/state"},
                                 {"name": "config-opencode",
                                  "mountPath": "/home/kigawa/.config/opencode"},
+                                {"name": "config-gh",
+                                 "mountPath": "/home/kigawa/.config/gh"},
                                 {"name": "dev", "mountPath": "/home/kigawa/dev"},
                                 {"name": "scratch", "mountPath": "/scratch"},
                             ],
@@ -885,6 +1059,9 @@ def _pod_template_spec(short, node_port=None):
                             {"name": "config-opencode", "nfs": {
                                 "server": POD_NODE_HOST,
                                 "path": "/home/kigawa/.config/opencode"}},
+                            {"name": "config-gh", "nfs": {
+                                "server": POD_NODE_HOST,
+                                "path": GH_CONFIG_HOST_DIR}},
                             {"name": "dev", "nfs": {
                                 "server": POD_NODE_HOST,
                                 "path": "/home/kigawa/dev"}},
@@ -922,6 +1099,35 @@ def _pod_template_deploy(short, image=None):
 
 def _pod_template_service(short):
     return _pod_template_spec(short)["service"]
+
+
+def gh_auth_present():
+    """main ホストで gh auth login 済みか（hosts.yml の有無）。"""
+    return (HOME / ".config/gh/hosts.yml").is_file()
+
+
+def ensure_gh_mount(deploy):
+    """Deployment 定義に gh 設定の共有マウントが無ければ足す。
+
+    複製経路（古い定義のままの pod から作るとき）用。純粋関数。
+    """
+    try:
+        podspec = deploy["spec"]["template"]["spec"]
+    except (KeyError, TypeError):
+        raise RelayError("pod 定義に template.spec がありません。", 500)
+    containers = podspec.get("containers") or []
+    if not containers or not isinstance(containers[0], dict):
+        raise RelayError("pod 定義に container がありません。", 500)
+    volumes = podspec.setdefault("volumes", [])
+    if not any(isinstance(v, dict) and v.get("name") == "config-gh"
+               for v in volumes):
+        volumes.append({"name": "config-gh", "nfs": {
+            "server": POD_NODE_HOST, "path": GH_CONFIG_HOST_DIR}})
+    mounts = containers[0].setdefault("volumeMounts", [])
+    if not any(isinstance(m, dict) and m.get("name") == "config-gh"
+               for m in mounts):
+        mounts.append({"name": "config-gh", "mountPath": GH_MOUNT_PATH})
+    return deploy
 
 
 def backend_for_directory(cfg, directory):
@@ -5937,6 +6143,9 @@ INDEX_HTML = r"""<!doctype html>
   #status:empty { display:none; }
   #reservebox { display:grid; gap:6px; }
   #termbox { flex:1; min-height:0; display:flex; flex-direction:column; }
+  /* ターミナルはチャットに被せず、上下に分割して並べる。 */
+  main.term-open #log { flex:1 1 40%; min-height:100px; }
+  main.term-open #termbox { flex:1 1 40%; min-height:160px; border-top:1px solid var(--line); }
   .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .termbar #file-jump { flex:1 1 160px; min-width:120px; font-size:12px; padding:4px 8px; }
   .termbar #term-status { margin-right:auto; }
@@ -5984,6 +6193,9 @@ INDEX_HTML = r"""<!doctype html>
     .sendrow #send { min-height:44px; flex:1 1 100%; }
     /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
     input, textarea, select { font-size:16px; }
+    /* スマホ幅では分割せず、従来どおりターミナルを全画面で開く。 */
+    main.term-open #log, main.term-open #composerbox { display:none; }
+    main.term-open #termbox { border-top:0; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:36px; }
     .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove { min-height:0; }
@@ -6064,7 +6276,7 @@ INDEX_HTML = r"""<!doctype html>
     </div>
   </aside>
 
-  <main>
+  <main id="mainbox">
     <header>
       <button id="backlist" class="secondary" title="セッション一覧に戻る">‹ 一覧</button>
       <div class="titles">
@@ -6145,6 +6357,7 @@ INDEX_HTML = r"""<!doctype html>
         <button type="button" class="cfgtab on" data-tab="basic" role="tab">基本</button>
         <button type="button" class="cfgtab" data-tab="projects" role="tab">プロジェクト</button>
         <button type="button" class="cfgtab" data-tab="backends" role="tab">接続先</button>
+        <button type="button" class="cfgtab" data-tab="secrets" role="tab">シークレット</button>
         <button type="button" class="cfgtab" data-tab="models" role="tab">モデル</button>
         <button type="button" class="cfgtab" data-tab="accounts" role="tab">アカウント</button>
         <button type="button" class="cfgtab" data-tab="mcp" role="tab">MCP</button>
@@ -6225,6 +6438,23 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         <div id="cfg-pods-status" class="muted"></div>
         <div id="cfg-backends-status" class="muted"></div>
+      </section>
+      <section class="cfgpane" data-pane="secrets" hidden>
+        <h3><span>シークレット</span><button id="secrets-reload" class="secondary">再読込</button></h3>
+        <div class="muted">pod ごとのファイルに保存します。エージェントからは下の pod 内パスで読めます。値はこの画面でのみ扱い、一覧には出しません。</div>
+        <label>接続先</label>
+        <select id="cfg-secrets-backend"></select>
+        <input id="cfg-secrets-filter" class="cfgfilter" placeholder="絞り込み（名前）">
+        <div id="cfg-secrets" class="muted">読込中…</div>
+        <h4>シークレットの追加</h4>
+        <label>名前（英数・_.-）</label>
+        <input id="cfg-secret-new-name" placeholder="例: GITHUB_TOKEN">
+        <label>値（ファイルにそのまま保存）</label>
+        <textarea id="cfg-secret-new-value" rows="3" placeholder="トークン等"></textarea>
+        <div class="schedrow">
+          <button id="cfg-secret-create" class="secondary">シークレットを追加</button>
+        </div>
+        <div id="cfg-secrets-status" class="muted"></div>
       </section>
       <section class="cfgpane" data-pane="models" hidden>
         <h3><span>モデル（許可リスト・無効化）</span><button id="models-reload" class="secondary">再読込</button></h3>
@@ -10405,9 +10635,9 @@ $("update-now").onclick = () => {
   location.reload();
 };
 function configStatus(text) { $("config-status").textContent = text || ""; }
-const CONFIG_TABS = ["basic", "projects", "backends", "models", "accounts", "mcp", "usage"];
+const CONFIG_TABS = ["basic", "projects", "backends", "secrets", "models", "accounts", "mcp", "usage"];
 const cfgLoaded = {};
-const cfgFilters = {projects: "", accounts: "", mcp: ""};
+const cfgFilters = {projects: "", accounts: "", mcp: "", secrets: ""};
 function cfgFilter(key) {
   try { return (cfgFilters[key] || "").toLowerCase(); } catch (error) { return ""; }
 }
@@ -11671,12 +11901,16 @@ async function openTerm() {
 }
 async function toggleTerminal() {
   const show = !termOpen();
-  // 非表示にする前に位置を記憶する（非表示中は saveLogScroll が高さ0で判定できない）。
   if (show) saveLogScroll();
+  // ターミナルはチャットに被せず、上下に分割して並べる（スマホ幅は全画面）。
+  $("mainbox").classList.toggle("term-open", show);
   $("termbox").style.display = show ? "" : "none";
-  $("log").style.display = show ? "none" : "";
-  $("composerbox").style.display = show ? "none" : "";
-  $("filebox").style.display = "none";
+  if (show && $("filebox").style.display !== "none") {
+    // ファイルパネルが開いていたら閉じてチャットを戻す（排他）。
+    $("filebox").style.display = "none";
+    $("log").style.display = "";
+    $("composerbox").style.display = "";
+  }
   if (!show) applyPendingLogScroll();
   if (show) {
     try {
@@ -11692,9 +11926,8 @@ async function toggleTerminal() {
 function closeTerminal() {
   disconnectTerm();
   termStatus("未接続");
+  $("mainbox").classList.remove("term-open");
   $("termbox").style.display = "none";
-  $("log").style.display = "";
-  $("composerbox").style.display = "";
   applyPendingLogScroll();
   focusComposer();
 }
@@ -11982,6 +12215,7 @@ async function openChatPath(path, opts) {
     $("filebox").style.display = "";
     $("log").style.display = "none";
     $("composerbox").style.display = "none";
+    $("mainbox").classList.remove("term-open");
     $("termbox").style.display = "none";
   }
   usageRecordServer("ui:path-open");
@@ -12352,6 +12586,7 @@ async function toggleFiles() {
   $("filebox").style.display = show ? "" : "none";
   $("log").style.display = show ? "none" : "";
   $("composerbox").style.display = show ? "none" : "";
+  $("mainbox").classList.remove("term-open");
   $("termbox").style.display = "none";
   if (show) {
     fileUI.root = state.current && state.current.directory ? state.current.directory : "";
@@ -12608,6 +12843,212 @@ async function createBackendFromPanel() {
 }
 $("backends-reload").onclick = loadBackends;
 $("cfg-pod-create").onclick = createPodFromPanel;
+// --- 設定画面: シークレット（pod ごとのファイル保存） ---
+let cfgSecrets = null;   // {backend, backends, dir, podDir, secrets: [...]}
+let secretEditing = null;
+function secretsStatus(text) {
+  const el = $("cfg-secrets-status");
+  if (el) el.textContent = text || "";
+}
+// --- secret pod path (shared, testable) ---
+function secretPodPath(short, name) {
+  return "/nfs/state/pods/" + short + "/secrets/" + name;
+}
+// --- /secret pod path ---
+function selectedSecretBackend() {
+  const el = $("cfg-secrets-backend");
+  return (el && el.value) || (cfgSecrets && cfgSecrets.backend) || "";
+}
+async function loadSecrets() {
+  const box = $("cfg-secrets");
+  secretsStatus("");
+  try {
+    const backend = selectedSecretBackend();
+    const data = await api("/secrets" + (backend ? "?backend=" + encodeURIComponent(backend) : ""));
+    cfgSecrets = data;
+    secretEditing = null;
+    renderSecretsPanel();
+  } catch (error) {
+    box.textContent = "読み込みに失敗: " + (error.message || error);
+    box.className = "muted";
+  }
+}
+function renderSecretsPanel() {
+  const box = $("cfg-secrets");
+  box.textContent = "";
+  box.className = "";
+  if (!cfgSecrets) return;
+  const sel = $("cfg-secrets-backend");
+  sel.textContent = "";
+  for (const name of cfgSecrets.backends || []) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name + (name === "main" ? "（このホスト）" : "");
+    sel.appendChild(opt);
+  }
+  sel.value = cfgSecrets.backend || "";
+  const hint = document.createElement("div");
+  hint.className = "muted";
+  hint.textContent = "pod 内パス: " + cfgSecrets.podDir + "/<名前>";
+  box.appendChild(hint);
+  const q = cfgFilter("secrets");
+  const items = (cfgSecrets.secrets || []).filter((s) => !q || s.name.toLowerCase().includes(q));
+  if (!items.length) {
+    const none = document.createElement("div");
+    none.className = "muted";
+    none.textContent = (cfgSecrets.secrets || []).length
+      ? "一致するシークレットがありません"
+      : "シークレットがありません。下から追加できます。";
+    box.appendChild(none);
+    return;
+  }
+  for (const s of items) box.appendChild(secretRow(s));
+}
+function secretRow(s) {
+  const card = document.createElement("div");
+  card.className = "cfgsec";
+  const head = document.createElement("div");
+  head.textContent = "● " + s.name;
+  const info = document.createElement("div");
+  info.className = "muted";
+  const when = s.mtime ? new Date(s.mtime * 1000).toLocaleString() : "";
+  info.textContent = s.size + " bytes" + (when ? " ・ " + when : "");
+  card.append(head, info);
+  const pathLine = document.createElement("div");
+  pathLine.className = "muted";
+  pathLine.textContent = secretPodPath(cfgSecrets.backend, s.name);
+  card.append(pathLine);
+  const row = document.createElement("div");
+  row.className = "schedrow";
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "secondary";
+  editBtn.textContent = "編集";
+  editBtn.onclick = () => {
+    secretEditing = s.name;
+    renderSecretsPanel();
+  };
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "secondary";
+  copyBtn.textContent = "コピー";
+  copyBtn.onclick = async () => {
+    const unlock = lockButton(copyBtn, "取得中…");
+    if (!unlock) return;
+    try {
+      const data = await api("/secrets/" + encodeURIComponent(s.name)
+        + "?backend=" + encodeURIComponent(cfgSecrets.backend));
+      await copyText(data.value || "");
+      secretsStatus(s.name + " をコピーしました");
+    } catch (error) {
+      secretsStatus("コピーに失敗: " + (error.message || error));
+    } finally {
+      unlock();
+    }
+  };
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "secondary";
+  delBtn.textContent = "削除";
+  delBtn.onclick = async () => {
+    if (!confirm("シークレット「" + s.name + "」を削除しますか？（ファイルも消えます）")) return;
+    const unlock = lockButton(delBtn, "削除中…");
+    if (!unlock) return;
+    try {
+      await api("/secrets/" + encodeURIComponent(s.name)
+        + "?backend=" + encodeURIComponent(cfgSecrets.backend), {method: "DELETE"});
+      secretsStatus(s.name + " を削除しました");
+      await loadSecrets();
+    } catch (error) {
+      secretsStatus("削除に失敗: " + (error.message || error));
+    } finally {
+      unlock();
+    }
+  };
+  row.append(editBtn, copyBtn, delBtn);
+  card.append(row);
+  if (secretEditing === s.name) card.append(secretEditForm(s));
+  return card;
+}
+function secretEditForm(s) {
+  const form = document.createElement("div");
+  const nameLabel = document.createElement("label");
+  nameLabel.textContent = "名前（変更するとリネーム）";
+  const nameInput = document.createElement("input");
+  nameInput.value = s.name;
+  const valueLabel = document.createElement("label");
+  valueLabel.textContent = "値（空のままなら変更しない）";
+  const valueInput = document.createElement("textarea");
+  valueInput.rows = 3;
+  valueInput.placeholder = "新しい値（変更時のみ入力）";
+  form.append(nameLabel, nameInput, valueLabel, valueInput);
+  const row = document.createElement("div");
+  row.className = "schedrow";
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "secondary";
+  saveBtn.textContent = "保存";
+  saveBtn.onclick = async () => {
+    const unlock = lockButton(saveBtn, "保存中…");
+    if (!unlock) return;
+    try {
+      const body = {};
+      if (nameInput.value.trim() && nameInput.value.trim() !== s.name) {
+        body.newName = nameInput.value.trim();
+      }
+      if (valueInput.value) body.value = valueInput.value;
+      if (!body.newName && !body.value) {
+        secretsStatus("変更内容を入力してください");
+        return;
+      }
+      await api("/secrets/" + encodeURIComponent(s.name)
+        + "?backend=" + encodeURIComponent(cfgSecrets.backend),
+        {method: "PATCH", body: JSON.stringify(body)});
+      secretsStatus(s.name + " を保存しました");
+      await loadSecrets();
+    } catch (error) {
+      secretsStatus("保存に失敗: " + (error.message || error));
+    } finally {
+      unlock();
+    }
+  };
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "secondary";
+  cancelBtn.textContent = "やめる";
+  cancelBtn.onclick = () => {
+    secretEditing = null;
+    renderSecretsPanel();
+  };
+  row.append(saveBtn, cancelBtn);
+  form.append(row);
+  return form;
+}
+async function createSecretFromPanel() {
+  const nameInput = $("cfg-secret-new-name");
+  const valueInput = $("cfg-secret-new-value");
+  const name = nameInput.value.trim();
+  const value = valueInput.value;
+  if (!name || !value) {
+    secretsStatus("名前と値を入力してください");
+    return;
+  }
+  const unlock = lockButton($("cfg-secret-create"), "追加中…");
+  if (!unlock) return;
+  try {
+    secretsStatus("追加中…");
+    await api("/secrets", {method: "POST",
+      body: JSON.stringify({backend: selectedSecretBackend(), name, value})});
+    nameInput.value = "";
+    valueInput.value = "";
+    secretsStatus(name + " を追加しました");
+    await loadSecrets();
+  } catch (error) {
+    secretsStatus("追加に失敗: " + (error.message || error));
+  } finally {
+    unlock();
+  }
+}
 function podsStatus(text) {
   const el = $("cfg-pods-status");
   if (el) el.textContent = text || "";
@@ -12743,6 +13184,7 @@ function showConfigTab(name) {
     pending = loadConfigBasic();
   }
   if (name === "backends") pending = loadBackends();
+  if (name === "secrets") pending = loadSecrets();
   if (name === "projects") pending = loadProjectsPanel();
   if (name === "models" && !cfgLoaded.models) {
     cfgLoaded.models = true;
@@ -12824,14 +13266,18 @@ $("config-restart").onclick = () => saveConfig(true);
 $("models-reload").onclick = () => loadModelsPanel();
 $("accounts-reload").onclick = () => loadAccountsPanel();
 $("mcp-reload").onclick = () => loadMcpPanel();
-// 設定内の絞り込み。一覧が長いタブ（プロジェクト/アカウント/MCP）用。
-for (const [id, key] of [["cfg-projects-filter", "projects"], ["cfg-accounts-filter", "accounts"], ["cfg-mcp-filter", "mcp"]]) {
+$("secrets-reload").onclick = () => loadSecrets();
+$("cfg-secret-create").onclick = createSecretFromPanel;
+$("cfg-secrets-backend").onchange = () => loadSecrets();
+// 設定内の絞り込み。一覧が長いタブ（プロジェクト/アカウント/MCP/シークレット）用。
+for (const [id, key] of [["cfg-projects-filter", "projects"], ["cfg-accounts-filter", "accounts"], ["cfg-mcp-filter", "mcp"], ["cfg-secrets-filter", "secrets"]]) {
   const el = $(id);
   if (el) el.addEventListener("input", () => {
     cfgFilters[key] = el.value.trim().toLowerCase();
     if (key === "projects") renderProjectsPanel();
     if (key === "accounts") renderAccountsPanel();
     if (key === "mcp") renderMcpPanel();
+    if (key === "secrets") renderSecretsPanel();
   });
 }
 $("create").onclick = createSession;
@@ -14223,7 +14669,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, pods_list(refresh=bool(
                     (query.get("refresh") or [""])[0] in ("1", "true", "yes"))))
                 return
+            if path == "/secrets":
+                self.send_payload(200, list_secrets(
+                    (query.get("backend") or [""])[0] or None))
+                return
             parts = path.strip("/").split("/")
+            if len(parts) == 2 and parts[0] == "secrets":
+                self.send_payload(200, get_secret(
+                    (query.get("backend") or [""])[0] or None, parts[1]))
+                return
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
                 if not SESSION_RE.match(parts[1]):
                     self.send_payload(404, {"error": f"not found: {path}"})
@@ -14386,6 +14840,9 @@ class Handler(BaseHTTPRequestHandler):
                                             wait_password_s=int((body or {}).get("waitPasswordS", 120) or 0)),
                                         "pods": pods_list(refresh=True)})
                 return
+            if path == "/secrets":
+                self.send_payload(200, create_secret(body or {}))
+                return
             if len(parts) == 3 and parts[0] == "pods" and parts[2] in ("start", "stop"):
                 self.send_payload(200, {"ok": True,
                                         "pod": pod_set_running(parts[1],
@@ -14443,6 +14900,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2 and parts[0] == "mcp":
                 self.send_payload(200, update_mcp(parts[1], self.read_body() or {}))
                 return
+            if len(parts) == 2 and parts[0] == "secrets":
+                self.send_payload(200, update_secret(parts[1], self.read_body() or {}))
+                return
             if len(parts) == 2 and parts[0] == "backends":
                 payload = update_backend_entry(parts[1], self.read_body() or {})
                 self.send_payload(200, {"ok": True, "backends": payload,
@@ -14478,6 +14938,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 2 and parts[0] == "mcp":
                 self.send_payload(200, delete_mcp(parts[1]))
+                return
+            if len(parts) == 2 and parts[0] == "secrets":
+                self.send_payload(200, delete_secret(
+                    parts[1], (query.get("backend") or [""])[0] or None))
                 return
             if len(parts) == 2 and parts[0] == "backends":
                 payload = delete_backend_entry(parts[1])

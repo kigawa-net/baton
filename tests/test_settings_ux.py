@@ -10,6 +10,7 @@ class SettingsUxTest(unittest.TestCase):
         self.assertIn('id="cfg-projects-filter"', SOURCE)
         self.assertIn('id="cfg-accounts-filter"', SOURCE)
         self.assertIn('id="cfg-mcp-filter"', SOURCE)
+        self.assertIn('id="cfg-secrets-filter"', SOURCE)
 
     def test_lazy_loading_per_tab(self):
         # 開いたタブだけ読み込む。初回表示を速くする。
