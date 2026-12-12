@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""package-install — プロジェクトにパッケージを導入する MCP サーバー（stdlib のみ）。
+
+OpenCode の `mcp.servers` から `command` で起動される stdio サーバー。
+JSON-RPC 2.0（1行1メッセージ）で `initialize` / `tools/list` / `tools/call` に応答する。
+
+提供ツール:
+  - install_packages: プロジェクトのディレクトリにパッケージを導入する
+  - detect_package_manager: ロックファイル等からマネージャを推定する
+  - run_shell: 任意のシェルを実行する（apt等の単発用。podでは再起動で消える）
+  - add/list/remove/run_bootstrap: pod再起動時に毎回実行するシェルの登録・管理
+
+bootstrap は HOME 配下（~/.config/baton/bootstrap.json）に保存し、
+MCP 起動時（= OpenCode 起動時）に裏で毎回実行する。抑止は PACKAGE_INSTALL_NO_BOOTSTRAP=1。
+
+対応マネージャ（プロジェクトローカルのみ。sudo / -g は扱わない）:
+  npm / pnpm / yarn / bun / pip / uv / poetry / go / cargo
+
+使い方（プロジェクトの opencode.json）:
+  {
+    "mcp": {
+      "servers": {
+        "package-install": {
+          "type": "local",
+          "command": ["python3", "/home/kigawa/dev/kigawa-net/baton/mcp-package-install"]
+        }
+      }
+    }
+  }
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.3.0"
+SERVER_NAME = "package-install"
+
+# pod再起動で消えるもの（apt等）の再実行リスト。HOME 配下に置くので
+# pod が作り直されても残り、MCP 起動時（= OpenCode 起動時）に毎回実行する。
+# XDG_CONFIG_HOME があればそちら、無ければ ~/.config。
+_BOOTSTRAP_BASE = Path(os.environ.get("XDG_CONFIG_HOME", "").strip() or (Path.home() / ".config"))
+BOOTSTRAP_FILE = _BOOTSTRAP_BASE / "baton" / "bootstrap.json"
+
+# パッケージ名として許す文字。シェルメタ文字・オプション注入を弾く。
+# 例: "react", "@scope/name", "requests>=2", "^1.2.3", "./local" を許す。
+PKG_RE = re.compile(r"^[A-Za-z0-9@/_.\-+~^><= :*]+$")
+MAX_PACKAGES = 50
+EXEC_TIMEOUT = 300
+OUTPUT_LIMIT = 8000
+SHELL_TIMEOUT_MAX = 300
+SHELL_COMMAND_LIMIT = 8000
+
+MANAGERS = ("auto", "npm", "pnpm", "yarn", "bun", "pip", "uv", "poetry", "go", "cargo")
+
+
+def _err(message: str) -> dict:
+    return {"content": [{"type": "text", "text": f"エラー: {message}"}], "isError": True}
+
+
+def _ok(text: str) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": False}
+
+
+def detect_manager(directory: str) -> dict:
+    """ディレクトリのマニフェストからマネージャを推定する。"""
+    d = Path(directory)
+    checks = [
+        ("bun", ["bun.lockb", "bun.lock"]),
+        ("pnpm", ["pnpm-lock.yaml"]),
+        ("yarn", ["yarn.lock"]),
+        ("npm", ["package-lock.json", "package.json"]),
+        ("poetry", ["poetry.lock"]),
+        ("uv", ["uv.lock"]),
+        ("pip", ["requirements.txt", "pyproject.toml", "setup.py"]),
+        ("cargo", ["Cargo.toml", "Cargo.lock"]),
+        ("go", ["go.mod"]),
+    ]
+    for manager, files in checks:
+        for name in files:
+            if (d / name).is_file():
+                # pyproject.toml だけでは pip/uv/poetry が曖昧。内容で寄せる。
+                if name == "pyproject.toml":
+                    try:
+                        text = (d / name).read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        return {"manager": "pip", "evidence": name}
+                    if "[tool.poetry]" in text:
+                        return {"manager": "poetry", "evidence": name}
+                    if "[tool.uv]" in text or "uv.lock" in os.listdir(d):
+                        return {"manager": "uv", "evidence": name}
+                    return {"manager": "pip", "evidence": name}
+                return {"manager": manager, "evidence": name}
+    return {"manager": "unknown", "evidence": ""}
+
+
+def validate_packages(packages) -> list[str]:
+    if not isinstance(packages, list) or not packages:
+        raise ValueError("packages は1件以上の配列で指定してください。")
+    if len(packages) > MAX_PACKAGES:
+        raise ValueError(f"packages は{MAX_PACKAGES}件までです。")
+    out = []
+    for p in packages:
+        if not isinstance(p, str) or not p.strip():
+            raise ValueError("packages に空文字があります。")
+        s = p.strip()
+        if s.startswith("-"):
+            raise ValueError(f"不正なパッケージ名（-始まり）: {s}")
+        if len(s) > 256:
+            raise ValueError(f"パッケージ名が長すぎます: {s[:40]}...")
+        if not PKG_RE.match(s):
+            raise ValueError(f"不正なパッケージ名: {s}")
+        if any(c in s for c in ";|&$`()\\\"'#!"):
+            raise ValueError(f"不正なパッケージ名: {s}")
+        out.append(s)
+    return out
+
+
+def validate_directory(directory) -> Path:
+    if not isinstance(directory, str) or not directory.strip():
+        raise ValueError("directory は絶対パスで指定してください。")
+    s = directory.strip()
+    if not s.startswith("/"):
+        raise ValueError("directory は絶対パスで指定してください。")
+    p = Path(s)
+    if not p.is_dir():
+        raise ValueError(f"directory が存在しません: {s}")
+    return p
+
+
+def build_command(manager: str, packages: list[str], save_dev: bool, directory: Path) -> list[str]:
+    if manager == "npm":
+        cmd = ["npm", "install", "--no-audit", "--no-fund"]
+        if save_dev:
+            cmd.append("-D")
+        return cmd + packages
+    if manager == "pnpm":
+        cmd = ["pnpm", "add"]
+        if save_dev:
+            cmd.append("-D")
+        return cmd + packages
+    if manager == "yarn":
+        cmd = ["yarn", "add"]
+        if save_dev:
+            cmd.append("-D")
+        return cmd + packages
+    if manager == "bun":
+        cmd = ["bun", "add"]
+        if save_dev:
+            cmd.append("-d")
+        return cmd + packages
+    if manager == "pip":
+        return [sys.executable, "-m", "pip", "install"] + packages
+    if manager == "uv":
+        if (directory / "pyproject.toml").is_file():
+            cmd = ["uv", "add"]
+            if save_dev:
+                cmd.append("--dev")
+            return cmd + packages
+        return ["uv", "pip", "install"] + packages
+    if manager == "poetry":
+        cmd = ["poetry", "add"]
+        if save_dev:
+            cmd += ["--group", "dev"]
+        return cmd + packages
+    if manager == "go":
+        return ["go", "get"] + packages
+    if manager == "cargo":
+        return ["cargo", "add"] + packages
+    raise ValueError(f"未対応のマネージャ: {manager}")
+
+
+def do_install(arguments: dict) -> dict:
+    args = arguments if isinstance(arguments, dict) else {}
+    try:
+        directory = validate_directory(args.get("directory"))
+        packages = validate_packages(args.get("packages"))
+    except ValueError as error:
+        return _err(str(error))
+    manager = str(args.get("manager") or "auto").strip()
+    if manager not in MANAGERS:
+        return _err(f"manager は {', '.join(MANAGERS)} で指定してください。")
+    save_dev = bool(args.get("save_dev") or args.get("saveDev"))
+    if manager == "auto":
+        detected = detect_manager(str(directory))
+        manager = detected["manager"]
+        if manager == "unknown":
+            return _err(
+                "マネージャを推定できません（package.json / requirements.txt / go.mod 等がありません）。"
+                "manager を明示してください。"
+            )
+    try:
+        cmd = build_command(manager, packages, save_dev, directory)
+    except ValueError as error:
+        return _err(str(error))
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(directory), capture_output=True, text=True, timeout=EXEC_TIMEOUT,
+        )
+    except FileNotFoundError:
+        return _err(f"コマンドが見つかりません: {cmd[0]}（{manager} が未インストール？）")
+    except subprocess.TimeoutExpired:
+        return _err(f"タイムアウトしました（{EXEC_TIMEOUT}秒）。")
+    except OSError as error:
+        return _err(f"実行できません: {error}")
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if len(out) > OUTPUT_LIMIT:
+        out = out[:OUTPUT_LIMIT] + "\n…（省略）"
+    status = "成功" if proc.returncode == 0 else f"失敗（exit {proc.returncode}）"
+    text = f"{manager} で {len(packages)}件を{status}: {' '.join(packages)}\n$ {' '.join(cmd)}\n{out}".strip()
+    if proc.returncode != 0:
+        return {"content": [{"type": "text", "text": f"エラー: {text}"}], "isError": True}
+    return _ok(text)
+
+
+def do_detect(arguments: dict) -> dict:
+    args = arguments if isinstance(arguments, dict) else {}
+    try:
+        directory = validate_directory(args.get("directory"))
+    except ValueError as error:
+        return _err(str(error))
+    found = detect_manager(str(directory))
+    if found["manager"] == "unknown":
+        return _ok(f"不明（マニフェストがありません）: {directory}")
+    return _ok(f"{found['manager']}（根拠: {found['evidence']}）: {directory}")
+
+
+def do_shell(arguments: dict) -> dict:
+    """任意のシェルを実行する。apt等の単発導入用。podでは再起動で消える。"""
+    args = arguments if isinstance(arguments, dict) else {}
+    try:
+        directory = validate_directory(args.get("directory"))
+    except ValueError as error:
+        return _err(str(error))
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return _err("command を指定してください。")
+    command = command.strip()
+    if len(command) > SHELL_COMMAND_LIMIT:
+        return _err(f"command が長すぎます（{SHELL_COMMAND_LIMIT}文字まで）。")
+    try:
+        timeout = int(args.get("timeout", 120))
+    except (TypeError, ValueError):
+        return _err("timeout は秒数で指定してください。")
+    timeout = max(1, min(SHELL_TIMEOUT_MAX, timeout))
+    persist = bool(args.get("persist"))
+    try:
+        proc = subprocess.run(
+            ["bash", "-c", command], cwd=str(directory),
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except FileNotFoundError:
+        return _err("bash が見つかりません。")
+    except subprocess.TimeoutExpired:
+        return _err(f"タイムアウトしました（{timeout}秒）。")
+    except OSError as error:
+        return _err(f"実行できません: {error}")
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if len(out) > OUTPUT_LIMIT:
+        out = out[:OUTPUT_LIMIT] + "\n…（省略）"
+    if persist:
+        try:
+            entry = add_bootstrap(str(directory), command, timeout)
+            note = f"\n（再起動時再実行に登録: {entry['id']}）"
+        except ValueError as error:
+            note = f"\n（登録失敗: {error}）"
+    else:
+        note = "\n※ podでは再起動で消えます。残すには persist=true か add_bootstrap を使ってください。"
+    status = "成功" if proc.returncode == 0 else f"失敗（exit {proc.returncode}）"
+    text = f"$ {command}\n({status}、cwd={directory})\n{out}{note}".strip()
+    if proc.returncode != 0:
+        return {"content": [{"type": "text", "text": f"エラー: {text}"}], "isError": True}
+    return _ok(text)
+
+
+# ------------------------------------------ bootstrap（再起動時再実行）
+# HOME 配下の bootstrap.json に {id, directory, command, timeout} を保存する。
+# MCP 起動時（serve開始時）にバックグラウンドで毎回実行する。
+
+def load_bootstrap() -> list[dict]:
+    try:
+        raw = BOOTSTRAP_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise ValueError(f"bootstrap を読めません: {error}")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise ValueError("bootstrap.json が壊れています。")
+    if not isinstance(data, list):
+        raise ValueError("bootstrap.json は配列で指定してください。")
+    return [e for e in data if isinstance(e, dict)]
+
+
+def save_bootstrap(entries: list[dict]) -> None:
+    BOOTSTRAP_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = BOOTSTRAP_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, BOOTSTRAP_FILE)
+
+
+def add_bootstrap(directory: str, command: str, timeout: int = 120) -> dict:
+    validate_directory(directory)
+    if not isinstance(command, str) or not command.strip():
+        raise ValueError("command を指定してください。")
+    command = command.strip()
+    if len(command) > SHELL_COMMAND_LIMIT:
+        raise ValueError(f"command が長すぎます（{SHELL_COMMAND_LIMIT}文字まで）。")
+    timeout = max(1, min(SHELL_TIMEOUT_MAX, int(timeout)))
+    entries = load_bootstrap()
+    for e in entries:
+        if e.get("directory") == directory and e.get("command") == command:
+            e["timeout"] = timeout
+            save_bootstrap(entries)
+            return e
+    used = {e.get("id") for e in entries if isinstance(e.get("id"), str)}
+    i = 1
+    while f"b{i}" in used:
+        i += 1
+    entry = {"id": f"b{i}", "directory": directory, "command": command, "timeout": timeout}
+    entries.append(entry)
+    save_bootstrap(entries)
+    return entry
+
+
+def remove_bootstrap(entry_id: str) -> bool:
+    entries = load_bootstrap()
+    kept = [e for e in entries if e.get("id") != entry_id]
+    if len(kept) == len(entries):
+        return False
+    save_bootstrap(kept)
+    return True
+
+
+def run_bootstrap_now() -> list[dict]:
+    """登録済みを今すぐ順に実行する。各件の {id, ok, output} を返す。"""
+    results = []
+    for e in load_bootstrap():
+        try:
+            directory = validate_directory(e.get("directory"))
+        except ValueError as error:
+            results.append({"id": e.get("id"), "ok": False, "output": str(error)})
+            continue
+        try:
+            proc = subprocess.run(
+                ["bash", "-c", str(e.get("command"))], cwd=str(directory),
+                capture_output=True, text=True,
+                timeout=max(1, min(SHELL_TIMEOUT_MAX, int(e.get("timeout", 120)))),
+            )
+        except Exception as error:  # noqa: BLE001 - 1件の失敗で止めない
+            results.append({"id": e.get("id"), "ok": False, "output": f"実行できません: {error}"})
+            continue
+        out = (proc.stdout or "") + (proc.stderr or "")
+        if len(out) > OUTPUT_LIMIT:
+            out = out[:OUTPUT_LIMIT] + "\n…（省略）"
+        results.append({"id": e.get("id"), "ok": proc.returncode == 0,
+                        "output": f"$ {e.get('command')}\n(exit {proc.returncode})\n{out}".strip()})
+    return results
+
+
+def _bootstrap_autorun() -> None:
+    """serve開始時に毎回実行する（失敗してもMCPは落とさない）。"""
+    try:
+        results = run_bootstrap_now()
+    except Exception as error:  # noqa: BLE001
+        print(f"package-install bootstrap error: {error}", file=sys.stderr)
+        return
+    for r in results:
+        mark = "ok" if r["ok"] else "ng"
+        print(f"package-install bootstrap [{mark}] {r['id']}", file=sys.stderr)
+
+
+TOOLS = [
+    {
+        "name": "install_packages",
+        "description": "プロジェクトのディレクトリにパッケージを導入する（npm/pnpm/yarn/bun/pip/uv/poetry/go/cargo）。ローカルのみ。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "directory": {"type": "string", "description": "導入先の絶対パス"},
+                "manager": {"type": "string", "description": "auto/npm/pnpm/yarn/bun/pip/uv/poetry/go/cargo", "default": "auto"},
+                "packages": {"type": "array", "items": {"type": "string"}, "description": "導入するパッケージ名の配列"},
+                "save_dev": {"type": "boolean", "description": "開発依存として導入する", "default": False},
+            },
+            "required": ["directory", "packages"],
+        },
+    },
+    {
+        "name": "detect_package_manager",
+        "description": "ディレクトリのマニフェストからパッケージマネージャを推定する。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "directory": {"type": "string", "description": "判定するディレクトリの絶対パス"},
+            },
+            "required": ["directory"],
+        },
+    },
+    {
+        "name": "run_shell",
+        "description": "任意のシェルを実行する（apt等の単発用。podでは再起動で消える。persist=trueで再起動時再実行に登録）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "directory": {"type": "string", "description": "実行ディレクトリの絶対パス"},
+                "command": {"type": "string", "description": "実行するシェル（bash -c）"},
+                "timeout": {"type": "integer", "description": "タイムアウト秒（1-300）", "default": 120},
+                "persist": {"type": "boolean", "description": "再起動時再実行に登録する", "default": False},
+            },
+            "required": ["directory", "command"],
+        },
+    },
+    {
+        "name": "add_bootstrap",
+        "description": "pod再起動時に毎回実行するシェルを登録する（HOME配下に保存）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "directory": {"type": "string", "description": "実行ディレクトリの絶対パス"},
+                "command": {"type": "string", "description": "実行するシェル（bash -c）"},
+                "timeout": {"type": "integer", "description": "タイムアウト秒（1-300）", "default": 120},
+            },
+            "required": ["directory", "command"],
+        },
+    },
+    {
+        "name": "list_bootstrap",
+        "description": "再起動時再実行の一覧を返す。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "remove_bootstrap",
+        "description": "再起動時再実行を1件削除する。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "bootstrapのID（b1等）"}},
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "run_bootstrap",
+        "description": "再起動時再実行を今すぐ全部実行する。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def handle_request(msg: dict):
+    """1件の JSON-RPC メッセージを処理する。通知なら None を返す。"""
+    if not isinstance(msg, dict):
+        return None
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    is_notification = "id" not in msg
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": SERVER_NAME, "version": VERSION},
+        }}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        if name == "install_packages":
+            result = do_install(arguments)
+        elif name == "detect_package_manager":
+            result = do_detect(arguments)
+        elif name == "run_shell":
+            result = do_shell(arguments)
+        elif name == "add_bootstrap":
+            try:
+                entry = add_bootstrap(
+                    str(arguments.get("directory") or ""),
+                    str(arguments.get("command") or ""),
+                    int(arguments.get("timeout", 120)),
+                )
+                result = _ok(f"登録: {entry['id']}\n$ {entry['command']}\n(cwd={entry['directory']})")
+            except (ValueError, TypeError) as error:
+                result = _err(str(error))
+        elif name == "list_bootstrap":
+            try:
+                entries = load_bootstrap()
+                if not entries:
+                    result = _ok("登録はありません。")
+                else:
+                    lines = [f"{e.get('id')}: $ {e.get('command')} (cwd={e.get('directory')})" for e in entries]
+                    result = _ok("\n".join(lines))
+            except ValueError as error:
+                result = _err(str(error))
+        elif name == "remove_bootstrap":
+            try:
+                ok = remove_bootstrap(str(arguments.get("id") or ""))
+                result = _ok("削除しました。") if ok else _err("IDが見つかりません。")
+            except ValueError as error:
+                result = _err(str(error))
+        elif name == "run_bootstrap":
+            try:
+                results = run_bootstrap_now()
+                if not results:
+                    result = _ok("登録はありません。")
+                else:
+                    lines = [(f"[ok] {r['id']}" if r["ok"] else f"[ng] {r['id']}") + f"\n{r['output']}"
+                             for r in results]
+                    text = "\n\n".join(lines)
+                    if any(not r["ok"] for r in results):
+                        result = {"content": [{"type": "text", "text": f"エラー: {text}"}], "isError": True}
+                    else:
+                        result = _ok(text)
+            except ValueError as error:
+                result = _err(str(error))
+        else:
+            return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32602, "message": f"未知のツール: {name}"}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+    if method and method.startswith("notifications/"):
+        return None
+    if is_notification:
+        return None
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"未対応: {method}"}}
+
+
+def serve() -> None:
+    # pod再起動のたびに再実行。initialize を待たせないよう裏で走らせる。
+    # PACKAGE_INSTALL_NO_BOOTSTRAP=1 で抑止。
+    if os.environ.get("PACKAGE_INSTALL_NO_BOOTSTRAP") != "1":
+        import threading
+        threading.Thread(target=_bootstrap_autorun, daemon=True).start()
+    stdin = sys.stdin
+    stdout = sys.stdout
+    for line in stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        try:
+            resp = handle_request(msg)
+        except Exception as error:  # noqa: BLE001 - プロトコルを壊さない
+            print(f"package-install error: {error}", file=sys.stderr)
+            if "id" in msg:
+                resp = {"jsonrpc": "2.0", "id": msg.get("id"),
+                        "error": {"code": -32603, "message": str(error)[:200]}}
+            else:
+                resp = None
+        if resp is not None:
+            stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            stdout.flush()
+
+
+def main(argv: list[str]) -> int:
+    if "--version" in argv or "-V" in argv:
+        print(f"{SERVER_NAME} {VERSION}")
+        return 0
+    if "--list" in argv:
+        print(json.dumps({"tools": TOOLS}, ensure_ascii=False, indent=2))
+        return 0
+    if "--selftest" in argv:
+        # プロトコルの疎通だけ確認する（外部コマンドは実行しない）。
+        for m in [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        ]:
+            print(json.dumps(handle_request(m), ensure_ascii=False))
+        return 0
+    if "--bootstrap-run" in argv:
+        for r in run_bootstrap_now():
+            mark = "ok" if r["ok"] else "ng"
+            print(f"[{mark}] {r['id']}\n{r['output']}")
+        return 0
+    serve()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
