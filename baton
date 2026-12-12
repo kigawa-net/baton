@@ -4840,6 +4840,12 @@ INDEX_HTML = r"""<!doctype html>
   #sched-detail, dialog#config-detail[open] { border-top:1px solid var(--line); background:var(--panel); padding:12px 16px; display:grid; gap:8px; }
   dialog#config-detail:not([open]) { display:none; }
   dialog#config-detail[open] { position:fixed; inset:0; margin:auto; width:min(560px, 92vw); height:fit-content; max-height:82vh; overflow:auto; border:1px solid var(--line); border-radius:10px; padding:18px 20px; gap:10px; z-index:200; }
+  #config-detail .cfgtabs { display:flex; gap:4px; flex-wrap:wrap; border-bottom:1px solid var(--line); padding-bottom:6px; position:sticky; top:22px; background:var(--panel); z-index:1; }
+  #config-detail .cfgtab { width:auto; padding:4px 12px; border:1px solid var(--line); border-radius:999px; background:none; color:var(--muted); font-size:12px; }
+  #config-detail .cfgtab.on { color:var(--text, inherit); border-color:var(--accent); background:var(--input); }
+  #config-detail .cfgpane { display:grid; gap:8px; }
+  #config-detail .cfgpane[hidden] { display:none; }
+  #config-detail h4 { margin:10px 0 0; font-size:12px; color:var(--accent); border-bottom:1px solid var(--line); padding-bottom:2px; }
   dialog#config-detail::backdrop { background:rgba(0,0,0,.55); }
   #sched-detail h3, #config-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; position:sticky; top:-18px; background:var(--panel); padding:4px 0; }
   #sched-detail h3 button, #config-detail h3 button { width:auto; }
@@ -5199,41 +5205,63 @@ INDEX_HTML = r"""<!doctype html>
 
     <dialog id="config-detail">
       <h3><span>⚙ 設定</span><button id="config-close" class="secondary">閉じる</button></h3>
-      <label>待ち受けアドレス（変更は再起動後に反映）</label>
-      <input id="cfg-host" placeholder="127.0.0.1">
-      <label>待ち受けポート（変更は再起動後に反映）</label>
-      <input id="cfg-port" inputmode="numeric" placeholder="8788">
-      <label>既定ディレクトリ</label>
-      <input id="cfg-directory" placeholder="/home/kigawa/dev">
-      <label>API トークン（空のままなら変更しない）</label>
-      <input id="cfg-token" type="password" autocomplete="off" placeholder="未設定">
-      <label>認証メール（oauth2-proxy のメールヘッダーと照合）</label>
-      <input id="cfg-email" placeholder="account@example.com">
-      <label>CORS オリジン（カンマ区切り）</label>
-      <input id="cfg-cors" placeholder="https://example.com">
-      <label>自動アップデート用リポジトリ</label>
-      <input id="cfg-repo" placeholder="/home/kigawa/dev/kigawa-net/baton">
-      <label>既定モデル（新規セッション用。例: opencode/claude-sonnet。空ならOpenCode既定）</label>
-      <input id="cfg-model" placeholder="例: opencode/claude-sonnet">
-      <div class="schedrow">
-        <label class="check"><input id="cfg-auto" type="checkbox"> 自動アップデート</label>
-        <label>間隔（分） <input id="cfg-interval" inputmode="numeric" placeholder="60"></label>
+      <div class="cfgtabs" role="tablist">
+        <button type="button" class="cfgtab on" data-tab="basic" role="tab">基本</button>
+        <button type="button" class="cfgtab" data-tab="models" role="tab">モデル</button>
+        <button type="button" class="cfgtab" data-tab="accounts" role="tab">アカウント</button>
+        <button type="button" class="cfgtab" data-tab="mcp" role="tab">MCP</button>
+        <button type="button" class="cfgtab" data-tab="usage" role="tab">利用状況</button>
       </div>
-      <div class="schedrow">
-        <button id="config-save" class="secondary">保存</button>
-        <button id="config-restart" class="secondary">保存して再起動</button>
-      </div>
-      <div id="config-status" class="muted"></div>
-      <h3><span>モデル（許可リスト・無効化）</span><button id="models-reload" class="secondary">再読込</button></h3>
-      <div id="cfg-models" class="muted">読込中…</div>
-      <h3><span>アカウント（プロバイダ接続）</span><button id="accounts-reload" class="secondary">再読込</button></h3>
-      <div id="cfg-accounts" class="muted">読込中…</div>
-      <h3><span>MCPサーバー</span><button id="mcp-reload" class="secondary">再読込</button></h3>
-      <div id="cfg-mcp" class="muted">読込中…</div>
-      <h3><span>利用状況（この端末のみ）</span><button id="usage-reset" class="secondary">リセット</button></h3>
-      <div id="cfg-usage" class="muted">集計中…</div>
-      <h3><span>利用統計・上限（OpenCode）</span></h3>
-      <div id="cfg-ostats" class="ostats muted">集計中…</div>
+      <section class="cfgpane" data-pane="basic">
+        <h4>接続（変更は「保存して再起動」で反映）</h4>
+        <label>待ち受けアドレス</label>
+        <input id="cfg-host" placeholder="127.0.0.1">
+        <label>待ち受けポート</label>
+        <input id="cfg-port" inputmode="numeric" placeholder="8788">
+        <h4>アクセス制限</h4>
+        <label>API トークン（空のままなら変更しない）</label>
+        <input id="cfg-token" type="password" autocomplete="off" placeholder="未設定">
+        <label>認証メール（oauth2-proxy のメールヘッダーと照合）</label>
+        <input id="cfg-email" placeholder="account@example.com">
+        <label>CORS オリジン（カンマ区切り）</label>
+        <input id="cfg-cors" placeholder="https://example.com">
+        <h4>セッション</h4>
+        <label>既定ディレクトリ</label>
+        <input id="cfg-directory" placeholder="/home/kigawa/dev">
+        <label>既定モデル（新規セッション用。例: opencode/claude-sonnet。空ならOpenCode既定）</label>
+        <input id="cfg-model" placeholder="例: opencode/claude-sonnet">
+        <h4>自動アップデート</h4>
+        <label>リポジトリ</label>
+        <input id="cfg-repo" placeholder="/home/kigawa/dev/kigawa-net/baton">
+        <div class="schedrow">
+          <label class="check"><input id="cfg-auto" type="checkbox"> 自動アップデート</label>
+          <label>間隔（分） <input id="cfg-interval" inputmode="numeric" placeholder="60"></label>
+        </div>
+        <div class="schedrow">
+          <button id="config-save" class="secondary">保存</button>
+          <button id="config-restart" class="secondary">保存して再起動</button>
+        </div>
+        <div id="config-status" class="muted"></div>
+      </section>
+      <section class="cfgpane" data-pane="models" hidden>
+        <h3><span>モデル（許可リスト・無効化）</span><button id="models-reload" class="secondary">再読込</button></h3>
+        <div id="cfg-models" class="muted">読込中…</div>
+      </section>
+      <section class="cfgpane" data-pane="accounts" hidden>
+        <h3><span>アカウント（プロバイダ接続）</span><button id="accounts-reload" class="secondary">再読込</button></h3>
+        <div class="muted">追加・有効化・削除は、すべての OpenCode(pod)にまとめて反映します。</div>
+        <div id="cfg-accounts" class="muted">読込中…</div>
+      </section>
+      <section class="cfgpane" data-pane="mcp" hidden>
+        <h3><span>MCPサーバー</span><button id="mcp-reload" class="secondary">再読込</button></h3>
+        <div id="cfg-mcp" class="muted">読込中…</div>
+      </section>
+      <section class="cfgpane" data-pane="usage" hidden>
+        <h3><span>利用状況（この端末のみ）</span><button id="usage-reset" class="secondary">リセット</button></h3>
+        <div id="cfg-usage" class="muted">集計中…</div>
+        <h3><span>利用統計・上限（OpenCode）</span></h3>
+        <div id="cfg-ostats" class="ostats muted">集計中…</div>
+      </section>
     </dialog>
 
     <div id="sched-detail" style="display:none">
@@ -8900,7 +8928,7 @@ $("update-now").onclick = () => {
 function configStatus(text) { $("config-status").textContent = text || ""; }
 async function openConfig() {
   const dialog = $("config-detail");
-  if (!dialog.open) dialog.showModal();
+  if (!dialog.open) { dialog.showModal(); showConfigTab("basic"); }
   $("sched-detail").style.display = "none";
   try {
     configStatus("読み込み中…");
@@ -10890,6 +10918,19 @@ document.addEventListener("click", (event) => {
   if (menu.open && !menu.contains(event.target)) menu.open = false;
 });
 $("config-close").onclick = closeConfig;
+function showConfigTab(name) {
+  document.querySelectorAll("#config-detail .cfgtab").forEach((b) => {
+    const on = b.dataset.tab === name;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  });
+  document.querySelectorAll("#config-detail .cfgpane").forEach((pane) => {
+    pane.hidden = pane.dataset.pane !== name;
+  });
+}
+document.querySelectorAll("#config-detail .cfgtab").forEach((b) => {
+  b.addEventListener("click", () => showConfigTab(b.dataset.tab));
+});
 document.getElementById("config-detail").addEventListener("click", (event) => {
   // 背景クリックで閉じる（中身のクリックでは閉じない）。
   if (event.target.id === "config-detail") closeConfig();
