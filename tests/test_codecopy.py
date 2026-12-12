@@ -14,6 +14,7 @@ class CodeCopyTest(unittest.TestCase):
     def test_decorate(self):
         block = SOURCE[SOURCE.index(START) + len(START):SOURCE.index(END)]
         script = block + r'''
+async function main() {
 function check(name, actual, expected) {
   const a = JSON.stringify(actual);
   const e = JSON.stringify(expected);
@@ -21,9 +22,13 @@ function check(name, actual, expected) {
 }
 // minimal DOM stub
 const copied = [];
+const apiCalls = [];
+const statuses = [];
+let confirmed = [];
 function makeEl(tag) {
   return {
     tag, children: [], textContent: "", className: "", title: "", type: "", onclick: null,
+    disabled: false,
     querySelector(sel) {
       if (sel === "code") return this.children.find((c) => c.tag === "code") || null;
       return null;
@@ -35,13 +40,15 @@ function makeEl(tag) {
     insertBefore(node, ref) { this.children.unshift(node); },
   };
 }
-function makePre(codeText) {
+function makePre(codeText, lang) {
   const pre = makeEl("pre");
   const code = makeEl("code");
   code.textContent = codeText;
+  if (lang) code.className = "language-" + lang;
   pre.children.push(code);
   pre.querySelector = function (sel) {
-    if (sel === ":scope > .copybtn") return this.children.find((c) => c.className === "copybtn") || null;
+    if (sel === ":scope > .copybtn")
+      return this.children.find((c) => c.className.split(" ").includes("copybtn")) || null;
     if (sel === "code") return this.children.find((c) => c.tag === "code") || null;
     return null;
   };
@@ -49,22 +56,57 @@ function makePre(codeText) {
 }
 globalThis.document = { createElement: (tag) => makeEl(tag) };
 globalThis.copyMessage = (text, btn) => { copied.push(text); };
+globalThis.confirm = (msg) => { confirmed.push(msg); return true; };
+globalThis.api = async (path, opts) => { apiCalls.push([path, JSON.parse(opts.body)]); return {ok: true}; };
+globalThis.showExecResult = (data) => { globalThis.shown = data; };
+globalThis.setStatus = (t) => { statuses.push(t); };
+globalThis.fail = (e) => { statuses.push("fail:" + e); };
+globalThis.usageRecord = () => {};
+globalThis.usageRecordServer = () => {};
+globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+globalThis.state = { current: { id: "ses_1", directory: "/tmp/work" } };
 const box = makeEl("div");
-const pre1 = makePre("echo hi");
-const pre2 = makeEl("pre"); // no code child -> skipped
-box.children.push(pre1, pre2);
+const preShell = makePre("echo hi", "bash");
+const prePy = makePre("print(1)", "python");
+const prePlain = makePre("ls -la", "");
+const preNoCode = makeEl("pre"); // no code child -> skipped
+box.children.push(preShell, prePy, prePlain, preNoCode);
 decorateCodeBlocks(box);
-check("btn-added", pre1.children.filter((c) => c.className === "copybtn").length, 1);
-check("btn-label", pre1.children[0].textContent, "コピー");
-check("nocode-skipped", pre2.children.length, 0);
-pre1.children[0].onclick();
+const btnLabels = (pre) => pre.children
+  .filter((c) => c.className.split(" ").includes("copybtn"))
+  .map((c) => c.textContent);
+check("shell-labels", btnLabels(preShell), ["実行", "コピー"]);
+check("python-labels", btnLabels(prePy), ["コピー"]);
+check("plain-labels", btnLabels(prePlain), ["実行", "コピー"]);
+check("nocode-skipped", preNoCode.children.length, 0);
+// copy still works
+preShell.children[1].onclick();
 check("copies-code", copied, ["echo hi"]);
-decorateCodeBlocks(box); // idempotent
-check("no-dup", pre1.children.filter((c) => c.className === "copybtn").length, 1);
+// run posts to /exec with session directory
+await preShell.children[0].onclick();
+check("exec-path", apiCalls[0][0], "/exec");
+check("exec-command", apiCalls[0][1].command, "echo hi");
+check("exec-dir", apiCalls[0][1].directory, "/tmp/work");
+check("exec-shown", globalThis.shown.ok, true);
+// $ prompts are stripped
+const prePrompt = makePre("$ echo a\n$ echo b", "console");
+box.children.push(prePrompt);
+decorateCodeBlocks(box);
+await prePrompt.children[0].onclick();
+check("prompt-stripped", apiCalls[1][1].command, "echo a\necho b");
+// confirm dialog shows command and directory
+check("confirm-has-dir", confirmed[0].includes("/tmp/work"), true);
+check("confirm-has-cmd", confirmed[0].includes("echo hi"), true);
+// idempotent
+decorateCodeBlocks(box);
+check("no-dup", preShell.children.filter((c) => c.textContent === "実行").length, 1);
+check("no-dup-copy", preShell.children.filter((c) => c.textContent === "コピー").length, 1);
 decorateCodeBlocks(null);
 decorateCodeBlocks({});
 check("null-safe", true, true);
 console.log("codecopy OK");
+}
+main().then(() => {}, (e) => { console.error("async failed: " + (e && e.stack || e)); process.exit(1); });
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)

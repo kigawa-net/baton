@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.215"
+VERSION = "0.10.216"
 HOME = Path.home()
 
 
@@ -8700,6 +8700,13 @@ function decorateCodeBlocks(container) {
     if (pre.querySelector(":scope > .copybtn")) continue;
     const code = pre.querySelector("code");
     if (!code) continue;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copybtn";
+    btn.textContent = "コピー";
+    btn.title = "コードをコピー";
+    btn.onclick = () => copyMessage(code.textContent, btn);
+    pre.insertBefore(btn, pre.firstChild);
     if (CODE_RUN_LANGS.indexOf(codeBlockLanguage(code)) >= 0) {
       const run = document.createElement("button");
       run.type = "button";
@@ -8709,13 +8716,6 @@ function decorateCodeBlocks(container) {
       run.onclick = () => runCodeBlock(code.textContent, run);
       pre.insertBefore(run, pre.firstChild);
     }
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "copybtn";
-    btn.textContent = "コピー";
-    btn.title = "コードをコピー";
-    btn.onclick = () => copyMessage(code.textContent, btn);
-    pre.insertBefore(btn, pre.firstChild);
   }
 }
 async function runCodeBlock(command, button) {
@@ -8820,6 +8820,15 @@ async function answerQuestion(callID, label, button, qindex) {
     setBoxEnabled(true);
   }
 }
+function showExecResult(data) {
+  $("exec-cmd").textContent = "$ " + data.command + "  （" + shortDir(data.directory) + ")";
+  $("exec-exit").textContent = "exit " + data.exit;
+  const out = (data.stdout || "") + (data.stderr ? "\n[stderr]\n" + data.stderr : "")
+    + (data.truncated ? "\n…（省略）" : "");
+  $("exec-out").textContent = out || "(出力なし)";
+  setStatus("実行しました（exit " + data.exit + "）");
+  document.getElementById("exec-dialog").showModal();
+}
 async function runCommand(text) {
   const command = text.replace(/^\s*\/run(\s+|$)/, "");
   if (!command.trim()) {
@@ -8844,13 +8853,7 @@ async function runCommand(text) {
       state.histDraft = "";
       renderRecent(state.hist);
     }
-    $("exec-cmd").textContent = "$ " + data.command + "  （" + shortDir(data.directory) + ")";
-    $("exec-exit").textContent = "exit " + data.exit;
-    const out = (data.stdout || "") + (data.stderr ? "\n[stderr]\n" + data.stderr : "")
-      + (data.truncated ? "\n…（省略）" : "");
-    $("exec-out").textContent = out || "(出力なし)";
-    setStatus("実行しました（exit " + data.exit + "）");
-    document.getElementById("exec-dialog").showModal();
+    showExecResult(data);
   } catch (error) {
     fail(error);
   } finally {
@@ -11601,6 +11604,10 @@ function connectTerm() {
     termStatus("接続済み");
     $("term-conn").textContent = "切断";
     sendTermResize();
+    // 表示直後はレイアウト・フォントが確定前で fit がずれることがある。
+    // PTY の列数と表示幅がずれると readline の折り返しが壊れて入力が
+    // 二重に見えるため、少し待ってから送り直す。
+    setTimeout(sendTermResize, 300);
   };
   ws.onmessage = (event) => {
     if (typeof event.data === "string") return;
@@ -11658,6 +11665,8 @@ async function openTerm() {
   termUI.fit.fit();
   if (!termConnected()) connectTerm();
   else sendTermResize();
+  // 再表示直後はコンテナ幅が確定前で fit がずれることがあるため送り直す。
+  setTimeout(sendTermResize, 300);
   termUI.term.focus();
 }
 async function toggleTerminal() {
@@ -11700,6 +11709,14 @@ function refitTerminal() {
   termResizeTimer = setTimeout(sendTermResize, 150);
 }
 window.addEventListener("resize", refitTerminal);
+// ウィンドウ以外の幅変化（サイドバー・回転・キーボード）でも追従する。
+if (typeof ResizeObserver !== "undefined") {
+  try {
+    const termObserver = new ResizeObserver(() => refitTerminal());
+    // openTerm より前でも $ は定義済み。要素が無ければ何もしない。
+    if ($("term")) termObserver.observe($("term"));
+  } catch (error) {}
+}
 // スマホのキーボード表示は window の resize が来ないことがある。
 if (window.visualViewport) window.visualViewport.addEventListener("resize", refitTerminal);
 // --- ファイル編集 ---
