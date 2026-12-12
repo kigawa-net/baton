@@ -168,5 +168,32 @@ def urllib_quote(s):
     return urllib.parse.quote(s, safe="")
 
 
+
+class BackendsStatusTest(unittest.TestCase):
+    def test_single_connection_without_file(self):
+        with mock.patch.object(baton, "load_backends", return_value=None), \
+                mock.patch.object(baton, "read_service", return_value=("http://x", "u", "p")), \
+                mock.patch.object(baton, "_oc_request_to", return_value={"version": "2.3.0", "hostname": "h"}):
+            out = baton.backends_status()
+        self.assertEqual(len(out["backends"]), 1)
+        self.assertTrue(out["backends"][0]["ok"])
+        self.assertTrue(out["backends"][0]["default"])
+
+    def test_down_backend_reports_error(self):
+        cfg = {"default": "a", "order": ["a", "b"],
+               "backends": {"a": {"name": "a", "url": "http://a"}, "b": {"name": "b", "url": "http://b", "directories": ["/d"]}}}
+
+        def fake(conn, *a, **k):
+            if conn[0] == "http://b":
+                raise baton.RelayError("down", 503)
+            return {"version": "1"}
+        with mock.patch.object(baton, "load_backends", return_value=cfg), \
+                mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            out = baton.backends_status()["backends"]
+        self.assertTrue(out[0]["ok"])
+        self.assertFalse(out[1]["ok"])
+        self.assertEqual(out[1]["directories"], ["/d"])
+
+
 if __name__ == "__main__":
     unittest.main()

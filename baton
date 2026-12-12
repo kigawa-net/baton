@@ -417,6 +417,29 @@ def opencode_health():
         return {"ok": False, "error": str(error)}
 
 
+def backends_status():
+    """接続先(バックエンド)ごとの状態。設定ファイルが無ければ単一接続として 1 件返す。"""
+    cfg = load_backends()
+    entries = ([(n, cfg["backends"][n]) for n in cfg["order"]] if cfg
+               else [("main", {"name": "main"})])
+    default = cfg["default"] if cfg else "main"
+    out = []
+    for name, backend in entries:
+        item = {"name": name, "default": name == default,
+                "directories": list(backend.get("directories") or []), "url": "", "ok": False}
+        try:
+            conn = backend_conn(backend)
+            item["url"] = conn[0]
+            data = _oc_request_to(conn, "GET", "/api/info", None, 5)
+            item["ok"] = True
+            item["version"] = (data or {}).get("version")
+            item["host"] = (data or {}).get("hostname")
+        except RelayError as error:
+            item["error"] = str(error)[:200]
+        out.append(item)
+    return {"backends": out}
+
+
 # OpenCode の集計 API は重い（10秒前後）。取得中は同じ OpenCode への別
 # リクエストも待たされるので、結果をキャッシュして古い値も先に返す
 # （stale-while-revalidate）。初回だけ取得を待つ。
@@ -5207,6 +5230,7 @@ INDEX_HTML = r"""<!doctype html>
       <h3><span>⚙ 設定</span><button id="config-close" class="secondary">閉じる</button></h3>
       <div class="cfgtabs" role="tablist">
         <button type="button" class="cfgtab on" data-tab="basic" role="tab">基本</button>
+        <button type="button" class="cfgtab" data-tab="backends" role="tab">接続先</button>
         <button type="button" class="cfgtab" data-tab="models" role="tab">モデル</button>
         <button type="button" class="cfgtab" data-tab="accounts" role="tab">アカウント</button>
         <button type="button" class="cfgtab" data-tab="mcp" role="tab">MCP</button>
@@ -5242,6 +5266,11 @@ INDEX_HTML = r"""<!doctype html>
           <button id="config-restart" class="secondary">保存して再起動</button>
         </div>
         <div id="config-status" class="muted"></div>
+      </section>
+      <section class="cfgpane" data-pane="backends" hidden>
+        <h3><span>接続先（OpenCode）</span><button id="backends-reload" class="secondary">再読込</button></h3>
+        <div class="muted">新規セッションは、作業ディレクトリが一致する接続先に作られます。一致しなければ「既定」です。</div>
+        <div id="cfg-backends" class="muted">読込中…</div>
       </section>
       <section class="cfgpane" data-pane="models" hidden>
         <h3><span>モデル（許可リスト・無効化）</span><button id="models-reload" class="secondary">再読込</button></h3>
@@ -10918,7 +10947,40 @@ document.addEventListener("click", (event) => {
   if (menu.open && !menu.contains(event.target)) menu.open = false;
 });
 $("config-close").onclick = closeConfig;
+async function loadBackends() {
+  const box = $("cfg-backends");
+  try {
+    const data = await api("/backends");
+    box.textContent = "";
+    box.className = "";
+    for (const b of data.backends || []) {
+      const card = document.createElement("div");
+      card.className = "cfgsec";
+      const head = document.createElement("div");
+      head.textContent = (b.ok ? "● " : "○ ") + b.name + (b.default ? "（既定）" : "");
+      head.style.color = b.ok ? "var(--accent)" : "var(--danger)";
+      const info = document.createElement("div");
+      info.className = "muted";
+      info.textContent = b.ok
+        ? `${b.url} ・ v${b.version || "?"}${b.host ? " ・ " + b.host : ""}`
+        : `${b.url || "(接続先未設定)"} ・ 接続できません: ${b.error || ""}`;
+      card.append(head, info);
+      if ((b.directories || []).length) {
+        const dirs = document.createElement("div");
+        dirs.className = "muted";
+        dirs.textContent = "対象: " + b.directories.join(", ");
+        card.append(dirs);
+      }
+      box.append(card);
+    }
+  } catch (error) {
+    box.textContent = "読み込めませんでした: " + (error.message || error);
+  }
+}
+$("backends-reload").onclick = loadBackends;
+
 function showConfigTab(name) {
+  if (name === "backends") loadBackends();
   document.querySelectorAll("#config-detail .cfgtab").forEach((b) => {
     const on = b.dataset.tab === name;
     b.classList.toggle("on", on);
@@ -12309,6 +12371,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/config":
                 self.send_payload(200, self.get_config_route())
+                return
+            if path == "/backends":
+                self.send_payload(200, backends_status())
                 return
             parts = path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
