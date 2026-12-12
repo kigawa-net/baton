@@ -35,6 +35,7 @@ class BackendsTest(unittest.TestCase):
         self.calls = []
         self.owner = {}   # session id -> backend url
         self.lists = {}   # url -> list of pages
+        self.creds = {}
 
         def fake(conn, method, path, body=None, timeout=1):
             url = conn[0] if conn else "http://main"
@@ -52,6 +53,14 @@ class BackendsTest(unittest.TestCase):
                 if i + 1 < len(pages):
                     out["cursor"] = {"next": str(i + 1)}
                 return out
+            if base == "/api/credential" and method == "GET":
+                return {"data": self.creds.setdefault(url, [])}
+            if base == "/api/credential" and method == "POST":
+                n = len(self.creds.setdefault(url, [])) + 1
+                self.creds[url].append({"id": "c%s_%d" % (url[-2], n), "integrationID": body["integrationID"], "label": body["label"]})
+                return {"data": self.creds[url][-1]}
+            if base.startswith("/api/credential/"):
+                return {"data": {"ok": True}}
             if base == "/api/session/active":
                 return {"data": {("act-" + url): {}}}
             if base == "/api/session" and method == "POST":
@@ -102,6 +111,25 @@ class BackendsTest(unittest.TestCase):
         self.assertEqual(baton.backend_conn({"name": "x", "url": "http://x", "password_file": str(pf)})[2], "secret")
         pf.write_text(json.dumps({"password": "j"}), encoding="utf-8")
         self.assertEqual(baton.backend_conn({"name": "x", "url": "http://x", "password_file": str(pf)})[2], "j")
+
+    def test_credential_add_fans_out_to_all(self):
+        baton.oc_request("POST", "/api/credential", {"integrationID": "opencode", "label": "Personal", "value": {}})
+        posts = [c for c in self.calls if c[1] == "POST" and c[2] == "/api/credential"]
+        self.assertEqual({c[0] for c in posts}, {"http://main", "http://b:1", "http://c:1"})
+
+    def test_credential_activate_and_delete_follow_by_label(self):
+        for url in ("http://main", "http://b:1", "http://c:1"):
+            self.creds[url] = [{"id": "id-" + url.split("//")[1].replace(":", "_"), "integrationID": "opencode", "label": "Personal"}]
+        self.calls.clear()
+        baton.oc_request("POST", "/api/credential/id-main/activate")
+        acts = [c for c in self.calls if c[1] == "POST" and c[2].endswith("/activate")]
+        self.assertEqual({c[2] for c in acts},
+                         {"/api/credential/id-main/activate", "/api/credential/id-b_1/activate",
+                          "/api/credential/id-c_1/activate"})
+        self.calls.clear()
+        baton.oc_request("DELETE", "/api/credential/id-main")
+        dels = [c for c in self.calls if c[1] == "DELETE"]
+        self.assertEqual(len(dels), 3)
 
     def test_other_paths_go_default(self):
         self.assertEqual(baton.oc_request("GET", "/api/config")["data"], "http://main")

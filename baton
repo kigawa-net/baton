@@ -299,12 +299,60 @@ def _merge_active(cfg, timeout):
     return {"data": merged}
 
 
+_CREDENTIAL_PATH_RE = re.compile(r"^/api/credential(?:/([^/]+?)(/activate)?)?$")
+
+
+def _credential_key(item):
+    return (item.get("integrationID"), item.get("label"))
+
+
+def _credential_fanout(cfg, method, base, body, timeout):
+    """アカウント(認証情報)の追加・有効化・削除を、全バックエンドに反映する（まとめてログイン）。
+
+    pod ごとに DB が別なので、認証情報も別々になる。ID は pod ごとに違うため、
+    default の (integrationID, label) で、他のバックエンドの同じアカウントを探す。
+    default の結果を返す。他のバックエンドの失敗は、標準エラーに出すだけで止めない。"""
+    default = cfg["default"]
+    default_conn = backend_conn(cfg["backends"][default])
+    match = _CREDENTIAL_PATH_RE.match(base)
+    cred_id, activate = (match.group(1), match.group(2)) if match else (None, None)
+    target_key = None
+    if cred_id:
+        listing = (_oc_request_to(default_conn, "GET", "/api/credential", None, timeout) or {}).get("data") or []
+        for item in listing:
+            if isinstance(item, dict) and item.get("id") == cred_id:
+                target_key = _credential_key(item)
+    result = _oc_request_to(default_conn, method, base, body, timeout)
+    for name in cfg["order"]:
+        if name == default:
+            continue
+        try:
+            conn = backend_conn(cfg["backends"][name])
+            if not cred_id:  # 追加
+                _oc_request_to(conn, method, base, body, timeout)
+                continue
+            if target_key is None:
+                continue
+            listing = (_oc_request_to(conn, "GET", "/api/credential", None, timeout) or {}).get("data") or []
+            for item in listing:
+                if isinstance(item, dict) and _credential_key(item) == target_key:
+                    _oc_request_to(conn, method, "/api/credential/" + str(item["id"]) + (activate or ""),
+                                   body, timeout)
+        except RelayError as error:
+            print(f"baton: credential sync to {name} failed: {error}", file=sys.stderr)
+    return result
+
+
 def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
     """OpenCode の HTTP API を呼ぶ。バックエンドが複数あれば振り分ける。"""
     cfg = load_backends()
     if not cfg:
         return _oc_request_to(None, method, path, body, timeout)
     base = path.split("?", 1)[0]
+    if len(cfg["order"]) > 1 and _CREDENTIAL_PATH_RE.match(base) and (
+            (method == "POST" and (base == "/api/credential" or base.endswith("/activate")))
+            or (method == "DELETE" and base != "/api/credential")):
+        return _credential_fanout(cfg, method, base, body, timeout)
     if method == "GET" and base == "/api/session":
         return _merge_session_lists(cfg, method, path, body, timeout)
     if method == "GET" and base == "/api/session/active":
