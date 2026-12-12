@@ -5867,10 +5867,19 @@ function lastSeg(path) {
   const parts = String(path || "").split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1] : "";
 }
-function projectKeyOf(session, byId, repOf) {
-  const pid = (session.projectID && byId[session.projectID]) ? session.projectID : null;
-  if (!pid) return "__other";
-  return (repOf && repOf[pid]) || pid;
+function normDir(path) {
+  if (!path) return "";
+  const s = String(path || "");
+  if (s === "/") return "/";
+  return s.replace(/\/+$/, "");
+}
+function projectKeyOf(session, byId, repOf, dirMap) {
+  const pid = (session && session.projectID && byId[session.projectID]) ? session.projectID : null;
+  if (pid) return (repOf && repOf[pid]) || pid;
+  const dir = normDir(session && session.directory);
+  if (dir && dirMap && dirMap[dir]) return dirMap[dir];
+  if (dir) return "d:" + dir;
+  return "__other";
 }
 function groupSessions(sessions, projects, order) {
   const byId = {};
@@ -5889,18 +5898,43 @@ function groupSessions(sessions, projects, order) {
   };
   (order || []).forEach(consider);
   for (const p of projects || []) if (!(p.id in repOf)) consider(p.id);
+  // projectID が不明でも directory が一致すれば既存プロジェクトに寄せる。
+  // それでも合わなければ directory ごとに分けて「その他」にまとめない。
+  const dirMap = {};
+  for (const pid of Object.keys(byId)) {
+    const rep = (repOf && repOf[pid]) || pid;
+    const d = normDir(byId[pid] && byId[pid].directory);
+    if (d && !dirMap[d]) dirMap[d] = rep;
+  }
   const groups = [];
   const index = {};
   for (const s of sessions || []) {
-    const pid = projectKeyOf(s, byId, repOf);
+    const pid = projectKeyOf(s, byId, repOf, dirMap);
     if (!index[pid]) {
       const p = byId[pid];
-      index[pid] = {
-        id: pid,
-        name: p ? (p.name || lastSeg(p.directory) || pid) : "その他",
-        directory: p ? (p.directory || "") : "",
-        sessions: [],
-      };
+      if (p) {
+        index[pid] = {
+          id: pid,
+          name: p.name || lastSeg(p.directory) || pid,
+          directory: p.directory || "",
+          sessions: [],
+        };
+      } else if (typeof pid === "string" && pid.startsWith("d:")) {
+        const dir = pid.slice(2);
+        index[pid] = {
+          id: pid,
+          name: lastSeg(dir) || dir,
+          directory: dir,
+          sessions: [],
+        };
+      } else {
+        index[pid] = {
+          id: pid,
+          name: "その他",
+          directory: "",
+          sessions: [],
+        };
+      }
       groups.push(index[pid]);
     }
     index[pid].sessions.push(s);
@@ -6394,7 +6428,7 @@ function renderSessions() {
     header.setAttribute("tabindex", "0");
     header.setAttribute("aria-expanded", String(!collapsed));
     header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running));
-    if (group.id !== "__other") {
+    if (group.id !== "__other" && !String(group.id || "").startsWith("d:")) {
       header.draggable = true;
       header.addEventListener("dragstart", (event) => {
         event.dataTransfer.setData("text/plain", group.id);
