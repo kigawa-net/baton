@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import os
 import struct
+import sys
 import unittest
 from pathlib import Path
 
@@ -222,6 +223,164 @@ class RelayTest(unittest.TestCase):
             except OSError:
                 pass
             thread.join(timeout=3)
+
+    def test_probe_reply_order_preserved(self):
+        # gh（termenv）の起動時プローブ相当: OSC 11 照会と DSR を送り、
+        # 返事の1件目が OSC・2件目が CPR であることを確かめる。
+        # 順序が崩れて CPR が先に届くと、gh は残った ESC] を読んで
+        # "unexpected escape sequence from terminal" で対話が死ぬ。
+        # 中継は xterm.js の返事（別フレームで届く2件）を順序どおり PTY へ書くこと。
+        import select as select_mod
+        import socket
+        import tempfile
+        import threading
+        import time
+
+        child_code = r'''
+import os, select, termios
+
+def read_byte(fd, timeout=5.0):
+    r, _, _ = select.select([fd], [], [], timeout)
+    if not r:
+        raise TimeoutError("timeout")
+    data = os.read(fd, 1)
+    if not data:
+        raise EOFError("eof")
+    return data
+
+def read_response(fd):
+    b = read_byte(fd)
+    while b != b"\x1b":
+        b = read_byte(fd)
+    out = b + read_byte(fd)
+    is_osc = out[1:2] == b"]"
+    if out[1:2] not in (b"[", b"]"):
+        raise ValueError("bad introducer: %r" % out)
+    while True:
+        c = read_byte(fd)
+        out += c
+        if is_osc:
+            if c == b"\x07" or out.endswith(b"\x1b"):
+                return out, True
+        else:
+            if c == b"R":
+                return out, False
+        if len(out) > 25:
+            raise ValueError("too long: %r" % out)
+
+def main():
+    fd = 0
+    attr = termios.tcgetattr(fd)
+    raw = termios.tcgetattr(fd)
+    raw[3] &= ~(termios.ECHO | termios.ICANON)
+    raw[6][termios.VMIN] = 1
+    raw[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, raw)
+    try:
+        os.write(1, b"\x1b]11;?\x1b\\")
+        os.write(1, b"\x1b[6n")
+        first, first_osc = read_response(fd)
+        if not first_osc:
+            os.write(1, ("PROBE-FAIL:first-was-cpr:%r\n" % first).encode())
+            return
+        second, second_osc = read_response(fd)
+        if second_osc or not second.endswith(b"R"):
+            os.write(1, ("PROBE-FAIL:second-bad:%r\n" % second).encode())
+            return
+        os.write(1, b"PROBE-OK\n")
+    except Exception as e:  # noqa: BLE001 - 診断を出すだけ
+        try:
+            os.write(1, ("PROBE-FAIL:%r\n" % e).encode())
+        except OSError:
+            pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, attr)
+
+main()
+'''
+
+        def decode_server_frames(buf):
+            frames = []
+            pos = 0
+            while len(buf) - pos >= 2:
+                length = buf[pos + 1] & 0x7F
+                head = 2
+                if length == 126:
+                    if len(buf) - pos < 4:
+                        break
+                    length = struct.unpack(">H", buf[pos + 2:pos + 4])[0]
+                    head = 4
+                elif length == 127:
+                    if len(buf) - pos < 10:
+                        break
+                    length = struct.unpack(">Q", buf[pos + 2:pos + 10])[0]
+                    head = 10
+                if len(buf) - pos < head + length:
+                    break
+                frames.append((buf[pos] & 0x0F, buf[pos + head:pos + head + length]))
+                pos += head + length
+            return frames, buf[pos:]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            child_path = os.path.join(tmp, "prober.py")
+            with open(child_path, "w", encoding="utf-8") as f:
+                f.write(child_code)
+            srv, cli = socket.socketpair()
+            real_spawn = baton.spawn_pty
+            baton.spawn_pty = lambda directory, argv, cols=80, rows=24: real_spawn(
+                tmp, [sys.executable, child_path]
+            )
+            thread = threading.Thread(
+                target=baton.run_terminal_session, args=(srv, tmp, 80, 24), daemon=True
+            )
+            verdict = None
+            try:
+                thread.start()
+                cli.settimeout(1)
+                pending = b""
+                out_buf = b""
+                replied_osc = False
+                replied_cpr = False
+                deadline = time.time() + 15
+                while time.time() < deadline and verdict is None:
+                    try:
+                        chunk = cli.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    pending += chunk
+                    frames, pending = decode_server_frames(pending)
+                    for opcode, payload in frames:
+                        if opcode != 0x2:
+                            continue
+                        out_buf += payload
+                        if b"PROBE-OK" in out_buf:
+                            verdict = "OK"
+                            break
+                        if b"PROBE-FAIL" in out_buf:
+                            verdict = out_buf.decode("utf-8", "replace")[-200:]
+                            break
+                        # xterm.js 相当: 照会への返事を、来た順に別フレームで返す。
+                        if not replied_osc and b"\x1b]11;?" in out_buf:
+                            cli.sendall(masked_frame(
+                                0x2, b"\x1b]11;rgb:0000/0000/0000\x1b\\"))
+                            replied_osc = True
+                        if not replied_cpr and b"\x1b[6n" in out_buf:
+                            cli.sendall(masked_frame(0x2, b"\x1b[1;1R"))
+                            replied_cpr = True
+                self.assertEqual(verdict, "OK", verdict)
+            finally:
+                baton.spawn_pty = real_spawn
+                try:
+                    cli.close()
+                except OSError:
+                    pass
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":

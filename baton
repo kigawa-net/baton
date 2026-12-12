@@ -4196,6 +4196,28 @@ def set_winsize(fd, cols, rows):
         "HHHH", max(1, rows), max(1, cols), 0, 0))
 
 
+def write_all(fd, data):
+    """fd に data を全部書く。master はノンブロッキングなので、EAGAIN や
+    短縮書き込み（戻り値 < len）を select で待って続ける。対話プロンプトの
+    応答（カーソル位置・色問い合わせの返事）や大きな貼り付けが欠けると、
+    gh のような全画面プロンプトが壊れるため。書き切ったら True。"""
+    view = memoryview(bytes(data))
+    while view:
+        try:
+            written = os.write(fd, view)
+        except BlockingIOError:
+            written = 0
+        except OSError:
+            return False
+        if written:
+            view = view[written:]
+            continue
+        _, writable, _ = select.select([], [fd], [], 10)
+        if not writable:
+            return False
+    return True
+
+
 def spawn_pty(directory, argv=None, cols=80, rows=24):
     """PTY 付きでシェルを起動する。戻り値は (master_fd, pid)。"""
     target = validate_directory(directory)
@@ -4228,14 +4250,31 @@ def run_terminal_session(sock, directory, cols=80, rows=24):
     buf = b""
     try:
         while True:
-            waiting, _, _ = select.select([sock, master], [], [], 30)
-            if not waiting:
-                # 誰も喋らないときは ping で生存確認する。
-                try:
-                    sock.sendall(ws_encode(0x9, b"baton"))
-                except OSError:
-                    break
+            if buf:
+                # 前回の recv で複数フレームが届いた残り。select を待たずに
+                # 先に処理する。ここで select に回ると、次の入力・出力まで
+                # 最大30秒止まり、対話プロンプトの応答（gh の背景色・カーソル
+                # 位置の返事など）が遅れて壊れる。
+                waiting = [sock]
             else:
+                waiting, _, _ = select.select([sock, master], [], [], 30)
+                if not waiting:
+                    # 誰も喋らないときは ping で生存確認する。
+                    try:
+                        sock.sendall(ws_encode(0x9, b"baton"))
+                    except OSError:
+                        break
+                    # 子が死んでいたら残りを流して抜ける（下の共通処理へ）。
+                    waiting = []
+                if not waiting and not buf:
+                    try:
+                        done, _ = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        done = pid
+                    if done:
+                        break
+                    continue
+            if waiting:
                 # PTY の出力を先に流す。以前はここでクライアント入力を
                 # 無条件に待っていたため、コマンド結果が次のキー入力まで
                 # 配送されず、ターミナルが固まったように見えていた。
@@ -4289,9 +4328,7 @@ def run_terminal_session(sock, directory, cols=80, rows=24):
                                 except OSError:
                                     pass
                     elif opcode == 0x2:
-                        try:
-                            os.write(master, payload)
-                        except OSError:
+                        if not write_all(master, payload):
                             break
             # 子が死んでいたら残りを流して抜ける。
             try:
