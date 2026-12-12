@@ -126,6 +126,23 @@ class BackendsTest(unittest.TestCase):
         dels = {c[2] for c in self.calls if c[1] == "DELETE"}
         self.assertEqual(dels, {"/api/credential/old-m", "/api/credential/old-b"})
 
+    def test_sync_adds_missing_key_credentials_only(self):
+        k = {"type": "key", "key": "K"}
+        self.creds["http://main"] = [
+            {"id": "m1", "integrationID": "opencode", "label": "Personal", "active": True, "value": k},
+            {"id": "m2", "integrationID": "recl", "label": "oauth", "active": True, "value": {"type": "oauth"}},
+            {"id": "m3", "integrationID": "x", "label": "has", "active": False, "value": k},
+        ]
+        self.creds["http://b:1"] = [{"id": "b1", "integrationID": "x", "label": "has", "active": False}]
+        self.creds["http://c:1"] = [{"id": "c1", "integrationID": "opencode", "label": "Other", "active": True}]
+        n = baton.sync_credentials()
+        posts = [(c[0], c[2]) for c in self.calls if c[1] == "POST" and c[2] == "/api/credential"]
+        # b: Personal の 1 件、c: Personal と has の 2 件。OAuth(recl)は複製しない。
+        self.assertEqual(n, 3)
+        self.assertEqual(sorted(u for u, _ in posts), ["http://b:1", "http://c:1", "http://c:1"])
+        # 2 回目は、追加済みなので何もしない
+        self.assertEqual(baton.sync_credentials(), 0)
+
     def test_credential_activate_and_delete_follow_by_label(self):
         for url in ("http://main", "http://b:1", "http://c:1"):
             self.creds[url] = [{"id": "id-" + url.split("//")[1].replace(":", "_"), "integrationID": "opencode", "label": "Personal"}]
