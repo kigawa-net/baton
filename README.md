@@ -11,7 +11,8 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - 実行中の操作の停止（ヘッダーの「停止」ボタン。セッション選択中は常に押せる。実行中と判定できないときは確認してから送る。v0.10.111）。実行中の表示バーにも「停止」ボタンを出す
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
 
-OpenCode の共有サービス（`~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
+OpenCode の共有サービス（`$XDG_STATE_HOME/opencode/service.json`、未設定時は
+`~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
 追加の依存は Python 3 の標準ライブラリしか使いません。
 
 ## インストール
@@ -47,7 +48,9 @@ python3 baton --help
 
 ## 設定
 
-`~/.config/baton/baton.json`
+`~/.config/baton/baton.json`（`$XDG_CONFIG_HOME` があれば `$XDG_CONFIG_HOME/baton/baton.json`。
+状態ファイルも同様に `$XDG_STATE_HOME/baton/` を使うため、local の opencode/baton と
+NFS 共有の HOME で同居しても `service.json` 等を奪い合わない。v0.10.212）
 
 ```json
 {
@@ -152,6 +155,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `POST` | `/projects/order` | プロジェクトの並び順を保存（`ids`） |
 | `GET` | `/sessions` | セッション一覧（`directory`, `project`, `limit`, `search`, `archived=false\|true\|all`） |
 | `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`） |
+| `POST` | `/sessions/repair` | プロジェクト外セッションを修復（`dryRun`, `includeArchived`） |
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
 | `DELETE` | `/sessions/{id}` | セッション削除 |
 | `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
@@ -168,7 +172,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 - 各行の「N分前」は1分ごとに更新する（内容が変わらず一覧の再描画がスキップされても時刻が古くならない、v0.10.148）
 - ▶/▼ またはプロジェクト名のクリックで畳む・開く（状態は記憶される）
 - プロジェクト名をドラッグして別のプロジェクト名の上/下にドロップすると順番を入れ替え（`~/.config/baton/projects-order.json` に保存）。順番が変わらないドロップは保存しない（v0.10.101）。未指定のものは更新日時の新しい順で後ろに並ぶ
-- プロジェクトに属さないセッションは「その他」にまとめない。projectID が無効でも directory が一致すればそのプロジェクトに寄せ、一致するプロジェクトが無ければ directory ごとに分けて表示する（v0.10.205）。directory すら無いものだけ「その他」に残る
+- プロジェクトに属さないセッションは「その他」にまとめない。projectID が無効でも directory が一致すればそのプロジェクトに寄せ、一致するプロジェクトが無ければ directory ごとに分けて表示する（v0.10.205）。directory すら無いものだけ「その他」に残る。一覧にプロジェクト外があれば「プロジェクト外 N件＋修復」が出て、`POST /sessions/repair` で directory 基準に付け直す（v0.10.206）。修復は move を試み、directory が無い・move が失敗したものは残して報告だけする。プロジェクト一覧と修復対象は全バックエンド横断で集める（v0.10.207）。修復は実行前に dryRun で候補を出して確認し、実行中のセッションは除外する（v0.10.208）
 - 同じパスのプロジェクトが複数あっても1つに束ねて表示する（OpenCode側の重複登録対策、v0.10.70）
 - 未読のセッションは太字＋●で表示し、タブタイトルに (●) が付く。開くと既読になる（v0.10.45。見た時点の時刻で既読化）。折りたたんだプロジェクトに未読があればヘッダーに ●件数が出る
 - 実行中のセッションは ▶ 付きで表示し、ヘッダーに ▶件数が出る（畳んだままでも分かる）。一覧の「実行中のみ」で絞り込みできる（v0.10.81）。実行中は経過時間も表示する。終了済みが実行中に残らないよう、古い busy 記録と置きっぱなしの裏プロセスは実行中扱いにしない（v0.10.103）。完了記録（idle）のあるセッションは裏付け検査をせず終了扱いにする（v0.10.104）。判定の基準は OpenCode の `/active` に揃え、`busy > idle` は開始直後の90秒だけ猶予として見る（v0.10.169。失敗した run が idle を書かず残る誤検出を解消）
@@ -248,6 +252,7 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - token の値は返さない（設定済みかだけ表示）
 - リポジトリが無い・`git pull` が失敗した場合はスキップしてログに残す（通常運転は続く）
 - 判定は「リポジトリのバージョンと実行中のバージョンの差」＋「ファイル内容の差」の両方を見る。インストール済みだが再起動に失敗したままの場合も次のチェックで検出して再起動する
+- 開いたタブだけ読み込む（初回表示が速い）。最後に開いたタブを記憶し、←/→/Home/End でタブ移動できる（v0.10.214）。プロジェクト・アカウント・MCP は絞り込み入力で絞れる
 
 ### モデル（許可リスト・無効化）（v0.10.177）
 
@@ -282,6 +287,27 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - 新規追加・編集・削除・リネーム（編集時の名前変更）に対応。`local` は `command`（1行1引数）・`cwd`・`environment`（`KEY=VALUE`）、`remote` は `url`・`headers`（`KEY=VALUE`）を編集。`oauth` は保持のみ（OpenCode 側で設定）
 - 保存前に既存ファイルは `.bak` に退避。JSONC のコメントは除去されて JSON として保存される
 - API: `GET /mcp`、`POST /mcp`（`{name, config}`）、`PATCH /mcp/{name}`（`{config, newName}`）、`DELETE /mcp/{name}`、`POST /mcp/{name}/connect`、`POST /mcp/{name}/disconnect`
+
+### パッケージ導入MCP（`mcp-package-install`）
+
+プロジェクトのディレクトリにパッケージを導入する stdio MCP（stdlib のみ）。
+このリポジトリの `opencode.json` に登録済みで、開くだけで使える。
+
+- `install_packages`: npm/pnpm/yarn/bun/pip/uv/poetry/go/cargo で導入（ローカルのみ。sudo / `-g` なし）
+- `detect_package_manager`: ロックファイル等からマネージャを推定
+- `run_shell`: 任意のシェルを実行（apt等の単発用。podでは再起動で消える。永続化はDockerfile等に書く）
+- 再起動時再実行: `add_bootstrap` / `list_bootstrap` / `remove_bootstrap` / `run_bootstrap`。`run_shell` の `persist=true` でも登録。保存先はHOME配下 `~/.config/baton/bootstrap.json` でpod再作成をまたぎ、MCP起動時に裏で毎回実行（`PACKAGE_INSTALL_NO_BOOTSTRAP=1` で抑止）。手動実行は `python3 mcp-package-install --bootstrap-run`
+- 確認: `python3 mcp-package-install --selftest`、テスト: `python3 -m unittest tests.test_mcp_install -v`
+
+### プロジェクト（v0.10.209）
+
+設定画面の「プロジェクト」で、プロジェクトの一覧・並び替え・新規作成ができる。
+
+- 一覧は名前・セッション件数・コスト・ディレクトリを表示（サイドバーと同じ順序）
+- ↑↓ で並び替え（サイドバーのドラッグ操作と同じ保存先。スマホでも操作できる）
+- 「並びをリセット」で順序の記憶を消して更新日時順に戻す
+- 新規プロジェクトはディレクトリを指定して作成（存在しなければホーム配下に作成し、最初のセッションも作る。OpenCode 側のプロジェクトはセッション作成で生える）
+- 一覧のプロジェクト見出しの⚙からそのプロジェクトの設定行へ飛べる（v0.10.211。設定ダイアログの「プロジェクト」を開いて対象行までスクロール＋強調）
 
 ### プロジェクトのパスブラウズ（v0.10.202）
 
@@ -489,6 +515,28 @@ python3 -m unittest discover -s tests -v
 - セッション一覧と実行中一覧は、全バックエンドを合成します。1 つが落ちていても、残りは返します。
 - それ以外(設定・モデル・認証など)は `default` に送ります。
 - バックエンドごとに履歴(SQLite)を分けてください。同じ state を共有して同時に動かすと壊れます。
+
+### GUIからの割り当て（プロジェクトのpod指定）
+
+- 設定の「プロジェクト」で、プロジェクトごとに接続先（pod）を選べます（自動／各バックエンド）。選ぶと `backends.json` の `directories` に保存します。
+- 新規セッション・新規プロジェクトのダイアログでも接続先を選べます。明示指定すると、そのディレクトリの割り当ても付け替えます。
+- 設定の「接続先」で、URL・`password_file`・対象ディレクトリの編集、既定の変更、追加・削除ができます。
+- API: `GET /backends`、`POST /backends`（`name`, `url?`, `password_file?`, `password?`, `directories?`）、`PATCH /backends`（`default`）、`PATCH /backends/{name}`（`newName?`, `url?`, `password_file?`, `password?`, `directories?`, `makeDefault?`）、`DELETE /backends/{name}`、`POST /backends/assign`（`directory`, `backend` 空で自動に戻す）、`POST /sessions` の `backend` 指定。
+
+### Podの作成・起動/停止・削除（GUI）
+
+baton が動く main ホストの `kubectl --context prod` で、`kigawa-net-opencode`
+の `opencode-backend-<名前>` 一式（Deployment/Service/PVC）を作ります。
+作成は既存 pod（既定は `baton`）の live 定義を複製し、名前と
+`/pods/<名前>/` を付け替えます。複製元が無いときだけ内蔵テンプレートを使います。
+Service の NodePort は自動採番し、読み戻した URL と
+`~/.local/state/opencode/pods/<名前>/opencode/pod.password` で
+`backends.json` へ自動登録します。
+
+- 設定の「接続先」→「Pod」で一覧（起動状態・replicas・NodePort・登録状況）と起動/停止・削除ができます。削除は既定で PVC を残し、`backends.json` から外します。
+- 環境変数で変更可: `BATON_POD_NAMESPACE`（既定 `kigawa-net-opencode`）、`BATON_KUBECTL`（既定 `kubectl`）、`BATON_KUBECTL_CONTEXT`（既定 `prod`）、`BATON_NODE_HOST`（既定 `192.168.1.242`）、`BATON_POD_PASSWORD_BASE`、`BATON_POD_REF`（既定の複製元 `baton`）。
+- kubectl が無い環境では Pod 欄だけ取得失敗になります（接続先の管理は使えます）。
+- API: `GET /pods`、`POST /pods`（`name`, `from?`, `image?`, `start?=true`, `nodePort?`, `waitReadyS?`, `waitPasswordS?`）、`POST /pods/{name}/start|/stop`、`DELETE /pods/{name}?keepPvc=1&keepBackend=0`。
 
 ### アカウント(認証情報)のまとめてログイン
 

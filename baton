@@ -6,7 +6,8 @@
   - /review のような定型プロンプトをショートカットとして展開する
   - ローカルのファイル・ディレクトリ・URL・クリップボードの中身を添付する
 
-OpenCode の共有サービス（~/.local/state/opencode/service.json）を Basic 認証で叩く。
+OpenCode の共有サービス（$XDG_STATE_HOME/opencode/service.json、
+未設定時は ~/.local/state/opencode/service.json）を Basic 認証で叩く。
 依存は Python 3 の標準ライブラリだけ。
 """
 
@@ -43,10 +44,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.205"
+VERSION = "0.10.214"
 HOME = Path.home()
-SERVICE_FILE = HOME / ".local/state/opencode/service.json"
-CONFIG_DIR = HOME / ".config/baton"
+
+
+def _xdg_base(env_name: str, home_rel: str) -> Path:
+    """XDG ベースディレクトリ。環境変数があればそれ、無ければ HOME 配下の既定値。
+
+    pod では XDG_STATE_HOME 等が pod ごとに分離されるため、NFS 共有の HOME
+    直下（local の opencode と同居すると奪い合う）を使わずこちらを優先する。
+    """
+    val = os.environ.get(env_name, "").strip()
+    if val:
+        return Path(val)
+    return HOME / home_rel
+
+
+CONFIG_BASE = _xdg_base("XDG_CONFIG_HOME", ".config")
+STATE_BASE = _xdg_base("XDG_STATE_HOME", ".local/state")
+SERVICE_FILE = STATE_BASE / "opencode/service.json"
+CONFIG_DIR = CONFIG_BASE / "baton"
 CONFIG_FILE = CONFIG_DIR / "baton.json"
 SHORTCUTS_FILE = CONFIG_DIR / "shortcuts.json"
 # 旧名 opencode-promptd からの移行用。新パスが無いときだけ読む。
@@ -62,7 +79,8 @@ SCHED_LOCK = threading.Lock()
 
 # ルーティング記録の永続化先。再起動（デプロイ・自動更新）でメモリが消えても、
 # 制限・自動復帰・回避・上限キャッシュを引き継ぐ。無ければ作る。
-STATE_DIR = HOME / ".local/state/baton"
+# XDG_STATE_HOME 配下なので、local の opencode/baton と奪い合わない。
+STATE_DIR = STATE_BASE / "baton"
 ROUTING_FILE = STATE_DIR / "routing.json"
 # テストは実ファイルに書かない（各テストファイルの先頭で False にする）。
 ROUTING_PERSIST = True
@@ -151,7 +169,8 @@ def auth_header(username: str, password: str) -> str:
 
 
 # ---- 複数バックエンド（プロジェクトごとの pod）----
-# BATON_BACKENDS_FILE（既定 ~/.config/baton/backends.json）があるときだけ有効。無ければ従来の単一接続。
+# BATON_BACKENDS_FILE（既定 $XDG_CONFIG_HOME/baton/backends.json、未設定時は ~/.config/baton/backends.json）が
+# あるときだけ有効。無ければ従来の単一接続。
 #   {"default": "main",
 #    "backends": [
 #      {"name": "main"},                                   # url なし = 従来の read_service()
@@ -159,10 +178,11 @@ def auth_header(username: str, password: str) -> str:
 #       "directories": ["/home/kigawa/dev/kigawa-net/baton"]}]}
 # 振り分け: 新規セッションは directory の最長一致、/api/session/<id>/... は ID の持ち主、
 # 一覧(/api/session, /api/session/active)は全バックエンドを合成、それ以外は default。
-BACKENDS_FILE = Path(os.environ.get("BATON_BACKENDS_FILE") or (HOME / ".config/baton/backends.json"))
+BACKENDS_FILE = Path(os.environ.get("BATON_BACKENDS_FILE") or (CONFIG_DIR / "backends.json"))
 _BACKENDS_CACHE = {"key": None, "value": None}
 SESSION_BACKEND = {}  # セッション ID -> バックエンド名
 _SESSION_PATH_RE = re.compile(r"^/api/session/(ses[0-9A-Za-z_-]+)")
+BACKEND_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def load_backends():
@@ -209,6 +229,699 @@ def backend_conn(backend):
         except ValueError:
             password = text.strip()  # service.json 以外は、パスワードだけの平文ファイル
     return url, username, password
+
+
+def _normalize_backend_dir(value):
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if not s.startswith("/"):
+        raise RelayError(f"directory は絶対パスで指定してください: {value}", 400)
+    if s != "/":
+        s = s.rstrip("/")
+    return s
+
+
+def _validate_backend_entry(item):
+    if not isinstance(item, dict):
+        raise RelayError("backend はオブジェクトで指定してください。", 400)
+    name = str(item.get("name") or "")
+    if not BACKEND_NAME_RE.match(name):
+        raise RelayError(f"backend名は英数・_-で指定してください: {name}", 400)
+    out = {"name": name}
+    url = str(item.get("url") or "").strip()
+    if url:
+        out["url"] = url.rstrip("/")
+    username = str(item.get("username") or "").strip()
+    if username:
+        out["username"] = username
+    if item.get("password"):
+        out["password"] = str(item.get("password"))
+    pfile = str(item.get("password_file") or "").strip()
+    if pfile:
+        out["password_file"] = pfile
+    dirs = item.get("directories") or []
+    if not isinstance(dirs, list):
+        raise RelayError(f"directories は配列で指定してください（{name}）。", 400)
+    normed = []
+    for d in dirs:
+        nd = _normalize_backend_dir(d)
+        if nd and nd not in normed:
+            normed.append(nd)
+    if normed:
+        out["directories"] = normed
+    return out
+
+
+def read_backends_raw():
+    """backends.json の生内容。無ければ None。"""
+    try:
+        return json.loads(BACKENDS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise RelayError(f"backends.json を読めません: {error}", 503)
+
+
+def write_backends_file(data):
+    """backends.json を検証して保存する。空になればファイルを消して単一接続に戻す。"""
+    if not isinstance(data, dict):
+        raise RelayError("backends.json の形式が不正です。", 400)
+    items = data.get("backends") or []
+    if not isinstance(items, list):
+        raise RelayError("backends は配列で指定してください。", 400)
+    cleaned = [_validate_backend_entry(b) for b in items
+               if isinstance(b, dict) and b.get("name")]
+    names = [b["name"] for b in cleaned]
+    if len(names) != len(set(names)):
+        raise RelayError("backend名が重複しています。", 400)
+    if not cleaned:
+        try:
+            BACKENDS_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        _BACKENDS_CACHE.update(key=None, value=None)
+        return None
+    default = str(data.get("default") or names[0])
+    if default not in names:
+        raise RelayError(f"default が backends にありません: {default}", 400)
+    # order は入力順を保つ。default を先頭にしない（表示順を維持するため）。
+    payload = {"default": default, "backends": cleaned}
+    try:
+        BACKENDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = BACKENDS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                       encoding="utf-8")
+        os.replace(tmp, BACKENDS_FILE)
+    except OSError as error:
+        raise RelayError(f"backends.json を保存できません: {error}", 500)
+    _BACKENDS_CACHE.update(key=None, value=None)
+    return payload
+
+
+def set_default_backend(name):
+    raw = read_backends_raw()
+    if not raw or not (raw.get("backends") or []):
+        raise RelayError("backends.json がありません。先に追加してください。", 404)
+    names = [b["name"] for b in raw["backends"] if isinstance(b, dict) and b.get("name")]
+    if name not in names:
+        raise RelayError(f"backend がありません: {name}", 404)
+    raw["default"] = name
+    return write_backends_file(raw)
+
+
+def create_backend_entry(body):
+    body = body or {}
+    name = str(body.get("name") or "")
+    if not BACKEND_NAME_RE.match(name):
+        raise RelayError("name は英数・_-で指定してください。", 400)
+    raw = read_backends_raw()
+    if not raw or not (raw.get("backends") or []):
+        raw = {"default": name, "backends": []}
+    names = [b["name"] for b in raw["backends"] if isinstance(b, dict)]
+    if name in names:
+        raise RelayError(f"同名の backend があります: {name}", 409)
+    entry = _validate_backend_entry({
+        "name": name, "url": body.get("url") or "",
+        "username": body.get("username") or "",
+        "password": body.get("password") or "",
+        "password_file": body.get("password_file") or "",
+        "directories": body.get("directories") or [],
+    })
+    raw["backends"].append(entry)
+    if body.get("makeDefault") or body.get("default"):
+        raw["default"] = name
+    return write_backends_file(raw)
+
+
+def update_backend_entry(name, body):
+    body = body or {}
+    raw = read_backends_raw()
+    if not raw or not (raw.get("backends") or []):
+        raise RelayError("backends.json がありません。", 404)
+    idx = next((i for i, b in enumerate(raw["backends"])
+                if isinstance(b, dict) and b.get("name") == name), None)
+    if idx is None:
+        raise RelayError(f"backend がありません: {name}", 404)
+    current = dict(raw["backends"][idx])
+    new_name = str(body.get("newName") or body.get("name") or name)
+    if new_name != name and not BACKEND_NAME_RE.match(new_name):
+        raise RelayError(f"backend名は英数・_-で指定してください: {new_name}", 400)
+    if new_name != name and any(isinstance(b, dict) and b.get("name") == new_name
+                                for b in raw["backends"]):
+        raise RelayError(f"同名の backend があります: {new_name}", 409)
+    merged = dict(current)
+    merged["name"] = new_name
+    if "url" in body:
+        merged["url"] = str(body.get("url") or "")
+    if "username" in body:
+        merged["username"] = str(body.get("username") or "")
+    if "password" in body:
+        # 空文字はパスワードの削除、キー無しは維持。
+        merged["password"] = str(body.get("password") or "")
+        if not merged["password"]:
+            merged.pop("password", None)
+    if "password_file" in body:
+        merged["password_file"] = str(body.get("password_file") or "")
+    if "directories" in body:
+        merged["directories"] = body.get("directories") or []
+    raw["backends"][idx] = _validate_backend_entry(merged)
+    # newName のときは directories の持ち主も追従する（名前で持つ SESSION_BACKEND）。
+    if new_name != name:
+        for sid, bname in list(SESSION_BACKEND.items()):
+            if bname == name:
+                SESSION_BACKEND[sid] = new_name
+        if raw.get("default") == name:
+            raw["default"] = new_name
+    if body.get("makeDefault"):
+        raw["default"] = new_name
+    return write_backends_file(raw)
+
+
+def delete_backend_entry(name):
+    raw = read_backends_raw()
+    if not raw or not (raw.get("backends") or []):
+        raise RelayError("backends.json がありません。", 404)
+    kept = [b for b in raw["backends"]
+            if not (isinstance(b, dict) and b.get("name") == name)]
+    if len(kept) == len(raw["backends"]):
+        raise RelayError(f"backend がありません: {name}", 404)
+    if raw.get("default") == name:
+        raw["default"] = kept[0]["name"] if kept else ""
+    raw["backends"] = kept
+    for sid, bname in list(SESSION_BACKEND.items()):
+        if bname == name:
+            SESSION_BACKEND.pop(sid, None)
+    return write_backends_file(raw)
+
+
+def assign_directory_backend(directory, backend):
+    """プロジェクトの directory を指定 backend に割り当てる。
+
+    backend が空なら全 backend から外す（default 振り分けに戻す）。
+    backends.json が無ければ main 基点で新規作成する。
+    """
+    target = _normalize_backend_dir(directory)
+    if not target:
+        raise RelayError("directory を指定してください。", 400)
+    backend = str(backend or "")
+    raw = read_backends_raw()
+    if not raw or not (raw.get("backends") or []):
+        if not backend:
+            return None
+        if not BACKEND_NAME_RE.match(backend):
+            raise RelayError(f"backend がありません: {backend}", 404)
+        raw = {"default": "main",
+               "backends": [{"name": "main"}, {"name": backend, "directories": [target]}]}
+        return write_backends_file(raw)
+    names = [b["name"] for b in raw["backends"] if isinstance(b, dict) and b.get("name")]
+    if backend and backend not in names:
+        raise RelayError(f"backend がありません: {backend}", 404)
+    for b in raw["backends"]:
+        if not isinstance(b, dict):
+            continue
+        dirs = [d for d in (b.get("directories") or []) if _normalize_backend_dir(d) != target]
+        if b.get("name") == backend and target not in dirs:
+            dirs.append(target)
+        if dirs:
+            b["directories"] = sorted(dirs)
+        else:
+            b.pop("directories", None)
+    return write_backends_file(raw)
+
+
+# ---- Pod 管理 (Kubernetes: opencode-backend pod の作成・起動/停止・削除) ----
+# baton は main ホスト上で動き、`kubectl --context prod` で k8s を操作できる。
+# pod 実体 (Deployment/Service/PVC) を作り、backends.json へ自動登録する。
+# 既存 pod (既定は opencode-backend-baton) の live 定義を複製する。
+# 複製元が無いときだけ内蔵テンプレートを使う。
+PODS_NAMESPACE = os.environ.get("BATON_POD_NAMESPACE") or "kigawa-net-opencode"
+POD_NAME_PREFIX = "opencode-backend-"
+POD_MAIN_NAME = "opencode-backend"
+POD_REF_DEFAULT = os.environ.get("BATON_POD_REF") or "baton"
+KUBECTL_BIN = os.environ.get("BATON_KUBECTL") or "kubectl"
+KUBECTL_CONTEXT = os.environ.get("BATON_KUBECTL_CONTEXT") or "prod"
+POD_NODE_HOST = os.environ.get("BATON_NODE_HOST") or "192.168.1.242"
+# main ホスト上のパス。pod 内からは /nfs/state/... で同じ場所が見える。
+POD_PASSWORD_BASE = Path(os.environ.get("BATON_POD_PASSWORD_BASE")
+                         or str(HOME / ".local/state/opencode/pods"))
+PODS_CACHE_TTL = 20  # 秒。kubectl 呼び出しを間引く
+PODS_CACHE = {"at": 0.0, "data": None}
+
+
+def pod_full_of(short):
+    """backend名から Deployment/Service 名。main は接尾辞なし。"""
+    short = str(short or "")
+    if short == "main" or not short:
+        return POD_MAIN_NAME
+    return POD_NAME_PREFIX + short
+
+
+def pod_short_of(full):
+    """Deployment/Service 名から backend名。対象外なら None。"""
+    full = str(full or "")
+    if full == POD_MAIN_NAME:
+        return "main"
+    if full.startswith(POD_NAME_PREFIX) and len(full) > len(POD_NAME_PREFIX):
+        short = full[len(POD_NAME_PREFIX):]
+        if BACKEND_NAME_RE.match(short):
+            return short
+    return None
+
+
+def pod_password_file(short):
+    """main ホスト上の pod パスワードファイル。"""
+    return str(POD_PASSWORD_BASE / short / "opencode" / "pod.password")
+
+
+def kubectl_run(args, timeout=60, input_data=None):
+    """kubectl を実行し stdout を返す。失敗は RelayError。"""
+    cmd = [KUBECTL_BIN, "--context", KUBECTL_CONTEXT, "-n", PODS_NAMESPACE] + list(args)
+    try:
+        proc = subprocess.run(cmd, input=input_data, capture_output=True, timeout=timeout)
+    except FileNotFoundError:
+        raise RelayError(f"{KUBECTL_BIN} がありません。", 503)
+    except subprocess.SubprocessError as error:
+        raise RelayError(f"kubectl を実行できません: {error}", 503)
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        raise RelayError(f"kubectl 失敗: {' '.join(cmd[1:])}: {err[:300]}", 502)
+    return (proc.stdout or b"").decode("utf-8", "replace")
+
+
+def kubectl_get(kind, name):
+    """1件取得。無ければ None。"""
+    cmd = [KUBECTL_BIN, "--context", KUBECTL_CONTEXT, "-n", PODS_NAMESPACE,
+           "get", kind, name, "-o", "json"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=30)
+    except FileNotFoundError:
+        raise RelayError(f"{KUBECTL_BIN} がありません。", 503)
+    except subprocess.SubprocessError as error:
+        raise RelayError(f"kubectl を実行できません: {error}", 503)
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", "replace")
+        if "not found" in err.lower():
+            return None
+        raise RelayError(f"kubectl get 失敗: {err[:300]}", 502)
+    try:
+        return json.loads((proc.stdout or b"").decode("utf-8", "replace"))
+    except ValueError:
+        raise RelayError("kubectl の応答が JSON ではありません。", 502)
+
+
+def kubectl_apply(obj):
+    out = kubectl_run(["apply", "-f", "-"], timeout=60,
+                      input_data=json.dumps(obj).encode("utf-8"))
+    return out.strip()
+
+
+def kubectl_delete(kind, name):
+    try:
+        return kubectl_run(["delete", kind, name], timeout=60).strip()
+    except RelayError as error:
+        if "not found" in str(error).lower():
+            return f"{kind}/{name} はありませんでした"
+        raise
+
+
+def kubectl_scale(deploy, replicas):
+    return kubectl_run(["scale", "deploy/" + deploy,
+                        f"--replicas={int(replicas)}"], timeout=60).strip()
+
+
+def _strip_k8s_runtime(obj):
+    """apply 用に実行時フィールドを落とす。"""
+    if isinstance(obj, dict):
+        obj.pop("status", None)
+        meta = obj.get("metadata")
+        if isinstance(meta, dict):
+            for key in ("resourceVersion", "uid", "creationTimestamp", "generation",
+                        "managedFields", "selfLink"):
+                meta.pop(key, None)
+            ann = meta.get("annotations")
+            if isinstance(ann, dict):
+                ann.pop("deployment.kubernetes.io/revision", None)
+                ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+        spec = obj.get("spec")
+        if isinstance(spec, dict):
+            tmpl = spec.get("template")
+            if isinstance(tmpl, dict):
+                tmeta = tmpl.get("metadata")
+                if isinstance(tmeta, dict):
+                    for key in ("creationTimestamp",):
+                        tmeta.pop(key, None)
+    return obj
+
+
+def clone_k8s_for_pod(obj, old_short, new_short):
+    """live 定義を文字列置換で複製する。名前と /pods/<short>/ を付け替える。
+
+    純粋関数（kubectl 不要。テスト容易のため）。"""
+    text = json.dumps(obj, ensure_ascii=False)
+    old_full = pod_full_of(old_short)
+    new_full = pod_full_of(new_short)
+    if old_full != new_full:
+        text = text.replace(old_full, new_full)
+    # /pods/<short> の付け替え。末尾一致（.../pods/baton"）と配下
+    # （.../pods/baton/...）の両方を拾い、baton2 のような前方一致は避ける。
+    text = re.sub(re.escape(f"/pods/{old_short}") + r'(?=["/])',
+                  f"/pods/{new_short}", text)
+    try:
+        cloned = json.loads(text)
+    except ValueError:
+        raise RelayError("pod 定義の複製に失敗しました。", 500)
+    return _strip_k8s_runtime(cloned)
+
+
+def strip_service_nodeports(svc):
+    """NodePort を落として自動採番させる（純粋関数）。"""
+    ports = ((svc.get("spec") or {}).get("ports") or [])
+    for port in ports:
+        if isinstance(port, dict):
+            port.pop("nodePort", None)
+    return svc
+
+
+def pod_service_url(node_port):
+    if not node_port:
+        return ""
+    return f"http://{POD_NODE_HOST}:{node_port}"
+
+
+def pods_list(refresh=False):
+    """Deployment/Service/Pod を束ねて返す。backends.json の登録状況付き。
+
+    kubectl 呼び出しは短時間キャッシュする。"""
+    now = time.time()
+    if not refresh and PODS_CACHE["data"] is not None and now - PODS_CACHE["at"] <= PODS_CACHE_TTL:
+        return PODS_CACHE["data"]
+    try:
+        deploys = json.loads(kubectl_run(["get", "deploy", "-o", "json"], timeout=30))
+        services = json.loads(kubectl_run(["get", "svc", "-o", "json"], timeout=30))
+        pods = json.loads(kubectl_run(["get", "pods", "-o", "json"], timeout=30))
+    except ValueError:
+        raise RelayError("kubectl の応答が JSON ではありません。", 502)
+    raw = read_backends_raw()
+    registered = {b["name"] for b in (raw.get("backends") or []) if isinstance(b, dict)}
+    svc_by_name = {s.get("metadata", {}).get("name"): s
+                   for s in (services.get("items") or []) if isinstance(s, dict)}
+    running_by_deploy = {}
+    for p in (pods.get("items") or []):
+        if not isinstance(p, dict):
+            continue
+        pname = (p.get("metadata") or {}).get("name") or ""
+        phase = (p.get("status") or {}).get("phase") or ""
+        for d in (deploys.get("items") or []):
+            dname = (d.get("metadata") or {}).get("name") or ""
+            if dname and pname.startswith(dname + "-"):
+                running_by_deploy.setdefault(dname, {"total": 0, "running": 0})
+                running_by_deploy[dname]["total"] += 1
+                if phase == "Running":
+                    running_by_deploy[dname]["running"] += 1
+    out = []
+    for d in (deploys.get("items") or []):
+        if not isinstance(d, dict):
+            continue
+        full = (d.get("metadata") or {}).get("name") or ""
+        short = pod_short_of(full)
+        if short is None:
+            continue
+        spec = d.get("spec") or {}
+        status = d.get("status") or {}
+        desired = spec.get("replicas", 1)
+        ready = status.get("readyReplicas") or 0
+        svc = svc_by_name.get(full) or {}
+        spec_ports = ((svc.get("spec") or {}).get("ports") or [])
+        node_port = spec_ports[0].get("nodePort") if spec_ports else None
+        cluster_ip = (svc.get("spec") or {}).get("clusterIP") or ""
+        run = running_by_deploy.get(full) or {"total": 0, "running": 0}
+        out.append({
+            "name": full, "short": short,
+            "exists": True, "desired": desired, "ready": ready,
+            "running": run["running"], "pods": run["total"],
+            "state": ("running" if ready else
+                      "stopped" if not desired else "starting"),
+            "service": {"exists": bool(svc), "clusterIP": cluster_ip,
+                        "nodePort": node_port,
+                        "url": pod_service_url(node_port)},
+            "backend": {"registered": short in registered},
+        })
+    out.sort(key=lambda x: x["short"])
+    data = {"pods": out, "namespace": PODS_NAMESPACE,
+            "nodeHost": POD_NODE_HOST, "refDefault": POD_REF_DEFAULT}
+    PODS_CACHE.update(at=now, data=data)
+    return data
+
+
+def pods_invalidate():
+    PODS_CACHE.update(at=0.0, data=None)
+
+
+def _wait_for(cond, deadline_s, interval_s, what):
+    """cond() が真になるまで待つ。期限切れは False。"""
+    end = time.time() + max(1, deadline_s)
+    while True:
+        if cond():
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(min(interval_s, max(0.5, end - time.time())))
+
+
+def pod_create(short, from_short=None, image=None, start=True, node_port=None,
+               wait_ready_s=120, wait_password_s=120):
+    """pod 一式を作成し backends.json に登録する。
+
+    - from_short の Deployment/Service/PVC を複製する（無ければ内蔵テンプレート）。
+    - Service の nodePort は自動採番（node_port 指定があればそれを使う）。
+    - 待ち（起動・パスワード）は期限切れでも作成自体は残し、warnings で返す。
+    """
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
+    full = pod_full_of(short)
+    from_short = str(from_short or POD_REF_DEFAULT or "baton")
+    if kubectl_get("deploy", full) is not None:
+        raise RelayError(f"同名の pod があります: {full}", 409)
+    ref_deploy = kubectl_get("deploy", pod_full_of(from_short))
+    ref_svc = kubectl_get("svc", pod_full_of(from_short))
+    ref_pvc = kubectl_get("pvc", pod_full_of(from_short) + "-scratch")
+    warnings = []
+    if ref_deploy is None:
+        ref_deploy = _pod_template_deploy(short, image)
+        warnings.append(f"複製元 {from_short} が無いため内蔵テンプレートを使いました")
+    else:
+        ref_deploy = clone_k8s_for_pod(ref_deploy, from_short, short)
+        if image:
+            for c in (((ref_deploy.get("spec") or {}).get("template") or {}).get("spec", {})
+                      .get("containers") or []):
+                if isinstance(c, dict):
+                    c["image"] = image
+    # 作成は停止状態で作り、Service を付けてから起動する。
+    try:
+        ref_deploy["spec"]["replicas"] = 0
+    except (KeyError, TypeError):
+        raise RelayError("pod 定義の replicas を設定できません。", 500)
+    if ref_svc is None:
+        svc = _pod_template_service(short)
+    else:
+        svc = strip_service_nodeports(clone_k8s_for_pod(ref_svc, from_short, short))
+    if node_port:
+        try:
+            node_port = int(node_port)
+        except (TypeError, ValueError):
+            raise RelayError("nodePort は数値で指定してください。", 400)
+        for port in ((svc.get("spec") or {}).get("ports") or []):
+            if isinstance(port, dict):
+                port["nodePort"] = node_port
+    pvc_name = None
+    if ref_pvc is not None:
+        pvc = _strip_k8s_runtime(clone_k8s_for_pod(ref_pvc, from_short, short))
+        pvc_name = ((pvc.get("metadata") or {}).get("name")
+                    or (pod_full_of(short) + "-scratch"))
+        try:
+            pvc.setdefault("metadata", {})["name"] = pvc_name
+            kubectl_apply(pvc)
+        except RelayError as error:
+            warnings.append(f"PVC 作成をスキップ: {error}")
+            pvc_name = None
+    kubectl_apply(ref_deploy)
+    kubectl_apply(svc)
+    pods_invalidate()
+    got = kubectl_get("svc", full) or {}
+    ports = ((got.get("spec") or {}).get("ports") or [])
+    got_port = ports[0].get("nodePort") if ports else None
+    url = pod_service_url(got_port)
+    password_file = pod_password_file(short)
+    # backends.json へ自動登録（既存エントリがあれば URL 等を更新）。
+    try:
+        raw = read_backends_raw()
+        names = [b["name"] for b in (raw.get("backends") or [])] if raw else []
+        if short in names:
+            update_backend_entry(short, {"url": url, "password_file": password_file})
+        else:
+            create_backend_entry({"name": short, "url": url,
+                                  "password_file": password_file})
+    except RelayError as error:
+        warnings.append(f"backends.json 登録に失敗: {error}")
+    result = {"name": full, "short": short, "nodePort": got_port, "url": url,
+              "passwordFile": password_file, "pvc": pvc_name, "started": False,
+              "warnings": warnings}
+    if start:
+        kubectl_scale(full, 1)
+        pods_invalidate()
+        result["started"] = True
+        if wait_ready_s and not _wait_for(
+                lambda: ((kubectl_get("deploy", full) or {}).get("status") or {})
+                .get("readyReplicas") or 0, wait_ready_s, 3, "ready"):
+            warnings.append("起動待ちが期限切れです（裏で起動中のはず。状態は Pod 一覧で確認）")
+        if wait_password_s and not _wait_for(
+                lambda: Path(password_file).is_file(), wait_password_s, 2, "password"):
+            warnings.append("パスワードファイル待ちが期限切れです（pod 起動後に自動で有効化）")
+    return result
+
+
+def pod_delete(short, keep_pvc=True, unregister=True):
+    """Deployment/Service（既定で PVC は残す）を消し、backends.json から外す。"""
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
+    full = pod_full_of(short)
+    if kubectl_get("deploy", full) is None and kubectl_get("svc", full) is None:
+        raise RelayError(f"pod がありません: {full}", 404)
+    notes = []
+    try:
+        kubectl_scale(full, 0)
+    except RelayError as error:
+        notes.append(f"停止をスキップ: {error}")
+    notes.append(kubectl_delete("svc", full))
+    notes.append(kubectl_delete("deploy", full))
+    pvc = pod_full_of(short) + "-scratch"
+    if keep_pvc:
+        notes.append(f"pvc/{pvc} は残しました")
+    else:
+        notes.append(kubectl_delete("pvc", pvc))
+    if unregister:
+        try:
+            raw = read_backends_raw()
+            if raw and short in [b["name"] for b in (raw.get("backends") or [])]:
+                delete_backend_entry(short)
+                notes.append(f"backends.json から {short} を外しました")
+        except RelayError as error:
+            notes.append(f"backends.json 解除に失敗: {error}")
+    pods_invalidate()
+    return {"name": full, "short": short, "notes": notes}
+
+
+def pod_set_running(short, running):
+    short = str(short or "")
+    full = pod_full_of(short)
+    if kubectl_get("deploy", full) is None:
+        raise RelayError(f"pod がありません: {full}", 404)
+    msg = kubectl_scale(full, 1 if running else 0)
+    pods_invalidate()
+    return {"name": full, "short": short, "running": bool(running), "message": msg}
+
+
+def _pod_template_spec(short, node_port=None):
+    """内蔵テンプレート。複製元が無いときの非常手段（wt 版 + per-pod 配置）。"""
+    full = pod_full_of(short)
+    pvc = full + "-scratch"
+    return {
+        "deployment": {
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": full, "namespace": PODS_NAMESPACE,
+                         "labels": {"app": full}},
+            "spec": {
+                "replicas": 0, "strategy": {"type": "Recreate"},
+                "selector": {"matchLabels": {"app": full}},
+                "template": {
+                    "metadata": {"labels": {"app": full}},
+                    "spec": {
+                        "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
+                                            "fsGroup": 1000},
+                        "imagePullSecrets": [{"name": "harbor-registry"}],
+                        "containers": [{
+                            "name": "opencode",
+                            "image": "harbor.kigawa.net/private/opencode-backend:main",
+                            "ports": [{"name": "http", "containerPort": 8080}],
+                            "env": [
+                                {"name": "HOME", "value": "/home/kigawa"},
+                                {"name": "OPENCODE_PORT", "value": "8080"},
+                                {"name": "OPENCODE_PUBLIC_URL",
+                                 "value": f"http://{POD_NODE_HOST}:{node_port or 0}"},
+                                {"name": "XDG_DATA_HOME",
+                                 "value": f"/nfs/share/pods/{short}"},
+                                {"name": "XDG_STATE_HOME",
+                                 "value": f"/nfs/state/pods/{short}"},
+                                {"name": "OPENCODE_PASSWORD_FILE",
+                                 "value": f"/nfs/state/pods/{short}/opencode/pod.password"},
+                            ],
+                            "volumeMounts": [
+                                {"name": "share", "mountPath": "/nfs/share"},
+                                {"name": "state", "mountPath": "/nfs/state"},
+                                {"name": "config-opencode",
+                                 "mountPath": "/home/kigawa/.config/opencode"},
+                                {"name": "dev", "mountPath": "/home/kigawa/dev"},
+                                {"name": "scratch", "mountPath": "/scratch"},
+                            ],
+                            "resources": {"requests": {"cpu": "500m", "memory": "4Gi"},
+                                          "limits": {"cpu": "4", "memory": "16Gi"}},
+                            "readinessProbe": {"tcpSocket": {"port": "http"},
+                                               "initialDelaySeconds": 15,
+                                               "periodSeconds": 10},
+                            "livenessProbe": {"tcpSocket": {"port": "http"},
+                                              "initialDelaySeconds": 30,
+                                              "periodSeconds": 20},
+                        }],
+                        "volumes": [
+                            {"name": "share", "nfs": {
+                                "server": POD_NODE_HOST,
+                                "path": "/home/kigawa/.local/share/opencode"}},
+                            {"name": "state", "nfs": {
+                                "server": POD_NODE_HOST,
+                                "path": "/home/kigawa/.local/state/opencode"}},
+                            {"name": "config-opencode", "nfs": {
+                                "server": POD_NODE_HOST,
+                                "path": "/home/kigawa/.config/opencode"}},
+                            {"name": "dev", "nfs": {
+                                "server": POD_NODE_HOST,
+                                "path": "/home/kigawa/dev"}},
+                            {"name": "scratch",
+                             "persistentVolumeClaim": {"claimName": pvc}},
+                        ],
+                    },
+                },
+            },
+        },
+        "service": {
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": full, "namespace": PODS_NAMESPACE},
+            "spec": {"type": "NodePort",
+                     "selector": {"app": full},
+                     "ports": [{"name": "http", "port": 80,
+                                "targetPort": "http"}]},
+        },
+        "pvc": {
+            "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": pvc, "namespace": PODS_NAMESPACE},
+            "spec": {"accessModes": ["ReadWriteOnce"],
+                     "storageClassName": "rook-ceph-rbd",
+                     "resources": {"requests": {"storage": "20Gi"}}},
+        },
+    }
+
+
+def _pod_template_deploy(short, image=None):
+    dep = _pod_template_spec(short)["deployment"]
+    if image:
+        dep["spec"]["template"]["spec"]["containers"][0]["image"] = image
+    return dep
+
+
+def _pod_template_service(short):
+    return _pod_template_spec(short)["service"]
 
 
 def backend_for_directory(cfg, directory):
@@ -435,9 +1148,16 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
     if method == "GET" and base == "/api/session/active":
         return _merge_active(cfg, timeout)
     if method == "POST" and base == "/api/session":
-        name = backend_for_directory(
-            cfg, ((body or {}).get("location") or {}).get("directory") or (body or {}).get("directory"))
-        data = _oc_request_to(backend_conn(cfg["backends"][name]), method, path, body, timeout)
+        hinted = ((body or {}).get("backend") or "").strip() if isinstance(body, dict) else ""
+        if hinted and hinted in cfg["backends"]:
+            name = hinted
+        else:
+            name = backend_for_directory(
+                cfg, ((body or {}).get("location") or {}).get("directory") or (body or {}).get("directory"))
+        send_body = dict(body) if isinstance(body, dict) else body
+        if isinstance(send_body, dict):
+            send_body.pop("backend", None)
+        data = _oc_request_to(backend_conn(cfg["backends"][name]), method, path, send_body, timeout)
         sid = (((data or {}).get("data")) or {}).get("id")
         if sid:
             SESSION_BACKEND[sid] = name
@@ -503,7 +1223,11 @@ def backends_status():
     out = []
     for name, backend in entries:
         item = {"name": name, "default": name == default,
-                "directories": list(backend.get("directories") or []), "url": "", "ok": False}
+                "directories": list(backend.get("directories") or []), "url": "", "ok": False,
+                "configUrl": str(backend.get("url") or ""),
+                "passwordFile": str(backend.get("password_file") or ""),
+                "hasPassword": bool(backend.get("password")),
+                "managed": cfg is not None}
         try:
             conn = backend_conn(backend)
             item["url"] = conn[0]
@@ -514,7 +1238,7 @@ def backends_status():
         except RelayError as error:
             item["error"] = str(error)[:200]
         out.append(item)
-    return {"backends": out}
+    return {"backends": out, "default": default, "managed": cfg is not None}
 
 
 # OpenCode の集計 API は重い（10秒前後）。取得中は同じ OpenCode への別
@@ -1163,7 +1887,7 @@ def default_model():
         return None
 
 
-def create_session(directory, title=None, agent=None, model=None):
+def create_session(directory, title=None, agent=None, model=None, backend=None):
     body = {}
     if title:
         body["title"] = title
@@ -1184,8 +1908,18 @@ def create_session(directory, title=None, agent=None, model=None):
                 resolved = {"providerID": alt["providerID"], "id": alt["id"]}
                 substituted = True
         body["model"] = resolved
-    data = oc_request("POST", "/api/session", body)
-    session = (data or {}).get("data") or {}
+    if backend:
+        cfg = load_backends()
+        if not cfg or backend not in cfg["backends"]:
+            raise RelayError(f"backend がありません: {backend}", 404)
+        data = _oc_request_to(backend_conn(cfg["backends"][backend]),
+                              "POST", "/api/session", body, 120.0)
+        session = (data or {}).get("data") or {}
+        if session.get("id"):
+            SESSION_BACKEND[session["id"]] = backend
+    else:
+        data = oc_request("POST", "/api/session", body)
+        session = (data or {}).get("data") or {}
     if not session.get("id"):
         raise RelayError("セッションを作成できませんでした。", 502)
     if substituted and requested:
@@ -1368,8 +2102,7 @@ UPLOAD_MAX_BYTES = 50 * 1024 * 1024
 def upload_dir():
     # /tmp は tmpfs で容量・クォータが小さく、満杯だと "Disk quota exceeded" で保存できない。
     # ディスク上のキャッシュに置く。
-    base = os.environ.get("XDG_CACHE_HOME") or str(HOME / ".cache")
-    dest = Path(base) / "baton" / "uploads"
+    dest = _xdg_base("XDG_CACHE_HOME", ".cache") / "baton" / "uploads"
     dest.mkdir(parents=True, exist_ok=True)
     return dest
 
@@ -2221,16 +2954,17 @@ def opencode_global_config_path():
                     p = Path(path)
                     home = Path(HOME).resolve()
                     rp = p.expanduser()
-                    if rp == home / ".config" / "opencode" / rp.name \
+                    cfg_opencode = _xdg_base("XDG_CONFIG_HOME", ".config") / "opencode"
+                    if rp == cfg_opencode / rp.name \
                             or home in rp.resolve().parents \
-                            or str(rp).startswith(str(home / ".config" / "opencode")):
+                            or str(rp).startswith(str(cfg_opencode)):
                         return str(rp)
                 except OSError:
                     continue
                 # ホーム外でも opencode.json という名前なら候補にする。
                 if Path(path).name in ("opencode.json", "opencode.jsonc"):
                     return path
-    return str(HOME / ".config" / "opencode" / "opencode.json")
+    return str(_xdg_base("XDG_CONFIG_HOME", ".config") / "opencode" / "opencode.json")
 
 
 def read_opencode_config():
@@ -3828,6 +4562,41 @@ def describe_project(item):
     }
 
 
+def fetch_all_projects(timeout=20):
+    """全バックエンドの /api/project を合成する（無ければ []）。
+
+    /api/session と違い、oc_request は /api/project をマージしないため、
+    既定バックエンド以外のプロジェクトが欠けて孤児の誤判定になる。
+    ここで集めて id の重複を除く。
+    """
+    cfg = load_backends()
+    if not cfg:
+        try:
+            data = oc_request("GET", "/api/project", timeout=timeout)
+        except RelayError:
+            return []
+        if isinstance(data, dict):
+            data = data.get("data", data)
+        return [item for item in data or [] if isinstance(item, dict)]
+    out, seen = [], set()
+    for name in cfg["order"]:
+        try:
+            data = _oc_request_to(backend_conn(cfg["backends"][name]),
+                                   "GET", "/api/project", None, timeout)
+        except RelayError:
+            continue
+        if isinstance(data, dict):
+            data = data.get("data", data)
+        for item in data or []:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"])
+            out.append(item)
+    return out
+
+
 # ------------------------------------------------------------------ Web ターミナル
 # xterm.js（同梱。/vendor/* で配信）と RFC 6455 の最小実装（stdlib のみ）で
 # ブラウザからサーバー上のシェルを使う。1接続＝1 PTY。認証は API と同じ。
@@ -4196,6 +4965,28 @@ def set_winsize(fd, cols, rows):
         "HHHH", max(1, rows), max(1, cols), 0, 0))
 
 
+def write_all(fd, data):
+    """fd に data を全部書く。master はノンブロッキングなので、EAGAIN や
+    短縮書き込み（戻り値 < len）を select で待って続ける。対話プロンプトの
+    応答（カーソル位置・色問い合わせの返事）や大きな貼り付けが欠けると、
+    gh のような全画面プロンプトが壊れるため。書き切ったら True。"""
+    view = memoryview(bytes(data))
+    while view:
+        try:
+            written = os.write(fd, view)
+        except BlockingIOError:
+            written = 0
+        except OSError:
+            return False
+        if written:
+            view = view[written:]
+            continue
+        _, writable, _ = select.select([], [fd], [], 10)
+        if not writable:
+            return False
+    return True
+
+
 def spawn_pty(directory, argv=None, cols=80, rows=24):
     """PTY 付きでシェルを起動する。戻り値は (master_fd, pid)。"""
     target = validate_directory(directory)
@@ -4228,14 +5019,31 @@ def run_terminal_session(sock, directory, cols=80, rows=24):
     buf = b""
     try:
         while True:
-            waiting, _, _ = select.select([sock, master], [], [], 30)
-            if not waiting:
-                # 誰も喋らないときは ping で生存確認する。
-                try:
-                    sock.sendall(ws_encode(0x9, b"baton"))
-                except OSError:
-                    break
+            if buf:
+                # 前回の recv で複数フレームが届いた残り。select を待たずに
+                # 先に処理する。ここで select に回ると、次の入力・出力まで
+                # 最大30秒止まり、対話プロンプトの応答（gh の背景色・カーソル
+                # 位置の返事など）が遅れて壊れる。
+                waiting = [sock]
             else:
+                waiting, _, _ = select.select([sock, master], [], [], 30)
+                if not waiting:
+                    # 誰も喋らないときは ping で生存確認する。
+                    try:
+                        sock.sendall(ws_encode(0x9, b"baton"))
+                    except OSError:
+                        break
+                    # 子が死んでいたら残りを流して抜ける（下の共通処理へ）。
+                    waiting = []
+                if not waiting and not buf:
+                    try:
+                        done, _ = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        done = pid
+                    if done:
+                        break
+                    continue
+            if waiting:
                 # PTY の出力を先に流す。以前はここでクライアント入力を
                 # 無条件に待っていたため、コマンド結果が次のキー入力まで
                 # 配送されず、ターミナルが固まったように見えていた。
@@ -4289,9 +5097,7 @@ def run_terminal_session(sock, directory, cols=80, rows=24):
                                 except OSError:
                                     pass
                     elif opcode == 0x2:
-                        try:
-                            os.write(master, payload)
-                        except OSError:
+                        if not write_all(master, payload):
                             break
             # 子が死んでいたら残りを流して抜ける。
             try:
@@ -4887,6 +5693,8 @@ INDEX_HTML = r"""<!doctype html>
   button.secondary { background:var(--input); width:auto; padding:5px 9px; font-size:12px; }
   button.danger { color:var(--danger); }
   button:disabled { opacity:.45; cursor:default; }
+  .orphan-bar { margin:0 0 8px; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font-size:12px; display:flex; gap:8px; align-items:center; justify-content:space-between; }
+  .orphan-bar button { flex:none; width:auto; font-size:12px; padding:4px 10px; }
   .filter { padding:0 14px 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .filter input { flex:1; min-width:0; }
   .searchwrap { position:relative; flex:1 1 160px; min-width:0; display:flex; }
@@ -4906,6 +5714,8 @@ INDEX_HTML = r"""<!doctype html>
   .treenode.dragover { outline:2px dashed var(--accent); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .treenode .gcost { margin-left:auto; flex:none; padding-left:6px; font-size:11px; font-weight:600; color:var(--muted); }
+  .treenode .pset { flex:none; width:auto; min-height:0; padding:2px 7px; font-size:12px; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--muted); }
+  .treenode .pset:hover { color:var(--fg); border-color:var(--line); }
   .treenode .pbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--accent); cursor:pointer; background:transparent; border:1px solid var(--line); border-radius:4px; width:auto; min-height:0; }
   .treenode .pbadge:hover { border-color:var(--accent); }
   .treenode .fbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--muted); cursor:pointer; background:transparent; border:1px solid transparent; border-radius:4px; width:auto; min-height:0; }
@@ -4953,15 +5763,18 @@ INDEX_HTML = r"""<!doctype html>
   .sched .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #sched-detail, dialog#config-detail[open] { border-top:1px solid var(--line); background:var(--panel); padding:12px 16px; display:grid; gap:8px; }
   dialog#config-detail:not([open]) { display:none; }
-  dialog#config-detail[open] { position:fixed; inset:0; margin:auto; width:min(560px, 92vw); height:fit-content; max-height:82vh; overflow:auto; border:1px solid var(--line); border-radius:10px; padding:18px 20px; gap:10px; z-index:200; }
-  #config-detail .cfgtabs { display:flex; gap:4px; flex-wrap:wrap; border-bottom:1px solid var(--line); padding-bottom:6px; position:sticky; top:22px; background:var(--panel); z-index:1; }
+  dialog#config-detail[open] { position:fixed; inset:0; margin:auto; width:min(640px, 94vw); height:fit-content; max-height:82vh; overflow:auto; border:1px solid var(--line); border-radius:10px; padding:18px 20px; gap:10px; z-index:200; }
+  #config-detail .cfgtabs { display:flex; gap:4px; flex-wrap:wrap; border-bottom:1px solid var(--line); padding-bottom:6px; position:sticky; top:-18px; background:var(--panel); z-index:1; padding-top:2px; }
   #config-detail .cfgtab { width:auto; padding:4px 12px; border:1px solid var(--line); border-radius:999px; background:none; color:var(--muted); font-size:12px; }
   #config-detail .cfgtab.on { color:var(--text, inherit); border-color:var(--accent); background:var(--input); }
   #config-detail .cfgpane { display:grid; gap:8px; }
   #config-detail .cfgpane[hidden] { display:none; }
   #config-detail h4 { margin:10px 0 0; font-size:12px; color:var(--accent); border-bottom:1px solid var(--line); padding-bottom:2px; }
   dialog#config-detail::backdrop { background:rgba(0,0,0,.55); }
-  #sched-detail h3, #config-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; position:sticky; top:-18px; background:var(--panel); padding:4px 0; }
+  #sched-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; position:sticky; top:-18px; background:var(--panel); padding:4px 0; }
+  #config-detail h3 { margin:0; font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; background:var(--panel); padding:4px 0; }
+  #config-detail .cfgfilter { width:100%; }
+  #config-detail .cfgcount { font-size:11px; color:var(--muted); }
   #sched-detail h3 button, #config-detail h3 button { width:auto; }
   #sched-detail textarea, #config-detail textarea { min-height:56px; width:100%; }
   #sched-detail .muted, #config-detail .muted { font-size:12px; }
@@ -4990,6 +5803,14 @@ INDEX_HTML = r"""<!doctype html>
   #config-detail .cred .mark { color:var(--accent); font-weight:600; }
   #config-detail .cred .off { color:var(--muted); }
   #config-detail .cred button { flex:none; width:auto; padding:2px 7px; font-size:11px; }
+  #config-detail .prow { display:flex; gap:8px; align-items:center; border-top:1px solid var(--line); padding-top:6px; }
+  #config-detail .prow:first-child { border-top:0; padding-top:0; }
+  #config-detail .prow .pmeta { flex:1; min-width:0; }
+  #config-detail .prow .pname { font-size:13px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #config-detail .prow .pdir { font-size:11px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #config-detail .prow .pmove { flex:none; display:flex; gap:4px; }
+  #config-detail .prow .pmove button { width:auto; padding:2px 8px; font-size:12px; }
+  #config-detail .prow.flash { outline:2px solid var(--accent); outline-offset:2px; border-radius:8px; }
   #config-detail .keyrow { display:flex; gap:6px; }
   #config-detail .keyrow input { flex:1; min-width:0; }
   #config-detail .keyrow button { flex:none; width:auto; }
@@ -5321,6 +6142,7 @@ INDEX_HTML = r"""<!doctype html>
       <h3><span>⚙ 設定</span><button id="config-close" class="secondary">閉じる</button></h3>
       <div class="cfgtabs" role="tablist">
         <button type="button" class="cfgtab on" data-tab="basic" role="tab">基本</button>
+        <button type="button" class="cfgtab" data-tab="projects" role="tab">プロジェクト</button>
         <button type="button" class="cfgtab" data-tab="backends" role="tab">接続先</button>
         <button type="button" class="cfgtab" data-tab="models" role="tab">モデル</button>
         <button type="button" class="cfgtab" data-tab="accounts" role="tab">アカウント</button>
@@ -5358,10 +6180,50 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         <div id="config-status" class="muted"></div>
       </section>
+      <section class="cfgpane" data-pane="projects" hidden>
+        <h3><span>プロジェクト</span><span><button id="projects-reload" class="secondary">再読込</button> <button id="projects-order-reset" class="secondary" title="並び順の記憶を消して更新日時順に戻す">並びをリセット</button></span></h3>
+        <div class="muted">並びはサイドバーにも反映されます（ドラッグ操作と同じ保存先）。件数・コストは取得時点の一覧から数えています。接続先（pod）はプロジェクトのディレクトリごとに割り当てます。</div>
+        <input id="cfg-projects-filter" class="cfgfilter" placeholder="絞り込み（名前・ディレクトリ）">
+        <div id="cfg-projects" class="muted">読込中…</div>
+        <h4>新規プロジェクト</h4>
+        <label>ディレクトリ（存在しなければホーム配下に作成）</label>
+        <input id="cfg-newproject-dir" placeholder="/home/kigawa/dev/newproj">
+        <label for="cfg-newproject-backend">接続先（pod）</label>
+        <select id="cfg-newproject-backend" title="新規プロジェクトの接続先"></select>
+        <div class="schedrow">
+          <button id="cfg-newproject-create" class="secondary">プロジェクトを作成</button>
+        </div>
+        <div id="cfg-projects-status" class="muted"></div>
+      </section>
       <section class="cfgpane" data-pane="backends" hidden>
         <h3><span>接続先（OpenCode）</span><button id="backends-reload" class="secondary">再読込</button></h3>
-        <div class="muted">新規セッションは、作業ディレクトリが一致する接続先に作られます。一致しなければ「既定」です。</div>
+        <div class="muted">新規セッションは、作業ディレクトリが一致する接続先に作られます。一致しなければ「既定」です。プロジェクトごとの割り当ては「プロジェクト」タブでも変更できます。</div>
         <div id="cfg-backends" class="muted">読込中…</div>
+        <h4>接続先の追加</h4>
+        <label>名前（英数・_-）</label>
+        <input id="cfg-backend-new-name" placeholder="例: baton">
+        <label>URL（空ならこの baton と同じ OpenCode）</label>
+        <input id="cfg-backend-new-url" placeholder="http://host:30081">
+        <label>password_file（service.json か平文パスワードファイル）</label>
+        <input id="cfg-backend-new-pfile" placeholder="/home/kigawa/.local/state/opencode-baton/service.json">
+        <div class="schedrow">
+          <button id="cfg-backend-create" class="secondary">接続先を追加</button>
+        </div>
+        <h4>Pod (Kubernetes)</h4>
+        <div class="muted">Deployment/Service を作り、backends.json へ自動登録します。名前は backend 名と同じにします（main を除く）。作成は既存 pod の定義を複製します。</div>
+        <div id="cfg-pods" class="muted">読込中…</div>
+        <label>名前（英数・_-。例: docs）</label>
+        <input id="cfg-pod-new-name" placeholder="例: docs">
+        <label>複製元（既定: baton）</label>
+        <input id="cfg-pod-new-from" placeholder="baton">
+        <label>イメージ（空なら複製元と同じ）</label>
+        <input id="cfg-pod-new-image" placeholder="harbor.kigawa.net/private/opencode-backend:main-xxx">
+        <div class="schedrow">
+          <label class="check"><input id="cfg-pod-new-start" type="checkbox" checked> 作成後に起動する</label>
+          <button id="cfg-pod-create" class="secondary">Podを作成</button>
+        </div>
+        <div id="cfg-pods-status" class="muted"></div>
+        <div id="cfg-backends-status" class="muted"></div>
       </section>
       <section class="cfgpane" data-pane="models" hidden>
         <h3><span>モデル（許可リスト・無効化）</span><button id="models-reload" class="secondary">再読込</button></h3>
@@ -5370,14 +6232,16 @@ INDEX_HTML = r"""<!doctype html>
       <section class="cfgpane" data-pane="accounts" hidden>
         <h3><span>アカウント（プロバイダ接続）</span><button id="accounts-reload" class="secondary">再読込</button></h3>
         <div class="muted">追加・有効化・削除は、すべての OpenCode(pod)にまとめて反映します。</div>
+        <input id="cfg-accounts-filter" class="cfgfilter" placeholder="絞り込み（名前・ID）">
         <div id="cfg-accounts" class="muted">読込中…</div>
       </section>
       <section class="cfgpane" data-pane="mcp" hidden>
         <h3><span>MCPサーバー</span><button id="mcp-reload" class="secondary">再読込</button></h3>
+        <input id="cfg-mcp-filter" class="cfgfilter" placeholder="絞り込み（名前）">
         <div id="cfg-mcp" class="muted">読込中…</div>
       </section>
       <section class="cfgpane" data-pane="usage" hidden>
-        <h3><span>利用状況（この端末のみ）</span><button id="usage-reset" class="secondary">リセット</button></h3>
+        <h3><span>利用状況</span><button id="usage-reset" class="secondary">リセット</button></h3>
         <div id="cfg-usage" class="muted">集計中…</div>
         <h3><span>利用統計・上限（OpenCode）</span></h3>
         <div id="cfg-ostats" class="ostats muted">集計中…</div>
@@ -5500,6 +6364,9 @@ INDEX_HTML = r"""<!doctype html>
     <button id="new-browse" class="secondary" title="入力したパスを開く">開く</button>
   </div>
   <div id="new-list"></div>
+  <label for="new-backend">接続先（pod。自動ならディレクトリ一致で選ぶ）</label>
+  <select id="new-backend" title="接続先（pod）"></select>
+  <div id="new-backend-note" class="muted"></div>
   <div class="schedrow">
     <button id="create-cancel" class="secondary">キャンセル</button>
     <button id="create" class="primary">作成</button>
@@ -5581,7 +6448,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false };
+const state = { sessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -5789,6 +6656,39 @@ function moveProjectOrder(ids, dragId, targetId, after) {
   return list;
 }
 // --- /project order ---
+
+// --- project panel (shared, testable) ---
+function projectOrderMove(ids, id, delta) {
+  // 設定画面の ↑↓ 用。端・不明 ID は null（何もしない）。
+  const list = ids || [];
+  const i = list.indexOf(id);
+  const j = i + delta;
+  if (i < 0 || j < 0 || j >= list.length) return null;
+  return moveProjectOrder(list, id, list[j], delta > 0);
+}
+function projectStatsRows(projects, groups, sessions) {
+  // 設定画面の一覧用。projects の順のまま {id,name,directory,count} を返す。
+  // 同一ディレクトリの重複で束ねられてグループに無い分は directory 一致で数える。
+  const byGroup = {};
+  for (const g of groups || []) byGroup[g.id] = g;
+  return (projects || []).map((p) => {
+    const g = byGroup[p.id];
+    let count;
+    if (g) {
+      count = (g.sessions || []).length;
+    } else {
+      const dir = normDir(p.directory);
+      count = ((sessions || []).filter((s) => normDir(s.directory) === dir)).length;
+    }
+    return {
+      id: p.id,
+      name: p.name || lastSeg(p.directory) || p.id,
+      directory: p.directory || "",
+      count,
+    };
+  });
+}
+// --- /project panel ---
 
 // --- unread (shared, testable) ---
 function isUnread(session, seenUpdated, isCurrent) {
@@ -6472,6 +7372,26 @@ function renderSessions() {
   const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
   const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
     .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
+  if (!flat) {
+    const orphans = groups.filter((g) => g.id === "__other" || String(g.id || "").startsWith("d:"));
+    if (orphans.length) {
+      const count = orphans.reduce((n, g) => n + (g.sessions || []).length, 0);
+      const bar = document.createElement("div");
+      bar.className = "orphan-bar";
+      const label = document.createElement("span");
+      label.textContent = "プロジェクト外 " + count + "件";
+      label.title = orphans.map((g) => (g.directory || g.name)).join("\n");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "secondary";
+      btn.textContent = "修復";
+      btn.title = "directory 基準でプロジェクトに付け直す";
+      btn.onclick = () => { repairOrphans(); };
+      bar.appendChild(label);
+      bar.appendChild(btn);
+      box.appendChild(bar);
+    }
+  }
   for (const group of groups) {
     const collapsed = !searching && !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
@@ -6598,6 +7518,21 @@ function renderSessions() {
       costEl.textContent = formatMoney(groupCost);
       costEl.title = "表示中のセッションの累計コスト";
       header.appendChild(costEl);
+    }
+    if (group.id !== "__other" && !String(group.id || "").startsWith("d:")) {
+      const setBtn = document.createElement("button");
+      setBtn.type = "button";
+      setBtn.className = "pset";
+      setBtn.textContent = "⚙";
+      setBtn.title = "プロジェクト設定";
+      setBtn.setAttribute("aria-label", "プロジェクト設定: " + group.name);
+      setBtn.onclick = (event) => {
+        event.stopPropagation();
+        usageRecord(localStorage, "ui:project-settings");
+        usageRecordServer("ui:project-settings");
+        openProjectSettings(group.id);
+      };
+      header.appendChild(setBtn);
     }
     box.appendChild(header);
     } // if (!flat)
@@ -8343,12 +9278,250 @@ async function loadProjects() {
     if (dialog && dialog.open) syncNewProjectOptions();
   } catch (error) {}
 }
+// --- 設定画面: プロジェクト ---
+function projectPanelStatus(text) {
+  const el = $("cfg-projects-status");
+  if (el) el.textContent = text || "";
+}
+// --- backend helpers (shared, testable) ---
+function backendForDirectory(dir, backends, defaultName) {
+  const target = (dir || "").replace(/\/+$/, "") || "/";
+  let best = defaultName || "", bestLen = -1;
+  for (const b of backends || []) {
+    for (const d of b.directories || []) {
+      const norm = (d || "").replace(/\/+$/, "") || "/";
+      if (target === norm || target.startsWith(norm + "/")) {
+        if (norm.length > bestLen) { best = b.name; bestLen = norm.length; }
+      }
+    }
+  }
+  return best;
+}
+async function refreshBackends() {
+  try {
+    const data = await api("/backends");
+    state.backends = data.backends || (data.status && data.status.backends) || [];
+    // backends_status は {backends, default, managed} を返す。
+    state.backendDefault = data.default || (data.status && data.status.default) || "";
+    if (!state.backendDefault) {
+      const def = (state.backends || []).find((b) => b.default);
+      state.backendDefault = def ? def.name : ((state.backends[0] || {}).name || "");
+    }
+  } catch (error) {
+    state.backends = state.backends || [];
+  }
+  try { syncNewBackendOptions(); } catch (error) {}
+  try { syncPanelBackendOptions(); } catch (error) {}
+  return state.backends;
+}
+function backendsStatus(text) {
+  const el = $("cfg-backends-status");
+  if (el) el.textContent = text || "";
+}
+async function loadProjectsPanel() {
+  const box = $("cfg-projects");
+  if (box) { box.textContent = "読込中…"; box.className = "muted"; }
+  projectPanelStatus("");
+  try {
+    await loadProjects();
+    await loadSessions(true);
+    await refreshBackends();
+    renderProjectsPanel();
+    syncPanelBackendOptions();
+  } catch (error) {
+    if (box) box.textContent = "読み込みに失敗: " + (error.message || error);
+  }
+}
+function renderProjectsPanel() {
+  const box = $("cfg-projects");
+  if (!box) return;
+  box.textContent = "";
+  box.className = "";
+  if (!state.projects.length) {
+    box.textContent = "プロジェクトがありません";
+    box.className = "muted";
+    return;
+  }
+  const groups = groupSessions(state.sessions, state.projects, state.projects.map((p) => p.id));
+  const costById = {};
+  for (const g of groups) costById[g.id] = sumCost(g.sessions);
+  const q = (typeof cfgFilter === "function" ? cfgFilter("projects") : "");
+  const rows = projectStatsRows(state.projects, groups, state.sessions)
+    .filter((row) => !q || (row.name || "").toLowerCase().includes(q)
+      || (row.directory || "").toLowerCase().includes(q));
+  if (!rows.length) {
+    box.textContent = q ? "一致するプロジェクトがありません" : "プロジェクトがありません";
+    box.className = "muted";
+    return;
+  }
+  rows.forEach((row, index) => {
+    const line = document.createElement("div");
+    line.className = "prow";
+    line.dataset.pid = row.id;
+    const meta = document.createElement("div");
+    meta.className = "pmeta";
+    const name = document.createElement("div");
+    name.className = "pname";
+    const cost = costById[row.id];
+    name.textContent = row.name + " (" + row.count + ")" + (cost >= 0.01 ? " " + formatMoney(cost) : "");
+    const dir = document.createElement("div");
+    dir.className = "pdir";
+    dir.textContent = row.directory;
+    dir.title = row.directory;
+    meta.append(name, dir);
+    const backendRow = document.createElement("div");
+    backendRow.className = "pbackend";
+    const sel = document.createElement("select");
+    sel.title = "接続先（pod）";
+    sel.dataset.directory = row.directory;
+    backendRow.append(sel);
+    meta.append(backendRow);
+    const move = document.createElement("div");
+    move.className = "pmove";
+    const up = document.createElement("button");
+    up.type = "button";
+    up.className = "secondary";
+    up.textContent = "↑";
+    up.title = "上へ";
+    up.disabled = index === 0;
+    up.onclick = () => moveProjectInPanel(row.id, -1);
+    const down = document.createElement("button");
+    down.type = "button";
+    down.className = "secondary";
+    down.textContent = "↓";
+    down.title = "下へ";
+    down.disabled = index === rows.length - 1;
+    down.onclick = () => moveProjectInPanel(row.id, 1);
+    move.append(up, down);
+    line.append(meta, move);
+    box.appendChild(line);
+  });
+  syncPanelBackendOptions();
+}
+function syncPanelBackendOptions() {
+  const box = $("cfg-projects");
+  if (!box) return;
+  const selects = box.querySelectorAll("select[data-directory]");
+  const backends = state.backends || [];
+  for (const sel of selects) {
+    const dir = sel.dataset.directory;
+    const current = backendForDirectory(dir, backends, state.backendDefault);
+    sel.textContent = "";
+    const auto = document.createElement("option");
+    auto.value = "";
+    auto.textContent = backends.length ? "自動 (" + (current || "既定") + ")" : "単一接続";
+    sel.appendChild(auto);
+    for (const b of backends) {
+      const opt = document.createElement("option");
+      opt.value = b.name;
+      opt.textContent = b.name + (b.default ? "（既定）" : "");
+      sel.appendChild(opt);
+    }
+    // 自動表示と明示指定を区別する。割り当て済みならその backend を選ぶ。
+    sel.value = "";
+    if (backends.length) {
+      let owner = "";
+      for (const b of backends) {
+        if ((b.directories || []).some((d) => (d || "").replace(/\/+$/, "") === (dir || "").replace(/\/+$/, ""))) {
+          owner = b.name;
+          break;
+        }
+      }
+      if (owner) sel.value = owner;
+    }
+    sel.onchange = () => assignProjectBackend(dir, sel.value, sel);
+  }
+  const panelSel = $("cfg-newproject-backend");
+  if (panelSel) {
+    const prev = panelSel.value;
+    panelSel.textContent = "";
+    const auto = document.createElement("option");
+    auto.value = "";
+    auto.textContent = "自動（ディレクトリ一致）";
+    panelSel.appendChild(auto);
+    for (const b of state.backends || []) {
+      const opt = document.createElement("option");
+      opt.value = b.name;
+      opt.textContent = b.name + (b.default ? "（既定）" : "");
+      panelSel.appendChild(opt);
+    }
+    if ([...panelSel.options].some((o) => o.value === prev)) panelSel.value = prev;
+  }
+}
+async function assignProjectBackend(directory, backend, sel) {
+  try {
+    projectPanelStatus("保存中…");
+    await api("/backends/assign", {method: "POST",
+      body: JSON.stringify({directory, backend: backend || ""})});
+    await refreshBackends();
+    renderProjectsPanel();
+    projectPanelStatus(backend ? backend + " に割り当てました: " + directory : "自動に戻しました: " + directory);
+  } catch (error) {
+    projectPanelStatus("失敗: " + (error.message || error));
+    if (sel) syncPanelBackendOptions();
+  }
+}
+async function moveProjectInPanel(id, delta) {
+  const next = projectOrderMove(state.projects.map((p) => p.id), id, delta);
+  if (!next) return;
+  try {
+    const data = await api("/projects/order", {method: "POST", body: JSON.stringify({ids: next})});
+    const rank = {};
+    (data.order || next).forEach((pid, k) => { rank[pid] = k; });
+    state.projects.sort((a, b) => (rank[a.id] ?? 1e9) - (rank[b.id] ?? 1e9));
+    renderSessions();
+    renderProjectsPanel();
+  } catch (error) {
+    projectPanelStatus("保存に失敗: " + (error.message || error));
+  }
+}
+async function resetProjectsOrder() {
+  try {
+    projectPanelStatus("リセット中…");
+    await api("/projects/order", {method: "POST", body: JSON.stringify({ids: []})});
+    await loadProjects();
+    renderProjectsPanel();
+    projectPanelStatus("更新日時順に戻しました");
+  } catch (error) {
+    projectPanelStatus("失敗: " + (error.message || error));
+  }
+}
+async function createProjectFromPanel() {
+  const dir = $("cfg-newproject-dir").value.trim();
+  if (!dir) {
+    projectPanelStatus("ディレクトリを入力してください");
+    return;
+  }
+  const backend = ($("cfg-newproject-backend") || {}).value || "";
+  const unlock = lockButton($("cfg-newproject-create"), "作成中…");
+  if (!unlock) return;
+  try {
+    projectPanelStatus("作成中…");
+    const body = {directory: dir, createDirectory: true};
+    if (backend) body.backend = backend;
+    await api("/sessions", {method: "POST", body: JSON.stringify(body)});
+    $("cfg-newproject-dir").value = "";
+    try { localStorage.setItem("baton-dir", dir); } catch (error) {}
+    projectPanelStatus("作成しました" + (backend ? " (" + backend + ")" : ""));
+    await loadProjects();
+    await loadSessions(true);
+    await refreshBackends();
+    renderProjectsPanel();
+  } catch (error) {
+    projectPanelStatus("失敗: " + (error.message || error));
+  } finally {
+    unlock();
+  }
+}
+// --- /設定画面: プロジェクト ---
 async function createSession() {
   const title = $("new-title").value.trim();
   const directory = $("new-dir").value.trim();
+  const backend = ($("new-backend") || {}).value || "";
   const body = {};
   if (title) body.title = title;
   if (directory) body.directory = directory;
+  if (backend) body.backend = backend;
   // 連打で同じセッションが複数作られるのを防ぐ。
   const unlock = lockButton($("create"), "作成中…");
   if (!unlock) return;
@@ -8373,6 +9546,7 @@ async function createSession() {
     setStatus((statusText() ? statusText() + " / " : "") + "作成しました: " + (data.session.title || data.session.id));
     document.getElementById("create-dialog").close();
     await loadSessions(true);
+    await refreshBackends();
     await selectSession(data.session.id);
   } catch (error) { fail(error); } finally { unlock(); }
 }
@@ -8380,6 +9554,48 @@ function isMissingDirectoryError(error) {
   return !!(error && /directory が存在しません/.test(error.message || ""));
 }
 function statusText() { return ($("status").textContent || "").trim(); }
+
+function syncNewBackendOptions() {
+  const sel = $("new-backend");
+  if (!sel) return;
+  const prev = sel.value;
+  const dir = moveNormalize(($("new-dir") || {}).value || newUI.dir || "");
+  sel.textContent = "";
+  const auto = document.createElement("option");
+  auto.value = "";
+  const autoName = (state.backends || []).length
+    ? backendForDirectory(dir, state.backends, state.backendDefault) || state.backendDefault || "既定"
+    : "単一接続";
+  auto.textContent = "自動 (" + autoName + ")";
+  sel.appendChild(auto);
+  for (const b of state.backends || []) {
+    const opt = document.createElement("option");
+    opt.value = b.name;
+    opt.textContent = b.name + (b.default ? "（既定）" : "");
+    sel.appendChild(opt);
+  }
+  if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  else sel.value = "";
+  updateNewBackendNote();
+}
+function updateNewBackendNote() {
+  const note = $("new-backend-note");
+  const sel = $("new-backend");
+  if (!note || !sel) return;
+  const dir = moveNormalize(($("new-dir") || {}).value || newUI.dir || "");
+  if (!(state.backends || []).length) {
+    note.textContent = "";
+    return;
+  }
+  const autoName = backendForDirectory(dir, state.backends, state.backendDefault) || state.backendDefault;
+  if (sel.value) {
+    note.textContent = "このセッションは " + sel.value + " に作成し、" + (dir || "このディレクトリ") + " の割り当ても " + sel.value + " に付け替えます。";
+  } else if (dir) {
+    note.textContent = "自動では " + (autoName || "既定") + " に作成されます。";
+  } else {
+    note.textContent = "";
+  }
+}
 
 function openCreateModal() {
   if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || "";
@@ -8389,6 +9605,8 @@ function openCreateModal() {
   newUI.dir = start;
   $("new-dir").value = start;
   loadNewDir(start);
+  refreshBackends().then(() => { syncNewBackendOptions(); updateNewBackendNote(); });
+  syncNewBackendOptions();
   const dialog = document.getElementById("create-dialog");
   if (typeof dialog.showModal === "function") dialog.showModal();
   setTimeout(() => $("new-title").focus(), 0);
@@ -8452,6 +9670,7 @@ async function loadNewDir(dir) {
     newUI.dir = data.root || target;
     $("new-dir").value = newUI.dir;
     syncNewProjectSelect();
+    syncNewBackendOptions();
     renderNewList(data.entries || []);
   } catch (error) {
     if (seq !== newUI.seq) return;
@@ -8960,6 +10179,31 @@ async function dropProject(dragId, targetId, after) {
   } catch (error) { fail(error); }
   renderSessions();
 }
+async function repairOrphans() {
+  let preview;
+  try {
+    preview = await api("/sessions/repair", {method: "POST", body: JSON.stringify({dryRun: true})});
+  } catch (error) { fail(error); return; }
+  const targets = (preview && preview.repaired) || [];
+  const left = ((preview && preview.unrepairable) || []).length
+    + ((preview && preview.skipped) || []).length;
+  if (!targets.length) {
+    setStatus(left ? ("修復対象はありません（修復不可・除外 " + left + "件）") : "修復対象はありません");
+    return;
+  }
+  const lines = targets.slice(0, 10).map((t) => "・" + (t.directory || t.id));
+  if (targets.length > 10) lines.push("（他 " + (targets.length - 10) + "件）");
+  if (!confirm(targets.length + "件のセッションを directory 基準で付け直します。よろしいですか？\n" + lines.join("\n"))) return;
+  try {
+    setStatus("孤児セッションを修復中…");
+    const data = await api("/sessions/repair", {method: "POST", body: JSON.stringify({})});
+    const n = (data && data.count) || 0;
+    const rest = ((data && data.unrepairable) || []).length + ((data && data.skipped) || []).length;
+    setStatus(rest ? ("修復 " + n + "件、残り " + rest + "件") : ("修復しました: " + n + "件"));
+    await loadSessions(true);
+    await loadProjects();
+  } catch (error) { fail(error); }
+}
 function clearSchedForm() {
   schedState.editing = null;
   $("sched-name").value = "";
@@ -9106,10 +10350,20 @@ $("update-now").onclick = () => {
   location.reload();
 };
 function configStatus(text) { $("config-status").textContent = text || ""; }
-async function openConfig() {
-  const dialog = $("config-detail");
-  if (!dialog.open) { dialog.showModal(); showConfigTab("basic"); }
-  $("sched-detail").style.display = "none";
+const CONFIG_TABS = ["basic", "projects", "backends", "models", "accounts", "mcp", "usage"];
+const cfgLoaded = {};
+const cfgFilters = {projects: "", accounts: "", mcp: ""};
+function cfgFilter(key) {
+  try { return (cfgFilters[key] || "").toLowerCase(); } catch (error) { return ""; }
+}
+function savedConfigTab() {
+  try {
+    const t = localStorage.getItem("baton-config-tab") || "";
+    if (CONFIG_TABS.includes(t)) return t;
+  } catch (error) {}
+  return "basic";
+}
+async function loadConfigBasic() {
   try {
     configStatus("読み込み中…");
     const data = await api("/config");
@@ -9129,11 +10383,13 @@ async function openConfig() {
   } catch (error) {
     configStatus("読み込みに失敗: " + error.message);
   }
-  renderUsage();
-  // OpenCode の /stats は重く（数秒）、取得中は同じサーバへの別リクエストを
-  // 待たせる。先に軽いモデル・アカウントを取り、stats は後回しにする。
-  await Promise.all([loadModelsPanel(), loadAccountsPanel(), loadMcpPanel()]);
-  renderOpenCodeStats();
+}
+async function openConfig(tab) {
+  const dialog = $("config-detail");
+  const initial = CONFIG_TABS.includes(tab) ? tab : savedConfigTab();
+  if (!dialog.open) dialog.showModal();
+  $("sched-detail").style.display = "none";
+  await showConfigTab(initial);
 }
 
 // --- 設定画面: モデル（許可リスト・無効化） ---
@@ -9331,7 +10587,18 @@ function renderAccountsPanel() {
     box.appendChild(none);
     return;
   }
-  for (const account of cfgAccounts) {
+  const q = (typeof cfgFilter === "function" ? cfgFilter("accounts") : "");
+  const shown = (cfgAccounts || []).filter((a) => !q
+    || (a.name || "").toLowerCase().includes(q)
+    || (a.providerID || "").toLowerCase().includes(q));
+  if (!shown.length) {
+    const none = document.createElement("div");
+    none.className = "muted";
+    none.textContent = "一致するプロバイダがありません";
+    box.appendChild(none);
+    return;
+  }
+  for (const account of shown) {
     box.appendChild(accountRow(account, pending[account.providerID]));
   }
 }
@@ -9552,13 +10819,20 @@ function renderMcpPanel() {
   pathHint.textContent = "保存先: " + (cfgMcp.path || "");
   box.appendChild(pathHint);
   const servers = cfgMcp.servers || [];
+  const q = (typeof cfgFilter === "function" ? cfgFilter("mcp") : "");
+  const shown = servers.filter((s) => !q || (s.name || "").toLowerCase().includes(q));
   if (!servers.length) {
     const none = document.createElement("div");
     none.className = "muted";
     none.textContent = "MCPサーバーがありません。下から追加できます。";
     box.appendChild(none);
+  } else if (!shown.length) {
+    const none = document.createElement("div");
+    none.className = "muted";
+    none.textContent = "一致するMCPサーバーがありません";
+    box.appendChild(none);
   }
-  for (const server of servers) {
+  for (const server of shown) {
     box.appendChild(mcpRow(server));
   }
   box.appendChild(mcpForm(null));
@@ -9833,6 +11107,7 @@ const USAGE_LABELS = {
   "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
+  "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成",
   "ui:quick": "セッション切替(⌘K)", "ui:listkey": "一覧のキー操作",
   "ui:collapse-all": "全プロジェクト閉じる",
@@ -11100,11 +12375,26 @@ document.addEventListener("click", (event) => {
 $("config-close").onclick = closeConfig;
 async function loadBackends() {
   const box = $("cfg-backends");
+  backendsStatus("");
   try {
     const data = await api("/backends");
+    const backends = data.backends || [];
+    state.backends = backends;
+    state.backendDefault = data.default || "";
     box.textContent = "";
     box.className = "";
-    for (const b of data.backends || []) {
+    if (!backends.length) {
+      box.textContent = "接続先がありません";
+      box.className = "muted";
+      return;
+    }
+    if (!data.managed) {
+      const note = document.createElement("div");
+      note.className = "muted";
+      note.textContent = "backends.json が無いため単一接続です。下から追加すると backends.json を作成します。";
+      box.appendChild(note);
+    }
+    for (const b of backends) {
       const card = document.createElement("div");
       card.className = "cfgsec";
       const head = document.createElement("div");
@@ -11114,35 +12404,342 @@ async function loadBackends() {
       info.className = "muted";
       info.textContent = b.ok
         ? `${b.url} ・ v${b.version || "?"}${b.host ? " ・ " + b.host : ""}`
-        : `${b.url || "(接続先未設定)"} ・ 接続できません: ${b.error || ""}`;
+        : `${b.url || b.configUrl || "(接続先未設定)"} ・ 接続できません: ${b.error || ""}`;
       card.append(head, info);
       if ((b.directories || []).length) {
         const dirs = document.createElement("div");
         dirs.className = "muted";
         dirs.textContent = "対象: " + b.directories.join(", ");
         card.append(dirs);
+      } else {
+        const dirs = document.createElement("div");
+        dirs.className = "muted";
+        dirs.textContent = "対象:（なし。既定の場合のみ使われます）";
+        card.append(dirs);
       }
+      // 編集フォーム
+      const form = document.createElement("div");
+      form.className = "backend-edit";
+      const urlLabel = document.createElement("label");
+      urlLabel.textContent = "URL（空なら同じ OpenCode）";
+      const urlInput = document.createElement("input");
+      urlInput.value = b.configUrl || "";
+      urlInput.placeholder = "http://host:30081";
+      const pfLabel = document.createElement("label");
+      pfLabel.textContent = "password_file";
+      const pfInput = document.createElement("input");
+      pfInput.value = b.passwordFile || "";
+      pfInput.placeholder = "/path/to/service.json";
+      const pwLabel = document.createElement("label");
+      pwLabel.textContent = "パスワード（空のままなら変更しない）";
+      const pwInput = document.createElement("input");
+      pwInput.type = "password";
+      pwInput.autocomplete = "off";
+      pwInput.placeholder = b.hasPassword ? "設定済み" : "未設定";
+      const dirsLabel = document.createElement("label");
+      dirsLabel.textContent = "対象ディレクトリ（1行1件。プロジェクトの割り当て）";
+      const dirsInput = document.createElement("textarea");
+      dirsInput.rows = 2;
+      dirsInput.value = (b.directories || []).join("\n");
+      dirsInput.placeholder = "/home/kigawa/dev/proj";
+      form.append(urlLabel, urlInput, pfLabel, pfInput, pwLabel, pwInput, dirsLabel, dirsInput);
+      const row = document.createElement("div");
+      row.className = "schedrow";
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "secondary";
+      saveBtn.textContent = "保存";
+      saveBtn.onclick = async () => {
+        const unlock = lockButton(saveBtn, "保存中…");
+        if (!unlock) return;
+        try {
+          backendsStatus("保存中…");
+          const body = {
+            url: urlInput.value.trim(),
+            password_file: pfInput.value.trim(),
+            directories: dirsInput.value.split("\n").map((s) => s.trim()).filter(Boolean),
+          };
+          if (pwInput.value) body.password = pwInput.value;
+          const res = await api("/backends/" + encodeURIComponent(b.name),
+            {method: "PATCH", body: JSON.stringify(body)});
+          state.backends = (res.status || {}).backends || state.backends;
+          pwInput.value = "";
+          backendsStatus("保存しました");
+          await loadBackends();
+          await refreshBackends();
+        } catch (error) {
+          backendsStatus("失敗: " + (error.message || error));
+        } finally {
+          unlock();
+        }
+      };
+      row.appendChild(saveBtn);
+      if (!b.default) {
+        const defBtn = document.createElement("button");
+        defBtn.type = "button";
+        defBtn.className = "secondary";
+        defBtn.textContent = "既定にする";
+        defBtn.onclick = async () => {
+          try {
+            backendsStatus("保存中…");
+            await api("/backends", {method: "PATCH", body: JSON.stringify({default: b.name})});
+            backendsStatus("既定を " + b.name + " にしました");
+            await loadBackends();
+            await refreshBackends();
+          } catch (error) {
+            backendsStatus("失敗: " + (error.message || error));
+          }
+        };
+        row.appendChild(defBtn);
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "secondary danger";
+        delBtn.textContent = "削除";
+        delBtn.onclick = async () => {
+          if (!confirm("接続先「" + b.name + "」を削除しますか？（割り当ては外れます）")) return;
+          try {
+            backendsStatus("削除中…");
+            await api("/backends/" + encodeURIComponent(b.name), {method: "DELETE"});
+            backendsStatus("削除しました");
+            await loadBackends();
+            await refreshBackends();
+          } catch (error) {
+            backendsStatus("失敗: " + (error.message || error));
+          }
+        };
+        row.appendChild(delBtn);
+      }
+      card.append(form, row);
       box.append(card);
     }
   } catch (error) {
     box.textContent = "読み込めませんでした: " + (error.message || error);
   }
+  await loadPods();
+}
+async function createBackendFromPanel() {
+  const name = ($("cfg-backend-new-name") || {}).value.trim();
+  const url = ($("cfg-backend-new-url") || {}).value.trim();
+  const pfile = ($("cfg-backend-new-pfile") || {}).value.trim();
+  if (!name) {
+    backendsStatus("名前を入力してください");
+    return;
+  }
+  try {
+    backendsStatus("追加中…");
+    await api("/backends", {method: "POST",
+      body: JSON.stringify({name, url, password_file: pfile})});
+    $("cfg-backend-new-name").value = "";
+    backendsStatus("追加しました: " + name);
+    await loadBackends();
+    await refreshBackends();
+  } catch (error) {
+    backendsStatus("失敗: " + (error.message || error));
+  }
 }
 $("backends-reload").onclick = loadBackends;
+$("cfg-pod-create").onclick = createPodFromPanel;
+function podsStatus(text) {
+  const el = $("cfg-pods-status");
+  if (el) el.textContent = text || "";
+}
+function podStateLabel(pod) {
+  if (!pod) return "不明";
+  if (pod.state === "running") return "● 起動中";
+  if (pod.state === "stopped") return "○ 停止中";
+  return "◌ " + (pod.state || "作成中");
+}
+async function loadPods() {
+  const box = $("cfg-pods");
+  if (!box) return;
+  try {
+    const data = await api("/pods");
+    state.pods = data.pods || [];
+    box.textContent = "";
+    box.className = "";
+    const note = document.createElement("div");
+    note.className = "muted";
+    note.textContent = "namespace: " + (data.namespace || "?")
+      + " ・ 到達先: " + (data.nodeHost || "?");
+    box.appendChild(note);
+    if (!state.pods.length) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "pod がありません。下から作成できます。";
+      box.appendChild(empty);
+      return;
+    }
+    for (const pod of state.pods) {
+      const card = document.createElement("div");
+      card.className = "cfgsec";
+      const head = document.createElement("div");
+      head.textContent = podStateLabel(pod) + " " + pod.short
+        + (pod.backend && pod.backend.registered ? "（登録済み）" : "（未登録）");
+      const info = document.createElement("div");
+      info.className = "muted";
+      const svc = pod.service || {};
+      info.textContent = (svc.url || "(URL未確定)")
+        + " ・ replicas " + (pod.desired ?? "?") + " / ready " + (pod.ready ?? "?");
+      card.append(head, info);
+      const row = document.createElement("div");
+      row.className = "schedrow";
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "secondary";
+      toggleBtn.textContent = pod.desired ? "停止" : "起動";
+      toggleBtn.onclick = async () => {
+        try {
+          podsStatus((pod.desired ? "停止中…" : "起動中…") + pod.short);
+          await api("/pods/" + encodeURIComponent(pod.short)
+            + (pod.desired ? "/stop" : "/start"), {method: "POST"});
+          podsStatus("完了: " + pod.short);
+          await loadPods();
+          await loadBackends();
+        } catch (error) {
+          podsStatus("失敗: " + (error.message || error));
+        }
+      };
+      row.appendChild(toggleBtn);
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "secondary danger";
+      delBtn.textContent = "削除";
+      delBtn.onclick = async () => {
+        if (!confirm("Pod「" + pod.short + "」を削除しますか？（PVC は残し、backends.json から外します）")) return;
+        try {
+          podsStatus("削除中…" + pod.short);
+          await api("/pods/" + encodeURIComponent(pod.short), {method: "DELETE"});
+          podsStatus("削除しました: " + pod.short);
+          await loadPods();
+          await loadBackends();
+          await refreshBackends();
+        } catch (error) {
+          podsStatus("失敗: " + (error.message || error));
+        }
+      };
+      row.appendChild(delBtn);
+      card.appendChild(row);
+      box.appendChild(card);
+    }
+  } catch (error) {
+    box.textContent = "";
+    box.className = "";
+    const failed = document.createElement("div");
+    failed.className = "muted";
+    failed.textContent = "Pod 一覧を取得できません（kubectl 不可の環境では使えません）: "
+      + (error.message || error);
+    box.appendChild(failed);
+  }
+}
+async function createPodFromPanel() {
+  const name = ($("cfg-pod-new-name") || {}).value.trim();
+  const from = ($("cfg-pod-new-from") || {}).value.trim() || "baton";
+  const image = ($("cfg-pod-new-image") || {}).value.trim();
+  const start = !(($("cfg-pod-new-start") || {}).checked === false);
+  if (!name) {
+    podsStatus("名前を入力してください");
+    return;
+  }
+  const unlock = lockButton($("cfg-pod-create"), "作成中…");
+  if (!unlock) return;
+  try {
+    podsStatus("作成中…" + name + "（起動待ちあり。数分かかることがあります）");
+    const res = await api("/pods", {method: "POST",
+      body: JSON.stringify({name, from, image: image || undefined, start})});
+    const warns = ((res.pod || {}).warnings || []);
+    podsStatus("作成しました: " + name + " " + ((res.pod || {}).url || "")
+      + (warns.length ? "（注意: " + warns.join(" / ") + "）" : ""));
+    $("cfg-pod-new-name").value = "";
+    await loadPods();
+    await loadBackends();
+    await refreshBackends();
+  } catch (error) {
+    podsStatus("失敗: " + (error.message || error));
+  } finally {
+    unlock();
+  }
+}
+$("cfg-backend-create").onclick = createBackendFromPanel;
+$("projects-reload").onclick = loadProjectsPanel;
+$("projects-order-reset").onclick = resetProjectsOrder;
+$("cfg-newproject-create").onclick = createProjectFromPanel;
 
 function showConfigTab(name) {
-  if (name === "backends") loadBackends();
-  document.querySelectorAll("#config-detail .cfgtab").forEach((b) => {
+  if (!CONFIG_TABS.includes(name)) name = "basic";
+  try { localStorage.setItem("baton-config-tab", name); } catch (error) {}
+  // 重い一覧は開いたタブだけ読み込む。初回表示を速くし、不要な取得を避ける。
+  let pending = null;
+  if (name === "basic" && !cfgLoaded.basic) {
+    cfgLoaded.basic = true;
+    pending = loadConfigBasic();
+  }
+  if (name === "backends") pending = loadBackends();
+  if (name === "projects") pending = loadProjectsPanel();
+  if (name === "models" && !cfgLoaded.models) {
+    cfgLoaded.models = true;
+    pending = loadModelsPanel();
+  }
+  if (name === "accounts" && !cfgLoaded.accounts) {
+    cfgLoaded.accounts = true;
+    pending = loadAccountsPanel();
+  }
+  if (name === "mcp" && !cfgLoaded.mcp) {
+    cfgLoaded.mcp = true;
+    pending = loadMcpPanel();
+  }
+  if (name === "usage" && !cfgLoaded.usage) {
+    cfgLoaded.usage = true;
+    renderUsage();
+    // OpenCode の /stats は重いため、利用状況タブを開いたときだけ取得する。
+    pending = renderOpenCodeStats();
+  }
+  const tabs = [...document.querySelectorAll("#config-detail .cfgtab")];
+  tabs.forEach((b, i) => {
     const on = b.dataset.tab === name;
     b.classList.toggle("on", on);
     b.setAttribute("aria-selected", on ? "true" : "false");
+    b.tabIndex = on ? 0 : -1;
   });
   document.querySelectorAll("#config-detail .cfgpane").forEach((pane) => {
     pane.hidden = pane.dataset.pane !== name;
   });
+  return pending;
+}
+function focusConfigTab(name) {
+  const el = document.querySelector('#config-detail .cfgtab[data-tab="' + name + '"]');
+  if (el) el.focus();
+}
+function stepConfigTab(delta) {
+  const cur = savedConfigTab();
+  const i = CONFIG_TABS.indexOf(cur);
+  const next = CONFIG_TABS[(i + delta + CONFIG_TABS.length) % CONFIG_TABS.length];
+  showConfigTab(next);
+  focusConfigTab(next);
+}
+let projectSettingsTarget = null;
+async function openProjectSettings(id) {
+  projectSettingsTarget = id || null;
+  const dialog = $("config-detail");
+  if (!dialog.open) dialog.showModal();
+  $("sched-detail").style.display = "none";
+  await showConfigTab("projects");
+  const target = projectSettingsTarget;
+  projectSettingsTarget = null;
+  if (!target) return;
+  const row = document.querySelector('#cfg-projects .prow[data-pid="' + target + '"]');
+  if (!row) return;
+  row.scrollIntoView({block: "nearest"});
+  row.classList.add("flash");
+  setTimeout(() => row.classList.remove("flash"), 2000);
 }
 document.querySelectorAll("#config-detail .cfgtab").forEach((b) => {
   b.addEventListener("click", () => showConfigTab(b.dataset.tab));
+  b.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowRight") { event.preventDefault(); stepConfigTab(1); }
+    else if (event.key === "ArrowLeft") { event.preventDefault(); stepConfigTab(-1); }
+    else if (event.key === "Home") { event.preventDefault(); showConfigTab(CONFIG_TABS[0]); focusConfigTab(CONFIG_TABS[0]); }
+    else if (event.key === "End") { event.preventDefault(); showConfigTab(CONFIG_TABS[CONFIG_TABS.length - 1]); focusConfigTab(CONFIG_TABS[CONFIG_TABS.length - 1]); }
+  });
 });
 document.getElementById("config-detail").addEventListener("click", (event) => {
   // 背景クリックで閉じる（中身のクリックでは閉じない）。
@@ -11154,6 +12751,16 @@ $("config-restart").onclick = () => saveConfig(true);
 $("models-reload").onclick = () => loadModelsPanel();
 $("accounts-reload").onclick = () => loadAccountsPanel();
 $("mcp-reload").onclick = () => loadMcpPanel();
+// 設定内の絞り込み。一覧が長いタブ（プロジェクト/アカウント/MCP）用。
+for (const [id, key] of [["cfg-projects-filter", "projects"], ["cfg-accounts-filter", "accounts"], ["cfg-mcp-filter", "mcp"]]) {
+  const el = $(id);
+  if (el) el.addEventListener("input", () => {
+    cfgFilters[key] = el.value.trim().toLowerCase();
+    if (key === "projects") renderProjectsPanel();
+    if (key === "accounts") renderAccountsPanel();
+    if (key === "mcp") renderMcpPanel();
+  });
+}
 $("create").onclick = createSession;
 $("open-create").onclick = () => {
   usageRecord(localStorage, "ui:session-create");
@@ -11715,10 +13322,14 @@ $("new-dir").addEventListener("change", () => {
   const value = moveNormalize($("new-dir").value);
   if (value && value !== newUI.dir) loadNewDir(value);
   syncNewProjectSelect();
+  syncNewBackendOptions();
 });
 $("new-project").addEventListener("change", () => {
   const value = $("new-project").value;
   if (value) loadNewDir(value);
+});
+$("new-backend").addEventListener("change", () => {
+  updateNewBackendNote();
 });
 $("quick-open").onclick = openQuickSwitch;
 $("quick-input").addEventListener("input", () => {
@@ -12530,6 +14141,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/backends":
                 self.send_payload(200, backends_status())
                 return
+            if path == "/pods":
+                self.send_payload(200, pods_list(refresh=bool(
+                    (query.get("refresh") or [""])[0] in ("1", "true", "yes"))))
+                return
             parts = path.strip("/").split("/")
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
                 if not SESSION_RE.match(parts[1]):
@@ -12575,6 +14190,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/sessions":
                 self.send_payload(200, self.create_session_route(body))
+                return
+            if path == "/sessions/repair":
+                self.send_payload(200, self.repair_orphan_sessions(body or {}))
                 return
             if path == "/schedules":
                 self.send_payload(200, self.create_schedule(body))
@@ -12667,6 +14285,35 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/mcp":
                 self.send_payload(200, create_mcp(body or {}))
                 return
+            if path == "/backends":
+                payload = create_backend_entry(body or {})
+                self.send_payload(200, {"ok": True, "backends": payload,
+                                        "status": backends_status()})
+                return
+            if path == "/backends/assign":
+                payload = assign_directory_backend((body or {}).get("directory"),
+                                                   (body or {}).get("backend"))
+                self.send_payload(200, {"ok": True, "backends": payload,
+                                        "status": backends_status()})
+                return
+            if path == "/pods":
+                self.send_payload(200, {"ok": True,
+                                        "pod": pod_create(
+                                            (body or {}).get("name"),
+                                            from_short=(body or {}).get("from"),
+                                            image=(body or {}).get("image"),
+                                            start=bool((body or {}).get("start", True)),
+                                            node_port=(body or {}).get("nodePort"),
+                                            wait_ready_s=int((body or {}).get("waitReadyS", 120) or 0),
+                                            wait_password_s=int((body or {}).get("waitPasswordS", 120) or 0)),
+                                        "pods": pods_list(refresh=True)})
+                return
+            if len(parts) == 3 and parts[0] == "pods" and parts[2] in ("start", "stop"):
+                self.send_payload(200, {"ok": True,
+                                        "pod": pod_set_running(parts[1],
+                                                               parts[2] == "start"),
+                                        "pods": pods_list(refresh=True)})
+                return
             if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "activate":
                 self.send_payload(200, activate_account(parts[1]))
                 return
@@ -12705,9 +14352,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/models/config":
                 self.send_payload(200, update_models_config(self.read_body()))
                 return
+            if path == "/backends":
+                body = self.read_body() or {}
+                if "default" in body:
+                    payload = set_default_backend(str(body.get("default") or ""))
+                else:
+                    raise RelayError("default を指定してください。", 400)
+                self.send_payload(200, {"ok": True, "backends": payload,
+                                        "status": backends_status()})
+                return
             parts = path.strip("/").split("/")
             if len(parts) == 2 and parts[0] == "mcp":
                 self.send_payload(200, update_mcp(parts[1], self.read_body() or {}))
+                return
+            if len(parts) == 2 and parts[0] == "backends":
+                payload = update_backend_entry(parts[1], self.read_body() or {})
+                self.send_payload(200, {"ok": True, "backends": payload,
+                                        "status": backends_status()})
                 return
         except Exception as error:  # noqa: BLE001
             self.send_error_json(error)
@@ -12739,6 +14400,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 2 and parts[0] == "mcp":
                 self.send_payload(200, delete_mcp(parts[1]))
+                return
+            if len(parts) == 2 and parts[0] == "backends":
+                payload = delete_backend_entry(parts[1])
+                self.send_payload(200, {"ok": True, "backends": payload,
+                                        "status": backends_status()})
+                return
+            if len(parts) == 2 and parts[0] == "pods":
+                keep = (query.get("keepPvc") or ["1"])[0] not in ("0", "false", "no")
+                unreg = (query.get("keepBackend") or ["0"])[0] not in ("1", "true", "yes")
+                self.send_payload(200, {"ok": True,
+                                        "pod": pod_delete(parts[1], keep_pvc=keep,
+                                                          unregister=unreg),
+                                        "pods": pods_list(refresh=True)})
                 return
             if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "inbox":
                 if not SESSION_RE.match(parts[1]):
@@ -12880,14 +14554,8 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def list_projects_route(self):
-        try:
-            data = oc_request("GET", "/api/project", timeout=20)
-        except RelayError:
-            data = []
-        if isinstance(data, dict):
-            data = data.get("data", data)
         projects = []
-        for item in data or []:
+        for item in fetch_all_projects(timeout=20):
             if not isinstance(item, dict):
                 continue
             projects.append(describe_project(item))
@@ -12903,6 +14571,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"order": order}
 
     def create_session_route(self, body):
+        body = body or {}
         raw_directory = body.get("directory") or self.server.directory
         try:
             directory = validate_directory(raw_directory)
@@ -12914,11 +14583,23 @@ class Handler(BaseHTTPRequestHandler):
         title = body.get("title")
         if title is not None and not isinstance(title, str):
             raise RelayError("title は文字列で指定してください。", 400)
+        backend = str(body.get("backend") or "").strip() or None
+        if backend:
+            cfg = load_backends()
+            if not cfg or backend not in cfg["backends"]:
+                raise RelayError(f"backend がありません: {backend}", 404)
+            # 明示指定はプロジェクトの割り当てとして保存する（次回から自動で同じ pod）。
+            try:
+                assign_directory_backend(directory, backend)
+            except RelayError as error:
+                # 保存に失敗しても作成自体は続ける。
+                print(f"baton: assign backend failed: {error}", file=sys.stderr)
         session = create_session(
             directory,
             title=(title or None),
             agent=body.get("agent"),
             model=body.get("model"),
+            backend=backend,
         )
         return {"session": self.simplify_session(session, set())}
 
@@ -13004,6 +14685,91 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("移動先ディレクトリを指定してください。", 400)
         oc_request("POST", f"/api/session/{session_id}/move", {"directory": target}, timeout=60)
         return {"sessionID": session_id, "directory": target}
+
+    def repair_orphan_sessions(self, body):
+        """projectID が無効なセッションを directory 基準で修復する。
+
+        - directory が既存プロジェクトと一致 → その directory へ move（projectID を付け直す）
+        - それ以外 → 自身の directory へ move を試みる（プロジェクト再作成）。
+          失敗したら修復不可として報告する（削除・アーカイブはしない）。
+          baton 側の存在確認はしない（pod 等リモートの directory は
+          baton から見えなくても正当なため。成否は OpenCode の応答で判定）。
+        - directory 無し → 修復不可として報告する。
+        dryRun=True なら move せず候補だけ返す。
+        """
+        body = body or {}
+        dry_run = bool(body.get("dryRun"))
+        include_archived = bool(body.get("includeArchived"))
+        proj_ids = set()
+        dir_to_pid = {}
+
+        def _norm(d):
+            if not d:
+                return ""
+            s = str(d)
+            if s == "/":
+                return "/"
+            return s.rstrip("/")
+
+        for item in fetch_all_projects(timeout=20):
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("id")
+            directory = item.get("canonical") or item.get("directory")
+            if pid:
+                proj_ids.add(pid)
+            directory = _norm(directory)
+            if pid and directory and directory not in dir_to_pid:
+                dir_to_pid[directory] = pid
+        params = {"limit": "50", "order": "desc",
+                  "archived": "all" if include_archived else "false"}
+        first = oc_request(
+            "GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
+        sessions = list((first or {}).get("data") or [])
+        cursor = (first.get("cursor") or {}).get("next")
+        for _ in range(SESSION_MAX_PAGES):
+            if not cursor:
+                break
+            params["cursor"] = cursor
+            chunk = oc_request(
+                "GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
+            sessions.extend((chunk or {}).get("data") or [])
+            cursor = (chunk.get("cursor") or {}).get("next")
+        active = active_session_ids()
+        repaired = []
+        unrepairable = []
+        skipped = []
+        for session in sessions:
+            if not isinstance(session, dict):
+                continue
+            sid = session.get("id")
+            if not sid:
+                continue
+            if session.get("projectID") in proj_ids:
+                continue
+            if sid in active:
+                skipped.append({"id": sid, "reason": "実行中のため除外しました"})
+                continue
+            raw_dir = (session.get("location") or {}).get("directory") or ""
+            target = _norm(raw_dir)
+            if not target:
+                unrepairable.append({"id": sid, "reason": "directory がありません"})
+                continue
+            if dry_run:
+                repaired.append({"id": sid, "directory": target, "dryRun": True,
+                                 "knownProject": target in dir_to_pid})
+                continue
+            try:
+                oc_request("POST", f"/api/session/{sid}/move",
+                           {"directory": target}, timeout=60)
+            except RelayError as error:
+                unrepairable.append({"id": sid, "directory": target,
+                                     "reason": str(error)[:200]})
+                continue
+            repaired.append({"id": sid, "directory": target,
+                             "knownProject": target in dir_to_pid})
+        return {"repaired": repaired, "unrepairable": unrepairable,
+                "skipped": skipped, "dryRun": dry_run, "count": len(repaired)}
 
     def resend_inbox_item(self, session_id, item_id, delivery=None):
         """詰まった送信待ちを取り消して新規送信し直す。

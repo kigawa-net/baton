@@ -48,9 +48,11 @@ class DoubleSubmitWiringTest(unittest.TestCase):
         self.assertIn('lockButton($("create"), "作成中…")', SOURCE)
         self.assertIn('lockButton($("rewind-fork"), "フォーク中…")', SOURCE)
         self.assertIn('lockButton($("rewind-commit"), "巻き戻し中…")', SOURCE)
+        self.assertIn('lockButton($("cfg-newproject-create"), "作成中…")', SOURCE)
         # ガードに弾かれたら何もしない（コメント行を除く完全一致で数える）。
         code_lines = [line.strip() for line in SOURCE.splitlines()]
-        self.assertEqual(code_lines.count("if (!unlock) return;"), 3)
+        # 接続先の保存・Pod作成ボタンも同じガードを使う（4 + 2）。
+        self.assertEqual(code_lines.count("if (!unlock) return;"), 6)
 
 
 if __name__ == "__main__":
