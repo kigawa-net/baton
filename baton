@@ -155,7 +155,7 @@ def auth_header(username: str, password: str) -> str:
 #   {"default": "main",
 #    "backends": [
 #      {"name": "main"},                                   # url なし = 従来の read_service()
-#      {"name": "baton", "url": "http://host:30081", "password_file": "/path/service.json",
+#      {"name": "baton", "url": "http://host:30081", "password_file": "/path/service.json か 平文のパスワードファイル",
 #       "directories": ["/home/kigawa/dev/kigawa-net/baton"]}]}
 # 振り分け: 新規セッションは directory の最長一致、/api/session/<id>/... は ID の持ち主、
 # 一覧(/api/session, /api/session/active)は全バックエンドを合成、それ以外は default。
@@ -200,10 +200,14 @@ def backend_conn(backend):
     pfile = backend.get("password_file")
     if not password and pfile:
         try:
-            info = json.loads(Path(pfile).expanduser().read_text(encoding="utf-8"))
-        except (OSError, ValueError) as error:
+            text = Path(pfile).expanduser().read_text(encoding="utf-8")
+        except OSError as error:
             raise RelayError(f"password_file を読めません（{backend['name']}）: {error}", 503)
-        password = str(info.get("password") or "")
+        try:
+            info = json.loads(text)
+            password = str(info.get("password") or "") if isinstance(info, dict) else text.strip()
+        except ValueError:
+            password = text.strip()  # service.json 以外は、パスワードだけの平文ファイル
     return url, username, password
 
 

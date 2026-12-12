@@ -1,0 +1,4 @@
+[2026-12-12T04:36:51.200Z][INFO] Command-line: /home/kigawa/Unity/Hub/Editor/6000.6.9f1/Editor/Data/Resources/PackageManager/Server/UnityPackageManager server -s 3673062 --ipc-path /tmp/Unity-Upm-3673062.sock -l 2 --log-file /home/kigawa/dev/kigawa-net/baton/Logs/upm.log
+[2026-12-12T04:36:51.211Z][INFO] IPC server started (IPC path=/tmp/Unity-Upm-3673062.sock).
+[2026-12-12T04:36:51.211Z][INFO] Hint: To connect to this UPM instance, launch Unity with the command-line parameter -upmIpcPath Upm-3673062.
+[2026-12-12T04:36:52.212Z][INFO] Shutting down UnityPackageManager: parent process [3673062] is no longer running.

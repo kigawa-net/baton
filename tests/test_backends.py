@@ -96,6 +96,13 @@ class BackendsTest(unittest.TestCase):
         r = baton.oc_request("POST", "/api/session/ses_zzz/prompt", {})
         self.assertEqual(r["data"], "http://main")
 
+    def test_password_file_plain_and_json(self):
+        pf = pathlib.Path(self.d.name) / "pw.txt"
+        pf.write_text("secret\n", encoding="utf-8")
+        self.assertEqual(baton.backend_conn({"name": "x", "url": "http://x", "password_file": str(pf)})[2], "secret")
+        pf.write_text(json.dumps({"password": "j"}), encoding="utf-8")
+        self.assertEqual(baton.backend_conn({"name": "x", "url": "http://x", "password_file": str(pf)})[2], "j")
+
     def test_other_paths_go_default(self):
         self.assertEqual(baton.oc_request("GET", "/api/config")["data"], "http://main")
 
