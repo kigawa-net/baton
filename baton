@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.214"
+VERSION = "0.10.215"
 HOME = Path.home()
 
 
@@ -5897,6 +5897,7 @@ INDEX_HTML = r"""<!doctype html>
   .md pre .copybtn { position:absolute; top:6px; right:6px; font-size:11px; padding:2px 8px; border-radius:4px; background:#2a312a; color:var(--muted); border:1px solid var(--line); cursor:pointer; opacity:0; transition:opacity .15s; }
   .md pre:hover .copybtn, .md pre:focus-within .copybtn { opacity:1; }
   .md pre .copybtn:focus-visible { opacity:1; }
+  .md pre .runbtn + .copybtn { right:64px; }
   .md blockquote { border-left:3px solid var(--line); margin:.6em 0; padding:.2em 0 .2em 12px; color:var(--muted); }
   .md a { color:var(--blue); }
   .md table { border-collapse:collapse; margin:.5em 0; display:block; overflow:auto; }
@@ -8678,6 +8679,20 @@ async function copyMessage(text, button) {
 }
 
 // --- code copy (shared, testable) ---
+// シェルとして実行できる言語。無記載・プレーンテキストも対象。
+// python 等は shell=True でそのまま動かないため実行ボタンを出さない。
+const CODE_RUN_LANGS = ["", "bash", "sh", "shell", "zsh", "ash", "dash", "ksh",
+  "console", "terminal", "shellsession", "text", "plaintext"];
+function codeBlockLanguage(code) {
+  const m = (code.className || "").match(/language-([A-Za-z0-9_+-]+)/);
+  return (m ? m[1] : "").toLowerCase();
+}
+function stripShellPrompts(text) {
+  // `$ cmd` 形式の写しはプロンプトを外す（全行にあるときだけ）。
+  const lines = String(text || "").split("\n");
+  if (lines.some((line) => line.trim() !== "" && !/^\$\s/.test(line))) return text;
+  return lines.map((line) => line.replace(/^\$\s?/, "")).join("\n");
+}
 function decorateCodeBlocks(container) {
   if (!container || !container.querySelectorAll) return;
   const blocks = container.querySelectorAll("pre");
@@ -8685,6 +8700,15 @@ function decorateCodeBlocks(container) {
     if (pre.querySelector(":scope > .copybtn")) continue;
     const code = pre.querySelector("code");
     if (!code) continue;
+    if (CODE_RUN_LANGS.indexOf(codeBlockLanguage(code)) >= 0) {
+      const run = document.createElement("button");
+      run.type = "button";
+      run.className = "copybtn runbtn";
+      run.textContent = "実行";
+      run.title = "このコードを選択中セッションのディレクトリで実行";
+      run.onclick = () => runCodeBlock(code.textContent, run);
+      pre.insertBefore(run, pre.firstChild);
+    }
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "copybtn";
@@ -8692,6 +8716,34 @@ function decorateCodeBlocks(container) {
     btn.title = "コードをコピー";
     btn.onclick = () => copyMessage(code.textContent, btn);
     pre.insertBefore(btn, pre.firstChild);
+  }
+}
+async function runCodeBlock(command, button) {
+  const text = stripShellPrompts(String(command || "").replace(/\s+$/, ""));
+  if (!text.trim()) return;
+  const dir = (typeof state !== "undefined" && state.current && state.current.directory)
+    ? state.current.directory : null;
+  if (!dir) {
+    if (typeof setStatus === "function") setStatus("セッションを選んでから実行してください");
+    return;
+  }
+  const head = text.length > 400 ? text.slice(0, 400) + "\n…" : text;
+  if (typeof confirm === "function"
+      && !confirm("このコードを実行しますか？\n\n$ " + head + "\n\n実行先: " + dir)) return;
+  if (typeof usageRecord === "function" && typeof localStorage !== "undefined") {
+    usageRecord(localStorage, "ui:code-run");
+  }
+  if (typeof usageRecordServer === "function") usageRecordServer("ui:code-run");
+  if (button) button.disabled = true;
+  if (typeof setStatus === "function") setStatus("実行中…");
+  try {
+    const data = await api("/exec", {method: "POST",
+      body: JSON.stringify({command: text, directory: dir})});
+    showExecResult(data);
+  } catch (error) {
+    if (typeof fail === "function") fail(error);
+  } finally {
+    if (button) button.disabled = false;
   }
 }
 // --- /code copy ---
@@ -12722,6 +12774,10 @@ async function openProjectSettings(id) {
   const dialog = $("config-detail");
   if (!dialog.open) dialog.showModal();
   $("sched-detail").style.display = "none";
+  // 絞り込み中は対象行が隠れて飛べないため、ジャンプ時は絞り込みを外す。
+  cfgFilters.projects = "";
+  const pf = $("cfg-projects-filter");
+  if (pf) pf.value = "";
   await showConfigTab("projects");
   const target = projectSettingsTarget;
   projectSettingsTarget = null;
@@ -13592,6 +13648,11 @@ $("text").addEventListener("keydown", (event) => {
     if (recent) await selectSession(recent.id);
   }
   state.sessionHistoryReady = true;
+  });
+  await safe(async () => {
+  const params = new URLSearchParams(location.search);
+  const settingsTab = params.get("settings");
+  if (settingsTab && CONFIG_TABS.includes(settingsTab)) openConfig(settingsTab);
   });
   // セッション選択中はポーリング側が15秒ごとに一覧も更新するため、ここでは二重取得しない。
   setInterval(() => { if (!document.hidden && !state.poll) loadSessions(true); }, 15000);
