@@ -146,9 +146,8 @@ prePrompt.parentNode = box;
 decorateCodeBlocks(box);
 await prePrompt.children[0].onclick();
 check("prompt-stripped", apiCalls[2][1].command, "echo a\necho b");
-// confirm dialog shows command and directory
-check("confirm-has-dir", confirmed[0].includes("/tmp/work"), true);
-check("confirm-has-cmd", confirmed[0].includes("echo hi"), true);
+// confirm は出さない（そのまま実行する）
+check("no-confirm", confirmed.length, 0);
 // idempotent
 decorateCodeBlocks(box);
 check("no-dup", preShell.children.filter((c) => c.textContent === "実行").length, 1);

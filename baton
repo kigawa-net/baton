@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.220"
+VERSION = "0.10.221"
 HOME = Path.home()
 
 
@@ -9226,9 +9226,6 @@ async function runCodeBlock(command, button) {
     if (typeof setStatus === "function") setStatus("セッションを選んでから実行してください");
     return;
   }
-  const head = text.length > 400 ? text.slice(0, 400) + "\n…" : text;
-  if (typeof confirm === "function"
-      && !confirm("このコードを実行しますか？\n\n$ " + head + "\n\n実行先: " + dir)) return;
   if (typeof usageRecord === "function" && typeof localStorage !== "undefined") {
     usageRecord(localStorage, "ui:code-run");
   }
