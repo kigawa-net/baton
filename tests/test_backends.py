@@ -172,6 +172,9 @@ class BackendsTest(unittest.TestCase):
         self.assertEqual([x["id"] for x in d2["data"]], ["ses_a2"])
         self.assertNotIn("cursor", d2)
         self.assertEqual(baton.SESSION_BACKEND["ses_b"], "b")
+        # ターミナルを同じ pod で開くため、各セッションに backend 名を付ける。
+        by_id = {x["id"]: x.get("backend") for x in d["data"]}
+        self.assertEqual(by_id, {"ses_b": "b", "ses_a": "main"})
 
     def test_active_merged(self):
         d = baton.oc_request("GET", "/api/session/active")

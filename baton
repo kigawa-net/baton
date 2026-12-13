@@ -27,6 +27,7 @@ import pty
 import re
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -44,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.221"
+VERSION = "0.10.222"
 HOME = Path.home()
 
 
@@ -661,6 +662,45 @@ def pod_password_file(short):
     return str(POD_PASSWORD_BASE / short / "opencode" / "pod.password")
 
 
+def pod_exec_argv(short, directory):
+    """pod 内の対話シェルを開く kubectl exec の argv。純粋関数（kubectl 不要）。
+
+    PTY を渡すと kubectl が pod 側にも TTY を割り当て、SIGWINCH も転送する。
+    ディレクトリは NFS 共有で main ホストと同じパス。
+    """
+    target = str(directory or "")
+    inner = "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi"
+    if target:
+        inner = "cd " + shlex.quote(target) + " && " + inner
+    return [KUBECTL_BIN, "--context", KUBECTL_CONTEXT, "-n", PODS_NAMESPACE,
+            "exec", "-it", "deploy/" + pod_full_of(short), "--", "/bin/sh", "-c", inner]
+
+
+def terminal_backend_name(query):
+    """ターミナルを開く backend 名。空・main は main ホストのローカル PTY。"""
+    qs = urllib.parse.parse_qs(query or "") if isinstance(query, str) else (query or {})
+    name = str((qs.get("backend") or [""])[0]).strip()
+    if not name:
+        sid = str((qs.get("session") or [""])[0]).strip()
+        if SESSION_RE.match(sid or ""):
+            name = SESSION_BACKEND.get(sid, "")
+    return name or "main"
+
+
+def terminal_pty_argv(backend_name, directory):
+    """backend が pod なら pod 内シェルの argv。main（または未登録）は None。
+
+    未登録の backend 名は誤爆を避けるため 404 にする。
+    """
+    name = str(backend_name or "")
+    if not name or name == "main":
+        return None
+    cfg = load_backends()
+    if not cfg or name not in (cfg.get("backends") or {}):
+        raise RelayError(f"backend がありません: {name}", 404)
+    return pod_exec_argv(name, directory)
+
+
 def kubectl_run(args, timeout=60, input_data=None):
     """kubectl を実行し stdout を返す。失敗は RelayError。"""
     cmd = [KUBECTL_BIN, "--context", KUBECTL_CONTEXT, "-n", PODS_NAMESPACE] + list(args)
@@ -1206,6 +1246,8 @@ def _merge_session_lists(cfg, method, path, body, timeout):
         for item in (data or {}).get("data") or []:
             if isinstance(item, dict) and item.get("id"):
                 SESSION_BACKEND[item["id"]] = name
+                # ターミナルを同じ pod で開くために、どの backend のセッションか返す。
+                item["backend"] = name
             merged.append(item)
         nxt = ((data or {}).get("cursor") or {}).get("next") if isinstance((data or {}).get("cursor"), dict) else None
         if nxt:
@@ -5298,9 +5340,9 @@ def spawn_pty(directory, argv=None, cols=80, rows=24):
     return master, pid
 
 
-def run_terminal_session(sock, directory, cols=80, rows=24):
+def run_terminal_session(sock, directory, cols=80, rows=24, argv=None):
     """WebSocket上でPTYを中継する。抜けたら子を刈って閉じる。"""
-    master, pid = spawn_pty(directory, None, cols, rows)
+    master, pid = spawn_pty(directory, argv, cols, rows)
     flags = fcntl.fcntl(master, fcntl.F_GETFL)
     fcntl.fcntl(master, fcntl.F_SETFL, flags | os.O_NONBLOCK)
     sock.settimeout(60)
@@ -12299,15 +12341,23 @@ function termWsUrl(entry) {
   const cols = entry && entry.term ? entry.term.cols : 80;
   const rows = entry && entry.term ? entry.term.rows : 24;
   const dir = entry && entry.dir ? entry.dir : "";
+  const sid = entry && entry.key ? entry.key : "";
+  const backend = entry && entry.backend ? entry.backend : "";
   const t = token();
   return scheme + "://" + location.host + "/terminal/ws"
     + "?cols=" + cols + "&rows=" + rows
     + (t ? "&token=" + encodeURIComponent(t) : "")
-    + (dir ? "&dir=" + encodeURIComponent(dir) : "");
+    + (dir ? "&dir=" + encodeURIComponent(dir) : "")
+    // セッションが pod 上なら、サーバーが同じ pod の中でシェルを開く。
+    + (sid ? "&session=" + encodeURIComponent(sid) : "")
+    + (backend ? "&backend=" + encodeURIComponent(backend) : "");
 }
 function termCwdLabel(entry) {
   const dir = entry && entry.dir ? entry.dir : "";
-  return dir ? shortDir(dir) : "既定ディレクトリ";
+  const label = dir ? shortDir(dir) : "既定ディレクトリ";
+  const backend = entry && entry.backend ? entry.backend : "";
+  // main 以外は pod 名を添えて、どこで動いているか分かるようにする。
+  return backend && backend !== "main" ? backend + ": " + label : label;
 }
 function renderTermBar() {
   const entry = activeTerm();
@@ -12428,6 +12478,7 @@ function createTermEntry(key) {
   registerTermLinks(term);
   const entry = {
     key: String(key), dir: (state.current && state.current.directory) || "",
+    backend: (state.current && state.current.backend) || "",
     term, fit, ws: null, pane, status: "未接続",
   };
   term.onData((data) => {
@@ -16060,6 +16111,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             qs = urllib.parse.parse_qs(query or "")
             directory = validate_directory((qs.get("dir") or [""])[0]) or self.server.directory
+            # セッションが pod 上なら、同じ pod の中でシェルを開く。
+            backend = terminal_backend_name(qs)
+            argv = terminal_pty_argv(backend, directory)
             handshake = ws_handshake_response(self.headers)
         except RelayError as error:
             self.send_payload(error.status, {"error": str(error)})
@@ -16076,7 +16130,7 @@ class Handler(BaseHTTPRequestHandler):
             self.request.sendall(handshake)
             cols = clamp_int((qs.get("cols") or ["80"])[0], 80, 10, 300)
             rows = clamp_int((qs.get("rows") or ["24"])[0], 24, 5, 100)
-            run_terminal_session(self.request, directory, cols, rows)
+            run_terminal_session(self.request, directory, cols, rows, argv)
         except Exception as error:  # noqa: BLE001
             print(f"baton terminal: {error}", file=sys.stderr)
         finally:

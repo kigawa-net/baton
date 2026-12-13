@@ -5,6 +5,7 @@ import struct
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
@@ -104,6 +105,50 @@ class FrameTest(unittest.TestCase):
         self.assertEqual(baton.clamp_int("abc", 80, 10, 300), 80)
 
 
+class TerminalBackendTest(unittest.TestCase):
+    """セッションの backend と同じ pod でシェルを開く。"""
+
+    def test_backend_name_from_query(self):
+        baton.SESSION_BACKEND.clear()
+        self.addCleanup(baton.SESSION_BACKEND.clear)
+        self.assertEqual(baton.terminal_backend_name(""), "main")
+        self.assertEqual(baton.terminal_backend_name("cols=80"), "main")
+        self.assertEqual(baton.terminal_backend_name("backend=docs"), "docs")
+        baton.SESSION_BACKEND["ses_x"] = "docs"
+        self.assertEqual(baton.terminal_backend_name("session=ses_x"), "docs")
+        # 明示指定が優先（SESSION_BACKEND が未学習でも動く）。
+        self.assertEqual(baton.terminal_backend_name("session=ses_x&backend=other"), "other")
+        # セッションIDの形式でないものは無視する。
+        self.assertEqual(baton.terminal_backend_name("session=../../etc"), "main")
+
+    def test_pod_exec_argv(self):
+        argv = baton.pod_exec_argv("docs", "/home/kigawa/dev/x y")
+        self.assertEqual(argv[:5], [baton.KUBECTL_BIN, "--context",
+                                    baton.KUBECTL_CONTEXT, "-n", baton.PODS_NAMESPACE])
+        self.assertIn("-it", argv)
+        self.assertIn("deploy/opencode-backend-docs", argv)
+        script = argv[-1]
+        self.assertIn("cd '/home/kigawa/dev/x y'", script)
+        self.assertIn("/bin/bash -i", script)
+        self.assertIn("/bin/sh -i", script)
+
+    def test_pod_exec_argv_without_directory(self):
+        argv = baton.pod_exec_argv("docs", "")
+        self.assertNotIn("cd ", argv[-1])
+
+    def test_pty_argv_local_and_unknown(self):
+        self.assertIsNone(baton.terminal_pty_argv("main", "/tmp"))
+        self.assertIsNone(baton.terminal_pty_argv("", "/tmp"))
+        cfg = {"default": "main", "order": ["main", "docs"],
+               "backends": {"main": {"name": "main"},
+                            "docs": {"name": "docs", "url": "http://h:1"}}}
+        with mock.patch.object(baton, "load_backends", return_value=cfg):
+            argv = baton.terminal_pty_argv("docs", "/tmp")
+            self.assertIn("deploy/opencode-backend-docs", argv)
+            with self.assertRaises(baton.RelayError):
+                baton.terminal_pty_argv("nope", "/tmp")
+
+
 class VendorTest(unittest.TestCase):
     def test_embedded(self):
         self.assertGreater(len(baton.XTERM_JS), 100000)
@@ -114,7 +159,8 @@ class VendorTest(unittest.TestCase):
     def test_html_wiring(self):
         html = baton.index_html()
         for needle in ("/vendor/xterm.js", "/vendor/xterm.css", "/vendor/fit.js",
-                       'id="termbox"', 'id="terminal"', "/terminal/ws", "composerbox"):
+                       'id="termbox"', 'id="terminal"', "/terminal/ws", "composerbox",
+                       "&session=", "&backend="):
             self.assertIn(needle, html)
 
 
