@@ -159,6 +159,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
 | `DELETE` | `/sessions/{id}` | セッション削除 |
 | `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
+| `GET` | `/terminal/ws` | WebSocket で PTY を中継（`dir`, `cols`, `rows`, `session`, `backend`）。pod のセッションは同じ pod 内で起動 |
 | `GET` | `/mcp` | MCPサーバーの一覧（設定＋稼働状態） |
 | `POST` | `/mcp` | MCPサーバーの追加（`name`, `config`） |
 | `PATCH` | `/mcp/{name}` | MCPサーバーの更新（`config`, `newName`） |

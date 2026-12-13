@@ -148,6 +148,43 @@ class TerminalBackendTest(unittest.TestCase):
             with self.assertRaises(baton.RelayError):
                 baton.terminal_pty_argv("nope", "/tmp")
 
+    def test_session_argv_reaches_spawn(self):
+        # 中継が argv（pod 内シェル）をそのまま spawn_pty に渡すこと。
+        import socket
+        import tempfile
+        import threading
+
+        captured = {}
+        real_spawn = baton.spawn_pty
+
+        def fake_spawn(directory, argv=None, cols=80, rows=24):
+            captured["argv"] = argv
+            captured["dir"] = directory
+            return real_spawn(tempfile.gettempdir(), ["/bin/sh", "-c", "printf hi"])
+
+        srv, cli = socket.socketpair()
+        baton.spawn_pty = fake_spawn
+        thread = threading.Thread(
+            target=baton.run_terminal_session,
+            args=(srv, tempfile.gettempdir(), 80, 24, ["kubectl", "exec"]),
+            daemon=True,
+        )
+        try:
+            thread.start()
+            thread.join(timeout=5)
+            self.assertEqual(captured.get("argv"), ["kubectl", "exec"])
+        finally:
+            baton.spawn_pty = real_spawn
+            try:
+                cli.close()
+            except OSError:
+                pass
+            try:
+                srv.close()
+            except OSError:
+                pass
+            thread.join(timeout=3)
+
 
 class VendorTest(unittest.TestCase):
     def test_embedded(self):
