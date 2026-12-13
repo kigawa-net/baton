@@ -11880,27 +11880,57 @@ function termWsUrl() {
     + (t ? "&token=" + encodeURIComponent(t) : "")
     + (dir ? "&dir=" + encodeURIComponent(dir) : "");
 }
-function termCwdLabel() {
-  const dir = state.current && state.current.directory ? state.current.directory : "";
+function termCwdLabel(entry) {
+  const dir = entry && entry.dir ? entry.dir : "";
   return dir ? shortDir(dir) : "既定ディレクトリ";
 }
-function termStatus(text) { $("term-status").textContent = text; }
-function sendTermResize() {
-  if (!termConnected() || !termUI.term) return;
-  termUI.fit.fit();
-  termUI.ws.send(JSON.stringify({ resize: { cols: termUI.term.cols, rows: termUI.term.rows } }));
+function renderTermBar() {
+  const entry = activeTerm();
+  if (!entry) return;
+  $("term-status").textContent = entry.status || "未接続";
+  $("term-cwd").textContent = termCwdLabel(entry);
+  $("term-conn").textContent = termWsAlive(entry) ? "切断" : "接続";
 }
-function connectTerm() {
-  disconnectTerm();
-  termStatus("接続中…");
-  $("term-cwd").textContent = termCwdLabel();
-  const ws = new WebSocket(termWsUrl());
+function termStatus(text) {
+  const entry = activeTerm();
+  if (!entry) return;
+  entry.status = text;
+  renderTermBar();
+}
+function sendTermResize(only) {
+  const entry = only || activeTerm();
+  if (!entry || !termWsAlive(entry)) return;
+  try { entry.fit.fit(); } catch (error) {}
+  // 接続中（readyState 0）に send すると InvalidStateError になる。OPEN のときだけ送る。
+  // 接続完了時の onopen でも改めて resize を送るので、ここで捨てて問題ない。
+  if (entry.ws.readyState !== 1) return;
+  try {
+    entry.ws.send(JSON.stringify({ resize: { cols: entry.term.cols, rows: entry.term.rows } }));
+  } catch (error) {}
+}
+function disconnectTerm(only) {
+  const entry = only || activeTerm();
+  if (!entry) return;
+  if (entry.ws) {
+    try { entry.ws.close(); } catch (error) {}
+    entry.ws = null;
+  }
+  entry.status = "未接続";
+  renderTermBar();
+}
+function connectTerm(only) {
+  const entry = only || activeTerm();
+  if (!entry) return;
+  disconnectTerm(entry);
+  entry.status = "接続中…";
+  renderTermBar();
+  const ws = new WebSocket(termWsUrl(entry));
   ws.binaryType = "arraybuffer";
-  termUI.ws = ws;
+  entry.ws = ws;
   ws.onopen = () => {
-    termStatus("接続済み");
-    $("term-conn").textContent = "切断";
-    sendTermResize();
+    entry.status = "接続済み";
+    renderTermBar();
+    sendTermResize(entry);
     // 表示直後はレイアウト・フォントが確定前で fit がずれることがある。
     // PTY の列数と表示幅がずれると readline の折り返しが壊れて入力が
     // 二重に見えるため、少し待ってから送り直す。
@@ -11944,27 +11974,87 @@ function termFontSize(narrow) {
   return narrow ? 12 : 14;
 }
 // --- /terminal font ---
-async function openTerm() {
-  if (!termUI.term) {
-    termUI.term = new Terminal({ cursorBlink: true, fontSize: termFontSize(isNarrowScreen()), theme: { background: "#101410" } });
-    termUI.fit = new FitAddon.FitAddon();
-    termUI.term.loadAddon(termUI.fit);
-    termUI.term.open($("term"));
-    registerTermLinks(termUI.term);
-    termUI.term.onData((data) => {
-      if (termConnected()) termUI.ws.send(new TextEncoder().encode(data));
-    });
+function disposeTermEntry(key) {
+  const entry = termEntry(key);
+  if (!entry) return;
+  if (entry.ws) {
+    try { entry.ws.close(1000); } catch (error) {}
+    entry.ws = null;
   }
+  try { entry.term.dispose(); } catch (error) {}
+  if (entry.pane && entry.pane.parentNode) entry.pane.parentNode.removeChild(entry.pane);
+  termEntries.delete(entry.key);
+  termLastUsed.delete(entry.key);
+  if (termActiveKey === entry.key) termActiveKey = null;
+}
+function trimTermEntries() {
+  let evicted = 0;
+  while (termEntries.size > TERM_MAX_KEEP) {
+    const lastUsed = {};
+    for (const [k, at] of termLastUsed) lastUsed[k] = at;
+    const victim = termLruVictim(Array.from(termEntries.keys()), lastUsed, termActiveKey, TERM_MAX_KEEP);
+    if (!victim) break;
+    disposeTermEntry(victim);
+    evicted += 1;
+  }
+  return evicted;
+}
+function createTermEntry(key) {
+  const pane = document.createElement("div");
+  pane.className = "termpane";
+  $("term").appendChild(pane);
+  const term = new Terminal({ cursorBlink: true, fontSize: termFontSize(isNarrowScreen()), theme: { background: "#101410" } });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(pane);
+  registerTermLinks(term);
+  const entry = {
+    key: String(key), dir: (state.current && state.current.directory) || "",
+    term, fit, ws: null, pane, status: "未接続",
+  };
+  term.onData((data) => {
+    if (termWsAlive(entry) && entry.ws.readyState === 1) {
+      try { entry.ws.send(new TextEncoder().encode(data)); } catch (error) {}
+    }
+  });
+  termEntries.set(entry.key, entry);
+  termLastUsed.set(entry.key, Date.now());
+  return entry;
+}
+function showTermEntry(entry) {
+  for (const other of termEntries.values()) {
+    if (other.pane) other.pane.hidden = other !== entry;
+  }
+  termActiveKey = entry.key;
+  termLastUsed.set(entry.key, Date.now());
+  renderTermBar();
+}
+async function openTerm(opts) {
+  const key = termKey();
+  let entry = termEntry(key);
+  if (!entry) entry = createTermEntry(key);
+  showTermEntry(entry);
+  // 上限を超えていたら、使っていないセッションのターミナルを捨てる。
+  const evicted = trimTermEntries();
   const wantFont = termFontSize(isNarrowScreen());
-  if (termUI.term.options && termUI.term.options.fontSize !== wantFont) {
-    termUI.term.options.fontSize = wantFont;
+  if (entry.term.options && entry.term.options.fontSize !== wantFont) {
+    entry.term.options.fontSize = wantFont;
   }
-  termUI.fit.fit();
-  if (!termConnected()) connectTerm();
-  else sendTermResize();
+  entry.fit.fit();
+  if (!termWsAlive(entry)) {
+    // 古い接続を捨てた直後は、サーバー側の枠が空くのを少し待つ（1013 回避）。
+    if (evicted) setTimeout(() => connectTerm(entry), 200);
+    else connectTerm(entry);
+  } else sendTermResize(entry);
   // 再表示直後はコンテナ幅が確定前で fit がずれることがあるため送り直す。
-  setTimeout(sendTermResize, 300);
-  termUI.term.focus();
+  setTimeout(() => sendTermResize(entry), 300);
+  // セッション切替で開き直したときは、チャットの入力欄からフォーカスを奪わない。
+  if (!opts || opts.focus !== false) entry.term.focus();
+}
+async function syncTermSession() {
+  // セッションを切り替えたら、そのセッション専用のターミナルへ切り替える。
+  if (!termOpen() || !termUI.libs) return;
+  try { await openTerm({ focus: false }); } catch (error) {}
 }
 async function toggleTerminal() {
   const show = !termOpen();
