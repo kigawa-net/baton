@@ -1358,6 +1358,48 @@ def credential_sync_loop():
         time.sleep(CREDENTIAL_SYNC_INTERVAL)
 
 
+_BACKEND_UP = {}
+WARM_INTERVAL = 10
+
+
+def warm_backends():
+    """pod の再起動直後は、最初の /api/provider が数十秒〜100秒かかり、その間は他の API も
+    待たされる(commandcode など provider が多いとき)。落ちていた接続先が戻った時点で、
+    バックグラウンドで一度だけ /api/provider を呼んで温めておく。戻り値は温めを始めた接続先名。"""
+    cfg = load_backends()
+    started = []
+    if not cfg:
+        return started
+    for name in cfg["order"]:
+        try:
+            conn = backend_conn(cfg["backends"][name])
+            _oc_request_to(conn, "GET", "/api/credential", None, 5)
+            up = True
+        except Exception:  # noqa: BLE001 - 接続できない/遅いだけ。次の周期で見る
+            up = False
+        was = _BACKEND_UP.get(name)
+        _BACKEND_UP[name] = up
+        if up and not was:
+            def run(conn=conn, name=name):
+                try:
+                    _oc_request_to(conn, "GET", "/api/provider", None, 240)
+                except Exception as error:  # noqa: BLE001
+                    print(f"baton: warm {name} failed: {error}", file=sys.stderr)
+            threading.Thread(target=run, daemon=True).start()
+            started.append(name)
+    return started
+
+
+def backend_warm_loop():
+    time.sleep(3)
+    while True:
+        try:
+            warm_backends()
+        except Exception as error:  # noqa: BLE001
+            print(f"baton: warm error: {error}", file=sys.stderr)
+        time.sleep(WARM_INTERVAL)
+
+
 def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
     """OpenCode の HTTP API を呼ぶ。バックエンドが複数あれば振り分ける。"""
     cfg = load_backends()
@@ -16485,6 +16527,7 @@ def main(argv):
     # 統計は重いので起動時に先行取得しておく（設定画面の初回表示を速くする）。
     threading.Thread(target=opencode_stats, daemon=True).start()
     threading.Thread(target=credential_sync_loop, daemon=True).start()
+    threading.Thread(target=backend_warm_loop, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
     try:
         url, _, _ = read_service()
