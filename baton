@@ -632,6 +632,8 @@ POD_PASSWORD_BASE = Path(os.environ.get("BATON_POD_PASSWORD_BASE")
 # main ホストで一度 `gh auth login` すれば、全 pod の gh が使える。
 GH_CONFIG_HOST_DIR = str(HOME / ".config/gh")
 GH_MOUNT_PATH = "/home/kigawa/.config/gh"
+# kubectl 用の ServiceAccount（kigawa-net-k8s の opencode/rbac.yaml で cluster-admin を付与）
+POD_SERVICE_ACCOUNT = os.environ.get("BATON_POD_SERVICE_ACCOUNT") or "opencode-backend"
 PODS_CACHE_TTL = 20  # 秒。kubectl 呼び出しを間引く
 PODS_CACHE = {"at": 0.0, "data": None}
 
@@ -856,6 +858,21 @@ def _wait_for(cond, deadline_s, interval_s, what):
         time.sleep(min(interval_s, max(0.5, end - time.time())))
 
 
+def ensure_service_account(deploy, name=None):
+    """Deployment の Pod に kubectl 用の ServiceAccount を設定する（純粋関数）。
+
+    複製元が serviceAccountName 未指定（= default）でも、新規 pod は
+    opencode-backend SA で動かす。RBAC は kigawa-net-k8s の opencode/rbac.yaml。
+    """
+    name = name or POD_SERVICE_ACCOUNT
+    try:
+        podspec = deploy["spec"]["template"]["spec"]
+    except (KeyError, TypeError):
+        raise RelayError("pod 定義に template.spec がありません。", 500)
+    podspec["serviceAccountName"] = name
+    return deploy
+
+
 def pod_create(short, from_short=None, image=None, start=True, node_port=None,
                wait_ready_s=120, wait_password_s=120):
     """pod 一式を作成し backends.json に登録する。
@@ -918,6 +935,7 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
         except RelayError as error:
             warnings.append(f"PVC 作成をスキップ: {error}")
             pvc_name = None
+    ref_deploy = ensure_service_account(ref_deploy)
     kubectl_apply(ref_deploy)
     kubectl_apply(svc)
     pods_invalidate()
@@ -1014,6 +1032,7 @@ def _pod_template_spec(short, node_port=None):
                         "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
                                             "fsGroup": 1000},
                         "imagePullSecrets": [{"name": "harbor-registry"}],
+                        "serviceAccountName": POD_SERVICE_ACCOUNT,
                         "containers": [{
                             "name": "opencode",
                             "image": "harbor.kigawa.net/private/opencode-backend:main",
