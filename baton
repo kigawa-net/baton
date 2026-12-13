@@ -3008,6 +3008,7 @@ def list_accounts():
         })
 
     out = []
+    seen = set()
     for provider in rows(providers):
         if not isinstance(provider, dict):
             continue
@@ -3015,6 +3016,7 @@ def list_accounts():
         integration = integration_by_id.get(integration_id)
         if integration is None:
             continue
+        seen.add(integration_id)
         out.append({
             "providerID": provider.get("id"),
             "name": provider.get("name") or provider.get("id"),
@@ -3023,8 +3025,27 @@ def list_accounts():
             "methods": _integration_methods(integration),
             "credentials": cred_by_integration.get(integration_id, []),
         })
+    # /api/provider に出ない接続先（commandcode など）も、認証があれば一覧に出す。
+    # 無いものは「追加できる接続先」(addable) として返し、UI から API キーで追加できる。
+    addable = []
+    for integration_id, integration in integration_by_id.items():
+        if integration_id in seen or not isinstance(integration_id, str):
+            continue
+        name = integration.get("name") or integration_id
+        methods = _integration_methods(integration)
+        if not any(m["type"] == "key" for m in methods):
+            continue
+        if cred_by_integration.get(integration_id):
+            out.append({"providerID": integration_id, "name": name,
+                        "integrationID": integration_id, "activation": "",
+                        "methods": methods,
+                        "credentials": cred_by_integration[integration_id]})
+        else:
+            addable.append({"integrationID": integration_id, "name": name,
+                            "methods": methods})
     out.sort(key=lambda item: item["name"].lower())
-    return {"accounts": out}
+    addable.sort(key=lambda item: item["name"].lower())
+    return {"accounts": out, "addable": addable}
 
 
 def create_account(body):
@@ -10837,6 +10858,7 @@ function removeModelKey(field, key) {
 
 // --- 設定画面: アカウント（プロバイダ接続） ---
 let cfgAccounts = null;
+let cfgAddable = [];
 
 async function loadAccountsPanel() {
   const box = $("cfg-accounts");
@@ -10845,6 +10867,7 @@ async function loadAccountsPanel() {
   try {
     const data = await api("/accounts");
     cfgAccounts = data.accounts || [];
+    cfgAddable = data.addable || [];
     renderAccountsPanel();
   } catch (error) {
     box.textContent = "読み込みに失敗: " + error.message;
@@ -11094,6 +11117,50 @@ async function loadMcpPanel() {
   } catch (error) {
     box.textContent = "読み込みに失敗: " + error.message;
   }
+  box.appendChild(addableRow(pending["__addable__"]));
+}
+
+// 一覧に出ないプロバイダ（commandcode など）を、APIキーで追加する欄。
+function addableRow(pendingInput) {
+  const row = document.createElement("div");
+  row.className = "acct";
+  const head = document.createElement("div");
+  head.className = "acct-head";
+  const title = document.createElement("span");
+  title.textContent = "その他のプロバイダを追加";
+  head.appendChild(title);
+  row.appendChild(head);
+  if (!cfgAddable.length) {
+    const none = document.createElement("div");
+    none.className = "muted";
+    none.textContent = "追加できるプロバイダはありません";
+    row.appendChild(none);
+    return row;
+  }
+  const select = document.createElement("select");
+  select.id = "addable-select";
+  const first = document.createElement("option");
+  first.value = "";
+  first.textContent = "プロバイダを選択…（" + cfgAddable.length + "件）";
+  select.appendChild(first);
+  for (const item of cfgAddable) {
+    const option = document.createElement("option");
+    option.value = item.integrationID;
+    option.textContent = item.name + "（" + item.integrationID + "）";
+    select.appendChild(option);
+  }
+  row.appendChild(select);
+  const holder = document.createElement("div");
+  row.appendChild(holder);
+  const show = () => {
+    holder.textContent = "";
+    const item = cfgAddable.find((a) => a.integrationID === select.value);
+    if (!item) return;
+    const method = (item.methods || []).find((m) => m.type === "key");
+    holder.appendChild(addCredRow(item, method || {}, null));
+  };
+  select.onchange = show;
+  return row;
 }
 function renderMcpPanel() {
   const box = $("cfg-mcp");

@@ -178,6 +178,29 @@ class AccountsTest(unittest.TestCase):
         self.assertTrue(out[0]["credentials"][0]["active"])
         self.assertEqual(out[1]["credentials"], [])
 
+    def test_non_provider_integration_is_addable(self):
+        # /api/provider に出ない接続先（commandcode）は addable で返し、
+        # 認証が入ったら通常の accounts に移る。MCP の OAuth だけの接続先は出さない。
+        integrations = {"data": self.INTEGRATIONS["data"] + [
+            {"id": "commandcode", "name": "CommandCode",
+             "methods": [{"type": "key"}, {"type": "env", "names": ["CC_KEY"]}]},
+            {"id": "mcp_x", "name": "x", "methods": [{"type": "oauth"}]},
+        ]}
+        self.patch(integrations=integrations)
+        out = baton.list_accounts()
+        self.assertEqual([a["integrationID"] for a in out["addable"]], ["commandcode"])
+        self.assertNotIn("commandcode", [a["providerID"] for a in out["accounts"]])
+        creds = {"data": self.CREDENTIALS["data"] + [
+            {"id": "cred_cc1", "integrationID": "commandcode", "label": "cc",
+             "active": True, "value": {"type": "key", "key": "sk-cc-zzzz"}}]}
+        self.patch(integrations=integrations, credentials=creds)
+        out = baton.list_accounts()
+        self.assertEqual(out["addable"], [])
+        cc = [a for a in out["accounts"] if a["providerID"] == "commandcode"]
+        self.assertEqual(len(cc), 1)
+        self.assertEqual(cc[0]["credentials"][0]["preview"], "…zzzz")
+        self.assertNotIn("sk-cc-zzzz", json.dumps(out))
+
     def test_secret_never_returned(self):
         self.patch()
         raw = json.dumps(baton.list_accounts(), ensure_ascii=False)
@@ -254,7 +277,7 @@ class AccountsPanelJsTest(unittest.TestCase):
             return match.group(0)
 
         script = (
-            fn("renderAccountsPanel") + fn("accountRow") + fn("credRow")
+            fn("renderAccountsPanel") + fn("accountRow") + fn("addableRow") + fn("credRow")
             + fn("addCredRow") + r'''
 const ACCOUNTS = [{
   providerID: "p1", name: "Prov", integrationID: "p1", activation: "auto",
@@ -266,6 +289,7 @@ const box = { children: [], textContent: "",
   querySelectorAll() { return []; } };
 function $(id) { return id === "cfg-accounts" ? box : null; }
 let cfgAccounts = ACCOUNTS;
+let cfgAddable = [];
 function el(tag) {
   return { tag, children: [], value: "", textContent: "", type: "", placeholder: "",
     className: "", disabled: false, title: "", autocomplete: "",
