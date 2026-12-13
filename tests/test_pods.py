@@ -87,7 +87,25 @@ class CloneTransformTest(unittest.TestCase):
         self.assertNotIn("healthCheckNodePort", stripped["spec"])
         self.assertNotIn("status", stripped)
 
+    def test_argocd_tracking_and_owner_stripped(self):
+        obj = {"kind": "Deployment",
+               "metadata": {"name": "opencode-backend-baton",
+                            "ownerReferences": [{"kind": "X", "name": "y"}],
+                            "labels": {"app": "opencode-backend-baton",
+                                       "app.kubernetes.io/instance": "argocd"},
+                            "annotations": {
+                                "argocd.argoproj.io/tracking-id": "app:apps/Deployment:ns/x",
+                                "argocd.argoproj.io/sync-options": "Prune=false"}}}
+        cloned = baton.clone_k8s_for_pod(obj, "baton", "docs")
+        md = cloned["metadata"]
+        self.assertNotIn("ownerReferences", md)
+        self.assertNotIn("app.kubernetes.io/instance", md.get("labels", {}))
+        self.assertNotIn("argocd.argoproj.io/tracking-id", md["annotations"])
+        # 管理外の印（prune 対象にしない）は付く。
+        self.assertIn("Prune=false", md["annotations"]["argocd.argoproj.io/sync-options"])
+
     def test_pvc_binding_stripped(self):
+
         pvc = {"kind": "PersistentVolumeClaim",
                "metadata": {"name": "opencode-backend-baton-scratch",
                             "annotations": {
@@ -113,7 +131,11 @@ class CloneTransformTest(unittest.TestCase):
         svc = spec["service"]
         self.assertEqual(svc["spec"]["type"], "NodePort")
         self.assertEqual(spec["pvc"]["metadata"]["name"],
-                         "opencode-backend-docs-scratch")
+                         "opencode-backend-docs-data")
+        env = {e["name"]: e["value"] for e in
+               dep["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["XDG_DATA_HOME"], "/data/opencode")
+        self.assertEqual(env["XDG_STATE_HOME"], "/nfs/state/pods/docs")
 
 
 class KubectlRunTest(unittest.TestCase):
@@ -179,7 +201,11 @@ class PodsListTest(unittest.TestCase):
                                "spec": {"clusterIP": "10.0.0.1",
                                         "ports": [{"port": 80,
                                                    "nodePort": 30081}]}}]}
-        pods = {"items": [{"metadata": {"name": "opencode-backend-baton-abc"},
+        pods = {"items": [{"metadata": {"name": "opencode-backend-baton-abc",
+                                        "labels": {"app": "opencode-backend-baton"}},
+                           "status": {"phase": "Running"}},
+                          {"metadata": {"name": "opencode-backend-infra-xyz",
+                                        "labels": {"app": "opencode-backend-infra"}},
                            "status": {"phase": "Running"}}]}
         with mock.patch.object(baton.subprocess, "run", side_effect=self._fake_kubectl({
                 "get deploy": deploys, "get svc": services, "get pods": pods})):

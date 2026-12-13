@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.222"
+VERSION = "0.10.223"
 HOME = Path.home()
 
 
@@ -758,22 +758,30 @@ def kubectl_scale(deploy, replicas):
 
 
 def _strip_k8s_runtime(obj):
-    """apply 用に実行時フィールドを落とす。"""
+    """apply 用に実行時フィールドや管理元の痕跡を落とす。"""
     if isinstance(obj, dict):
         obj.pop("status", None)
         meta = obj.get("metadata")
         if isinstance(meta, dict):
             for key in ("resourceVersion", "uid", "creationTimestamp", "generation",
-                        "managedFields", "selfLink"):
+                        "managedFields", "selfLink", "ownerReferences"):
                 meta.pop(key, None)
             ann = meta.get("annotations")
             if isinstance(ann, dict):
                 ann.pop("deployment.kubernetes.io/revision", None)
                 ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+                # ArgoCD の追跡情報を残すと「Git に無いのに app が管理する資源」に
+                # なり、次の sync で prune される。追跡を外して管理外にする。
+                for key in list(ann):
+                    if key.startswith("argocd.argoproj.io/tracking-id"):
+                        ann.pop(key, None)
                 if obj.get("kind") == "PersistentVolumeClaim":
                     # 既存 PV への束縛を引き継ぐと新規 PVC が Pending になる。
                     ann.pop("pv.kubernetes.io/bind-completed", None)
                     ann.pop("pv.kubernetes.io/bound-by-controller", None)
+            labels = meta.get("labels")
+            if isinstance(labels, dict):
+                labels.pop("app.kubernetes.io/instance", None)
         spec = obj.get("spec")
         if isinstance(spec, dict):
             if obj.get("kind") == "PersistentVolumeClaim":
@@ -784,6 +792,18 @@ def _strip_k8s_runtime(obj):
                 if isinstance(tmeta, dict):
                     for key in ("creationTimestamp",):
                         tmeta.pop(key, None)
+    return obj
+
+
+def mark_unmanaged(obj):
+    """ArgoCD のような GitOps の prune 対象にしない印を付ける（純粋関数）。
+
+    Git に無い資源は sync 時に消され得るため、Prune=false を明示する。
+    """
+    if isinstance(obj, dict):
+        meta = obj.setdefault("metadata", {})
+        ann = meta.setdefault("annotations", {})
+        ann["argocd.argoproj.io/sync-options"] = "Prune=false,Delete=false"
     return obj
 
 
@@ -804,7 +824,7 @@ def clone_k8s_for_pod(obj, old_short, new_short):
         cloned = json.loads(text)
     except ValueError:
         raise RelayError("pod 定義の複製に失敗しました。", 500)
-    return _strip_k8s_runtime(cloned)
+    return mark_unmanaged(_strip_k8s_runtime(cloned))
 
 
 def strip_service_nodeports(svc):
@@ -848,18 +868,27 @@ def pods_list(refresh=False):
     svc_by_name = {s.get("metadata", {}).get("name"): s
                    for s in (services.get("items") or []) if isinstance(s, dict)}
     running_by_deploy = {}
-    for p in (pods.get("items") or []):
-        if not isinstance(p, dict):
+    # Pod の帰属は名前の前方一致ではなく、Deployment の selector で判定する
+    # （opencode-backend は opencode-backend-baton の接頭辞でもあるため）。
+    pod_items = [p for p in (pods.get("items") or []) if isinstance(p, dict)]
+    for d in (deploys.get("items") or []):
+        dname = (d.get("metadata") or {}).get("name") or ""
+        if not dname:
             continue
-        pname = (p.get("metadata") or {}).get("name") or ""
-        phase = (p.get("status") or {}).get("phase") or ""
-        for d in (deploys.get("items") or []):
-            dname = (d.get("metadata") or {}).get("name") or ""
-            if dname and pname.startswith(dname + "-"):
-                running_by_deploy.setdefault(dname, {"total": 0, "running": 0})
-                running_by_deploy[dname]["total"] += 1
-                if phase == "Running":
-                    running_by_deploy[dname]["running"] += 1
+        labels = (((d.get("spec") or {}).get("selector") or {}).get("matchLabels") or {})
+        info = {"total": 0, "running": 0}
+        for p in pod_items:
+            plabels = ((p.get("metadata") or {}).get("labels") or {})
+            if labels and any(plabels.get(k) != v for k, v in labels.items()):
+                continue
+            if not labels:
+                pname = (p.get("metadata") or {}).get("name") or ""
+                if not pname.startswith(dname + "-"):
+                    continue
+            info["total"] += 1
+            if (p.get("status") or {}).get("phase") == "Running":
+                info["running"] += 1
+        running_by_deploy[dname] = info
     out = []
     for d in (deploys.get("items") or []):
         if not isinstance(d, dict):
@@ -927,10 +956,10 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
         raise RelayError(f"同名の pod があります: {full}", 409)
     ref_deploy = kubectl_get("deploy", pod_full_of(from_short))
     ref_svc = kubectl_get("svc", pod_full_of(from_short))
-    ref_pvc = kubectl_get("pvc", pod_full_of(from_short) + "-scratch")
     warnings = []
-    if ref_deploy is None:
-        ref_deploy = _pod_template_deploy(short, image)
+    used_template = ref_deploy is None
+    if used_template:
+        ref_deploy = mark_unmanaged(_pod_template_deploy(short, image))
         warnings.append(f"複製元 {from_short} が無いため内蔵テンプレートを使いました")
     else:
         ref_deploy = clone_k8s_for_pod(ref_deploy, from_short, short)
@@ -947,7 +976,7 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
     except (KeyError, TypeError):
         raise RelayError("pod 定義の replicas を設定できません。", 500)
     if ref_svc is None:
-        svc = _pod_template_service(short)
+        svc = mark_unmanaged(_pod_template_service(short))
     else:
         svc = strip_service_nodeports(clone_k8s_for_pod(ref_svc, from_short, short))
     if node_port:
@@ -959,16 +988,38 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
             if isinstance(port, dict):
                 port["nodePort"] = node_port
     pvc_name = None
-    if ref_pvc is not None:
-        pvc = _strip_k8s_runtime(clone_k8s_for_pod(ref_pvc, from_short, short))
-        pvc_name = ((pvc.get("metadata") or {}).get("name")
-                    or (pod_full_of(short) + "-scratch"))
+    pvc_names = []
+    if used_template:
         try:
-            pvc.setdefault("metadata", {})["name"] = pvc_name
-            kubectl_apply(pvc)
+            tmpl_pvc = mark_unmanaged(_pod_template_spec(short)["pvc"])
+            kubectl_apply(tmpl_pvc)
+            pvc_names.append(tmpl_pvc["metadata"]["name"])
         except RelayError as error:
-            warnings.append(f"PVC 作成をスキップ: {error}")
-            pvc_name = None
+            warnings.append(f"PVC を作成できません: {error}")
+    # Deployment が参照する PVC をすべて複製する（-data と -scratch など）。
+    claim_names = []
+    for vol in ((((ref_deploy.get("spec") or {}).get("template") or {}).get("spec") or {})
+                .get("volumes") or []):
+        if isinstance(vol, dict):
+            claim = (vol.get("persistentVolumeClaim") or {}).get("claimName")
+            if claim:
+                claim_names.append(claim)
+    # 複製元 pod の PVC を名前から引く（claim 名は full 名で始まる）。
+    for claim in dict.fromkeys(claim_names):
+        ref_claim = kubectl_get("pvc", claim)
+        if ref_claim is None:
+            continue
+        pvc = _strip_k8s_runtime(clone_k8s_for_pod(ref_claim, from_short, short))
+        pvc.setdefault("metadata", {})["name"] = (
+            pod_full_of(short) + claim[len(pod_full_of(from_short)):]
+            if claim.startswith(pod_full_of(from_short)) else claim)
+        try:
+            kubectl_apply(pvc)
+            pvc_names.append(pvc["metadata"]["name"])
+        except RelayError as error:
+            warnings.append(f"PVC {claim} を作成できません: {error}")
+    if pvc_names:
+        pvc_name = ", ".join(pvc_names)
     # gh 認証の共有 PVC（全 pod で1つ。既存なら apply は無変更で通る）。
     try:
         kubectl_apply(_pod_template_gh_pvc())
@@ -1016,8 +1067,17 @@ def pod_delete(short, keep_pvc=True, unregister=True):
     if not BACKEND_NAME_RE.match(short) or short == "main":
         raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
     full = pod_full_of(short)
-    if kubectl_get("deploy", full) is None and kubectl_get("svc", full) is None:
+    deploy = kubectl_get("deploy", full)
+    if deploy is None and kubectl_get("svc", full) is None:
         raise RelayError(f"pod がありません: {full}", 404)
+    claims = []
+    if isinstance(deploy, dict):
+        for vol in ((((deploy.get("spec") or {}).get("template") or {}).get("spec") or {})
+                    .get("volumes") or []):
+            if isinstance(vol, dict):
+                claim = (vol.get("persistentVolumeClaim") or {}).get("claimName")
+                if claim:
+                    claims.append(claim)
     notes = []
     try:
         kubectl_scale(full, 0)
@@ -1025,11 +1085,14 @@ def pod_delete(short, keep_pvc=True, unregister=True):
         notes.append(f"停止をスキップ: {error}")
     notes.append(kubectl_delete("svc", full))
     notes.append(kubectl_delete("deploy", full))
-    pvc = pod_full_of(short) + "-scratch"
-    if keep_pvc:
-        notes.append(f"pvc/{pvc} は残しました")
+    if claims:
+        if keep_pvc:
+            notes.append("pvc/" + ", ".join(claims) + " は残しました")
+        else:
+            for claim in dict.fromkeys(claims):
+                notes.append(kubectl_delete("pvc", claim))
     else:
-        notes.append(kubectl_delete("pvc", pvc))
+        notes.append("参照している PVC はありません")
     if unregister:
         try:
             raw = read_backends_raw()
@@ -1053,9 +1116,9 @@ def pod_set_running(short, running):
 
 
 def _pod_template_spec(short, node_port=None):
-    """内蔵テンプレート。複製元が無いときの非常手段（wt 版 + per-pod 配置）。"""
+    """内蔵テンプレート。複製元が無いときの非常手段（現行 pod と同じ配置）。"""
     full = pod_full_of(short)
-    pvc = full + "-scratch"
+    data_pvc = full + "-data"
     return {
         "deployment": {
             "apiVersion": "apps/v1", "kind": "Deployment",
@@ -1073,22 +1136,31 @@ def _pod_template_spec(short, node_port=None):
                         "containers": [{
                             "name": "opencode",
                             "image": "harbor.kigawa.net/private/opencode-backend:main",
+                            "imagePullPolicy": "IfNotPresent",
+                            # 履歴(SQLite)は専用 PVC(/data/opencode)、state は
+                            # NFS の pods/<名前>。auth.json は共有から初回だけ複製。
+                            "command": ["sh", "-c",
+                                        "set -e; mkdir -p /data/opencode/opencode "
+                                        f"/nfs/state/pods/{short}/opencode; "
+                                        "[ -f /data/opencode/opencode/auth.json ] || "
+                                        "cp /nfs/share/auth.json /data/opencode/opencode/auth.json; "
+                                        "exec /usr/local/bin/entrypoint.sh"],
                             "ports": [{"name": "http", "containerPort": 8080}],
                             "env": [
                                 {"name": "HOME", "value": "/home/kigawa"},
                                 {"name": "OPENCODE_PORT", "value": "8080"},
-                                {"name": "OPENCODE_PUBLIC_URL",
-                                 "value": f"http://{POD_NODE_HOST}:{node_port or 0}"},
-                                {"name": "XDG_DATA_HOME",
-                                 "value": f"/nfs/share/pods/{short}"},
+                                {"name": "XDG_DATA_HOME", "value": "/data/opencode"},
                                 {"name": "XDG_STATE_HOME",
                                  "value": f"/nfs/state/pods/{short}"},
                                 {"name": "OPENCODE_PASSWORD_FILE",
                                  "value": f"/nfs/state/pods/{short}/opencode/pod.password"},
+                                {"name": "HF_HOME", "value": "/scratch/huggingface"},
                             ],
                             "volumeMounts": [
-                                {"name": "share", "mountPath": "/nfs/share"},
-                                {"name": "state", "mountPath": "/nfs/state"},
+                                {"name": "data", "mountPath": "/data/opencode"},
+                                {"name": "share-opencode", "mountPath": "/nfs/share",
+                                 "readOnly": True},
+                                {"name": "state-opencode", "mountPath": "/nfs/state"},
                                 {"name": "config-opencode",
                                  "mountPath": "/home/kigawa/.config/opencode"},
                                 {"name": "config-gh",
@@ -1096,8 +1168,8 @@ def _pod_template_spec(short, node_port=None):
                                 {"name": "dev", "mountPath": "/home/kigawa/dev"},
                                 {"name": "scratch", "mountPath": "/scratch"},
                             ],
-                            "resources": {"requests": {"cpu": "500m", "memory": "4Gi"},
-                                          "limits": {"cpu": "4", "memory": "16Gi"}},
+                            "resources": {"requests": {"cpu": "20m", "memory": "1Gi"},
+                                          "limits": {"cpu": "4", "memory": "8Gi"}},
                             "readinessProbe": {"tcpSocket": {"port": "http"},
                                                "initialDelaySeconds": 15,
                                                "periodSeconds": 10},
@@ -1106,10 +1178,12 @@ def _pod_template_spec(short, node_port=None):
                                               "periodSeconds": 20},
                         }],
                         "volumes": [
-                            {"name": "share", "nfs": {
+                            {"name": "data", "persistentVolumeClaim": {
+                                "claimName": data_pvc}},
+                            {"name": "share-opencode", "nfs": {
                                 "server": POD_NODE_HOST,
                                 "path": "/home/kigawa/.local/share/opencode"}},
-                            {"name": "state", "nfs": {
+                            {"name": "state-opencode", "nfs": {
                                 "server": POD_NODE_HOST,
                                 "path": "/home/kigawa/.local/state/opencode"}},
                             {"name": "config-opencode", "nfs": {
@@ -1120,8 +1194,7 @@ def _pod_template_spec(short, node_port=None):
                             {"name": "dev", "nfs": {
                                 "server": POD_NODE_HOST,
                                 "path": "/home/kigawa/dev"}},
-                            {"name": "scratch",
-                             "persistentVolumeClaim": {"claimName": pvc}},
+                            {"name": "scratch", "emptyDir": {}},
                         ],
                     },
                 },
@@ -1137,7 +1210,7 @@ def _pod_template_spec(short, node_port=None):
         },
         "pvc": {
             "apiVersion": "v1", "kind": "PersistentVolumeClaim",
-            "metadata": {"name": pvc, "namespace": PODS_NAMESPACE},
+            "metadata": {"name": data_pvc, "namespace": PODS_NAMESPACE},
             "spec": {"accessModes": ["ReadWriteOnce"],
                      "storageClassName": "rook-ceph-rbd",
                      "resources": {"requests": {"storage": "20Gi"}}},
