@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.219"
+VERSION = "0.10.220"
 HOME = Path.home()
 
 
@@ -5870,6 +5870,8 @@ INDEX_HTML = r"""<!doctype html>
   .exec-badge.ok { color:var(--accent); border-color:var(--accent); }
   .exec-badge.ng { color:var(--danger); border-color:var(--danger); }
   .exec-inline .exec-out { margin:0; padding:8px 10px; background:#181d18; max-height:30vh; overflow:auto; white-space:pre-wrap; word-break:break-word; font-size:12px; }
+  .exec-inline .execcopy { flex:none; font-size:11px; padding:1px 8px; border-radius:4px; background:transparent; color:var(--muted); border:1px solid var(--line); cursor:pointer; }
+  .exec-inline .execcopy:hover { color:var(--fg); }
   dialog#create-dialog h3 { margin:0; font-size:14px; }
   dialog#model-dialog:not([open]) { display:none; }
   dialog#model-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
@@ -9196,6 +9198,16 @@ function execInlineResult(pre, head, body, exitCode) {
   badge.className = "exec-badge" + (exitCode === 0 ? " ok" : (exitCode == null ? "" : " ng"));
   badge.textContent = exitCode == null ? "実行中…" : "exit " + exitCode;
   if (header.appendChild) header.appendChild(badge);
+  if (exitCode != null) {
+    // 実行結果（標準出力＋標準エラー）をコピーできるようにする。
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "execcopy";
+    copy.textContent = "コピー";
+    copy.title = "実行結果をコピー";
+    copy.onclick = () => copyMessage(body, copy);
+    if (header.appendChild) header.appendChild(copy);
+  }
   if (box.appendChild) { box.appendChild(header); }
   const out = document.createElement("pre");
   out.className = "exec-out";

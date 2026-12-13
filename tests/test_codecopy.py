@@ -123,6 +123,16 @@ let inline1 = preShell.nextSibling;
 check("inline-class", inline1 && inline1.className, "exec-inline");
 check("inline-badge", inline1.children[0].children[1].textContent, "exit 0");
 check("inline-out", inline1.children[1].textContent, "hi\n");
+// 実行結果をコピーできる（ヘッダーの「コピー」）
+inline1.children[0].children[2].onclick();
+check("copies-output", copied[copied.length - 1], "hi\n");
+check("copy-label", inline1.children[0].children[2].textContent, "コピー");
+// 実行中（exit なし）はコピーボタンを出さない
+const preExtra = makePre("echo z", "bash");
+box.children.push(preExtra);
+preExtra.parentNode = box;
+const running = execInlineResult(preExtra, "$ echo z", "実行中…", null);
+check("running-no-copy", running.children[0].children.length, 2);
 check("dialog-unused", globalThis.shown, undefined);
 // re-run replaces the previous inline result (no duplicates)
 await preShell.children[0].onclick();
