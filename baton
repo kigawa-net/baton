@@ -9919,13 +9919,34 @@ function syncFindbar() {
   if (!bar) return;
   bar.style.display = findState.open && logVisible() ? "" : "none";
 }
+function findSelectionText() {
+  // 会話本文を選択したまま Ctrl/⌘+F を押したら、その語で検索を始める。
+  try {
+    const sel = window.getSelection && window.getSelection();
+    if (!sel || sel.isCollapsed) return "";
+    const text = String(sel.toString() || "").trim();
+    if (!text || text.length > 80 || text.indexOf("\n") >= 0) return "";
+    const log = $("log");
+    const node = sel.anchorNode;
+    const el = node && node.nodeType === 3 ? node.parentNode : node;
+    if (!log || !el || !log.contains(el)) return "";
+    return text;
+  } catch (error) { return ""; }
+}
 function openFind() {
   findState.open = true;
   syncFindbar();
   usageRecord(localStorage, "ui:find");
   usageRecordServer("ui:find");
   const input = $("find-input");
-  if (input) input.focus();
+  if (input) {
+    if (!input.value.trim()) {
+      const picked = findSelectionText();
+      if (picked) input.value = picked;
+    }
+    input.focus();
+    try { input.select(); } catch (error) {}
+  }
   refreshFind(true);
 }
 function closeFind() {
@@ -14747,8 +14768,16 @@ $("mark-read").onclick = () => {
   const changed = markAllRead(state.sessions, localStorage, skip);
   usageRecord(localStorage, "ui:mark-all-read");
   usageRecordServer("ui:mark-all-read");
-  setStatus(changed ? changed + "件を既読にしました" : "未読はありません");
-  setListStatus(changed ? changed + "件を既読にしました" : "未読はありません");
+  // 未読のみ表示のまま既読にすると空の一覧になるため、残りが無ければ解除する。
+  const left = countUnread(state.sessions, loadReadState(localStorage),
+    state.current ? state.current.id : null);
+  if (isUnreadOnly() && !left) {
+    $("unread").checked = false;
+    setUnreadOnly(false);
+  }
+  const text = changed ? changed + "件を既読にしました" : "未読はありません";
+  setStatus(text);
+  setListStatus(text);
   renderSessions();
 };
 function autogrow() {
