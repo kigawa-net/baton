@@ -121,6 +121,60 @@ class ProjectPanelWiringTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("opener OK", result.stdout)
 
+    def test_tree_reorder_buttons(self):
+        # サイドバーの見出しから直接並び替え（ドラッグ不可の端末・キーボード用）。
+        self.assertIn("async function moveProjectFromTree(id, delta, which)", SOURCE)
+        self.assertIn('upBtn.className = "pmove pmove-up";', SOURCE)
+        self.assertIn('downBtn.className = "pmove pmove-down";', SOURCE)
+        self.assertIn("moveProjectFromTree(group.id, -1,", SOURCE)
+        self.assertIn("moveProjectFromTree(group.id, 1,", SOURCE)
+        self.assertIn('"ui:project-move"', SOURCE)
+        self.assertIn('event.key === "ArrowUp" && header.draggable', SOURCE)
+        self.assertIn('event.key === "ArrowDown" && header.draggable', SOURCE)
+        self.assertIn(".treenode .pmove:disabled", SOURCE)
+        # 保存の成否を呼び出し元に返す（サイドバーは設定パネルを開かず失敗に気づけない）。
+        self.assertIn("if (!next) return null;", SOURCE)
+        self.assertIn("ok === false", SOURCE)
+        self.assertIn("プロジェクトの順番を保存できませんでした", SOURCE)
+        # 並び替え可能な見出しはツールチップでドラッグ操作を示す。
+        self.assertIn("const movable =", SOURCE)
+        self.assertIn("ドラッグで並び替え・クリックで折りたたみ/展開", SOURCE)
+        # ドラッグ中はカーソルの上下で挿入位置の線を出す。
+        self.assertIn(".treenode.drop-before", SOURCE)
+        self.assertIn(".treenode.drop-after", SOURCE)
+        self.assertIn('header.classList.toggle("drop-after", after);', SOURCE)
+        self.assertIn('header.classList.toggle("drop-before", !after);', SOURCE)
+
+    @unittest.skipUnless(shutil.which("node"), "node is required")
+    def test_tree_mover_syntax(self):
+        # DOM 依存のため実行はしないが、構文は node で確認する。
+        start = SOURCE.index("async function moveProjectFromTree(id, delta, which)")
+        depth, i = 0, SOURCE.index("{", start)
+        while True:
+            ch = SOURCE[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        code = "const document = null, $ = () => null;\n" + SOURCE[start:i + 1]
+        script = (
+            "const vm = require('vm');\n"
+            "new vm.Script(%s);\nconsole.log('mover OK');\n" % repr(code)
+        )
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("mover OK", result.stdout)
+
+    def test_tree_title_does_not_push_buttons(self):
+        # 長いプロジェクト名でもタイトル側が縮み、↑↓・⚙ボタンが押し出されない。
+        self.assertIn(
+            ".treenode .t { font-size:13px; font-weight:600; white-space:nowrap; "
+            "overflow:hidden; text-overflow:ellipsis; min-width:0; }",
+            SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main()

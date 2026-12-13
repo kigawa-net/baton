@@ -26,19 +26,50 @@ const apiCalls = [];
 const statuses = [];
 let confirmed = [];
 function makeEl(tag) {
-  return {
+  const el = {
     tag, children: [], textContent: "", className: "", title: "", type: "", onclick: null,
-    disabled: false,
+    disabled: false, parentNode: null,
     querySelector(sel) {
       if (sel === "code") return this.children.find((c) => c.tag === "code") || null;
       return null;
     },
     querySelectorAll(sel) {
-      if (sel === "pre") return this.children.filter((c) => c.tag === "pre");
-      return [];
+      if (sel !== "pre") return [];
+      const found = [];
+      const walk = (node) => { for (const c of node.children || []) { if (c.tag === "pre") found.push(c); walk(c); } };
+      walk(this);
+      return found;
     },
-    insertBefore(node, ref) { this.children.unshift(node); },
+    appendChild(node) { node.parentNode = el; el.children.push(node); return node; },
+    insertBefore(node, ref) {
+      node.parentNode = el;
+      const i = ref ? el.children.indexOf(ref) : -1;
+      if (i >= 0) el.children.splice(i, 0, node); else el.children.unshift(node);
+      return node;
+    },
+    removeChild(node) {
+      const i = el.children.indexOf(node);
+      if (i >= 0) el.children.splice(i, 1);
+      node.parentNode = null;
+      return node;
+    },
+    closest(sel) {
+      let cur = el;
+      while (cur) {
+        if (sel === "pre" && cur.tag === "pre") return cur;
+        if (sel[0] === "." && String(cur.className || "").split(" ").includes(sel.slice(1))) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
   };
+  Object.defineProperty(el, "firstChild", { get() { return el.children[0] || null; } });
+  Object.defineProperty(el, "nextSibling", { get() {
+    if (!el.parentNode) return null;
+    const kids = el.parentNode.children;
+    return kids[kids.indexOf(el) + 1] || null;
+  } });
+  return el;
 }
 function makePre(codeText, lang) {
   const pre = makeEl("pre");
@@ -57,7 +88,7 @@ function makePre(codeText, lang) {
 globalThis.document = { createElement: (tag) => makeEl(tag) };
 globalThis.copyMessage = (text, btn) => { copied.push(text); };
 globalThis.confirm = (msg) => { confirmed.push(msg); return true; };
-globalThis.api = async (path, opts) => { apiCalls.push([path, JSON.parse(opts.body)]); return {ok: true}; };
+globalThis.api = async (path, opts) => { apiCalls.push([path, JSON.parse(opts.body)]); return {ok: true, command: JSON.parse(opts.body).command, directory: "/tmp/work", stdout: "hi\n", stderr: "", exit: 0, truncated: false}; };
 globalThis.showExecResult = (data) => { globalThis.shown = data; };
 globalThis.setStatus = (t) => { statuses.push(t); };
 globalThis.fail = (e) => { statuses.push("fail:" + e); };
@@ -71,6 +102,7 @@ const prePy = makePre("print(1)", "python");
 const prePlain = makePre("ls -la", "");
 const preNoCode = makeEl("pre"); // no code child -> skipped
 box.children.push(preShell, prePy, prePlain, preNoCode);
+for (const c of box.children) c.parentNode = box;
 decorateCodeBlocks(box);
 const btnLabels = (pre) => pre.children
   .filter((c) => c.className.split(" ").includes("copybtn"))
@@ -82,18 +114,28 @@ check("nocode-skipped", preNoCode.children.length, 0);
 // copy still works
 preShell.children[1].onclick();
 check("copies-code", copied, ["echo hi"]);
-// run posts to /exec with session directory
+// run posts to /exec with session directory, result inline after the pre
 await preShell.children[0].onclick();
 check("exec-path", apiCalls[0][0], "/exec");
 check("exec-command", apiCalls[0][1].command, "echo hi");
 check("exec-dir", apiCalls[0][1].directory, "/tmp/work");
-check("exec-shown", globalThis.shown.ok, true);
+let inline1 = preShell.nextSibling;
+check("inline-class", inline1 && inline1.className, "exec-inline");
+check("inline-badge", inline1.children[0].children[1].textContent, "exit 0");
+check("inline-out", inline1.children[1].textContent, "hi\n");
+check("dialog-unused", globalThis.shown, undefined);
+// re-run replaces the previous inline result (no duplicates)
+await preShell.children[0].onclick();
+let inlineCount = 0;
+for (let sib = preShell.nextSibling; sib && sib.className.split(" ").includes("exec-inline"); sib = sib.nextSibling) inlineCount++;
+check("inline-single", inlineCount, 1);
 // $ prompts are stripped
 const prePrompt = makePre("$ echo a\n$ echo b", "console");
 box.children.push(prePrompt);
+prePrompt.parentNode = box;
 decorateCodeBlocks(box);
 await prePrompt.children[0].onclick();
-check("prompt-stripped", apiCalls[1][1].command, "echo a\necho b");
+check("prompt-stripped", apiCalls[2][1].command, "echo a\necho b");
 // confirm dialog shows command and directory
 check("confirm-has-dir", confirmed[0].includes("/tmp/work"), true);
 check("confirm-has-cmd", confirmed[0].includes("echo hi"), true);
@@ -101,6 +143,9 @@ check("confirm-has-cmd", confirmed[0].includes("echo hi"), true);
 decorateCodeBlocks(box);
 check("no-dup", preShell.children.filter((c) => c.textContent === "実行").length, 1);
 check("no-dup-copy", preShell.children.filter((c) => c.textContent === "コピー").length, 1);
+// result blocks are not decorated
+inline1 = preShell.nextSibling;
+check("result-no-btn", inline1.children[1].children.length, 0);
 decorateCodeBlocks(null);
 decorateCodeBlocks({});
 check("null-safe", true, true);

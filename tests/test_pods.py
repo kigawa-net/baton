@@ -72,13 +72,37 @@ class CloneTransformTest(unittest.TestCase):
         self.assertEqual(sel, "opencode-backend-docs")
 
     def test_service_nodeport_stripped(self):
-        svc = {"metadata": {"name": "opencode-backend-baton"},
-               "spec": {"ports": [{"port": 80, "nodePort": 30081}]},
+        svc = {"kind": "Service",
+               "metadata": {"name": "opencode-backend-baton"},
+               "spec": {"clusterIP": "10.0.0.1", "clusterIPs": ["10.0.0.1"],
+                        "healthCheckNodePort": 30099,
+                        "ports": [{"port": 80, "nodePort": 30081}]},
                "status": {}}
         cloned = baton.clone_k8s_for_pod(svc, "baton", "docs")
         stripped = baton.strip_service_nodeports(cloned)
         self.assertEqual(stripped["metadata"]["name"], "opencode-backend-docs")
         self.assertNotIn("nodePort", stripped["spec"]["ports"][0])
+        self.assertNotIn("clusterIP", stripped["spec"])
+        self.assertNotIn("clusterIPs", stripped["spec"])
+        self.assertNotIn("healthCheckNodePort", stripped["spec"])
+        self.assertNotIn("status", stripped)
+
+    def test_pvc_binding_stripped(self):
+        pvc = {"kind": "PersistentVolumeClaim",
+               "metadata": {"name": "opencode-backend-baton-scratch",
+                            "annotations": {
+                                "pv.kubernetes.io/bind-completed": "yes",
+                                "pv.kubernetes.io/bound-by-controller": "yes"}},
+               "spec": {"volumeName": "pvc-xxx",
+                        "resources": {"requests": {"storage": "20Gi"}}},
+               "status": {}}
+        cloned = baton.clone_k8s_for_pod(pvc, "baton", "docs")
+        stripped = baton._strip_k8s_runtime(cloned)
+        self.assertEqual(stripped["metadata"]["name"],
+                         "opencode-backend-docs-scratch")
+        self.assertNotIn("volumeName", stripped["spec"])
+        self.assertNotIn("pv.kubernetes.io/bind-completed",
+                         stripped["metadata"]["annotations"])
         self.assertNotIn("status", stripped)
 
     def test_template_has_placeholders(self):
@@ -270,6 +294,105 @@ class PodGuiWiringTest(unittest.TestCase):
         self.assertIn('if path == "/pods":', SOURCE)
         self.assertIn('parts[0] == "pods" and parts[2] in ("start", "stop")', SOURCE)
         self.assertIn('parts[0] == "pods"', SOURCE)
+
+
+class GhShareTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.f = pathlib.Path(self.d.name) / "backends.json"
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def test_template_has_gh_mount(self):
+        dep = baton._pod_template_spec("docs")["deployment"]
+        podspec = dep["spec"]["template"]["spec"]
+        volumes = {v["name"]: v for v in podspec["volumes"]}
+        self.assertIn("config-gh", volumes)
+        self.assertEqual(volumes["config-gh"]["persistentVolumeClaim"],
+                         {"claimName": baton.GH_PVC_NAME})
+        mounts = {m["name"]: m["mountPath"] for m in
+                  podspec["containers"][0]["volumeMounts"]}
+        self.assertEqual(mounts["config-gh"], "/home/kigawa/.config/gh")
+
+    def test_gh_pvc_is_shared_rwx(self):
+        pvc = baton._pod_template_gh_pvc()
+        self.assertEqual(pvc["metadata"]["name"], baton.GH_PVC_NAME)
+        self.assertEqual(pvc["spec"]["accessModes"], ["ReadWriteMany"])
+        self.assertEqual(pvc["spec"]["storageClassName"], "rook-cephfs")
+
+    def test_ensure_adds_and_idempotent(self):
+        deploy = json.loads(json.dumps(DEPLOY_FIXTURE))
+        out = baton.ensure_gh_mount(deploy)
+        podspec = out["spec"]["template"]["spec"]
+        vols = [v for v in podspec["volumes"] if v.get("name") == "config-gh"]
+        self.assertEqual(len(vols), 1)
+        self.assertEqual(vols[0]["persistentVolumeClaim"],
+                         {"claimName": baton.GH_PVC_NAME})
+        mounts = [m for m in podspec["containers"][0]["volumeMounts"]
+                  if m.get("name") == "config-gh"]
+        self.assertEqual(len(mounts), 1)
+        self.assertEqual(mounts[0]["mountPath"], "/home/kigawa/.config/gh")
+        # 二重適用しても増えない。
+        again = baton.ensure_gh_mount(out)
+        podspec = again["spec"]["template"]["spec"]
+        self.assertEqual(
+            sum(1 for v in podspec["volumes"] if v.get("name") == "config-gh"), 1)
+        self.assertEqual(
+            sum(1 for m in podspec["containers"][0]["volumeMounts"]
+                if m.get("name") == "config-gh"), 1)
+
+    def test_ensure_replaces_old_nfs_form(self):
+        deploy = json.loads(json.dumps(DEPLOY_FIXTURE))
+        podspec = deploy["spec"]["template"]["spec"]
+        podspec.setdefault("volumes", []).append(
+            {"name": "config-gh", "nfs": {"server": "x", "path": "/y"}})
+        out = baton.ensure_gh_mount(deploy)
+        vols = [v for v in out["spec"]["template"]["spec"]["volumes"]
+                if v.get("name") == "config-gh"]
+        self.assertEqual(len(vols), 1)
+        self.assertIn("persistentVolumeClaim", vols[0])
+
+    def test_ensure_missing_spec_is_500(self):
+        with self.assertRaises(baton.RelayError) as ctx:
+            baton.ensure_gh_mount({"spec": {}})
+        self.assertEqual(ctx.exception.status, 500)
+
+    def test_create_applies_shared_gh_pvc(self):
+        svc_new = {"metadata": {"name": "opencode-backend-docs2"},
+                   "spec": {"ports": [{"port": 80, "nodePort": 30083}]}}
+        gets = [
+            None,  #同名 deploy 無し
+            json.loads(json.dumps(DEPLOY_FIXTURE)),  #複製元 deploy
+            {"kind": "Service",
+             "metadata": {"name": "opencode-backend-baton"},  #複製元 svc
+             "spec": {"ports": [{"port": 80, "nodePort": 30081}]}},
+            None,  #PVC 無し
+            svc_new,  #作成後の svc 読み直し
+            {"status": {"readyReplicas": 1}},  #起動待ち
+        ]
+        applied = []
+
+        def fake_get(kind, name):
+            return gets.pop(0) if gets else None
+
+        with mock.patch.object(baton, "BACKENDS_FILE", self.f), \
+                mock.patch.object(baton, "kubectl_get", side_effect=fake_get), \
+                mock.patch.object(baton, "kubectl_apply",
+                                  side_effect=lambda o: applied.append(
+                                      (o["kind"], o["metadata"]["name"])) or "ok"), \
+                mock.patch.object(baton, "kubectl_scale", return_value="scaled"):
+            baton._BACKENDS_CACHE.update(key=None, value=None)
+            res = baton.pod_create("docs2", from_short="baton",
+                                   wait_ready_s=5, wait_password_s=0)
+        self.assertEqual(res["short"], "docs2")
+        kinds = [k for k, _ in applied]
+        self.assertIn("Deployment", kinds)
+        gh_pvcs = [n for k, n in applied
+                   if k == "PersistentVolumeClaim" and n == baton.GH_PVC_NAME]
+        self.assertEqual(len(gh_pvcs), 1)
+        self.assertNotIn("gh の認証", " ".join(res.get("warnings") or []))
 
 
 if __name__ == "__main__":

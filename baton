@@ -44,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.217"
+VERSION = "0.10.219"
 HOME = Path.home()
 
 
@@ -628,9 +628,9 @@ POD_NODE_HOST = os.environ.get("BATON_NODE_HOST") or "192.168.1.242"
 # main ホスト上のパス。pod 内からは /nfs/state/... で同じ場所が見える。
 POD_PASSWORD_BASE = Path(os.environ.get("BATON_POD_PASSWORD_BASE")
                          or str(HOME / ".local/state/opencode/pods"))
-# gh CLI の認証 (~/.config/gh/hosts.yml) を pod と共有する。
-# main ホストで一度 `gh auth login` すれば、全 pod の gh が使える。
-GH_CONFIG_HOST_DIR = str(HOME / ".config/gh")
+# gh CLI の認証 (hosts.yml) を pod 間で共有する CephFS ボリューム。
+# どれか1つの pod で `gh auth login` すれば全 pod の gh が使える。
+GH_PVC_NAME = "opencode-gh-config"
 GH_MOUNT_PATH = "/home/kigawa/.config/gh"
 PODS_CACHE_TTL = 20  # 秒。kubectl 呼び出しを間引く
 PODS_CACHE = {"at": 0.0, "data": None}
@@ -730,8 +730,14 @@ def _strip_k8s_runtime(obj):
             if isinstance(ann, dict):
                 ann.pop("deployment.kubernetes.io/revision", None)
                 ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+                if obj.get("kind") == "PersistentVolumeClaim":
+                    # 既存 PV への束縛を引き継ぐと新規 PVC が Pending になる。
+                    ann.pop("pv.kubernetes.io/bind-completed", None)
+                    ann.pop("pv.kubernetes.io/bound-by-controller", None)
         spec = obj.get("spec")
         if isinstance(spec, dict):
+            if obj.get("kind") == "PersistentVolumeClaim":
+                spec.pop("volumeName", None)
             tmpl = spec.get("template")
             if isinstance(tmpl, dict):
                 tmeta = tmpl.get("metadata")
@@ -762,11 +768,19 @@ def clone_k8s_for_pod(obj, old_short, new_short):
 
 
 def strip_service_nodeports(svc):
-    """NodePort を落として自動採番させる（純粋関数）。"""
-    ports = ((svc.get("spec") or {}).get("ports") or [])
-    for port in ports:
+    """Service 複製用に割り当て済み値を落とす（純粋関数）。
+
+    - nodePort: 自動採番させる
+    - clusterIP/clusterIPs: 複製元の IP を引き継ぐと衝突する
+    - healthCheckNodePort: 同上（LoadBalancer 時のみ）
+    """
+    spec = svc.get("spec") or {}
+    for port in (spec.get("ports") or []):
         if isinstance(port, dict):
             port.pop("nodePort", None)
+    spec.pop("clusterIP", None)
+    spec.pop("clusterIPs", None)
+    spec.pop("healthCheckNodePort", None)
     return svc
 
 
@@ -887,9 +901,6 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
                     c["image"] = image
     # gh 認証の共有マウントを保証する（複製元が古い定義でも付く）。
     ref_deploy = ensure_gh_mount(ref_deploy)
-    if not gh_auth_present():
-        warnings.append("gh の認証が main ホストにありません（先に gh auth login を実行）。"
-                        "pod 内の gh は未認証になります")
     # 作成は停止状態で作り、Service を付けてから起動する。
     try:
         ref_deploy["spec"]["replicas"] = 0
@@ -918,6 +929,11 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
         except RelayError as error:
             warnings.append(f"PVC 作成をスキップ: {error}")
             pvc_name = None
+    # gh 認証の共有 PVC（全 pod で1つ。既存なら apply は無変更で通る）。
+    try:
+        kubectl_apply(_pod_template_gh_pvc())
+    except RelayError as error:
+        warnings.append(f"gh共有PVC の確保に失敗: {error}")
     kubectl_apply(ref_deploy)
     kubectl_apply(svc)
     pods_invalidate()
@@ -1059,9 +1075,8 @@ def _pod_template_spec(short, node_port=None):
                             {"name": "config-opencode", "nfs": {
                                 "server": POD_NODE_HOST,
                                 "path": "/home/kigawa/.config/opencode"}},
-                            {"name": "config-gh", "nfs": {
-                                "server": POD_NODE_HOST,
-                                "path": GH_CONFIG_HOST_DIR}},
+                            {"name": "config-gh", "persistentVolumeClaim": {
+                                "claimName": GH_PVC_NAME}},
                             {"name": "dev", "nfs": {
                                 "server": POD_NODE_HOST,
                                 "path": "/home/kigawa/dev"}},
@@ -1101,15 +1116,19 @@ def _pod_template_service(short):
     return _pod_template_spec(short)["service"]
 
 
-def gh_auth_present():
-    """main ホストで gh auth login 済みか（hosts.yml の有無）。"""
-    return (HOME / ".config/gh/hosts.yml").is_file()
+def _pod_template_gh_pvc():
+    """gh 認証共有の PVC（全 pod で1つ。ReadWriteMany で同時マウント）。"""
+    return {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": GH_PVC_NAME, "namespace": PODS_NAMESPACE},
+            "spec": {"accessModes": ["ReadWriteMany"],
+                     "storageClassName": "rook-cephfs",
+                     "resources": {"requests": {"storage": "1Gi"}}}}
 
 
 def ensure_gh_mount(deploy):
-    """Deployment 定義に gh 設定の共有マウントが無ければ足す。
+    """Deployment 定義の gh 共有マウントを PVC 形に寄せる。
 
-    複製経路（古い定義のままの pod から作るとき）用。純粋関数。
+    複製経路（旧定義の pod から作るとき）用。純粋関数。
     """
     try:
         podspec = deploy["spec"]["template"]["spec"]
@@ -1118,15 +1137,15 @@ def ensure_gh_mount(deploy):
     containers = podspec.get("containers") or []
     if not containers or not isinstance(containers[0], dict):
         raise RelayError("pod 定義に container がありません。", 500)
-    volumes = podspec.setdefault("volumes", [])
-    if not any(isinstance(v, dict) and v.get("name") == "config-gh"
-               for v in volumes):
-        volumes.append({"name": "config-gh", "nfs": {
-            "server": POD_NODE_HOST, "path": GH_CONFIG_HOST_DIR}})
-    mounts = containers[0].setdefault("volumeMounts", [])
-    if not any(isinstance(m, dict) and m.get("name") == "config-gh"
-               for m in mounts):
-        mounts.append({"name": "config-gh", "mountPath": GH_MOUNT_PATH})
+    volumes = [v for v in (podspec.get("volumes") or [])
+               if not (isinstance(v, dict) and v.get("name") == "config-gh")]
+    volumes.append({"name": "config-gh", "persistentVolumeClaim": {
+        "claimName": GH_PVC_NAME}})
+    podspec["volumes"] = volumes
+    mounts = [m for m in (containers[0].get("volumeMounts") or [])
+              if not (isinstance(m, dict) and m.get("name") == "config-gh")]
+    mounts.append({"name": "config-gh", "mountPath": GH_MOUNT_PATH})
+    containers[0]["volumeMounts"] = mounts
     return deploy
 
 
@@ -5843,6 +5862,14 @@ INDEX_HTML = r"""<!doctype html>
   dialog#exec-dialog pre { background:#181d18; padding:12px 14px; border-radius:6px; overflow:auto; margin:0; max-height:50vh; white-space:pre-wrap; word-break:break-word; font-size:13px; }
   dialog#create-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#exec-dialog::backdrop { background:rgba(0,0,0,.5); }
+  /* コードブロックの実行結果（チャット内のインライン表示）。 */
+  .exec-inline { margin:6px 0 12px; border:1px solid var(--line); border-radius:6px; overflow:hidden; }
+  .exec-inline .exec-head { display:flex; gap:8px; align-items:center; padding:6px 10px; background:var(--input); font-size:12px; }
+  .exec-inline .exec-head code { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:transparent; padding:0; }
+  .exec-badge { flex:none; font-size:11px; border:1px solid var(--line); border-radius:10px; padding:1px 8px; color:var(--muted); }
+  .exec-badge.ok { color:var(--accent); border-color:var(--accent); }
+  .exec-badge.ng { color:var(--danger); border-color:var(--danger); }
+  .exec-inline .exec-out { margin:0; padding:8px 10px; background:#181d18; max-height:30vh; overflow:auto; white-space:pre-wrap; word-break:break-word; font-size:12px; }
   dialog#create-dialog h3 { margin:0; font-size:14px; }
   dialog#model-dialog:not([open]) { display:none; }
   dialog#model-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
@@ -5876,6 +5903,13 @@ INDEX_HTML = r"""<!doctype html>
   dialog#quick-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#quick-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   dialog#quick-dialog h3 .muted { font-weight:400; font-size:12px; }
+  dialog#keys-dialog:not([open]) { display:none; }
+  dialog#keys-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px 18px; width:min(420px, 92vw); display:grid; gap:10px; }
+  dialog#keys-dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog#keys-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  #keys-dialog .krow { display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:13px; }
+  #keys-dialog .krow kbd { flex:none; background:var(--input); border:1px solid var(--line); border-radius:4px; padding:1px 8px; font-size:12px; font-family:inherit; white-space:nowrap; }
+  #keys-dialog .krow span { color:var(--muted); text-align:right; }
   #quick-list { display:grid; gap:2px; max-height:50vh; overflow:auto; }
   .quick-item { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
   .quick-item:hover, .quick-item.active { background:var(--input); }
@@ -5930,6 +5964,8 @@ INDEX_HTML = r"""<!doctype html>
   #search-clear:hover { color:var(--fg); background:var(--input); }
   #filter-count { flex:none; font-size:11px; color:var(--muted); white-space:nowrap; }
   #filter-count:empty { display:none; }
+  #list-status { font-size:11px; color:var(--accent); padding:0 10px 6px; }
+  #list-status:empty { display:none; }
   #projbox { padding:0 14px 10px; }
   #projbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:2px 0; }
   #projects { display:grid; gap:6px; margin-top:6px; max-height:24vh; overflow:auto; }
@@ -5938,11 +5974,16 @@ INDEX_HTML = r"""<!doctype html>
   .treenode:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .treenode .caret { color:var(--muted); font-size:10px; width:14px; flex:none; cursor:move; }
   .treenode.dragging { opacity:.4; }
-  .treenode.dragover { outline:2px dashed var(--accent); }
-  .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .treenode.drop-before { box-shadow:0 -2px 0 var(--accent); }
+  .treenode.drop-after { box-shadow:0 2px 0 var(--accent); }
+  .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
   .treenode .gcost { margin-left:auto; flex:none; padding-left:6px; font-size:11px; font-weight:600; color:var(--muted); }
   .treenode .pset { flex:none; width:auto; min-height:0; padding:2px 7px; font-size:12px; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--muted); }
   .treenode .pset:hover { color:var(--fg); border-color:var(--line); }
+  .treenode .pmove { flex:none; width:auto; min-height:0; padding:2px 7px; font-size:12px; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--muted); }
+  .treenode .pmove:hover { color:var(--fg); border-color:var(--line); }
+  .treenode .pmove:disabled { opacity:.3; }
+  .treenode .pmove:disabled:hover { color:var(--muted); border-color:transparent; }
   .treenode .pbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--accent); cursor:pointer; background:transparent; border:1px solid var(--line); border-radius:4px; width:auto; min-height:0; }
   .treenode .pbadge:hover { border-color:var(--accent); }
   .treenode .fbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--muted); cursor:pointer; background:transparent; border:1px solid transparent; border-radius:4px; width:auto; min-height:0; }
@@ -6065,6 +6106,11 @@ INDEX_HTML = r"""<!doctype html>
   .actions .menuitems .menusec:not(:first-child) { border-top:1px solid var(--line); margin-top:4px; }
   .actions .menuitems .menusec.danger { color:var(--danger); }
   .log { flex:1; overflow:auto; min-height:0; padding:18px; }
+  #log .flash { outline:2px solid var(--accent); outline-offset:-2px; border-radius:8px; }
+  #findbar { display:flex; gap:6px; align-items:center; padding:8px 14px 0; }
+  #findbar input { flex:1; min-width:0; }
+  #findbar .muted { font-size:12px; white-space:nowrap; }
+  #findbar button { flex:none; width:auto; }
   .msg { margin:0 0 14px; padding:12px 14px; border-radius:8px; background:var(--panel); word-break:break-word; }
   .msg.user { border-left:3px solid var(--accent); }
   .msg.assistant { border-left:3px solid var(--blue); }
@@ -6170,8 +6216,11 @@ INDEX_HTML = r"""<!doctype html>
   .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .termbar #file-jump { flex:1 1 160px; min-width:120px; font-size:12px; padding:4px 8px; }
   .termbar #term-status { margin-right:auto; }
-  #term { flex:1; min-height:0; background:#101410; padding:8px; overflow:hidden; }
+  #term { position:relative; flex:1; min-height:0; background:#101410; padding:8px; overflow:hidden; }
   #term .xterm { height:100%; }
+  /* セッションごとのターミナル。1セッション1 PTY で、切り替えても状態を保つ。 */
+  .termpane { height:100%; }
+  .termpane[hidden] { display:none; }
   #filebox { flex:1; min-height:0; display:flex; flex-direction:column; }
   #filelist { padding:6px 8px; border-bottom:1px solid var(--line); max-height:40%; overflow:auto; }
   #filelist .empty { padding:6px 8px; }
@@ -6219,7 +6268,8 @@ INDEX_HTML = r"""<!doctype html>
     main.term-open #termbox { border-top:0; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:36px; }
-    .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove { min-height:0; }
+    .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove,
+    .treenode .pset, .treenode .pmove, .treenode .fbadge, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; }
     header .titles { flex:1 1 auto; min-width:0; }
@@ -6273,14 +6323,17 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="filter">
-      <span class="searchwrap"><input id="search" type="text" placeholder="タイトルで検索（/）"><button id="search-clear" type="button" title="検索をクリア" style="display:none">×</button></span>
+      <span class="searchwrap"><input id="search" type="text" placeholder="タイトルで検索（/）" title="Enterで先頭を開く・×/Escでクリア" autocomplete="off"><button id="search-clear" type="button" title="検索をクリア" style="display:none">×</button></span>
       <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
+      <button id="keys-open" class="secondary" title="キーボードショートカット（?）">?</button>
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
       <label class="check"><input id="flat" type="checkbox"> フラット</label>
       <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
       <label class="check"><input id="unread" type="checkbox"> 未読</label>
+      <button id="mark-read" class="secondary" title="未読をすべて既読にする（回答待ちは除く）">すべて既読</button>
       <span id="filter-count" class="muted" title="表示件数"></span>
     </div>
+    <div id="list-status" class="muted" role="status" aria-live="polite"></div>
 
     <div id="sessions" class="sessions"><div class="empty">読込中…</div></div>
 
@@ -6308,6 +6361,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
         <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
         <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
+        <button id="find-open" class="secondary" title="会話内を検索">🔍</button>
         <details id="moremenu" class="menu">
           <summary title="その他の操作">︙</summary>
           <div class="menuitems">
@@ -6335,6 +6389,13 @@ INDEX_HTML = r"""<!doctype html>
     </header>
 
     <div id="err-banner" style="display:none"></div>
+    <div id="findbar" style="display:none">
+      <input id="find-input" placeholder="会話内を検索" title="Enterで次へ・Shift+Enterで前へ・Escで閉じる" autocomplete="off">
+      <span id="find-count" class="muted"></span>
+      <button id="find-prev" class="secondary" title="前の一致">↑</button>
+      <button id="find-next" class="secondary" title="次の一致">↓</button>
+      <button id="find-close" class="secondary" title="閉じる">×</button>
+    </div>
     <div id="log" class="log"><div class="empty">セッションを選んでください</div></div>
 
     <div id="termbox" style="display:none">
@@ -6664,6 +6725,21 @@ INDEX_HTML = r"""<!doctype html>
   <input id="quick-input" placeholder="タイトル・パスで絞り込み" autocomplete="off">
   <div id="quick-list"></div>
 </dialog>
+<dialog id="keys-dialog">
+  <h3>キーボードショートカット</h3>
+  <div class="krow"><kbd>j / k</kbd><span>セッションを移動</span></div>
+  <div class="krow"><kbd>Enter</kbd><span>選んだセッションを開く</span></div>
+  <div class="krow"><kbd>/</kbd><span>検索に移動（Enter で先頭を開く）</span></div>
+  <div class="krow"><kbd>Ctrl/⌘ + K</kbd><span>セッション切替</span></div>
+  <div class="krow"><kbd>Ctrl/⌘ + F</kbd><span>会話内を検索</span></div>
+  <div class="krow"><kbd>Alt + ↑ / ↓</kbd><span>プロジェクトの並び替え（見出し選択中）</span></div>
+  <div class="krow"><kbd>Enter / Space</kbd><span>プロジェクトの折りたたみ（見出し選択中）</span></div>
+  <div class="krow"><kbd>Esc</kbd><span>メニュー・ダイアログを閉じる</span></div>
+  <div class="krow"><kbd>?</kbd><span>この一覧を開く</span></div>
+  <div class="schedrow">
+    <button id="keys-close" class="secondary">閉じる</button>
+  </div>
+</dialog>
 <dialog id="inbox-dialog">
   <h3>送信待ち <span id="inbox-count" class="muted"></span></h3>
   <div id="inbox-list"></div>
@@ -6704,6 +6780,18 @@ const state = { sessions: [], projects: [], backends: [], backendDefault: "", po
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
+// 一覧側の操作（並び替え・既読・修復）の結果。スマホではチャット（送信欄）が
+// 隠れているため、サイドバーの一覧の下にも出す。しばらくすると自動で消す。
+let listStatusTimer = null;
+function setListStatus(text, ms) {
+  const el = $("list-status");
+  if (!el) return;
+  el.textContent = text || "";
+  if (listStatusTimer) { clearTimeout(listStatusTimer); listStatusTimer = null; }
+  if (text && ms !== 0) {
+    listStatusTimer = setTimeout(() => { el.textContent = ""; listStatusTimer = null; }, ms || 5000);
+  }
+}
 function fail(error) { setStatus("失敗: " + (error && error.message ? error.message : error)); }
 
 // --- usage (shared, testable) ---
@@ -6980,6 +7068,20 @@ function markSessionUnread(session, storage) {
   saveReadState(readState, storage);
   return readState;
 }
+function markAllRead(sessions, storage, skip) {
+  // 一覧の未読をまとめて既読にする。回答待ちは開いて回答を促すため除外する。
+  const skipSet = {};
+  for (const id of skip || []) skipSet[id] = true;
+  const readState = loadReadState(storage);
+  const now = Date.now();
+  let changed = 0;
+  for (const s of sessions || []) {
+    if (!s || !s.id || s.archived || skipSet[s.id]) continue;
+    if (isUnread(s, readState[s.id], false)) { readState[s.id] = now; changed += 1; }
+  }
+  if (changed) saveReadState(readState, storage);
+  return changed;
+}
 function detectFinished(prevSessions, nextSessions) {
   // 実行中→停止に変わったセッションの id を返す。一覧から消えたものは判定不能なので対象外。
   const nextById = {};
@@ -7216,6 +7318,31 @@ function setUnreadOnly(on) {
     else localStorage.removeItem("baton-unread");
   } catch (error) {}
 }
+function isArchivedView() {
+  try { return localStorage.getItem("baton-archived") === "1"; } catch (error) { return false; }
+}
+function setArchivedView(on) {
+  try {
+    if (on) localStorage.setItem("baton-archived", "1");
+    else localStorage.removeItem("baton-archived");
+  } catch (error) {}
+}
+// --- send prefs (shared, testable) ---
+function loadDeliveryPref(storage) {
+  // 送信欄の送り方（自動/キュー/割り込む）の記憶。端末を変えても同じ送り方になる。
+  try {
+    const v = (storage.getItem("baton-delivery") || "").trim();
+    if (v === "steer" || v === "queue") return v;
+  } catch (error) {}
+  return "";
+}
+function saveDeliveryPref(storage, value) {
+  try {
+    if (value === "steer" || value === "queue") storage.setItem("baton-delivery", value);
+    else storage.removeItem("baton-delivery");
+  } catch (error) {}
+}
+// --- /send prefs ---
 // --- quick session switch (shared, testable) ---
 function quickFilter(sessions, query, limit) {
   const q = (query || "").trim().toLowerCase();
@@ -7390,6 +7517,20 @@ function messageWindow(total, limit) {
   const start = Math.max(0, n - lim);
   return { start, count: n - start };
 }
+// --- log find (shared, testable) ---
+function findMessageHits(messages, query) {
+  // 会話内検索。本文と見出しを大文字小文字を区別せず探し、一致した発言の位置を返す。
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return [];
+  const hits = [];
+  for (let i = 0; i < (messages || []).length; i++) {
+    const m = messages[i];
+    const hay = ((m && m.header) || "") + "\n" + ((m && m.text) || "");
+    if (hay.toLowerCase().indexOf(q) >= 0) hits.push(i);
+  }
+  return hits;
+}
+// --- /log find ---
 const MESSAGE_CACHE_MAX = 12; // 直近に開いたセッションの会話を保持する数
 const MESSAGE_CACHE_MAX_MSGS = 400; // 1セッションあたりに保持する直近メッセージ数
 function cacheMessages(cache, sessionId, entry, max) {
@@ -7596,6 +7737,14 @@ function renderSessions() {
   if (clearBtn && clearBtn.style) {
     clearBtn.style.display = searching ? "" : "none";
   }
+  const markBtn = $("mark-read");
+  if (markBtn) {
+    const unreadTotal = countUnread(state.sessions, readState, currentId);
+    markBtn.disabled = !unreadTotal;
+    markBtn.title = unreadTotal
+      ? "未読 " + unreadTotal + "件をすべて既読にする（回答待ちは除く）"
+      : "未読はありません";
+  }
   box.textContent = "";
   let visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
@@ -7655,12 +7804,14 @@ function renderSessions() {
     const header = document.createElement("div");
     header.className = "treenode" + (unread > 0 ? " unread" : "");
     header.dataset.key = "g:" + group.id;
-    header.title = (group.directory || "") + "（クリックで折りたたみ/展開）";
+    const movable = group.id !== "__other" && !String(group.id || "").startsWith("d:");
+    header.title = (group.directory || "")
+      + (movable ? "（ドラッグで並び替え・クリックで折りたたみ/展開）" : "（クリックで折りたたみ/展開）");
     header.setAttribute("role", "button");
     header.setAttribute("tabindex", "0");
     header.setAttribute("aria-expanded", String(!collapsed));
     header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running));
-    if (group.id !== "__other" && !String(group.id || "").startsWith("d:")) {
+    if (movable) {
       header.draggable = true;
       header.addEventListener("dragstart", (event) => {
         event.dataTransfer.setData("text/plain", group.id);
@@ -7674,11 +7825,16 @@ function renderSessions() {
       header.addEventListener("dragover", (event) => {
         event.preventDefault();
         event.dataTransfer.dropEffect = "move";
-        header.classList.add("dragover");
+        // カーソルが上半分か下半分かで挿入位置（前/後）の線を出す。
+        const rect = header.getBoundingClientRect();
+        const after = (event.clientY - rect.top) > rect.height / 2;
+        header.classList.toggle("drop-after", after);
+        header.classList.toggle("drop-before", !after);
       });
-      header.addEventListener("dragleave", () => header.classList.remove("dragover"));
+      header.addEventListener("dragleave", () => header.classList.remove("drop-before", "drop-after"));
       header.addEventListener("drop", (event) => {
         event.preventDefault();
+        header.classList.remove("drop-before", "drop-after");
         const dragId = event.dataTransfer.getData("text/plain");
         const rect = header.getBoundingClientRect();
         const after = (event.clientY - rect.top) > rect.height / 2;
@@ -7697,6 +7853,12 @@ function renderSessions() {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         header.click();
+      } else if (event.altKey && event.key === "ArrowUp" && header.draggable) {
+        event.preventDefault();
+        moveProjectFromTree(group.id, -1, "up");
+      } else if (event.altKey && event.key === "ArrowDown" && header.draggable) {
+        event.preventDefault();
+        moveProjectFromTree(group.id, 1, "down");
       }
     });
     const caret = document.createElement("span");
@@ -7771,7 +7933,7 @@ function renderSessions() {
       costEl.title = "表示中のセッションの累計コスト";
       header.appendChild(costEl);
     }
-    if (group.id !== "__other" && !String(group.id || "").startsWith("d:")) {
+    if (movable) {
       const setBtn = document.createElement("button");
       setBtn.type = "button";
       setBtn.className = "pset";
@@ -7785,6 +7947,37 @@ function renderSessions() {
         openProjectSettings(group.id);
       };
       header.appendChild(setBtn);
+      // サイドバーから直接並び替え（ドラッグ不可の端末・キーボード用。検索中は隠す）。
+      if (!searching) {
+        const movableIds = groups
+          .filter((g) => g.id !== "__other" && !String(g.id || "").startsWith("d:"))
+          .map((g) => g.id);
+        const pos = movableIds.indexOf(group.id);
+        const upBtn = document.createElement("button");
+        upBtn.type = "button";
+        upBtn.className = "pmove pmove-up";
+        upBtn.textContent = "↑";
+        upBtn.title = "プロジェクトを上に移動";
+        upBtn.setAttribute("aria-label", "プロジェクトを上に移動: " + group.name);
+        upBtn.disabled = pos <= 0;
+        upBtn.onclick = (event) => {
+          event.stopPropagation();
+          moveProjectFromTree(group.id, -1, "up");
+        };
+        const downBtn = document.createElement("button");
+        downBtn.type = "button";
+        downBtn.className = "pmove pmove-down";
+        downBtn.textContent = "↓";
+        downBtn.title = "プロジェクトを下に移動";
+        downBtn.setAttribute("aria-label", "プロジェクトを下に移動: " + group.name);
+        downBtn.disabled = pos < 0 || pos >= movableIds.length - 1;
+        downBtn.onclick = (event) => {
+          event.stopPropagation();
+          moveProjectFromTree(group.id, 1, "down");
+        };
+        header.appendChild(upBtn);
+        header.appendChild(downBtn);
+      }
     }
     box.appendChild(header);
     } // if (!flat)
@@ -7897,7 +8090,7 @@ function syncMenuBadge() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "move", "archive", "link", "copyall", "fork", "model", "inbox", "remove", "send", "stop"];
+  const buttons = ["rename", "move", "archive", "link", "copyall", "fork", "model", "inbox", "remove", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -8076,11 +8269,15 @@ async function selectSession(id, opts) {
   } catch (error) {}
   renderSessions();
   syncComposerModel();
+  // ターミナルを開いていれば、このセッション専用の PTY へ切り替える。
+  syncTermSession();
   const log = $("log");
   // 切替直後は前の会話を残し、遅いときだけ読込中を出す（速い取得での点滅防止）。
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   state.messagesSig = null;
   state.messagesContentSig = null;
+  // 会話内検索を開いたまま切り替えたら、前の会話の位置ではなく先頭から探し直す。
+  if (findState.open) refreshFind(true);
   // 前回開いたときの会話があれば、通信を待たずに即表示する。
   if (cached) renderMessages(cached.messages || []);
   if (!cached) state.loadTimer = setTimeout(() => {
@@ -8169,6 +8366,8 @@ function clearSelection() {
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   saveLogScroll();
   setChatOpen(false);
+  // 会話が無くなったら検索バーも閉じる（前の会話の検索語で空振りしない）。
+  if (findState.open) closeFind();
   state.messageRunning = false;
   state.notifyInit = null;
   state.current = null;
@@ -8231,6 +8430,7 @@ async function loadMessages(opts) {
   const pendingNow = hasPendingQuestion(data.messages);
   if (data.sessionID === state.current.id) setPendingQ(state.current.id, pendingNow, state.current.updated);
   renderMessages(data.messages || []);
+  maybeRefreshFind();
   // 未回答の質問がある間は既読にしない（回答を促すため未読のまま残す）。
   if (!pendingNow) markSessionRead(state.current, localStorage);
   // 開いている会話が終わったら未読に戻す。終了直後のポーリングで
@@ -8948,6 +9148,8 @@ function decorateCodeBlocks(container) {
   if (!container || !container.querySelectorAll) return;
   const blocks = container.querySelectorAll("pre");
   for (const pre of blocks) {
+    // 実行結果の表示（.exec-inline 内）は装飾対象外。
+    if (pre.closest && pre.closest(".exec-inline")) continue;
     if (pre.querySelector(":scope > .copybtn")) continue;
     const code = pre.querySelector("code");
     if (!code) continue;
@@ -8969,6 +9171,40 @@ function decorateCodeBlocks(container) {
     }
   }
 }
+function execInlineClass(el) {
+  return !!(el && typeof el.className === "string"
+    && el.className.split(" ").indexOf("exec-inline") >= 0);
+}
+function execInlineResult(pre, head, body, exitCode) {
+  // 実行結果をコードブロック直後のチャット内に置く。
+  // pre を辿れないときは null（呼び出し元がダイアログ等に退避する）。
+  if (!pre || !pre.parentNode || typeof document === "undefined") return null;
+  let next = pre.nextSibling;
+  while (execInlineClass(next)) {
+    const rm = next;
+    next = next.nextSibling;
+    if (rm.parentNode) rm.parentNode.removeChild(rm);
+  }
+  const box = document.createElement("div");
+  box.className = "exec-inline";
+  const header = document.createElement("div");
+  header.className = "exec-head";
+  const cmd = document.createElement("code");
+  cmd.textContent = head;
+  if (header.appendChild) header.appendChild(cmd);
+  const badge = document.createElement("span");
+  badge.className = "exec-badge" + (exitCode === 0 ? " ok" : (exitCode == null ? "" : " ng"));
+  badge.textContent = exitCode == null ? "実行中…" : "exit " + exitCode;
+  if (header.appendChild) header.appendChild(badge);
+  if (box.appendChild) { box.appendChild(header); }
+  const out = document.createElement("pre");
+  out.className = "exec-out";
+  out.textContent = body;
+  if (box.appendChild) box.appendChild(out);
+  else { box.children.push(header, out); }
+  pre.parentNode.insertBefore(box, pre.nextSibling);
+  return box;
+}
 async function runCodeBlock(command, button) {
   const text = stripShellPrompts(String(command || "").replace(/\s+$/, ""));
   if (!text.trim()) return;
@@ -8985,13 +9221,24 @@ async function runCodeBlock(command, button) {
     usageRecord(localStorage, "ui:code-run");
   }
   if (typeof usageRecordServer === "function") usageRecordServer("ui:code-run");
+  const pre = (button && typeof button.closest === "function") ? button.closest("pre") : null;
+  const cmdHead = "$ " + text.split("\n")[0] + (text.indexOf("\n") >= 0 ? " …" : "") + "  （" + dir + ")";
+  execInlineResult(pre, cmdHead, "実行中…", null);
   if (button) button.disabled = true;
   if (typeof setStatus === "function") setStatus("実行中…");
   try {
     const data = await api("/exec", {method: "POST",
       body: JSON.stringify({command: text, directory: dir})});
-    showExecResult(data);
+    const out = (data.stdout || "") + (data.stderr ? "\n[stderr]\n" + data.stderr : "")
+      + (data.truncated ? "\n…（省略）" : "");
+    const doneHead = "$ " + data.command + "  （" + (data.directory || dir) + ")";
+    if (!execInlineResult(pre, doneHead, out || "(出力なし)", data.exit)) {
+      showExecResult(data);
+    } else if (typeof setStatus === "function") {
+      setStatus("実行しました（exit " + data.exit + "）");
+    }
   } catch (error) {
+    execInlineResult(pre, cmdHead, "失敗: " + ((error && error.message) || error), null);
     if (typeof fail === "function") fail(error);
   } finally {
     if (button) button.disabled = false;
@@ -9570,6 +9817,74 @@ function showOlderMessages() {
   log.scrollTop = beforeTop + (log.scrollHeight - beforeHeight);
   state.expectTop = log.scrollTop;
 }
+// --- 会話内検索 ---
+const findState = {pos: 0, open: false};
+function syncFindbar() {
+  // ファイル／ターミナルを開いて会話が隠れている間は検索バーも隠す。
+  // パネルの開閉は各所で行われるため、状態（open）と会話の表示可否から決める。
+  const bar = $("findbar");
+  if (!bar) return;
+  bar.style.display = findState.open && logVisible() ? "" : "none";
+}
+function openFind() {
+  findState.open = true;
+  syncFindbar();
+  usageRecord(localStorage, "ui:find");
+  usageRecordServer("ui:find");
+  const input = $("find-input");
+  if (input) input.focus();
+  refreshFind(true);
+}
+function closeFind() {
+  findState.open = false;
+  syncFindbar();
+  findState.pos = 0;
+}
+function findCountText(total, pos, hasQuery) {
+  if (!total) return hasQuery ? "0件" : "";
+  return (pos + 1) + "/" + total + "件";
+}
+function refreshFind(reset) {
+  const hits = findMessageHits(state.lastMessages, $("find-input").value);
+  if (reset) findState.pos = 0;
+  if (findState.pos >= hits.length) findState.pos = 0;
+  $("find-count").textContent = findCountText(hits.length, findState.pos, !!$("find-input").value.trim());
+  return hits;
+}
+function ensureMessageRendered(idx) {
+  const messages = state.lastMessages || [];
+  if (idx < 0 || idx >= messages.length) return null;
+  const win = messageWindow(messages.length, state.messageLimit);
+  if (idx < win.start) {
+    // 「以前の発言を表示」と同じ要領で表示件数を増やし、一致を含むようにする。
+    state.messageLimit = messages.length - idx;
+    if (state.current) state.logLimit[state.current.id] = state.messageLimit;
+    renderMessages(state.lastMessages, {anchor: false});
+  }
+  return messages[idx];
+}
+function flashMessage(message) {
+  const el = document.querySelector('#log [data-mk="' + msgDivKey(message) + '"]');
+  if (!el) return false;
+  try { el.scrollIntoView({block: "center"}); } catch (error) {}
+  el.classList.add("flash");
+  setTimeout(() => el.classList.remove("flash"), 1800);
+  return true;
+}
+function moveFind(delta) {
+  const hits = refreshFind(false);
+  if (!hits.length) return;
+  findState.pos = (((findState.pos + delta) % hits.length) + hits.length) % hits.length;
+  $("find-count").textContent = findCountText(hits.length, findState.pos, true);
+  const message = ensureMessageRendered(hits[findState.pos]);
+  if (message) flashMessage(message);
+}
+function maybeRefreshFind() {
+  // ポーリングで会話が増えたら件数だけ直す（スクロールは動かさない）。
+  if (!findState.open) return;
+  refreshFind(false);
+}
+// --- /会話内検索 ---
 
 async function loadProjects() {
   try {
@@ -9767,9 +10082,28 @@ async function assignProjectBackend(directory, backend, sel) {
     if (sel) syncPanelBackendOptions();
   }
 }
+// サイドバーからの並び替え。設定パネルの移動と保存先は同じ。
+// 再描画で作り直されるため、操作したボタンにフォーカスを戻す。
+async function moveProjectFromTree(id, delta, which) {
+  usageRecord(localStorage, "ui:project-move");
+  usageRecordServer("ui:project-move");
+  const ok = await moveProjectInPanel(id, delta);
+  if (ok === false) {
+    // 設定パネルを開いていないと保存失敗に気づけないため、送信欄の状態にも出す。
+    // 順番が変わらない no-op（null）は何もしない。
+    setListStatus("プロジェクトの順番を保存できませんでした");
+    fail(new Error("プロジェクトの順番を保存できませんでした"));
+    return;
+  }
+  const btn = document.querySelector(
+    '#sessions .treenode[data-key="g:' + id + '"] button.pmove-' + which);
+  if (btn && !btn.disabled && btn.focus) {
+    try { btn.focus({preventScroll: true}); } catch (error) {}
+  }
+}
 async function moveProjectInPanel(id, delta) {
   const next = projectOrderMove(state.projects.map((p) => p.id), id, delta);
-  if (!next) return;
+  if (!next) return null;
   try {
     const data = await api("/projects/order", {method: "POST", body: JSON.stringify({ids: next})});
     const rank = {};
@@ -9777,8 +10111,10 @@ async function moveProjectInPanel(id, delta) {
     state.projects.sort((a, b) => (rank[a.id] ?? 1e9) - (rank[b.id] ?? 1e9));
     renderSessions();
     renderProjectsPanel();
+    return true;
   } catch (error) {
     projectPanelStatus("保存に失敗: " + (error.message || error));
+    return false;
   }
 }
 async function resetProjectsOrder() {
@@ -10063,6 +10399,7 @@ async function removeSession() {
   if (!confirm("セッション「" + (session.title || session.id) + "」を削除しますか？" + note)) return;
   try {
     await api("/sessions/" + session.id, {method: "DELETE"});
+    disposeTermEntry(termEntryKey(session.id));
     clearSelection();
     setStatus("削除しました");
     await loadSessions(true);
@@ -10359,7 +10696,13 @@ function renderSchedules() {
     button.onclick = () => {
       usageRecord(localStorage, "ui:sched-open");
       usageRecordServer("ui:sched-open");
+      // 詳細はチャット側（main）に出る。スマホでは一覧から切り替えないと見えない。
+      setChatOpen(true);
       editSchedule(item.id);
+      const detail = $("sched-detail");
+      if (detail && detail.scrollIntoView) {
+        try { detail.scrollIntoView({block: "nearest"}); } catch (error) {}
+      }
     };
     box.appendChild(button);
   }
@@ -10495,6 +10838,7 @@ async function repairOrphans() {
     + ((preview && preview.skipped) || []).length;
   if (!targets.length) {
     setStatus(left ? ("修復対象はありません（修復不可・除外 " + left + "件）") : "修復対象はありません");
+    setListStatus(left ? ("修復対象はありません（修復不可・除外 " + left + "件）") : "修復対象はありません");
     return;
   }
   const lines = targets.slice(0, 10).map((t) => "・" + (t.directory || t.id));
@@ -10506,9 +10850,10 @@ async function repairOrphans() {
     const n = (data && data.count) || 0;
     const rest = ((data && data.unrepairable) || []).length + ((data && data.skipped) || []).length;
     setStatus(rest ? ("修復 " + n + "件、残り " + rest + "件") : ("修復しました: " + n + "件"));
+    setListStatus(rest ? ("修復 " + n + "件、残り " + rest + "件") : ("修復しました: " + n + "件"));
     await loadSessions(true);
     await loadProjects();
-  } catch (error) { fail(error); }
+  } catch (error) { fail(error); setListStatus("修復に失敗しました"); }
 }
 function clearSchedForm() {
   schedState.editing = null;
@@ -10909,6 +11254,50 @@ function renderAccountsPanel() {
   for (const account of shown) {
     box.appendChild(accountRow(account, pending[account.providerID]));
   }
+  box.appendChild(addableRow(pending["__addable__"]));
+}
+
+// 一覧に出ないプロバイダ（commandcode など）を、APIキーで追加する欄。
+function addableRow(pendingInput) {
+  const row = document.createElement("div");
+  row.className = "acct";
+  const head = document.createElement("div");
+  head.className = "acct-head";
+  const title = document.createElement("span");
+  title.textContent = "その他のプロバイダを追加";
+  head.appendChild(title);
+  row.appendChild(head);
+  if (!cfgAddable.length) {
+    const none = document.createElement("div");
+    none.className = "muted";
+    none.textContent = "追加できるプロバイダはありません";
+    row.appendChild(none);
+    return row;
+  }
+  const select = document.createElement("select");
+  select.id = "addable-select";
+  const first = document.createElement("option");
+  first.value = "";
+  first.textContent = "プロバイダを選択…（" + cfgAddable.length + "件）";
+  select.appendChild(first);
+  for (const item of cfgAddable) {
+    const option = document.createElement("option");
+    option.value = item.integrationID;
+    option.textContent = item.name + "（" + item.integrationID + "）";
+    select.appendChild(option);
+  }
+  row.appendChild(select);
+  const holder = document.createElement("div");
+  row.appendChild(holder);
+  const show = () => {
+    holder.textContent = "";
+    const item = cfgAddable.find((a) => a.integrationID === select.value);
+    if (!item) return;
+    const method = (item.methods || []).find((m) => m.type === "key");
+    holder.appendChild(addCredRow(item, method || {}, null));
+  };
+  select.onchange = show;
+  return row;
 }
 
 function accountRow(account, pendingInput) {
@@ -11117,50 +11506,6 @@ async function loadMcpPanel() {
   } catch (error) {
     box.textContent = "読み込みに失敗: " + error.message;
   }
-  box.appendChild(addableRow(pending["__addable__"]));
-}
-
-// 一覧に出ないプロバイダ（commandcode など）を、APIキーで追加する欄。
-function addableRow(pendingInput) {
-  const row = document.createElement("div");
-  row.className = "acct";
-  const head = document.createElement("div");
-  head.className = "acct-head";
-  const title = document.createElement("span");
-  title.textContent = "その他のプロバイダを追加";
-  head.appendChild(title);
-  row.appendChild(head);
-  if (!cfgAddable.length) {
-    const none = document.createElement("div");
-    none.className = "muted";
-    none.textContent = "追加できるプロバイダはありません";
-    row.appendChild(none);
-    return row;
-  }
-  const select = document.createElement("select");
-  select.id = "addable-select";
-  const first = document.createElement("option");
-  first.value = "";
-  first.textContent = "プロバイダを選択…（" + cfgAddable.length + "件）";
-  select.appendChild(first);
-  for (const item of cfgAddable) {
-    const option = document.createElement("option");
-    option.value = item.integrationID;
-    option.textContent = item.name + "（" + item.integrationID + "）";
-    select.appendChild(option);
-  }
-  row.appendChild(select);
-  const holder = document.createElement("div");
-  row.appendChild(holder);
-  const show = () => {
-    holder.textContent = "";
-    const item = cfgAddable.find((a) => a.integrationID === select.value);
-    if (!item) return;
-    const method = (item.methods || []).find((m) => m.type === "key");
-    holder.appendChild(addCredRow(item, method || {}, null));
-  };
-  select.onchange = show;
-  return row;
 }
 function renderMcpPanel() {
   const box = $("cfg-mcp");
@@ -11848,8 +12193,33 @@ function registerTermLinks(term) {
 }
 // --- /terminal links ---
 
+// --- terminal sessions (shared, testable) ---
+// セッションごとに1つの PTY を持つ。サーバー側の同時接続上限（4）に合わせて
+// 使っていないものから捨てる。
+const TERM_MAX_KEEP = 4;
+function termEntryKey(sessionID) {
+  // セッションごとに1つ。未選択は "" を使う。
+  return sessionID ? String(sessionID) : "";
+}
+function termLruVictim(keys, lastUsed, protect, limit) {
+  // 上限を超えたときに捨てるキー。保護キーしか残らないときは null。
+  if (!keys || keys.length <= limit) return null;
+  const candidates = keys.filter((k) => k !== protect);
+  if (!candidates.length) return null;
+  let victim = null, oldest = Infinity;
+  for (const k of candidates) {
+    const used = lastUsed && lastUsed[k] != null ? lastUsed[k] : 0;
+    if (used < oldest) { oldest = used; victim = k; }
+  }
+  return victim;
+}
+// --- /terminal sessions ---
+
 // --- Web ターミナル ---
-const termUI = { term: null, fit: null, ws: null, libs: false };
+const termUI = { libs: false };
+const termEntries = new Map(); // キー: セッションID -> {term, fit, ws, pane, dir, status}
+const termLastUsed = new Map();
+let termActiveKey = null;
 function loadScriptOnce(src) {
   return new Promise((resolve, reject) => {
     if (document.querySelector('script[data-src="' + src + '"]')) { resolve(); return; }
@@ -11868,15 +12238,19 @@ async function ensureTermLibs() {
   termUI.libs = true;
 }
 function termOpen() { return $("termbox").style.display !== "none"; }
-function termConnected() { return !!(termUI.ws && termUI.ws.readyState <= 1); }
-function termWsUrl() {
+function termKey() { return termEntryKey(state.current && state.current.id); }
+function termEntry(key) { return termEntries.get(String(key == null ? "" : key)) || null; }
+function activeTerm() { return termActiveKey == null ? null : termEntry(termActiveKey); }
+function termWsAlive(entry) { return !!(entry && entry.ws && entry.ws.readyState <= 1); }
+function termConnected() { return termWsAlive(activeTerm()); }
+function termWsUrl(entry) {
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  const size = termUI.term
-    ? "?cols=" + termUI.term.cols + "&rows=" + termUI.term.rows
-    : "?cols=80&rows=24";
+  const cols = entry && entry.term ? entry.term.cols : 80;
+  const rows = entry && entry.term ? entry.term.rows : 24;
+  const dir = entry && entry.dir ? entry.dir : "";
   const t = token();
-  const dir = state.current && state.current.directory ? state.current.directory : "";
-  return scheme + "://" + location.host + "/terminal/ws" + size
+  return scheme + "://" + location.host + "/terminal/ws"
+    + "?cols=" + cols + "&rows=" + rows
     + (t ? "&token=" + encodeURIComponent(t) : "")
     + (dir ? "&dir=" + encodeURIComponent(dir) : "");
 }
@@ -11934,21 +12308,21 @@ function connectTerm(only) {
     // 表示直後はレイアウト・フォントが確定前で fit がずれることがある。
     // PTY の列数と表示幅がずれると readline の折り返しが壊れて入力が
     // 二重に見えるため、少し待ってから送り直す。
-    setTimeout(sendTermResize, 300);
+    setTimeout(() => sendTermResize(entry), 300);
   };
   ws.onmessage = (event) => {
     if (typeof event.data === "string") return;
-    termUI.term.write(new Uint8Array(event.data));
+    entry.term.write(new Uint8Array(event.data));
   };
   ws.onclose = (event) => {
     const code = event && event.code ? event.code : 0;
     const reason = termCloseReason(code);
-    termStatus("未接続" + (code ? " (" + code + (reason ? ": " + reason : "") + ")" : ""));
-    if (termUI.term && code && code !== 1000 && reason) termUI.term.writeln("[" + reason + "]");
-    $("term-conn").textContent = "接続";
-    if (termUI.ws === ws) termUI.ws = null;
+    entry.status = "未接続" + (code ? " (" + code + (reason ? ": " + reason : "") + ")" : "");
+    if (code && code !== 1000 && reason) entry.term.writeln("[" + reason + "]");
+    if (entry.ws === ws) entry.ws = null;
+    renderTermBar();
   };
-  ws.onerror = () => termStatus("接続エラー");
+  ws.onerror = () => { entry.status = "接続エラー"; renderTermBar(); };
 }
 // --- term close reason (shared, testable) ---
 function termCloseReason(code) {
@@ -11961,13 +12335,6 @@ function termCloseReason(code) {
   return "";
 }
 // --- /term close reason ---
-function disconnectTerm() {
-  if (termUI.ws) {
-    try { termUI.ws.close(); } catch (error) {}
-    termUI.ws = null;
-  }
-  $("term-conn").textContent = "接続";
-}
 // --- terminal font (shared, testable) ---
 function termFontSize(narrow) {
   // スマホでは1行に入る文字数を増やす。
@@ -12081,8 +12448,9 @@ async function toggleTerminal() {
   }
 }
 function closeTerminal() {
-  disconnectTerm();
-  termStatus("未接続");
+  // 閉じてもセッションごとの PTY は保持する（次に開くと続きから使える）。
+  const entry = activeTerm();
+  if (entry) { entry.pane.hidden = true; termActiveKey = null; }
   $("mainbox").classList.remove("term-open");
   $("termbox").style.display = "none";
   applyPendingLogScroll();
@@ -12090,13 +12458,14 @@ function closeTerminal() {
 }
 let termResizeTimer = null;
 function refitTerminal() {
-  if (!termOpen() || !termUI.term) return;
+  const entry = activeTerm();
+  if (!termOpen() || !entry) return;
   const want = termFontSize(isNarrowScreen());
-  if (termUI.term.options && termUI.term.options.fontSize !== want) {
-    termUI.term.options.fontSize = want;
+  if (entry.term.options && entry.term.options.fontSize !== want) {
+    entry.term.options.fontSize = want;
   }
   clearTimeout(termResizeTimer);
-  termResizeTimer = setTimeout(sendTermResize, 150);
+  termResizeTimer = setTimeout(() => sendTermResize(entry), 150);
 }
 window.addEventListener("resize", refitTerminal);
 // ウィンドウ以外の幅変化（サイドバー・回転・キーボード）でも追従する。
@@ -13483,6 +13852,7 @@ for (const id of ["model-sel", "delivery", "reserve-mode", "reserve-target", "re
   if (el) el.addEventListener("change", () => {
     usageRecord(localStorage, "ui:" + id);
     usageRecordServer("ui:" + id);
+    if (id === "delivery") saveDeliveryPref(localStorage, el.value);
   });
 }
 $("search").addEventListener("change", () => {
@@ -13527,7 +13897,18 @@ function updateLogBottomBtn() {
   const show = logVisible()
     && logBottomAway(log.scrollHeight, log.scrollTop, log.clientHeight);
   btn.classList.toggle("show", show);
+  syncFindbar();
 }
+// パネル（ファイル・ターミナル）の開閉は各所で行われるため、変化を監視して
+// 検索バーの表示も会話に合わせる。
+(function watchFindbar() {
+  const targets = [$("log"), $("mainbox")];
+  if (typeof MutationObserver !== "function") return;
+  const observer = new MutationObserver(() => syncFindbar());
+  for (const el of targets) {
+    if (el) observer.observe(el, {attributes: true, attributeFilter: ["style", "class"]});
+  }
+})();
 $("logbottom").onclick = () => {
   const log = $("log");
   cancelPendingScroll();
@@ -13844,6 +14225,12 @@ function chooseQuick(id) {
   usageRecordServer("ui:session-select");
   selectSession(id, {reveal: true});
 }
+function openKeysHelp() {
+  const dialog = $("keys-dialog");
+  if (!dialog.open) dialog.showModal();
+  usageRecord(localStorage, "ui:keys-help");
+  usageRecordServer("ui:keys-help");
+}
 function moveQuick(delta) {
   if (!quickItems.length) return;
   quickActive = (quickActive + delta + quickItems.length) % quickItems.length;
@@ -13950,7 +14337,7 @@ $("terminal").onclick = toggleTerminal;
 $("backlist").onclick = backToList;
 $("term-conn").onclick = () => {
   if (termConnected()) disconnectTerm();
-  else if (termUI.term) { connectTerm(); termUI.term.focus(); }
+  else if (activeTerm()) { connectTerm(); activeTerm().term.focus(); }
 };
 $("files").onclick = toggleFiles;
 $("file-jump").addEventListener("keydown", (event) => {
@@ -14030,6 +14417,28 @@ $("quick-input").addEventListener("keydown", (event) => {
 document.getElementById("quick-dialog").addEventListener("click", (event) => {
   if (event.target.id === "quick-dialog") event.target.close();
 });
+$("keys-open").onclick = openKeysHelp;
+$("keys-close").onclick = () => document.getElementById("keys-dialog").close();
+document.getElementById("keys-dialog").addEventListener("click", (event) => {
+  if (event.target.id === "keys-dialog") event.target.close();
+});
+$("find-open").onclick = openFind;
+$("find-close").onclick = closeFind;
+$("find-prev").onclick = () => moveFind(-1);
+$("find-next").onclick = () => moveFind(1);
+$("find-input").addEventListener("input", () => refreshFind(true));
+$("find-input").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    moveFind(event.shiftKey ? -1 : 1);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeFind();
+  } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !event.isComposing) {
+    event.preventDefault();
+    moveFind(event.key === "ArrowDown" ? 1 : -1);
+  }
+});
 $("collapse-all").onclick = () => {
   setAllCollapsed(true);
   usageRecord(localStorage, "ui:collapse-all");
@@ -14079,7 +14488,24 @@ document.addEventListener("keydown", (event) => {
     openQuickSwitch();
     return;
   }
+  if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "f") {
+    // 会話が開いているときは会話内検索を優先する（それ以外はブラウザの検索に任せる）。
+    if (state.current && logVisible()) {
+      event.preventDefault();
+      openFind();
+      return;
+    }
+  }
   if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+  // 検索バーは入力欄の外（↑↓ボタン等）にフォーカスがあっても Esc で閉じる。
+  if (event.key === "Escape" && findState.open) {
+    event.preventDefault();
+    const inFind = document.activeElement && document.activeElement.closest
+      && document.activeElement.closest("#findbar");
+    closeFind();
+    if (inFind) { try { $("text").focus({preventScroll: true}); } catch (error) {} }
+    return;
+  }
   const tag = (event.target && event.target.tagName) || "";
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT"
       || (event.target && event.target.isContentEditable)) return;
@@ -14087,6 +14513,9 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "/") {
     event.preventDefault();
     $("search").focus();
+  } else if (event.key === "?") {
+    event.preventDefault();
+    openKeysHelp();
   } else if (event.key === "j") {
     event.preventDefault();
     moveKbSelection(1);
@@ -14184,9 +14613,19 @@ $("search").addEventListener("keydown", (event) => {
   if (event.key === "Escape" && $("search").value) {
     event.preventDefault();
     clearListFilters(false);
+  } else if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    // 検索したらすぐ開ける。表示中の先頭（未読・選択肢つきが上）を開く。
+    const row = document.querySelector('#sessions [data-key^="s:"] > button.session');
+    if (row) {
+      event.preventDefault();
+      row.click();
+    }
   }
 });
-$("archived").addEventListener("change", () => loadSessions(true));
+$("archived").addEventListener("change", () => {
+  setArchivedView($("archived").checked);
+  loadSessions(true);
+});
 $("flat").addEventListener("change", () => {
   setFlatView($("flat").checked);
   renderSessions();
@@ -14201,6 +14640,15 @@ $("unread").addEventListener("change", () => {
   usageRecordServer("ui:unread");
   renderSessions();
 });
+$("mark-read").onclick = () => {
+  const skip = (state.sessions || []).filter((s) => isPendingQ(s.id)).map((s) => s.id);
+  const changed = markAllRead(state.sessions, localStorage, skip);
+  usageRecord(localStorage, "ui:mark-all-read");
+  usageRecordServer("ui:mark-all-read");
+  setStatus(changed ? changed + "件を既読にしました" : "未読はありません");
+  setListStatus(changed ? changed + "件を既読にしました" : "未読はありません");
+  renderSessions();
+};
 function autogrow() {
   const ta = $("text");
   ta.style.height = "auto";
@@ -14244,6 +14692,8 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
+  await safe(async () => { $("archived").checked = isArchivedView(); });
+  await safe(async () => { $("delivery").value = loadDeliveryPref(localStorage); });
   await safe(loadHealth);
   // /usage/limits は OpenCode の集計中だと最大20秒塞がる。起動処理
   // （セッション一覧・自動選択）を待たせないため、ここでは待たない。
@@ -14280,7 +14730,7 @@ $("text").addEventListener("keydown", (event) => {
     // キー操作の案内は一度だけ。j/k// が未使用ならここで初めて知る。
     if (!localStorage.getItem("baton-keys-hint")) {
       localStorage.setItem("baton-keys-hint", "1");
-      setStatus("一覧は j/k で移動・Enter で開く・/ で検索できます");
+      setStatus("一覧は j/k で移動・Enter で開く・/ で検索・? でショートカット一覧");
       usageRecord(localStorage, "ui:keyshint");
       usageRecordServer("ui:keyshint");
     }

@@ -150,6 +150,37 @@ class PtyTest(unittest.TestCase):
 
 
 @unittest.skipUnless(__import__("shutil").which("node"), "node is required")
+class TermSessionTest(unittest.TestCase):
+    def test_per_session_keys_and_lru(self):
+        # セッションごとに別 PTY を持ち、上限を超えたら使っていないものから捨てる。
+        import subprocess
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+        start = "// --- terminal sessions (shared, testable) ---"
+        end = "// --- /terminal sessions ---"
+        block = source[source.index(start) + len(start):source.index(end)]
+        script = block + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+check("key-session", termEntryKey("ses_abc"), "ses_abc");
+check("key-none", termEntryKey(null), "");
+check("key-empty", termEntryKey(""), "");
+check("keep-under-limit", termLruVictim(["a", "b"], {}, null, 4), null);
+const last = {a: 1, b: 5, c: 3};
+check("victim-oldest", termLruVictim(["a", "b", "c"], last, null, 2), "a");
+check("victim-protects-active", termLruVictim(["a", "b", "c"], last, "c", 2), "a");
+check("victim-only-protected", termLruVictim(["c"], last, "c", 0), null);
+check("victim-unknown-used", termLruVictim(["x", "y"], {}, null, 1), "x");
+console.log("termsession OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("termsession OK", result.stdout)
+
+
+@unittest.skipUnless(__import__("shutil").which("node"), "node is required")
 class TermCloseReasonTest(unittest.TestCase):
     def test_reasons(self):
         import subprocess

@@ -1,0 +1,139 @@
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("mcp_secrets", str(ROOT / "mcp-secrets"))
+spec = importlib.util.spec_from_loader("mcp_secrets", loader)
+mcp = importlib.util.module_from_spec(spec)
+loader.exec_module(mcp)
+
+
+def pod_env(tmp, short="docs"):
+    """pod 内相当の環境。XDG_STATE_HOME=/nfs/state/pods/<short> を模す。"""
+    xdg = str(Path(tmp) / "pods" / short)
+    return {"HOME": tmp, "XDG_STATE_HOME": xdg, "BATON_POD_PASSWORD_BASE": ""}
+
+
+class LocationsTest(unittest.TestCase):
+    def test_pod_auto_detect(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td, "docs"), clear=False):
+                base, short = mcp._locations(None)
+                self.assertEqual(short, "docs")
+                self.assertEqual(base, Path(td) / "pods")
+                d, s = mcp._secret_dir(None)
+                self.assertEqual(d, Path(td) / "pods" / "docs" / "secrets")
+                self.assertEqual(s, "docs")
+
+    def test_explicit_backend_and_base(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = pod_env(td, "docs")
+            env["BATON_POD_PASSWORD_BASE"] = str(Path(td) / "custom")
+            with mock.patch.dict(os.environ, env, clear=False):
+                base, short = mcp._locations("other")
+                self.assertEqual(short, "other")
+                self.assertEqual(base, Path(td) / "custom")
+
+    def test_fallback_without_xdg(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {"HOME": td, "BATON_POD_PASSWORD_BASE": ""}
+            with mock.patch.dict(os.environ, env, clear=False):
+                if "XDG_STATE_HOME" in os.environ:
+                    del os.environ["XDG_STATE_HOME"]
+                base, short = mcp._locations(None)
+                self.assertEqual(short, "main")
+                self.assertEqual(base, Path(td) / ".local" / "state" / "opencode" / "pods")
+
+    def test_bad_backend_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                out = mcp.do_list({"backend": "../x"})
+                self.assertTrue(out["isError"])
+
+
+class CrudTest(unittest.TestCase):
+    def test_put_get_list_delete(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td, "docs"), clear=False):
+                out = mcp.do_put({"name": "TOKEN", "value": "abc"})
+                self.assertFalse(out["isError"])
+                self.assertIn("作成", out["content"][0]["text"])
+                path = Path(td) / "pods" / "docs" / "secrets" / "TOKEN"
+                self.assertTrue(path.is_file())
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                # 上書きは冪等
+                out = mcp.do_put({"name": "TOKEN", "value": "def"})
+                self.assertFalse(out["isError"])
+                self.assertIn("更新", out["content"][0]["text"])
+                # 一覧に値は出ない
+                out = mcp.do_list({})
+                self.assertFalse(out["isError"])
+                self.assertIn("TOKEN", out["content"][0]["text"])
+                self.assertNotIn("def", out["content"][0]["text"])
+                # 取得
+                out = mcp.do_get({"name": "TOKEN"})
+                self.assertFalse(out["isError"])
+                self.assertTrue(out["content"][0]["text"].endswith("\ndef"))
+                # 削除
+                out = mcp.do_delete({"name": "TOKEN"})
+                self.assertFalse(out["isError"])
+                self.assertFalse(path.exists())
+                out = mcp.do_get({"name": "TOKEN"})
+                self.assertTrue(out["isError"])
+                out = mcp.do_delete({"name": "TOKEN"})
+                self.assertTrue(out["isError"])
+
+    def test_backend_scoping(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td, "docs"), clear=False):
+                mcp.do_put({"name": "K", "value": "d1"})
+                mcp.do_put({"name": "K", "value": "m1", "backend": "main"})
+                self.assertTrue(mcp.do_get({"name": "K"})["content"][0]["text"].endswith("\nd1"))
+                self.assertTrue(mcp.do_get({"name": "K", "backend": "main"})["content"][0]["text"].endswith("\nm1"))
+
+    def test_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                for bad in ["", "../x", "a/b", "a b", ".", "..", "x" * 129]:
+                    self.assertTrue(mcp.do_put({"name": bad, "value": "v"})["isError"], bad)
+                    self.assertTrue(mcp.do_get({"name": bad})["isError"], bad)
+                    self.assertTrue(mcp.do_delete({"name": bad})["isError"], bad)
+                self.assertTrue(mcp.do_put({"name": "A"})["isError"])
+                self.assertTrue(mcp.do_put({"name": "A", "value": ""})["isError"])
+                self.assertTrue(mcp.do_put({"name": "A", "value": "x" * (64 * 1024 + 1)})["isError"])
+
+
+class ProtocolTest(unittest.TestCase):
+    def test_initialize_and_list(self):
+        init = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(init["result"]["serverInfo"]["name"], "secrets")
+        lst = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        names = [t["name"] for t in lst["result"]["tools"]]
+        self.assertEqual(names, ["list_secrets", "get_secret", "put_secret", "delete_secret"])
+        self.assertIsNone(mcp.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        unknown = mcp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                      "params": {"name": "nope", "arguments": {}}})
+        self.assertIn("error", unknown)
+
+    def test_call_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td, "docs"), clear=False):
+                put = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                          "params": {"name": "put_secret",
+                                                   "arguments": {"name": "K", "value": "v"}}})
+                self.assertFalse(put["result"]["isError"])
+                get = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                          "params": {"name": "get_secret", "arguments": {"name": "K"}}})
+                self.assertTrue(get["result"]["content"][0]["text"].endswith("\nv"))
+
+
+if __name__ == "__main__":
+    unittest.main()
