@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.243"
+VERSION = "0.10.244"
 HOME = Path.home()
 
 
@@ -2148,10 +2148,11 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
     """失敗文面から利用制限を記録する。制限系だと分かれば True。
 
     observed_ms は文面の観測時刻（epoch ms）。メッセージ走査では
-    message.time.created を渡す。明示の解除時刻が読めない記録は既定の推測
-    （6時間。月次の上限は10分）なので、古い文面では更新しない（でないと
-    終わった制限が永遠に上限中表示になる）。live の失敗は observed_ms=None で
-    常に記録する。
+    message.time.created を渡す。解除時刻が読めない記録の推測はこの観測時刻を
+    起点にする（会話を開くたびに期限が延びて解除されなくならないように）。
+    明示の解除時刻が無いものは既定の推測（6時間。月次の上限は10分）で、
+    1時間より古い文面では更新しない。live の失敗は observed_ms=None で
+    常に記録する（起点は現在時刻）。
     """
     lowered = str(text or "").lower()
     if etype not in LIMIT_ERROR_TYPES and not any(m in lowered for m in LIMIT_TEXT_MARKERS):
@@ -2160,22 +2161,28 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
     if not provider_id:
         return False
     now = int(time.time() * 1000)
-    explicit = _parse_reset_ms(text)
-    if not explicit and observed_ms:
+    observed = 0
+    if observed_ms:
         try:
-            age = now - int(observed_ms)
+            observed = int(observed_ms)
         except (TypeError, ValueError):
-            age = 0
-        if age > LIMIT_MESSAGE_STALE_MS:
+            observed = 0
+    explicit = _parse_reset_ms(text)
+    if not explicit and observed:
+        if now - observed > LIMIT_MESSAGE_STALE_MS:
             return False  # 古い推測で今の状態を上書きしない
+    # 履歴の走査は同じ文面を何度も読む。期限を now 起点にすると、会話を
+    # 開いている間ずっと「10分後」に延び続けて解除されない。推測の起点は
+    # 観測時刻にする（同じ文面なら何度読んでも同じ期限になる）。
+    base = min(observed, now) if observed else now
     if "rate limit" in lowered and "usage limit" not in lowered:
         # 一時的なレート制限。プロバイダごと長く避けない。
         if model_id:
             with LIMIT_LOCK:
-                _limit_state["models"][f"{provider_id}/{model_id}"] = now + 120_000
+                _limit_state["models"][f"{provider_id}/{model_id}"] = base + 120_000
             save_routing_state()
         return True
-    until = explicit or (now + limit_guess_ms(text))
+    until = explicit or (base + limit_guess_ms(text))
     with LIMIT_LOCK:
         if etype == "provider.model-budget-limit" and model_id:
             key = f"{provider_id}/{model_id}"
