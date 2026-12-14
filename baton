@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.239"
+VERSION = "0.10.240"
 HOME = Path.home()
 
 
@@ -11419,9 +11419,11 @@ async function toggleArchive() {
   if (archived && active && !confirm("実行中です。アーカイブしますか？（実行は続きます）")) return;
   try {
     await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({archived})});
-    setStatus(archived
+    const note = archived
       ? (active ? "アーカイブしました（実行は継続中）" : "アーカイブしました")
-      : "復元しました");
+      : "復元しました";
+    setStatus(note);
+    setListStatus(note);
     await loadSessions(true);
     if ((state.allSessions.length ? state.allSessions : state.sessions).some((s) => s.id === id)) await selectSession(id);
     else clearSelection();
@@ -11439,6 +11441,7 @@ async function removeSession() {
     disposeTermEntry(termEntryKey(session.id));
     clearSelection();
     setStatus("削除しました");
+    setListStatus("削除しました");
     await loadSessions(true);
   } catch (error) { fail(error); }
 }
