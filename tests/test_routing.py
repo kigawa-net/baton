@@ -1198,6 +1198,24 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
         self.assertEqual(baton.limit_state(), {"providers": {}, "models": {}})
         self.assertFalse(baton.clear_limit("opencode-go", "muse-spark-1.3-contributor"))
 
+    def test_clear_all_limits(self):
+        baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
+        baton.note_limit_text("quota exhausted", "p2", "m2")
+        out = baton.clear_limits()
+        self.assertEqual(sorted(out["cleared"]), ["opencode-go", "p2"])
+        self.assertEqual(baton.limit_state(), {"providers": {}, "models": {}})
+
+    def test_clear_limits_for_one_provider_keeps_others(self):
+        baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
+        baton.note_limit_text("quota exhausted", "p2", "m2")
+        out = baton.clear_limits("opencode-go")
+        self.assertEqual(out["cleared"], ["opencode-go"])
+        self.assertFalse(baton.is_model_limited("opencode-go", "muse-spark-1.3-contributor"))
+        self.assertTrue(baton.is_model_limited("p2", "m2"))
+
+    def test_clear_limits_when_nothing_recorded(self):
+        self.assertEqual(baton.clear_limits()["cleared"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.242"
+VERSION = "0.10.243"
 HOME = Path.home()
 
 
@@ -2249,8 +2249,30 @@ def note_limit_error(message):
                            observed_ms=observed)
 
 
+def clear_limits(provider_id="", model_id=""):
+    """制限の記録を消す。引数が無ければ全部（運用・UI からの解除）。
+
+    /usage/limits が `data: null` を返す構成では、解除を外から確かめる手段が
+    無い。解除済みなのに「上限中」が残ったとき、利用者が明示的に消せるように
+    する。消したあと次の送信で 429 になれば、記録し直して自動で逃がす。
+    """
+    with LIMIT_LOCK:
+        if provider_id:
+            provider_keys = [provider_id]
+            model_keys = [f"{provider_id}/{model_id}"] if model_id else []
+        else:
+            provider_keys = list(_limit_state["providers"])
+            model_keys = list(_limit_state["models"])
+        cleared = [key for key in provider_keys if _limit_state["providers"].pop(key, 0)]
+        cleared += [key for key in model_keys if _limit_state["models"].pop(key, 0)]
+    if cleared:
+        save_routing_state()
+        print(f"baton limit: cleared {cleared}", file=sys.stderr)
+    return {"ok": True, "cleared": cleared}
+
+
 def clear_limit(provider_id, model_id=None):
-    """解除が確かめられた制限を消す（通った送信・利用者の明示選択）。
+    """解除が確かめられた1件の制限を消す（通った送信・利用者の明示選択）。
 
     /usage/limits が `data: null` を返すと、解除をメーターからは拾えない。
     そのため「実際に送信が通った」ことを解除の証拠として扱う。上限がまだ
@@ -2258,16 +2280,7 @@ def clear_limit(provider_id, model_id=None):
     """
     if not provider_id:
         return False
-    key = f"{provider_id}/{model_id}" if model_id else ""
-    with LIMIT_LOCK:
-        dropped = bool(_limit_state["providers"].pop(provider_id, 0))
-        if key and _limit_state["models"].pop(key, 0):
-            dropped = True
-    if dropped:
-        save_routing_state()
-        print(f"baton limit: cleared provider={provider_id} model={model_id}",
-              file=sys.stderr)
-    return dropped
+    return bool(clear_limits(provider_id, model_id or "")["cleared"])
 
 
 def message_peek_text(message):
@@ -7531,6 +7544,8 @@ INDEX_HTML = r"""<!doctype html>
 <dialog id="model-dialog">
   <h3>モデルの変更 <span id="model-current" class="muted"></span></h3>
   <select id="model-select" title="モデル"></select>
+  <p id="model-limit-row" class="muted" style="display:none">上限中で選べないモデルがあります。
+    <button id="model-clear-limit" class="secondary">上限の記録を消す</button></p>
   <div class="schedrow">
     <button id="model-cancel" class="secondary">キャンセル</button>
     <button id="model-save" class="primary">変更する</button>
@@ -15679,6 +15694,7 @@ async function openModelDialog() {
       ? ("現在: " + cur.providerID + "/" + cur.id + (cur.limited ? "（上限中）" : ""))
       : "現在: 不明";
     fillModelSelect($("model-select"), models, cur);
+    $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
     setStatus("");
     document.getElementById("model-dialog").showModal();
   } catch (error) {
@@ -15701,6 +15717,21 @@ async function saveModel() {
     setStatus("モデルを変更しました");
     await syncComposerModel();
     await loadSessions(true);
+  } catch (error) {
+    fail(error);
+  }
+}
+async function clearLimitRecords() {
+  try {
+    setStatus("上限の記録を消しています…");
+    const res = await api("/limits/clear", { method: "POST", body: "{}" });
+    const cleared = (res && res.cleared) || [];
+    const models = await loadModels(true);
+    fillModelSelect($("model-select"), models, (await currentModel()) || {});
+    $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
+    setStatus(cleared.length
+      ? "上限の記録を消しました（" + cleared.join(", ") + "）"
+      : "消す記録はありませんでした");
   } catch (error) {
     fail(error);
   }
@@ -15995,6 +16026,7 @@ document.getElementById("inbox-dialog").addEventListener("click", (event) => {
 });
 $("model-cancel").onclick = () => document.getElementById("model-dialog").close();
 $("model-save").onclick = saveModel;
+$("model-clear-limit").onclick = clearLimitRecords;
 $("model-pin").onclick = saveDefaultModel;
 document.getElementById("model-dialog").addEventListener("click", (event) => {
   if (event.target.id === "model-dialog") event.target.close();
@@ -17129,6 +17161,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 3 and parts[0] == "mcp" and parts[2] in ("connect", "disconnect"):
                 self.send_payload(200, mcp_connect(parts[1], parts[2] == "connect"))
+                return
+            if path == "/limits/clear":
+                body = body or {}
+                self.send_payload(200, clear_limits(body.get("providerID") or "",
+                                                    body.get("id") or ""))
                 return
             if path == "/update/check":
                 restart = True
