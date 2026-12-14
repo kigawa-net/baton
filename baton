@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.231"
+VERSION = "0.10.232"
 HOME = Path.home()
 
 
@@ -6420,6 +6420,12 @@ INDEX_HTML = r"""<!doctype html>
   #findbar button { flex:none; width:auto; }
   #chat-loadbar { display:flex; gap:8px; align-items:center; padding:6px 14px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--line); background:var(--panel); }
   #chat-loadbar .spin { width:12px; height:12px; flex:none; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:batonspin .8s linear infinite; }
+  #secret-request-banner { display:grid; gap:8px; padding:10px 14px; border-bottom:1px solid var(--line); background:#2b332b; max-height:45vh; overflow:auto; }
+  #secret-request-banner .sreqcard { display:grid; gap:6px; border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:var(--panel); }
+  #secret-request-banner .sreqhead { font-size:13px; }
+  #secret-request-banner textarea { width:100%; box-sizing:border-box; }
+  #secret-request-banner .sreqrow { display:flex; gap:8px; align-items:center; }
+  #secret-request-banner .sreqrow button { flex:1; }
   @keyframes batonspin { to { transform:rotate(360deg); } }
   @media (prefers-reduced-motion:reduce) { #chat-loadbar .spin { animation:none; } }
   .msg { margin:0 0 14px; padding:12px 14px; border-radius:8px; background:var(--panel); word-break:break-word; }
@@ -6703,6 +6709,7 @@ INDEX_HTML = r"""<!doctype html>
     </header>
 
     <div id="err-banner" style="display:none"></div>
+    <div id="secret-request-banner" role="region" aria-label="シークレットの登録依頼" style="display:none"></div>
     <div id="findbar" style="display:none">
       <input id="find-input" placeholder="会話内を検索" title="Enterで次へ・Shift+Enterで前へ・Escで閉じる" autocomplete="off">
       <span id="find-count" class="muted"></span>
@@ -13918,6 +13925,8 @@ let cfgSecrets = null;   // {backend, backends, dir, podDir, secrets: [...]}
 let cfgSecretRequests = [];   // [{name, reason, requestedBy, requestedAt}]
 let secretEditing = null;
 let secretRequestCount = 0;   // 全接続先の承認待ち件数（設定ボタンのバッジ）
+let secretRequestsAll = [];   // 承認待ち（接続先名つき）。チャット上部にも出す
+let secretRequestRenderKey = "";   // 同じ内容の再描画で入力中の値を消さないためのキー
 let secretRequestFetching = false;
 function secretsStatus(text) {
   const el = $("cfg-secrets-status");
@@ -14019,20 +14028,24 @@ async function refreshSecretRequestBadge() {
   secretRequestFetching = true;
   try {
     const first = await api("/secret-requests");
-    let total = (first.requests || []).length;
+    const items = (first.requests || []).map((r) => Object.assign({}, r, {backend: first.backend}));
     for (const name of first.backends || []) {
       if (name === first.backend) continue;
       try {
         const data = await api("/secret-requests?backend=" + encodeURIComponent(name));
-        total += (data.requests || []).length;
+        for (const r of data.requests || []) {
+          items.push(Object.assign({}, r, {backend: name}));
+        }
       } catch (error) {
         // 1つの接続先が落ちていても、他は数える。
       }
     }
-    secretRequestCount = total;
+    secretRequestsAll = items;
+    secretRequestCount = items.length;
     renderSecretRequestBadge();
+    renderChatSecretRequests();
   } catch (error) {
-    // 取得できないときは前回のバッジを保つ（点滅させない）。
+    // 取得できないときは前回の表示を保つ（点滅させない）。
   } finally {
     secretRequestFetching = false;
   }
@@ -14056,6 +14069,111 @@ function renderSecretRequestBadge() {
   }
   const tab = document.querySelector('.cfgtab[data-tab="secrets"]');
   if (tab) tab.textContent = secretRequestTabText(secretRequestCount);
+}
+function secretRequestKey(item) {
+  return item.backend + "/" + item.name;
+}
+// 承認待ちの依頼をチャット上部に出す。値の入力と承認・却下もここでできる。
+function renderChatSecretRequests() {
+  const box = $("secret-request-banner");
+  if (!box) return;
+  const items = secretRequestsAll || [];
+  const key = items.map((r) => secretRequestKey(r) + "@" + (r.requestedAt || 0)).join("|");
+  // 同じ内容なら触らない（30秒ごとの更新で入力途中の値を消さない）。
+  if (key && key === secretRequestRenderKey && box.dataset.rendered === "1") return;
+  const drafts = {};
+  for (const area of box.querySelectorAll("textarea[data-sreq]")) {
+    drafts[area.dataset.sreq] = area.value;
+  }
+  box.textContent = "";
+  secretRequestRenderKey = key;
+  box.dataset.rendered = "1";
+  if (!items.length) {
+    box.style.display = "none";
+    return;
+  }
+  box.style.display = "grid";
+  for (const r of items) {
+    box.appendChild(secretRequestCard(r, drafts[secretRequestKey(r)] || ""));
+  }
+}
+function secretRequestCard(item, draft) {
+  const card = document.createElement("div");
+  card.className = "sreqcard";
+  const head = document.createElement("div");
+  head.className = "sreqhead";
+  const title = document.createElement("b");
+  title.textContent = "🔑 " + item.name + " の登録依頼";
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  const when = item.requestedAt ? new Date(item.requestedAt * 1000).toLocaleString() : "";
+  meta.textContent = "（" + item.backend + (when ? " ・ " + when : "") + "）";
+  head.append(title, document.createTextNode(" "), meta);
+  card.appendChild(head);
+  if (item.reason) {
+    const why = document.createElement("div");
+    why.className = "muted";
+    why.textContent = item.reason;
+    card.appendChild(why);
+  }
+  const input = document.createElement("textarea");
+  input.rows = 2;
+  input.placeholder = "値を入力（ここで承認すると " + secretPodPath(item.backend, item.name) + " に保存）";
+  input.dataset.sreq = secretRequestKey(item);
+  input.value = draft || "";
+  card.appendChild(input);
+  const row = document.createElement("div");
+  row.className = "sreqrow";
+  const approve = document.createElement("button");
+  approve.type = "button";
+  approve.className = "primary";
+  approve.textContent = "承認して保存";
+  approve.onclick = async () => {
+    if (!input.value) {
+      setStatus("値を入力してください");
+      return;
+    }
+    const unlock = lockButton(approve, "保存中…");
+    if (!unlock) return;
+    try {
+      await api("/secret-requests/" + encodeURIComponent(item.name) + "/approve",
+        {method: "POST",
+         body: JSON.stringify({backend: item.backend, value: input.value})});
+      setStatus(item.name + " を登録しました");
+      await afterSecretRequestChange();
+    } catch (error) {
+      setStatus("登録に失敗: " + (error.message || error));
+    } finally {
+      unlock();
+    }
+  };
+  const reject = document.createElement("button");
+  reject.type = "button";
+  reject.className = "secondary";
+  reject.textContent = "却下";
+  reject.onclick = async () => {
+    if (!confirm("登録依頼「" + item.name + "」を却下しますか？")) return;
+    const unlock = lockButton(reject, "却下中…");
+    if (!unlock) return;
+    try {
+      await api("/secret-requests/" + encodeURIComponent(item.name)
+        + "?backend=" + encodeURIComponent(item.backend), {method: "DELETE"});
+      setStatus(item.name + " の依頼を却下しました");
+      await afterSecretRequestChange();
+    } catch (error) {
+      setStatus("却下に失敗: " + (error.message || error));
+    } finally {
+      unlock();
+    }
+  };
+  row.append(approve, reject);
+  card.appendChild(row);
+  return card;
+}
+async function afterSecretRequestChange() {
+  secretRequestRenderKey = "";   // 依頼が減ったので作り直す
+  await refreshSecretRequestBadge();
+  if ($("config-detail") && $("config-detail").open) loadSecrets();
 }
 // --- /secret pod path ---
 function selectedSecretBackend() {

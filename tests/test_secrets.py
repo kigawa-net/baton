@@ -217,6 +217,18 @@ class SecretRequestTest(unittest.TestCase):
         self.assertIn("refreshSecretRequestBadge();", SOURCE)
         self.assertIn('id="settings"', SOURCE)
 
+    def test_chat_banner_wired(self):
+        # 依頼はチャット上部にも出し、その場で承認・却下できる。
+        self.assertIn('id="secret-request-banner"', SOURCE)
+        self.assertIn("function renderChatSecretRequests()", SOURCE)
+        self.assertIn("function secretRequestCard(", SOURCE)
+        self.assertIn("secretRequestsAll", SOURCE)
+        self.assertIn("afterSecretRequestChange", SOURCE)
+        self.assertIn("#secret-request-banner {", SOURCE)
+        # チャット（#log）より上に置く。
+        self.assertLess(SOURCE.index('id="secret-request-banner"'),
+                        SOURCE.index('id="log"'))
+
 
 class SecretsRouteTest(unittest.TestCase):
     def test_routes_wired(self):
@@ -254,6 +266,7 @@ check("pod-path", secretPodPath("docs", "GITHUB_TOKEN"), "/nfs/state/pods/docs/s
 check("pod-path-main", secretPodPath("main", "A"), "/nfs/state/pods/main/secrets/A");
 check("tab-text", secretRequestTabText(0), "シークレット");
 check("tab-text-2", secretRequestTabText(2), "シークレット（2）");
+check("sreq-key", secretRequestKey({backend: "docs", name: "A"}), "docs/A");
 console.log("secrets-js OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
