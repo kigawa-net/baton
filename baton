@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.228"
+VERSION = "0.10.229"
 HOME = Path.home()
 
 
@@ -7506,9 +7506,12 @@ function firstPendingQuestion(messages) {
   }
   return "";
 }
-function composeTitle(hasUnread, running, pending) {
+function composeTitle(hasUnread, running, pending, unreadCount) {
   const q = typeof pending === "number" ? (pending > 0 ? "❓" + pending : "") : (pending ? "❓" : "");
-  const marks = (running ? "▶" : "") + (hasUnread ? "●" : "") + q;
+  // 未読は件数も出す（多すぎるときは 9+）。件数不明なら従来どおり ● のみ。
+  const n = Number(unreadCount);
+  const u = hasUnread ? "●" + (isFinite(n) && n > 0 ? (n > 9 ? "9+" : String(n)) : "") : "";
+  const marks = (running ? "▶" : "") + u + q;
   return marks ? "(" + marks + ") Baton" : "Baton";
 }
 // --- /background notify ---
@@ -8136,6 +8139,7 @@ function renderSessions() {
   }
   let hasUnread = false;
   let pendingTotal = 0;
+  let unreadTotal = 0;
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
   const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
@@ -8164,6 +8168,7 @@ function renderSessions() {
     const collapsed = !searching && !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
     if (unread > 0) hasUnread = true;
+    unreadTotal += unread;
     const running = countActive(group.sessions, isActiveNow);
     const pendingCount = group.sessions.filter((s) => isPendingQ(s.id)).length;
     if (pendingCount > 0) pendingTotal += pendingCount;
@@ -8439,7 +8444,7 @@ function renderSessions() {
     }
     box.appendChild(kids);
   }
-  document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)), pendingTotal);
+  document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)), pendingTotal, unreadTotal);
   paintKbActive(box);
   box.scrollTop = scrollTop;
   applyListAnchor(box, anchor);

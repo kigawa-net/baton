@@ -48,6 +48,10 @@ check("title-both", composeTitle(true, true), "(▶●) Baton");
 check("title-pending", composeTitle(false, false, true), "(❓) Baton");
 check("title-pending-n", composeTitle(false, false, 3), "(❓3) Baton");
 check("title-all", composeTitle(true, true, true), "(▶●❓) Baton");
+check("title-unread-n", composeTitle(true, false, 0, 3), "(●3) Baton");
+check("title-unread-many", composeTitle(true, false, 0, 12), "(●9+) Baton");
+check("title-unread-zero", composeTitle(true, false, 0, 0), "(●) Baton");
+check("title-all-n", composeTitle(true, true, 2, 4), "(▶●4❓2) Baton");
 console.log("notify OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
