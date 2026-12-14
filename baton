@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.245"
+VERSION = "0.10.246"
 HOME = Path.home()
 
 
@@ -7192,7 +7192,7 @@ INDEX_HTML = r"""<!doctype html>
       <span class="searchwrap"><input id="search" type="text" placeholder="タイトル・パスで検索（/）" title="Enterで先頭を開く・×/Escでクリア" autocomplete="off"><button id="search-clear" type="button" title="検索をクリア" style="display:none">×</button></span>
       <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
       <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
-      <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
+      <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
       <label class="check"><input id="flat" type="checkbox"> フラット</label>
       <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
       <label class="check"><input id="unread" type="checkbox"> 未読</label>
