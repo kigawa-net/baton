@@ -7,5 +7,6 @@
   "cors": [],
   "auto_update": true,
   "update_interval_minutes": 60,
-  "repo": "/home/kigawa/dev/kigawa-net/baton"
+  "repo": "/home/kigawa/dev/kigawa-net/baton",
+  "oidc": null
 }

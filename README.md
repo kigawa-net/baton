@@ -3,6 +3,7 @@
 OpenCode のセッションに、別の端末やスクリプトからプロンプトを送るための小さな HTTP サーバー。
 
 - スマホ・LAN・Tailscale・リバースプロキシ越しにプロンプトを送れる
+- OIDC（Keycloak など）でブラウザからログインできる（v0.10.236）
 - `/review` のような定型プロンプトをショートカットとして展開する
 - ローカルのファイル・ディレクトリ、URL の内容、サーバーのクリップボードを添付する
 - ブラウザ用のチャット UI（セッションの作成・一覧・検索・名前変更・アーカイブ・削除）
@@ -65,11 +66,12 @@ NFS 共有の HOME で同居しても `service.json` 等を奪い合わない。
 
 | フィールド | 内容 |
 | --- | --- |
-| `host` | 待ち受けアドレス。ループバック以外にするなら `token` か `require_email` が必須 |
+| `host` | 待ち受けアドレス。ループバック以外にするなら `token` / `require_email` / `oidc` のどれかが必須 |
 | `port` | 待ち受けポート（既定 8788） |
 | `directory` | 送信先の既定ディレクトリ（セッション作成時にも使う） |
 | `token` | API トークン。`X-Prompt-Token` か `Authorization: Bearer` で送る |
 | `require_email` | oauth2-proxy の `X-Auth-Request-Email` または `X-Forwarded-Email` を検査する（リバースプロキシ配下用） |
+| `oidc` | OIDC でブラウザログインする設定（下記）。`null` か未設定なら無効 |
 | `cors` | 許可する CORS オリジン（配列） |
 
 - コマンドラインの `--host` / `--port` / `--token` / `--cors` が設定より優先
@@ -480,10 +482,51 @@ OpenCode のサブスクが週次上限に達すると 429 が出て送信が止
 - `{{directory}}` は送信先ディレクトリに置き換わる
 - ファイルに書いた名前は組み込みの同名ショートカットを上書きする
 
+## OIDC でログインする
+
+`baton.json` に `oidc` を書くと、ブラウザから Baton を開いたときに IdP のログインへ
+リダイレクトし、認証済みのセッションクッキーで API を許可します（v0.10.236）。
+oauth2-proxy を挟まずに Baton 自身で認証できます。
+
+```json
+{
+  "oidc": {
+    "issuer": "https://keycloak.example/realms/main",
+    "client_id": "baton",
+    "client_secret": "…",
+    "redirect_url": "https://baton.example/auth/callback",
+    "scopes": "openid email profile",
+    "allowed_emails": ["you@example.com"],
+    "allowed_domains": ["example.com"],
+    "session_hours": 24
+  }
+}
+```
+
+| フィールド | 内容 |
+| --- | --- |
+| `issuer` | 必須。`https://…`（localhost のみ http 可）。`/.well-known/openid-configuration` を自動で読む |
+| `client_id` / `client_secret` | IdP に登録したクライアント。シークレットは Basic 認証で送る |
+| `redirect_url` | 省略時は `https://<Host>/auth/callback`（`X-Forwarded-Proto` / `X-Forwarded-Host` を見る）。IdP にはこの URL を登録する |
+| `scopes` | 既定 `openid email profile`。`openid` は自動で付く |
+| `allowed_emails` / `allowed_domains` | 空なら IdP で認証できた全員を許可。どちらかを書くと一致する人だけ許可 |
+| `session_hours` | ログイン状態の有効時間（1〜720、既定 24） |
+| `cookie_secret` | セッションクッキーの署名鍵。省略時は `client_secret` から導出する |
+| `token_auth_method` | `client_secret_basic`（既定）/ `client_secret_post` / `none` |
+| `secure_cookie` | 省略時は `X-Forwarded-Proto: https` なら Secure を付ける。明示も可 |
+
+- 認可コードフロー + PKCE + state/nonce を使います。id_token は JWKS の RS256/384/512 で署名・`iss`・`aud`・`exp`・`nonce` を検証します
+- セッションは HMAC-SHA256 で署名した `baton_session` クッキー（HttpOnly / SameSite=Lax）です。サーバーを再起動しても有効です
+- `token` を併用すると、スクリプトからの `X-Prompt-Token` も引き続き使えます
+- ログアウトは `/auth/logout`。Baton 側のクッキーだけ消すため、IdP のセッションは残ります
+- 設定画面の「基本」タブからも登録できます（シークレットは表示されません）
+- リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` が付かない場合は、`redirect_url` と `secure_cookie` を明示してください
+
 ## リバースプロキシ配下で公開する
 
 `baton.kigawa.net` では、prod クラスタの oauth2-proxy（Keycloak）を経由して
-main ホストの Baton に届けている。
+main ホストの Baton に届けている。OIDC を Baton 自身で行う場合は oauth2-proxy を
+外せる（上記「OIDC でログインする」）。
 
 ```
 ブラウザ → Cloudflare → HAProxy Ingress → oauth2-proxy

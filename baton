@@ -20,6 +20,7 @@ import fcntl
 import gzip
 import hashlib
 import hmac
+import html
 import json
 import mimetypes
 import os
@@ -45,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.234"
+VERSION = "0.10.236"
 HOME = Path.home()
 
 
@@ -6019,18 +6020,23 @@ def load_config():
 
 CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
-    "auto_update", "update_interval_minutes", "repo", "default_model",
+    "auto_update", "update_interval_minutes", "repo", "default_model", "oidc",
 )
 
 
 def sanitize_config(data):
-    """画面表示用。token の値は返さない。"""
+    """画面表示用。token / OIDC のシークレットの値は返さない。"""
     out = {}
     for key in CONFIG_WRITABLE_KEYS:
         if key not in data:
             continue
         if key == "token":
             out["tokenSet"] = bool(data.get("token"))
+        elif key == "oidc":
+            oidc = data.get("oidc")
+            if isinstance(oidc, dict):
+                out["oidc"] = sanitize_oidc_config(oidc)
+                out["oidcSet"] = True
         else:
             out[key] = data.get(key)
     return out
@@ -6104,6 +6110,8 @@ def validate_config_update(body):
         if model:
             parse_model(model)  # 形式チェック（"provider/id"）
         data["default_model"] = model
+    if "oidc" in body:
+        data["oidc"] = normalize_oidc_config(body.get("oidc"))
     if not data:
         raise RelayError("更新内容を指定してください。", 400)
     return data
@@ -6121,6 +6129,436 @@ def request_email(headers):
     """oauth2-proxy が付ける認証済みメール。proxy モードでは X-Forwarded-Email になる。"""
     value = headers.get("X-Auth-Request-Email") or headers.get("X-Forwarded-Email") or ""
     return str(value).strip().lower()
+
+
+# ---------------------------------------------------------------------- OIDC
+
+OIDC_DEFAULT_SCOPES = "openid email profile"
+OIDC_CACHE_TTL = 3600
+OIDC_CACHE = {"metadata": {}, "jwks": {}}
+OIDC_CACHE_LOCK = threading.Lock()
+
+
+def _oidc_list(value, what):
+    """カンマ区切り文字列か配列を、小文字の文字列リストにする。"""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, list):
+        items = value
+    else:
+        raise RelayError(f"oidc.{what} は文字列か配列で指定してください。", 400)
+    return [str(item).strip().lower().lstrip("@") for item in items if str(item).strip()]
+
+
+def normalize_oidc_config(raw):
+    """baton.json の oidc 設定を検証して正規化する。未設定なら None。"""
+    if raw is None or raw is False or raw == {}:
+        return None
+    if not isinstance(raw, dict):
+        raise RelayError("oidc はオブジェクトか null で指定してください。", 400)
+    issuer = str(raw.get("issuer") or "").strip().rstrip("/")
+    if not issuer:
+        raise RelayError("oidc.issuer を指定してください。", 400)
+    parsed = urllib.parse.urlparse(issuer)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise RelayError("oidc.issuer は http(s) の URL で指定してください。", 400)
+    if parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise RelayError("oidc.issuer は https で指定してください（localhost を除く）。", 400)
+    client_id = str(raw.get("client_id") or "").strip()
+    if not client_id:
+        raise RelayError("oidc.client_id を指定してください。", 400)
+    client_secret = str(raw.get("client_secret") or "")
+    redirect_url = str(raw.get("redirect_url") or "").strip()
+    if redirect_url:
+        redirect_parsed = urllib.parse.urlparse(redirect_url)
+        if redirect_parsed.scheme not in ("http", "https") or not redirect_parsed.netloc:
+            raise RelayError("oidc.redirect_url は http(s) の URL で指定してください。", 400)
+    scopes = raw.get("scopes")
+    if isinstance(scopes, list):
+        scopes = " ".join(str(item) for item in scopes)
+    scopes = " ".join(str(scopes or OIDC_DEFAULT_SCOPES).split())
+    if "openid" not in scopes.split():
+        scopes = "openid " + scopes
+    allowed_emails = _oidc_list(raw.get("allowed_emails"), "allowed_emails")
+    allowed_domains = _oidc_list(raw.get("allowed_domains"), "allowed_domains")
+    cookie_secret = str(raw.get("cookie_secret") or "")
+    if not cookie_secret and not client_secret:
+        raise RelayError("oidc.cookie_secret か client_secret を指定してください。", 400)
+    raw_hours = raw.get("session_hours")
+    if raw_hours is None or raw_hours == "":
+        raw_hours = 24
+    try:
+        session_hours = int(raw_hours)
+    except (TypeError, ValueError):
+        raise RelayError("oidc.session_hours は 1〜720 の整数で指定してください。", 400)
+    if not 1 <= session_hours <= 720:
+        raise RelayError("oidc.session_hours は 1〜720 の整数で指定してください。", 400)
+    token_auth_method = str(raw.get("token_auth_method") or "client_secret_basic")
+    if token_auth_method not in ("client_secret_basic", "client_secret_post", "none"):
+        raise RelayError(
+            "oidc.token_auth_method は client_secret_basic / client_secret_post / none のどれかです。", 400)
+    secure_cookie = raw.get("secure_cookie")
+    if secure_cookie is not None and not isinstance(secure_cookie, bool):
+        raise RelayError("oidc.secure_cookie は true / false で指定してください。", 400)
+    return {
+        "issuer": issuer,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_url": redirect_url,
+        "scopes": scopes,
+        "allowed_emails": allowed_emails,
+        "allowed_domains": allowed_domains,
+        "cookie_secret": cookie_secret,
+        "session_hours": session_hours,
+        "token_auth_method": token_auth_method,
+        "secure_cookie": secure_cookie,
+    }
+
+
+def sanitize_oidc_config(raw):
+    """画面表示用。client_secret / cookie_secret の値は返さない。"""
+    data = dict(raw or {})
+    data.pop("client_secret", None)
+    data.pop("cookie_secret", None)
+    data["clientSecretSet"] = bool((raw or {}).get("client_secret"))
+    data["cookieSecretSet"] = bool((raw or {}).get("cookie_secret"))
+    return data
+
+
+def _oidc_cookie_key(oidc):
+    raw = (oidc.get("cookie_secret") or oidc.get("client_secret") or "").encode("utf-8")
+    return hashlib.sha256(b"baton-oidc-v1\n" + oidc["issuer"].encode("utf-8") + b"\n" + raw).digest()
+
+
+def _b64url_encode(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(value):
+    text = str(value or "")
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def oidc_pack(payload, oidc):
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    body = _b64url_encode(raw)
+    signature = hmac.new(_oidc_cookie_key(oidc), body.encode("ascii"), hashlib.sha256).digest()
+    return body + "." + _b64url_encode(signature)
+
+
+def oidc_unpack(value, oidc, now=None):
+    """署名と有効期限を確認して payload を返す。壊れていれば None。"""
+    if not value or "." not in str(value):
+        return None
+    body, _, signature = str(value).partition(".")
+    expected = hmac.new(_oidc_cookie_key(oidc), body.encode("ascii"), hashlib.sha256).digest()
+    try:
+        supplied = _b64url_decode(signature)
+    except (ValueError, TypeError):
+        return None
+    if not hmac.compare_digest(supplied, expected):
+        return None
+    try:
+        payload = json.loads(_b64url_decode(body).decode("utf-8"))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    exp = payload.get("exp")
+    now = time.time() if now is None else now
+    if not isinstance(exp, (int, float)) or exp <= now:
+        return None
+    return payload
+
+
+def parse_cookies(header):
+    cookies = {}
+    for part in str(header or "").split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            cookies[name] = value
+    return cookies
+
+
+def safe_next_path(value):
+    """ログイン後の戻り先。オープンリダイレクトを避けるためパスだけ許可する。"""
+    value = str(value or "")
+    if not value.startswith("/") or value.startswith("//"):
+        return "/"
+    if "\r" in value or "\n" in value or "\\" in value:
+        return "/"
+    return value
+
+
+def oidc_metadata(oidc):
+    issuer = oidc["issuer"]
+    now = time.time()
+    with OIDC_CACHE_LOCK:
+        cached = OIDC_CACHE["metadata"].get(issuer)
+    if cached and now - cached[0] < OIDC_CACHE_TTL:
+        return cached[1]
+    url = issuer + "/.well-known/openid-configuration"
+    data = oidc_http_json(url)
+    if not isinstance(data, dict):
+        raise RelayError("OIDC の discovery 応答が不正です。", 502)
+    found = str(data.get("issuer") or "").rstrip("/")
+    if found and found != issuer:
+        raise RelayError(
+            f"OIDC の issuer が一致しません（設定 {issuer} / 応答 {found}）。", 502)
+    for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+        if not str(data.get(key) or "").startswith(("http://", "https://")):
+            raise RelayError(f"OIDC の discovery に {key} がありません。", 502)
+    with OIDC_CACHE_LOCK:
+        OIDC_CACHE["metadata"][issuer] = (now, data)
+    return data
+
+
+def oidc_http_json(url, form=None, headers=None):
+    body = urllib.parse.urlencode(form).encode("utf-8") if form is not None else None
+    request_headers = {
+        "Accept": "application/json",
+        "User-Agent": f"baton/{VERSION}",
+    }
+    request_headers.update(headers or {})
+    if body is not None:
+        request_headers["Content-Type"] = "application/x-www-form-urlencoded"
+    request = urllib.request.Request(url, data=body, headers=request_headers)
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            raw = response.read(2 * 1024 * 1024)
+    except urllib.error.HTTPError as error:
+        try:
+            detail = error.read(500).decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - エラー本文は補助情報
+            detail = ""
+        raise RelayError(f"OIDC の応答が {error.code} でした: {detail[:200]}", 502)
+    except (urllib.error.URLError, OSError) as error:
+        raise RelayError(f"OIDC に接続できません: {error}", 502)
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise RelayError("OIDC の応答が JSON ではありません。", 502)
+
+
+def oidc_jwks(oidc, metadata):
+    url = metadata["jwks_uri"]
+    now = time.time()
+    with OIDC_CACHE_LOCK:
+        cached = OIDC_CACHE["jwks"].get(url)
+    if cached and now - cached[0] < OIDC_CACHE_TTL:
+        return cached[1]
+    data = oidc_http_json(url)
+    keys = data.get("keys") if isinstance(data, dict) else None
+    if not isinstance(keys, list):
+        raise RelayError("OIDC の JWKS 応答が不正です。", 502)
+    with OIDC_CACHE_LOCK:
+        OIDC_CACHE["jwks"][url] = (now, keys)
+    return keys
+
+
+def _oidc_rsa_verify(message, signature, jwk, alg):
+    hash_name = {"RS256": "sha256", "RS384": "sha384", "RS512": "sha512"}.get(alg)
+    digest_info = {
+        "sha256": "3031300d060960864801650304020105000420",
+        "sha384": "3041300d060960864801650304020205000430",
+        "sha512": "3051300d060960864801650304020305000440",
+    }.get(hash_name)
+    if not hash_name or not digest_info:
+        return False
+    try:
+        modulus = int.from_bytes(_b64url_decode(jwk.get("n")), "big")
+        exponent = int.from_bytes(_b64url_decode(jwk.get("e")), "big")
+    except (ValueError, TypeError):
+        return False
+    if not modulus or not exponent:
+        return False
+    size = (modulus.bit_length() + 7) // 8
+    if len(signature) != size:
+        return False
+    encoded = pow(int.from_bytes(signature, "big"), exponent, modulus).to_bytes(size, "big")
+    if not encoded.startswith(b"\x00\x01"):
+        return False
+    separator = encoded.find(b"\x00", 2)
+    if separator < 0 or separator - 2 < 8:
+        return False
+    if encoded[2:separator] != b"\xff" * (separator - 2):
+        return False
+    expected = bytes.fromhex(digest_info) + hashlib.new(hash_name, message).digest()
+    return hmac.compare_digest(encoded[separator + 1:], expected)
+
+
+def oidc_verify_id_token(oidc, token, nonce, metadata):
+    try:
+        header_b64, payload_b64, signature_b64 = str(token).split(".")
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
+        claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        signature = _b64url_decode(signature_b64)
+    except (ValueError, TypeError):
+        raise RelayError("id_token の形式が不正です。", 401)
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        raise RelayError("id_token の形式が不正です。", 401)
+    alg = str(header.get("alg") or "")
+    if alg not in ("RS256", "RS384", "RS512"):
+        raise RelayError(f"id_token の署名方式に対応していません: {alg or 'なし'}", 401)
+    kid = header.get("kid")
+    keys = [key for key in oidc_jwks(oidc, metadata) if isinstance(key, dict)]
+    candidates = [key for key in keys if kid and key.get("kid") == kid] or keys
+    message = (header_b64 + "." + payload_b64).encode("ascii")
+    if not any(_oidc_rsa_verify(message, signature, key, alg) for key in candidates):
+        raise RelayError("id_token の署名を確認できません。", 401)
+    now = int(time.time())
+    issuer = str(claims.get("iss") or "").rstrip("/")
+    if issuer != oidc["issuer"]:
+        raise RelayError("id_token の issuer が一致しません。", 401)
+    audience = claims.get("aud")
+    if isinstance(audience, list):
+        audiences = [str(item) for item in audience]
+    else:
+        audiences = [str(audience or "")]
+    if oidc["client_id"] not in audiences:
+        raise RelayError("id_token の audience が一致しません。", 401)
+    try:
+        expires = int(claims.get("exp") or 0)
+    except (TypeError, ValueError):
+        expires = 0
+    if expires <= now - 60:
+        raise RelayError("id_token の有効期限が切れています。", 401)
+    try:
+        issued = int(claims.get("iat") or 0)
+    except (TypeError, ValueError):
+        issued = 0
+    if issued > now + 300:
+        raise RelayError("id_token の時刻が不正です。", 401)
+    if nonce and str(claims.get("nonce") or "") != nonce:
+        raise RelayError("id_token の nonce が一致しません。", 401)
+    return claims
+
+
+def oidc_claims_email(claims):
+    return str(claims.get("email") or "").strip().lower()
+
+
+def oidc_allowed(oidc, claims):
+    """許可リストに合うか。リストが空なら IdP で認証できた全員を通す。"""
+    emails = oidc.get("allowed_emails") or []
+    domains = oidc.get("allowed_domains") or []
+    if not emails and not domains:
+        return True
+    if claims.get("email_verified") is False:
+        return False
+    email = oidc_claims_email(claims)
+    if not email or "@" not in email:
+        return False
+    if emails and email in emails:
+        return True
+    domain = email.rsplit("@", 1)[-1]
+    if domains and domain in domains:
+        return True
+    return False
+
+
+def oidc_display_name(claims):
+    for key in ("name", "preferred_username", "email"):
+        value = str(claims.get(key) or "").strip()
+        if value:
+            return value
+    return str(claims.get("sub") or "").strip()
+
+
+def oidc_redirect_uri(oidc, headers):
+    if oidc.get("redirect_url"):
+        return oidc["redirect_url"]
+    proto = "https" if _request_is_https(headers) else "http"
+    host = str(headers.get("X-Forwarded-Host") or headers.get("Host") or "localhost")
+    host = host.split(",")[0].strip() or "localhost"
+    return f"{proto}://{host}/auth/callback"
+
+
+def _request_is_https(headers):
+    proto = str(headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+    if proto:
+        return proto == "https"
+    return False
+
+
+def oidc_login_url(oidc, redirect_uri, next_path):
+    """認可 URL と、コールバックで照合する state クッキーの値。"""
+    metadata = oidc_metadata(oidc)
+    state = secrets.token_urlsafe(24)
+    nonce = secrets.token_urlsafe(24)
+    verifier = secrets.token_urlsafe(48)
+    challenge = _b64url_encode(hashlib.sha256(verifier.encode("ascii")).digest())
+    params = {
+        "response_type": "code",
+        "client_id": oidc["client_id"],
+        "redirect_uri": redirect_uri,
+        "scope": oidc["scopes"],
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    }
+    separator = "&" if "?" in metadata["authorization_endpoint"] else "?"
+    url = metadata["authorization_endpoint"] + separator + urllib.parse.urlencode(params)
+    cookie = oidc_pack({
+        "state": state,
+        "nonce": nonce,
+        "verifier": verifier,
+        "redirect_uri": redirect_uri,
+        "next": safe_next_path(next_path),
+        "exp": int(time.time()) + 600,
+    }, oidc)
+    return url, cookie
+
+
+def oidc_exchange_code(oidc, metadata, code, verifier, redirect_uri):
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "client_id": oidc["client_id"],
+        "code_verifier": verifier,
+    }
+    headers = {}
+    method = oidc.get("token_auth_method") or "client_secret_basic"
+    secret = oidc.get("client_secret") or ""
+    if secret and method == "client_secret_basic":
+        raw = f"{urllib.parse.quote(oidc['client_id'], safe='')}:{urllib.parse.quote(secret, safe='')}"
+        headers["Authorization"] = "Basic " + base64.b64encode(raw.encode("utf-8")).decode("ascii")
+    elif secret and method == "client_secret_post":
+        form["client_secret"] = secret
+    return oidc_http_json(metadata["token_endpoint"], form, headers)
+
+
+def oidc_userinfo(metadata, access_token):
+    url = str(metadata.get("userinfo_endpoint") or "")
+    if not url or not access_token:
+        return {}
+    try:
+        data = oidc_http_json(url, headers={"Authorization": "Bearer " + str(access_token)})
+    except RelayError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def make_oidc_session(oidc, claims):
+    now = int(time.time())
+    email = oidc_claims_email(claims)
+    name = oidc_display_name(claims)
+    return oidc_pack({
+        "sub": str(claims.get("sub") or ""),
+        "email": email,
+        "name": name,
+        "iat": now,
+        "exp": now + int(oidc["session_hours"]) * 3600,
+    }, oidc)
+
+
+def read_oidc_session(oidc, cookie_header, now=None):
+    value = parse_cookies(cookie_header).get("baton_session")
+    return oidc_unpack(value, oidc, now)
 
 
 # ---------------------------------------------------------------------- ハンドラ
@@ -6775,6 +7213,28 @@ INDEX_HTML = r"""<!doctype html>
         <input id="cfg-token" type="password" autocomplete="off" placeholder="未設定">
         <label>認証メール（oauth2-proxy のメールヘッダーと照合）</label>
         <input id="cfg-email" placeholder="account@example.com">
+        <h4>OIDC ログイン</h4>
+        <label class="check"><input id="cfg-oidc-on" type="checkbox"> OIDC ログインを有効にする</label>
+        <label>Issuer（例: https://keycloak.example/realms/main）</label>
+        <input id="cfg-oidc-issuer" placeholder="https://..." autocomplete="off">
+        <label>クライアントID</label>
+        <input id="cfg-oidc-client-id" autocomplete="off">
+        <label>クライアントシークレット（空のままなら変更しない）</label>
+        <input id="cfg-oidc-secret" type="password" autocomplete="off" placeholder="未設定">
+        <label>リダイレクトURL（空ならこのホストの /auth/callback）</label>
+        <input id="cfg-oidc-redirect" placeholder="https://baton.example/auth/callback">
+        <label>スコープ</label>
+        <input id="cfg-oidc-scopes" placeholder="openid email profile">
+        <label>許可するメール（カンマ区切り。空なら IdP の全ユーザー）</label>
+        <input id="cfg-oidc-emails" placeholder="you@example.com">
+        <label>許可するドメイン（カンマ区切り）</label>
+        <input id="cfg-oidc-domains" placeholder="example.com">
+        <label>セッション有効時間（時間）</label>
+        <input id="cfg-oidc-hours" inputmode="numeric" placeholder="24">
+        <div class="schedrow">
+          <span id="cfg-oidc-status" class="muted"></span>
+          <button id="cfg-oidc-logout" class="secondary" type="button" hidden>ログアウト</button>
+        </div>
         <label>CORS オリジン（カンマ区切り）</label>
         <input id="cfg-cors" placeholder="https://example.com">
         <h4>セッション</h4>
@@ -7233,6 +7693,12 @@ async function api(path, options, timeoutMs) {
   try {
     const response = await fetch(path, ctrl ? Object.assign({}, options, { signal: ctrl.signal }) : options);
     const data = await response.json().catch(() => ({error: response.statusText}));
+    if (response.status === 401 && data && data.login) {
+      // OIDC のセッションが切れたらログインへ戻す（トークン方式なら login は無い）。
+      state.apiFails = 0;
+      location.assign(data.login);
+      throw new Error("ログインが必要です");
+    }
     if (!response.ok) throw new Error(data.error || response.statusText);
     state.apiFails = 0;
     hideErrBanner();
@@ -11560,22 +12026,42 @@ function savedConfigTab() {
   } catch (error) {}
   return "basic";
 }
+let cfgOidcWasSet = false;
 async function loadConfigBasic() {
   try {
     configStatus("読み込み中…");
     const data = await api("/config");
     const config = data.config || {};
+    const oidc = config.oidc || {};
+    cfgOidcWasSet = !!config.oidcSet;
     $("cfg-host").value = config.host || "";
     $("cfg-port").value = config.port || "";
     $("cfg-directory").value = config.directory || "";
     $("cfg-token").value = "";
     $("cfg-token").placeholder = config.tokenSet ? "設定済み（変更時のみ入力）" : "未設定";
     $("cfg-email").value = config.require_email || "";
+    $("cfg-oidc-on").checked = !!config.oidcSet;
+    $("cfg-oidc-issuer").value = oidc.issuer || "";
+    $("cfg-oidc-client-id").value = oidc.client_id || "";
+    $("cfg-oidc-secret").value = "";
+    $("cfg-oidc-secret").placeholder = oidc.clientSecretSet ? "設定済み（変更時のみ入力）" : "未設定";
+    $("cfg-oidc-redirect").value = oidc.redirect_url || "";
+    $("cfg-oidc-scopes").value = oidc.scopes || "";
+    $("cfg-oidc-emails").value = (oidc.allowed_emails || []).join(", ");
+    $("cfg-oidc-domains").value = (oidc.allowed_domains || []).join(", ");
+    $("cfg-oidc-hours").value = oidc.session_hours || "";
     $("cfg-cors").value = (config.cors || []).join(", ");
     $("cfg-repo").value = config.repo || "";
     $("cfg-model").value = config.default_model || "";
     $("cfg-auto").checked = !!config.auto_update;
     $("cfg-interval").value = config.update_interval_minutes || "";
+    try {
+      const auth = await api("/auth/status");
+      $("cfg-oidc-status").textContent = auth.oidc
+        ? (auth.loggedIn ? "ログイン中: " + (auth.email || auth.name) : "未ログイン")
+        : "";
+      $("cfg-oidc-logout").hidden = !(auth.oidc && auth.loggedIn);
+    } catch (error) {}
     configStatus("");
   } catch (error) {
     configStatus("読み込みに失敗: " + error.message);
@@ -12627,6 +13113,23 @@ function collectConfig(restart) {
   put("directory", $("cfg-directory").value.trim());
   if ($("cfg-token").value) body.token = $("cfg-token").value;
   put("require_email", $("cfg-email").value.trim());
+  const oidcOn = $("cfg-oidc-on").checked;
+  const oidcIssuer = $("cfg-oidc-issuer").value.trim();
+  if (oidcOn) {
+    const oidc = {};
+    const putOidc = (key, value) => { if (value !== "") oidc[key] = value; };
+    putOidc("issuer", oidcIssuer);
+    putOidc("client_id", $("cfg-oidc-client-id").value.trim());
+    if ($("cfg-oidc-secret").value) oidc.client_secret = $("cfg-oidc-secret").value;
+    putOidc("redirect_url", $("cfg-oidc-redirect").value.trim());
+    putOidc("scopes", $("cfg-oidc-scopes").value.trim());
+    putOidc("allowed_emails", $("cfg-oidc-emails").value.trim());
+    putOidc("allowed_domains", $("cfg-oidc-domains").value.trim());
+    putOidc("session_hours", $("cfg-oidc-hours").value.trim());
+    body.oidc = oidc;
+  } else if (cfgOidcWasSet || oidcIssuer) {
+    body.oidc = null;
+  }
   if ($("cfg-cors").value.trim()) body.cors = $("cfg-cors").value.trim();
   put("repo", $("cfg-repo").value.trim());
   body["default_model"] = $("cfg-model").value.trim();
@@ -14587,6 +15090,7 @@ document.getElementById("config-detail").addEventListener("click", (event) => {
 document.getElementById("config-detail").addEventListener("close", () => configStatus(""));
 $("config-save").onclick = () => saveConfig(false);
 $("config-restart").onclick = () => saveConfig(true);
+$("cfg-oidc-logout").onclick = () => { location.href = "/auth/logout"; };
 $("models-reload").onclick = () => loadModelsPanel();
 $("accounts-reload").onclick = () => loadAccountsPanel();
 $("mcp-reload").onclick = () => loadMcpPanel();
@@ -15916,10 +16420,153 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(raw)
 
+    # ------------------------------------------------------------------ auth
+
+    def oidc_session(self):
+        oidc = getattr(self.server, "oidc", None)
+        if not oidc:
+            return None
+        return read_oidc_session(oidc, self.headers.get("Cookie") or "")
+
+    def cookie_secure(self):
+        oidc = getattr(self.server, "oidc", None) or {}
+        configured = oidc.get("secure_cookie")
+        if configured is not None:
+            return bool(configured)
+        return _request_is_https(self.headers)
+
+    def cookie_header(self, name, value, max_age=None, http_only=True):
+        parts = [f"{name}={value}", "Path=/", "SameSite=Lax"]
+        if http_only:
+            parts.append("HttpOnly")
+        if max_age is not None:
+            parts.append(f"Max-Age={int(max_age)}")
+        if self.cookie_secure():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def send_redirect(self, location, cookies=None):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store")
+        for cookie in cookies or []:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def send_auth_page(self, status, title, message, retry=True):
+        link = '<p><a href="/auth/login">ログインし直す</a></p>' if retry else ""
+        body = (
+            "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            f"<title>{html.escape(title)}</title></head>"
+            "<body style=\"font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem\">"
+            f"<h1>{html.escape(title)}</h1><p>{html.escape(message)}</p>{link}</body></html>"
+        )
+        self.send_payload(status, body, "text/html; charset=utf-8")
+
+    def send_unauthorized(self):
+        payload = {"error": "unauthorized"}
+        oidc = getattr(self.server, "oidc", None)
+        if oidc:
+            next_path = safe_next_path(urllib.parse.urlparse(self.path or "/").path or "/")
+            payload["login"] = "/auth/login?next=" + urllib.parse.quote(next_path)
+        self.send_payload(401, payload)
+
+    def redirect_to_login(self, parsed):
+        next_path = safe_next_path(parsed.path or "/")
+        self.send_redirect("/auth/login?next=" + urllib.parse.quote(next_path))
+
+    def handle_auth_route(self, path, query):
+        oidc = getattr(self.server, "oidc", None)
+        if path == "/auth/status":
+            session = self.oidc_session() if oidc else None
+            self.send_payload(200, {
+                "oidc": bool(oidc),
+                "loggedIn": bool(session),
+                "email": (session or {}).get("email") or "",
+                "name": (session or {}).get("name") or "",
+                "login": "/auth/login" if oidc else "",
+                "logout": "/auth/logout" if oidc else "",
+            })
+            return
+        if not oidc:
+            self.send_payload(404, {"error": "OIDC は設定されていません。"})
+            return
+        if path == "/auth/login":
+            next_path = safe_next_path((query.get("next") or ["/"])[0])
+            redirect_uri = oidc_redirect_uri(oidc, self.headers)
+            url, state_cookie = oidc_login_url(oidc, redirect_uri, next_path)
+            self.send_redirect(url, [self.cookie_header("baton_oidc_state", state_cookie, 600)])
+            return
+        if path == "/auth/logout":
+            self.send_response(200)
+            self.send_header("Set-Cookie", self.cookie_header("baton_session", "", 0))
+            body = (
+                "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+                "<title>ログアウトしました</title></head>"
+                "<body style=\"font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem\">"
+                "<h1>ログアウトしました</h1><p><a href=\"/auth/login\">ログイン</a></p></body></html>"
+            )
+            raw = body.encode("utf-8")
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(raw)
+            return
+        # /auth/callback
+        state_value = parse_cookies(self.headers.get("Cookie") or "").get("baton_oidc_state")
+        pending = oidc_unpack(state_value, oidc)
+        clear_state = self.cookie_header("baton_oidc_state", "", 0)
+        if (query.get("error") or [""])[0]:
+            detail = (query.get("error_description") or query.get("error") or [""])[0]
+            self.send_auth_page(401, "ログインできませんでした", str(detail)[:300])
+            return
+        code = (query.get("code") or [""])[0]
+        supplied_state = (query.get("state") or [""])[0]
+        if not pending or not code or not hmac.compare_digest(
+                str(pending.get("state") or ""), supplied_state):
+            self.send_auth_page(401, "ログインできませんでした",
+                                "state の確認に失敗しました。もう一度お試しください。")
+            return
+        redirect_uri = str(pending.get("redirect_uri") or oidc_redirect_uri(oidc, self.headers))
+        try:
+            metadata = oidc_metadata(oidc)
+            tokens = oidc_exchange_code(
+                oidc, metadata, code, str(pending.get("verifier") or ""), redirect_uri)
+            id_token = str(tokens.get("id_token") or "")
+            if not id_token:
+                raise RelayError("id_token が返ってきませんでした。", 401)
+            claims = oidc_verify_id_token(oidc, id_token, str(pending.get("nonce") or ""), metadata)
+            if not oidc_claims_email(claims) and tokens.get("access_token"):
+                info = oidc_userinfo(metadata, tokens.get("access_token"))
+                for key in ("email", "name", "preferred_username"):
+                    if not claims.get(key) and info.get(key):
+                        claims[key] = info[key]
+            if not oidc_allowed(oidc, claims):
+                self.send_auth_page(403, "アクセスできません",
+                                    "このアカウントには Baton へのアクセス権がありません。")
+                return
+        except RelayError as error:
+            self.send_auth_page(401, "ログインできませんでした", str(error)[:300])
+            return
+        session = make_oidc_session(oidc, claims)
+        next_path = safe_next_path(pending.get("next") or "/")
+        self.send_redirect(next_path, [
+            self.cookie_header("baton_session", session, int(oidc["session_hours"]) * 3600),
+            clear_state,
+        ])
+
     def authorized(self, query):
         token = self.server.token
         email = self.server.require_email
-        if not token and not email:
+        oidc = getattr(self.server, "oidc", None)
+        if oidc and self.oidc_session() is not None:
+            return True
+        if not token and not email and not oidc:
             return True
         supplied = self.headers.get("X-Prompt-Token") or ""
         authorization = self.headers.get("Authorization") or ""
@@ -15934,6 +16581,9 @@ class Handler(BaseHTTPRequestHandler):
             # 通常の proxy モードは --pass-user-headers で X-Forwarded-Email を付ける。
             if request_email(self.headers) != email.lower():
                 return False
+        if not token and not email:
+            # OIDC だけの構成では、セッションかトークンが無いと通さない。
+            return False
         return True
 
     def read_body(self):
@@ -15979,6 +16629,12 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
 
         try:
+            if path in ("/auth/login", "/auth/callback", "/auth/logout", "/auth/status"):
+                self.handle_auth_route(path, query)
+                return
+            if path == "/" and getattr(self.server, "oidc", None) and not self.authorized(parsed.query):
+                self.redirect_to_login(parsed)
+                return
             if path == "/":
                 self.send_payload(200, index_html(), "text/html; charset=utf-8")
                 return
@@ -16020,7 +16676,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_vendor(FIT_JS, "application/javascript; charset=utf-8")
                 return
             if not self.authorized(parsed.query):
-                self.send_payload(401, {"error": "unauthorized"})
+                self.send_unauthorized()
                 return
             if path == "/preview" or path.startswith("/preview/"):
                 # ファイル閲覧のプレビュー。URL パスがそのまま実パスになるため、
@@ -16199,7 +16855,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         try:
             if not self.authorized(parsed.query):
-                self.send_payload(401, {"error": "unauthorized"})
+                self.send_unauthorized()
                 return
             if path == "/upload":
                 ctype = self.headers.get("Content-Type") or ""
@@ -16386,7 +17042,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         try:
             if not self.authorized(parsed.query):
-                self.send_payload(401, {"error": "unauthorized"})
+                self.send_unauthorized()
                 return
             if path == "/config":
                 self.send_payload(200, self.update_config(self.read_body()))
@@ -16426,7 +17082,7 @@ class Handler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         try:
             if not self.authorized(parsed.query):
-                self.send_payload(401, {"error": "unauthorized"})
+                self.send_unauthorized()
                 return
             if path == "/file":
                 root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
@@ -16489,7 +17145,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/")
         try:
             if not self.authorized(parsed.query):
-                self.send_payload(401, {"error": "unauthorized"})
+                self.send_unauthorized()
                 return
             parts = path.strip("/").split("/")
             if len(parts) == 2 and parts[0] == "schedules" and SCHED_ID_RE.match(parts[1]):
@@ -16999,10 +17655,27 @@ class Handler(BaseHTTPRequestHandler):
         return {"config": sanitize_config(load_config())}
 
     def update_config(self, body):
-        data = validate_config_update(body or {})
+        body = body or {}
         current = load_config()
         if not isinstance(current, dict):
             current = {}
+        # GUI はシークレットを返さないため、空のまま保存されたら既存値を引き継ぐ。
+        if isinstance(body.get("oidc"), dict):
+            old_oidc = current.get("oidc") if isinstance(current.get("oidc"), dict) else {}
+            oidc_body = dict(body["oidc"])
+            for key in ("client_secret", "cookie_secret"):
+                if key not in oidc_body and old_oidc.get(key):
+                    oidc_body[key] = old_oidc[key]
+            body["oidc"] = oidc_body
+        data = validate_config_update(body)
+        new_token = data.get("token", self.server.token)
+        new_email = data.get("require_email", self.server.require_email)
+        new_oidc = data["oidc"] if "oidc" in data else getattr(self.server, "oidc", None)
+        bound = self.server.server_address[0] if getattr(self.server, "server_address", None) else "127.0.0.1"
+        if bound not in ("127.0.0.1", "localhost", "::1") and not (new_token or new_email or new_oidc):
+            raise RelayError(
+                "ループバック以外で公開中は認証をすべて外せません。"
+                "トークンか require_email、oidc のどれかを残してください。", 400)
         merged = dict(current)
         merged.update(data)
         save_config_file(merged)
@@ -17013,6 +17686,8 @@ class Handler(BaseHTTPRequestHandler):
             self.server.token = data["token"]
         if "require_email" in data:
             self.server.require_email = data["require_email"]
+        if "oidc" in data:
+            self.server.oidc = data["oidc"]
         if "cors" in data:
             self.server.cors = set(data["cors"])
         if "auto_update" in data:
@@ -17344,16 +18019,17 @@ def main(argv):
     port = args.port if args.port is not None else int(config.get("port") or 8788)
     token = args.token or os.environ.get("BATON_TOKEN") or os.environ.get("PROMPTD_TOKEN") or config.get("token") or ""
     require_email = str(config.get("require_email") or "").strip()
+    oidc = normalize_oidc_config(config.get("oidc"))
     configured_cors = config.get("cors") or []
     if isinstance(configured_cors, str):
         configured_cors = [configured_cors]
     cors = args.cors or [str(value) for value in configured_cors]
     directory = config.get("directory") or str(WORKSPACE)
 
-    if host not in ("127.0.0.1", "localhost", "::1") and not (token or require_email):
+    if host not in ("127.0.0.1", "localhost", "::1") and not (token or require_email or oidc):
         print(
-            "エラー: ループバック以外に公開するにはトークンか require_email が必要です。"
-            "--token か baton.json の token / require_email を設定してください。",
+            "エラー: ループバック以外に公開するにはトークンか require_email、oidc が必要です。"
+            "--token か baton.json の token / require_email / oidc を設定してください。",
             file=sys.stderr,
         )
         return 2
@@ -17374,6 +18050,7 @@ def main(argv):
     server.daemon_threads = True
     server.token = token
     server.require_email = require_email
+    server.oidc = oidc
     server.cors = set(cors)
     server.directory = directory
     scheduler = threading.Thread(target=scheduler_loop, args=(directory,), daemon=True)
