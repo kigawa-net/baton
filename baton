@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.246"
+VERSION = "0.10.247"
 HOME = Path.home()
 
 
@@ -7056,6 +7056,10 @@ INDEX_HTML = r"""<!doctype html>
     padding:6px 12px; font-size:12px; cursor:pointer; box-shadow:0 6px 18px rgba(0,0,0,.35); }
   #logbottom.show { display:block; }
   #logbottom:hover { color:var(--accent); border-color:var(--accent); }
+  #qjump { position:absolute; left:12px; bottom:calc(100% + 10px); display:none; z-index:30;
+    background:var(--panel); color:var(--accent); border:1px solid var(--accent); border-radius:16px;
+    padding:6px 12px; font-size:12px; cursor:pointer; box-shadow:0 6px 18px rgba(0,0,0,.35); }
+  #qjump.show { display:block; }
   .composer > textarea { min-height:56px; max-height:40vh; }
   .chips { display:flex; flex-wrap:wrap; gap:6px; }
   .chips:empty { display:none; }
@@ -7491,6 +7495,7 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="composer" id="composerbox">
+      <button id="qjump" type="button" title="回答待ちの質問へ移動">❓ 回答待ち</button>
       <button id="logbottom" type="button" title="最新のメッセージの位置へ移動">⬇ 最新</button>
       <textarea id="text" enterkeyhint="send" placeholder="Enter で送信、Shift+Enter で改行、↑↓で履歴。画像の貼り付け可。先頭が /review なら定型プロンプトに展開"></textarea>
       <div class="chips recent" id="recent"></div>
@@ -12961,6 +12966,7 @@ const USAGE_LABELS = {
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
+  "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
   "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
   "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
@@ -15367,7 +15373,30 @@ function updateLogBottomBtn() {
     btn.title = added ? "新着 " + added + " 件を表示" : "最新のメッセージの位置へ移動";
   }
   btn.classList.toggle("show", show);
+  updateQuestionJump();
   syncFindbar();
+}
+// 未回答の質問が画面外にあるとき、送信欄の上にジャンプボタンを出す。
+function pendingQuestionMessage() {
+  const list = state.lastMessages || [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m && m.role === "question" && m.pending) return m;
+  }
+  return null;
+}
+function updateQuestionJump() {
+  const btn = $("qjump");
+  const log = $("log");
+  if (!btn || !log) return;
+  const message = pendingQuestionMessage();
+  if (!message || !logVisible()) { btn.classList.remove("show"); return; }
+  const el = document.querySelector('#log [data-mk="' + msgDivKey(message) + '"]');
+  if (!el) { btn.classList.remove("show"); return; }
+  const rect = el.getBoundingClientRect();
+  const box = log.getBoundingClientRect();
+  const visible = rect.bottom > box.top + 4 && rect.top < box.bottom - 4;
+  btn.classList.toggle("show", !visible);
 }
 // パネル（ファイル・ターミナル）の開閉は各所で行われるため、変化を監視して
 // 検索バーの表示も会話に合わせる。
@@ -15391,6 +15420,13 @@ $("logbottom").onclick = () => {
   catch (error) { log.scrollTop = log.scrollHeight; }
   usageRecord(localStorage, "ui:logbottom");
   usageRecordServer("ui:logbottom");
+};
+$("qjump").onclick = () => {
+  const message = pendingQuestionMessage();
+  if (!message) return;
+  usageRecord(localStorage, "ui:qjump");
+  usageRecordServer("ui:qjump");
+  flashMessage(message);
 };
 // スクロールのたびに記憶する。パネルを開く直前だけでなく、どの経路で隠れても位置が残る。
 $("log").addEventListener("scroll", () => { updateLogBottomBtn(); noteLogScroll($("log").scrollTop); });
