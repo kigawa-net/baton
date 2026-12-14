@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.233"
+VERSION = "0.10.234"
 HOME = Path.home()
 
 
@@ -14011,7 +14011,6 @@ function renderSecretRequests() {
     reject.className = "secondary";
     reject.textContent = "却下";
     reject.onclick = async () => {
-      if (!confirm("登録依頼「" + r.name + "」を却下しますか？")) return;
       const unlock = lockButton(reject, "却下中…");
       if (!unlock) return;
       try {
@@ -14150,7 +14149,6 @@ function buildSecretRequestMessage(item) {
   reject.className = "secondary";
   reject.textContent = "却下";
   reject.onclick = async () => {
-    if (!confirm("登録依頼「" + item.name + "」を却下しますか？")) return;
     const unlock = lockButton(reject, "却下中…");
     if (!unlock) return;
     try {
