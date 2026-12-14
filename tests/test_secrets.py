@@ -188,6 +188,12 @@ class SecretRequestTest(unittest.TestCase):
         baton.create_secret({"backend": "main", "name": "A", "value": "v"})
         self.assertEqual(baton.list_secret_requests("main")["requests"], [])
 
+    def test_existing_secret_not_requested(self):
+        baton.create_secret({"backend": "main", "name": "A", "value": "v"})
+        out = baton.create_secret_request({"backend": "main", "name": "A"})
+        self.assertTrue(out["alreadyExists"])
+        self.assertEqual(baton.list_secret_requests("main")["requests"], [])
+
     def test_routes_wired(self):
         self.assertIn('if path == "/secret-requests":', SOURCE)
         self.assertIn("list_secret_requests(", SOURCE)

@@ -158,6 +158,25 @@ class RequestTest(unittest.TestCase):
                 self.assertTrue(out["isError"])
                 self.assertIn("request_secret", out["content"][0]["text"])
 
+    def test_list_marks_pending_and_get_says_pending(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                mcp.do_request({"name": "PENDING", "reason": "後で"})
+                listed = mcp.do_list({})["content"][0]["text"]
+                self.assertIn("PENDING (承認待ち: 後で)", listed)
+                got = mcp.do_get({"name": "PENDING"})
+                self.assertTrue(got["isError"])
+                self.assertIn("承認待ち", got["content"][0]["text"])
+
+    def test_request_existing_secret_is_noop(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                mcp.do_put({"name": "HAVE", "value": "v"})
+                out = mcp.do_request({"name": "HAVE"})
+                self.assertFalse(out["isError"])
+                self.assertIn("既に登録", out["content"][0]["text"])
+                self.assertIn("ありません", mcp.do_list_requests({})["content"][0]["text"])
+
 
 class ProtocolTest(unittest.TestCase):
     def test_initialize_and_list(self):

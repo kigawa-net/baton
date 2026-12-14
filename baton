@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.230"
+VERSION = "0.10.231"
 HOME = Path.home()
 
 
@@ -694,6 +694,10 @@ def create_secret_request(body):
     reason = (reason or "").strip()[:SECRET_REQUEST_REASON_MAX]
     by = body.get("requestedBy")
     by = by[:200] if isinstance(by, str) else ""
+    if (secret_base_dir(short) / key).is_file():
+        # 既にあるものは依頼にしない（GUI の編集・MCP の put_secret で更新する）。
+        return {"ok": True, "alreadyExists": True, "backend": short,
+                "request": {"name": key}}
     items = _read_secret_requests(short)
     now = int(time.time())
     for item in items:
