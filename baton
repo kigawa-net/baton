@@ -6416,7 +6416,12 @@ def oidc_verify_id_token(oidc, token, nonce, metadata):
     if alg not in ("RS256", "RS384", "RS512"):
         raise RelayError(f"id_token の署名方式に対応していません: {alg or 'なし'}", 401)
     kid = header.get("kid")
-    keys = [key for key in oidc_jwks(oidc, metadata) if isinstance(key, dict)]
+    keys = [
+        key for key in oidc_jwks(oidc, metadata)
+        if isinstance(key, dict)
+        and key.get("use") != "enc"
+        and (not key.get("alg") or key.get("alg") == alg)
+    ]
     candidates = [key for key in keys if kid and key.get("kid") == kid] or keys
     message = (header_b64 + "." + payload_b64).encode("ascii")
     if not any(_oidc_rsa_verify(message, signature, key, alg) for key in candidates):
@@ -16505,6 +16510,26 @@ class Handler(BaseHTTPRequestHandler):
         next_path = safe_next_path(parsed.path or "/")
         self.send_redirect("/auth/login?next=" + urllib.parse.quote(next_path))
 
+    def send_logged_out(self, cookies):
+        body = (
+            "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            "<title>ログアウトしました</title></head>"
+            "<body style=\"font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem\">"
+            "<h1>ログアウトしました</h1><p><a href=\"/auth/login\">ログイン</a></p></body></html>"
+        )
+        raw = body.encode("utf-8")
+        self.send_response(200)
+        for cookie in cookies or []:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(raw)
+
     def handle_auth_route(self, path, query):
         oidc = getattr(self.server, "oidc", None)
         if path == "/auth/status":
@@ -16528,22 +16553,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_redirect(url, [self.cookie_header("baton_oidc_state", state_cookie, 600)])
             return
         if path == "/auth/logout":
-            self.send_response(200)
-            self.send_header("Set-Cookie", self.cookie_header("baton_session", "", 0))
-            body = (
-                "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\">"
-                "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-                "<title>ログアウトしました</title></head>"
-                "<body style=\"font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem\">"
-                "<h1>ログアウトしました</h1><p><a href=\"/auth/login\">ログイン</a></p></body></html>"
-            )
-            raw = body.encode("utf-8")
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(raw)
+            cookies = [self.cookie_header("baton_session", "", 0)]
+            if (query.get("local") or [""])[0] == "1":
+                self.send_logged_out(cookies)
+                return
+            # discovery に end_session_endpoint があれば IdP 側もログアウトする。
+            try:
+                metadata = oidc_metadata(oidc)
+            except RelayError:
+                metadata = {}
+            end_session = str(metadata.get("end_session_endpoint") or "")
+            if end_session.startswith(("http://", "https://")):
+                separator = "&" if "?" in end_session else "?"
+                url = end_session + separator + urllib.parse.urlencode({
+                    "client_id": oidc["client_id"],
+                })
+                self.send_redirect(url, cookies)
+                return
+            self.send_logged_out(cookies)
             return
         # /auth/callback
         state_value = parse_cookies(self.headers.get("Cookie") or "").get("baton_oidc_state")

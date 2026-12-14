@@ -3,7 +3,7 @@
 OpenCode のセッションに、別の端末やスクリプトからプロンプトを送るための小さな HTTP サーバー。
 
 - スマホ・LAN・Tailscale・リバースプロキシ越しにプロンプトを送れる
-- OIDC（Keycloak など）でブラウザからログインできる（v0.10.236）
+- OIDC（Keycloak など）でブラウザからログインできる（v0.10.237）
 - `/review` のような定型プロンプトをショートカットとして展開する
 - ローカルのファイル・ディレクトリ、URL の内容、サーバーのクリップボードを添付する
 - ブラウザ用のチャット UI（セッションの作成・一覧・検索・名前変更・アーカイブ・削除）
@@ -511,7 +511,7 @@ OpenCode のサブスクが週次上限に達すると 429 が出て送信が止
 ## OIDC でログインする
 
 `baton.json` に `oidc` を書くと、ブラウザから Baton を開いたときに IdP のログインへ
-リダイレクトし、認証済みのセッションクッキーで API を許可します（v0.10.236）。
+リダイレクトし、認証済みのセッションクッキーで API を許可します（v0.10.237）。
 oauth2-proxy を挟まずに Baton 自身で認証できます。
 
 ```json
@@ -544,9 +544,32 @@ oauth2-proxy を挟まずに Baton 自身で認証できます。
 - 認可コードフロー + PKCE + state/nonce を使います。id_token は JWKS の RS256/384/512 で署名・`iss`・`aud`・`exp`・`nonce` を検証します
 - セッションは HMAC-SHA256 で署名した `baton_session` クッキー（HttpOnly / SameSite=Lax）です。サーバーを再起動しても有効です
 - `token` を併用すると、スクリプトからの `X-Prompt-Token` も引き続き使えます
-- ログアウトは `/auth/logout`。Baton 側のクッキーだけ消すため、IdP のセッションは残ります
+- ログアウトは `/auth/logout`。discovery に `end_session_endpoint` があれば IdP 側もログアウトします。Baton のクッキーだけ消す場合は `/auth/logout?local=1`
 - 設定画面の「基本」タブからも登録できます（シークレットは表示されません）
 - リバースプロキシ配下で `X-Forwarded-Proto` / `X-Forwarded-Host` が付かない場合は、`redirect_url` と `secure_cookie` を明示してください
+
+### Keycloak の例（`user.kigawa.net/realms/develop`）
+
+- Keycloak でクライアント `baton` を作る。Client authentication をオン、Standard flow を有効、
+  Valid redirect URIs に `https://baton.kigawa.net/auth/callback` を登録する
+- main ホストの `~/.config/baton/baton.json`:
+
+```json
+{
+  "oidc": {
+    "issuer": "https://user.kigawa.net/realms/develop",
+    "client_id": "baton",
+    "client_secret": "（Keycloak の Credentials タブの値）",
+    "redirect_url": "https://baton.kigawa.net/auth/callback",
+    "allowed_emails": ["account@kigawa.net"],
+    "secure_cookie": true
+  }
+}
+```
+
+- `./install.sh` のあと `systemctl --user restart baton`。`baton.kigawa.net` の手前の
+  oauth2-proxy を外すと、Baton 自身の OIDC ログインに切り替わる
+- discovery と JWKS は issuer から自動取得する。鍵は1時間キャッシュする
 
 ## リバースプロキシ配下で公開する
 

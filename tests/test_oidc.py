@@ -219,6 +219,7 @@ class OidcWiringTest(unittest.TestCase):
             '"/auth/login"', '"/auth/callback"', '"/auth/status"',
             "handle_auth_route", "send_unauthorized", "oidc_verify_id_token",
             'id="cfg-oidc-on"', 'data.login', "/auth/logout",
+            "end_session_endpoint", "send_logged_out",
         ):
             self.assertIn(snippet, SOURCE)
         self.assertNotIn('self.send_payload(401, {"error": "unauthorized"})', SOURCE)
