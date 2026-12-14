@@ -7965,6 +7965,20 @@ function renderSessions() {
     empty.className = "empty";
     empty.textContent = listEmptyText(kind);
     box.appendChild(empty);
+    if (!totalCount) {
+      // 初回起動など、まだ1件も無いときはここから作成できるようにする。
+      const create = document.createElement("button");
+      create.type = "button";
+      create.className = "primary";
+      create.textContent = "＋ セッションを作成";
+      create.style.marginTop = "8px";
+      create.onclick = () => {
+        usageRecord(localStorage, "ui:session-create");
+        usageRecordServer("ui:session-create");
+        openCreateModal();
+      };
+      box.appendChild(create);
+    }
     if (hasListFilter(searching, runningOnly, unreadOnly) && totalCount) {
       const clear = document.createElement("button");
       clear.type = "button";
