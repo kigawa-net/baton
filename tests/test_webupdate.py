@@ -96,7 +96,8 @@ class WebUpdateTest(unittest.TestCase):
         html = baton.index_html()
         head = html.split("<script>")[0]
         self.assertIn('<div id="sessions" class="sessions"><div class="empty">読込中…</div></div>', head)
-        self.assertIn('<div id="log" class="log"><div class="empty">セッションを選んでください</div></div>', head)
+        self.assertIn('<div id="log" class="log"><div class="empty chat-empty"><div>セッションを選んでください</div>'
+                      '<button type="button" class="primary empty-create">＋ セッションを作成</button></div></div>', head)
 
 
 if __name__ == "__main__":

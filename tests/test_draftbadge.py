@@ -48,6 +48,10 @@ class DraftBadgeTest(unittest.TestCase):
         # 現在のセッション以外で下書きが残っていれば一覧に「下書き」を出す。
         self.assertIn('tail.push("下書き")', SOURCE)
         self.assertIn("hasDraftText(loadDraftFor(session.id))", SOURCE)
+        # 畳んだプロジェクト見出しにも件数バッジを出す。
+        self.assertIn('dbadge.textContent = "✎" + draftCount;', SOURCE)
+        self.assertIn("const draftCount = group.sessions.filter", SOURCE)
+        self.assertIn("、下書き \" + drafts + \"件\"", SOURCE)
 
 
 if __name__ == "__main__":

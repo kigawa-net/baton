@@ -6285,6 +6285,7 @@ INDEX_HTML = r"""<!doctype html>
   .treenode .pmove:disabled:hover { color:var(--muted); border-color:transparent; }
   .treenode .pbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--accent); cursor:pointer; background:transparent; border:1px solid var(--line); border-radius:4px; width:auto; min-height:0; }
   .treenode .pbadge:hover { border-color:var(--accent); }
+  .treenode .draftbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--muted); border:1px solid var(--line); border-radius:4px; }
   .treenode .fbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--muted); cursor:pointer; background:transparent; border:1px solid transparent; border-radius:4px; width:auto; min-height:0; }
   .treenode .fbadge:hover { color:var(--fg); border-color:var(--line); }
   .treenode .fbadge.on { color:var(--accent); border-color:var(--accent); }
@@ -6318,6 +6319,8 @@ INDEX_HTML = r"""<!doctype html>
   .peek .pmeta { color:var(--muted); font-size:11px; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .peek .ptext { white-space:pre-wrap; word-break:break-word; max-height:9em; overflow:hidden; }
   .empty { color:var(--muted); font-size:12px; padding:8px; }
+  .empty.chat-empty { display:grid; gap:10px; justify-items:center; padding:24px 8px; }
+  .empty.chat-empty button { width:auto; }
   .olderbar { text-align:center; padding:4px 0 8px; }
   .olderbar button { font-size:12px; }
   #schedbox { border-top:1px solid var(--line); padding:8px 14px 12px; max-height:44vh; overflow:auto; }
@@ -6451,9 +6454,9 @@ INDEX_HTML = r"""<!doctype html>
   .attachs video { max-width:100%; max-height:50vh; border-radius:6px; background:#000; }
   .attachs audio { width:100%; }
   .attachs .dl { font-size:12px; }
-  .msg .tag { font-size:10px; color:var(--muted); display:block; margin-bottom:5px; }
-  .msg .tagrow { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:5px; }
+  .msg .tag { font-size:10px; color:var(--muted); display:block; margin-bottom:5px; }  .msg .tagrow { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:5px; }
   .msg .tagrow .tag { margin-bottom:0; }
+  .msg .tagrow .msgtime { margin-right:auto; font-size:11px; color:var(--muted); white-space:nowrap; }
   .msg .copybtn { background:transparent; border:1px solid var(--line); border-radius:4px; color:var(--muted); font-size:10px; padding:1px 6px; width:auto; flex:none; }
   .msg .copybtn:hover { color:var(--fg); }
   .md .filepath, .md code.filepath { color:var(--blue); cursor:pointer; text-decoration:underline dotted; text-underline-offset:2px; }
@@ -6630,13 +6633,13 @@ INDEX_HTML = r"""<!doctype html>
     <div class="filter">
       <span class="searchwrap"><input id="search" type="text" placeholder="タイトル・パスで検索（/）" title="Enterで先頭を開く・×/Escでクリア" autocomplete="off"><button id="search-clear" type="button" title="検索をクリア" style="display:none">×</button></span>
       <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
-      <button id="keys-open" class="secondary" title="キーボードショートカット（?）">?</button>
+      <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
       <label class="check"><input id="flat" type="checkbox"> フラット</label>
       <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
       <label class="check"><input id="unread" type="checkbox"> 未読</label>
       <button id="mark-read" class="secondary" title="未読をすべて既読にする（回答待ちは除く）">すべて既読</button>
-      <span id="filter-count" class="muted" title="表示件数"></span>
+      <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
     </div>
     <div id="list-status" class="muted" role="status" aria-live="polite"></div>
 
@@ -6666,7 +6669,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
         <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
         <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
-        <button id="find-open" class="secondary" title="会話内を検索">🔍</button>
+        <button id="find-open" class="secondary" title="会話内を検索" aria-label="会話内を検索">🔍</button>
         <details id="moremenu" class="menu">
           <summary title="その他の操作">︙</summary>
           <div class="menuitems">
@@ -6697,12 +6700,12 @@ INDEX_HTML = r"""<!doctype html>
     <div id="findbar" style="display:none">
       <input id="find-input" placeholder="会話内を検索" title="Enterで次へ・Shift+Enterで前へ・Escで閉じる" autocomplete="off">
       <span id="find-count" class="muted"></span>
-      <button id="find-prev" class="secondary" title="前の一致">↑</button>
-      <button id="find-next" class="secondary" title="次の一致">↓</button>
-      <button id="find-close" class="secondary" title="閉じる">×</button>
+      <button id="find-prev" class="secondary" title="前の一致" aria-label="前の一致">↑</button>
+      <button id="find-next" class="secondary" title="次の一致" aria-label="次の一致">↓</button>
+      <button id="find-close" class="secondary" title="閉じる" aria-label="会話内検索を閉じる">×</button>
     </div>
     <div id="chat-loadbar" role="status" aria-live="polite" style="display:none"><span class="spin"></span><span>会話を読み込み中…</span></div>
-    <div id="log" class="log"><div class="empty">セッションを選んでください</div></div>
+    <div id="log" class="log"><div class="empty chat-empty"><div>セッションを選んでください</div><button type="button" class="primary empty-create">＋ セッションを作成</button></div></div>
     <div id="termbox" style="display:none">
       <div class="termbar">
         <span id="term-status" class="muted">未接続</span>
@@ -7244,6 +7247,22 @@ function fmtTime(ms) {
   if (minutes < 60) return Math.max(0, Math.round(minutes)) + "分前";
   if (minutes < 60 * 24) return Math.round(minutes / 60) + "時間前";
   return new Date(ms).toLocaleDateString("ja-JP");
+}
+// 発言の時刻。今日は HH:MM、昨日は「昨日 HH:MM」、今年は M/D HH:MM、それ以前は YYYY/M/D。
+function fmtMsgTime(ms, now) {
+  if (!ms) return "";
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return "";
+  const base = new Date(now == null ? Date.now() : now);
+  const pad = (n) => (n < 10 ? "0" + n : String(n));
+  const hm = pad(date.getHours()) + ":" + pad(date.getMinutes());
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear()
+    && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (sameDay(date, base)) return hm;
+  const yesterday = new Date(base.getFullYear(), base.getMonth(), base.getDate() - 1);
+  if (sameDay(date, yesterday)) return "昨日 " + hm;
+  if (date.getFullYear() === base.getFullYear()) return (date.getMonth() + 1) + "/" + date.getDate() + " " + hm;
+  return date.getFullYear() + "/" + (date.getMonth() + 1) + "/" + date.getDate();
 }
 function refreshRelativeTimes(root) {
   // 一覧の再描画を待たずに「N分前」を更新する（内容が変わらないと描画がスキップされるため）。
@@ -8032,10 +8051,11 @@ function sessionAriaLabel(session, flags) {
   if (dir) bits.push(dir);
   return bits.length ? title + "（" + bits.join("・") + "）" : title;
 }
-function projectHeaderLabel(name, count, unread, running) {
+function projectHeaderLabel(name, count, unread, running, drafts) {
   let label = (name || "") + " (" + (count || 0) + "件)";
   if (unread > 0) label += "、未読 " + unread + "件";
   if (running > 0) label += "、実行中 " + running + "件";
+  if (drafts > 0) label += "、下書き " + drafts + "件";
   return label;
 }
 // --- /session list UX ---
@@ -8147,6 +8167,9 @@ function renderSessions() {
     const running = countActive(group.sessions, isActiveNow);
     const pendingCount = group.sessions.filter((s) => isPendingQ(s.id)).length;
     if (pendingCount > 0) pendingTotal += pendingCount;
+    // 畳んだプロジェクトでも下書きの存在に気づけるようにする（現在のセッションは除く）。
+    const draftCount = group.sessions.filter((s) => s.id !== currentId
+      && hasDraftText(loadDraftFor(s.id))).length;
     if (!flat) {
     const header = document.createElement("div");
     header.className = "treenode" + (unread > 0 ? " unread" : "");
@@ -8157,7 +8180,7 @@ function renderSessions() {
     header.setAttribute("role", "button");
     header.setAttribute("tabindex", "0");
     header.setAttribute("aria-expanded", String(!collapsed));
-    header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running));
+    header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount));
     if (movable) {
       header.draggable = true;
       header.addEventListener("dragstart", (event) => {
@@ -8271,6 +8294,13 @@ function renderSessions() {
         selectSession(target.id, {reveal: true});
       };
       header.appendChild(qbadge);
+    }
+    if (draftCount > 0) {
+      const dbadge = document.createElement("span");
+      dbadge.className = "draftbadge";
+      dbadge.textContent = "✎" + draftCount;
+      dbadge.title = "送っていない下書きがあるセッション: " + draftCount + "件";
+      header.appendChild(dbadge);
     }
     const groupCost = sumCost(group.sessions);
     if (groupCost >= 0.01) {
@@ -8742,8 +8772,16 @@ function clearSelection() {
   const log = $("log");
   log.textContent = "";
   const hint = document.createElement("div");
-  hint.className = "empty";
-  hint.textContent = "セッションを選んでください";
+  hint.className = "empty chat-empty";
+  const text = document.createElement("div");
+  text.textContent = (state.allSessions && state.allSessions.length)
+    ? "セッションを選んでください" : "セッションがありません";
+  const create = document.createElement("button");
+  create.type = "button";
+  create.className = "primary empty-create";
+  create.textContent = "＋ セッションを作成";
+  hint.appendChild(text);
+  hint.appendChild(create);
   log.appendChild(hint);
   updateLogBottomBtn();
 }
@@ -10020,6 +10058,13 @@ function renderMessages(messages, opts) {
       : (message.role === "user" ? "あなた" : "OpenCode")
         + (message.files ? " · 添付 " + message.files + " 件" : "");
     head.appendChild(tag);
+    if (message.time) {
+      const when = document.createElement("span");
+      when.className = "msgtime";
+      when.textContent = fmtMsgTime(message.time);
+      when.title = new Date(message.time).toLocaleString("ja-JP");
+      head.appendChild(when);
+    }
     const copy = document.createElement("button");
     copy.className = "copybtn";
     copy.textContent = "コピー";
@@ -14434,6 +14479,14 @@ for (const id of ["model-sel", "delivery", "reserve-mode", "reserve-target", "re
     if (id === "delivery") saveDeliveryPref(localStorage, el.value);
   });
 }
+// 会話の空表示（未選択）からもセッションを作れる。
+$("log").addEventListener("click", (event) => {
+  const btn = event.target && event.target.closest ? event.target.closest(".empty-create") : null;
+  if (!btn) return;
+  usageRecord(localStorage, "ui:session-create");
+  usageRecordServer("ui:session-create");
+  openCreateModal();
+});
 $("search").addEventListener("change", () => {
   usageRecord(localStorage, "ui:search");
   usageRecordServer("ui:search");
