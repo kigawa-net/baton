@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.241"
+VERSION = "0.10.242"
 HOME = Path.home()
 
 
@@ -16199,6 +16199,14 @@ $("text").addEventListener("keydown", (event) => {
   });
   // セッション選択中はポーリング側が15秒ごとに一覧も更新するため、ここでは二重取得しない。
   setInterval(() => { if (!document.hidden && !state.poll) loadSessions(true); }, 15000);
+  // タブに戻ってきたら、待たずに最新を取り直す（非表示中はポーリングを止めているため）。
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    loadSessions(true);
+    if (state.current) loadMessages();
+    loadUsageBadge();
+    refreshSecretRequestBadge();
+  });
   try {
     // キー操作の案内は一度だけ。j/k// が未使用ならここで初めて知る。
     if (!localStorage.getItem("baton-keys-hint")) {
