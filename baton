@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.240"
+VERSION = "0.10.241"
 HOME = Path.home()
 
 
@@ -1864,6 +1864,10 @@ def opencode_usage_limits():
 #   - 失敗メッセージ（usage limit / quota）→ 失敗したモデルまたはプロバイダ
 LIMIT_STATE_TTL = 60  # 秒。usage/limits を取り直す間隔
 LIMIT_DEFAULT_MS = 6 * 3600 * 1000  # 解除時刻が読めないときの既定（6時間）
+# 月次の上限は Extra Usage を有効にすると即座に解除されるので、6時間の推測で
+# 止めると解除後もモデルを選べないままになる。短く見張って次の送信で試す。
+LIMIT_MONTHLY_GUESS_MS = 10 * 60 * 1000
+LIMIT_MONTHLY_MARKERS = ("monthly", "extra usage")
 LIMIT_RESET_RE = re.compile(r"resets at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z?)", re.IGNORECASE)
 LIMIT_ERROR_TYPES = {
     "provider.quota", "provider.go-limit", "provider.free-limit",
@@ -2132,13 +2136,22 @@ def _switch_if_preferred(session_id):
             "reason": "preferred", "retryAt": 0, "retryAfterMs": 0}
 
 
+def limit_guess_ms(text):
+    """解除時刻が読めない文面で、どのくらい避けるか（推測）。"""
+    lowered = str(text or "").lower()
+    if any(marker in lowered for marker in LIMIT_MONTHLY_MARKERS):
+        return LIMIT_MONTHLY_GUESS_MS
+    return LIMIT_DEFAULT_MS
+
+
 def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None):
     """失敗文面から利用制限を記録する。制限系だと分かれば True。
 
     observed_ms は文面の観測時刻（epoch ms）。メッセージ走査では
-    message.time.created を渡す。明示の解除時刻が読めない記録は既定6時間の
-    推測なので、古い文面では更新しない（でないと終わった制限が永遠に
-    上限中表示になる）。live の失敗は observed_ms=None で常に記録する。
+    message.time.created を渡す。明示の解除時刻が読めない記録は既定の推測
+    （6時間。月次の上限は10分）なので、古い文面では更新しない（でないと
+    終わった制限が永遠に上限中表示になる）。live の失敗は observed_ms=None で
+    常に記録する。
     """
     lowered = str(text or "").lower()
     if etype not in LIMIT_ERROR_TYPES and not any(m in lowered for m in LIMIT_TEXT_MARKERS):
@@ -2162,7 +2175,7 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
                 _limit_state["models"][f"{provider_id}/{model_id}"] = now + 120_000
             save_routing_state()
         return True
-    until = explicit or (now + LIMIT_DEFAULT_MS)
+    until = explicit or (now + limit_guess_ms(text))
     with LIMIT_LOCK:
         if etype == "provider.model-budget-limit" and model_id:
             key = f"{provider_id}/{model_id}"
@@ -2234,6 +2247,27 @@ def note_limit_error(message):
     return note_limit_text(err.get("message"), model.get("providerID"),
                            model.get("id"), str(err.get("type") or ""),
                            observed_ms=observed)
+
+
+def clear_limit(provider_id, model_id=None):
+    """解除が確かめられた制限を消す（通った送信・利用者の明示選択）。
+
+    /usage/limits が `data: null` を返すと、解除をメーターからは拾えない。
+    そのため「実際に送信が通った」ことを解除の証拠として扱う。上限がまだ
+    生きていれば次の送信で 429 になり、記録し直して自動で別モデルへ逃がす。
+    """
+    if not provider_id:
+        return False
+    key = f"{provider_id}/{model_id}" if model_id else ""
+    with LIMIT_LOCK:
+        dropped = bool(_limit_state["providers"].pop(provider_id, 0))
+        if key and _limit_state["models"].pop(key, 0):
+            dropped = True
+    if dropped:
+        save_routing_state()
+        print(f"baton limit: cleared provider={provider_id} model={model_id}",
+              file=sys.stderr)
+    return dropped
 
 
 def message_peek_text(message):
@@ -17578,7 +17612,14 @@ class Handler(BaseHTTPRequestHandler):
         return {"sessionID": result.get("sessionID") or session_id, "itemID": result.get("itemID")}
 
     def switch_session_model(self, session_id, body):
-        return switch_session_model(session_id, (body or {}).get("providerID"), (body or {}).get("id"))
+        provider_id = (body or {}).get("providerID")
+        model_id = (body or {}).get("id")
+        result = switch_session_model(session_id, provider_id, model_id)
+        # 上限中でも利用者が明示的に選んだなら、解除の主張として記録を消す。
+        # まだ制限中なら次の送信で 429 になり、記録し直して逃がす。
+        if is_model_limited(provider_id, model_id):
+            clear_limit(provider_id, model_id)
+        return result
 
     def answer_question_route(self, body):
         """保留中の質問に回答する（選択肢の文面を steer で送る）。"""
@@ -17985,6 +18026,7 @@ class Handler(BaseHTTPRequestHandler):
             payload["skills"] = body["skills"]
 
         data, switched = self.prompt_with_fallback(session_id, payload, switched)
+        self.note_model_ok(session_id)
         item = (data or {}).get("data") or {}
         return {
             "sessionID": session_id,
@@ -17996,6 +18038,24 @@ class Handler(BaseHTTPRequestHandler):
             "steered": steered,
             "modelSwitched": switched,
         }
+
+    def note_model_ok(self, session_id):
+        """送信が受け付けられたモデルの制限記録を消す（解除の証拠）。
+
+        OpenCode の prompt 受理は推論の完了を待たないので、実行中に 429 に
+        なれば失敗メッセージの走査で記録し直される。それでも「解除済みなのに
+        10分（月次）待たされる」を避けられる。制限の記録が無いときは何もしない
+        （余計な API 呼び出しをしない）。
+        """
+        state = limit_state()
+        if not state["providers"] and not state["models"]:
+            return
+        try:
+            current = session_model(session_id).get("model") or {}
+        except RelayError:
+            return
+        if current.get("id"):
+            clear_limit(current.get("providerID"), current.get("id"))
 
     def prompt_with_fallback(self, session_id, payload, switched):
         """プロンプトを送る。利用上限・ブロックで失敗したら替えて1回だけ再送する。
