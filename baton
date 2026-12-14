@@ -14774,8 +14774,11 @@ function renderQuickList() {
   list.textContent = "";
   quickItems = quickFilter(state.allSessions.length ? state.allSessions : state.sessions, $("quick-input").value, 60);
   const countEl = $("quick-count");
-  if (countEl) countEl.textContent = filterCountText(quickItems.length, (state.sessions || []).length)
-    ? filterCountText(quickItems.length, (state.sessions || []).length) + " · " : "";
+  if (countEl) {
+    const total = (state.allSessions.length ? state.allSessions : state.sessions || []).length;
+    countEl.textContent = filterCountText(quickItems.length, total)
+      ? filterCountText(quickItems.length, total) + " · " : "";
+  }
   if (!quickItems.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
@@ -14785,17 +14788,24 @@ function renderQuickList() {
   }
   if (quickActive >= quickItems.length) quickActive = quickItems.length - 1;
   if (quickActive < 0) quickActive = 0;
+  const readState = loadReadState(localStorage);
+  const currentId = state.current ? state.current.id : null;
   quickItems.forEach((session, index) => {
     const item = document.createElement("button");
     item.type = "button";
     item.className = "quick-item" + (index === quickActive ? " active" : "")
       + (state.current && state.current.id === session.id ? " selected" : "");
+    const unread = isUnread(session, readState[session.id], currentId);
     const title = document.createElement("div");
     title.className = "t";
-    title.textContent = (isActiveNow(session) ? "▶ " : "") + (session.title || session.id);
+    // 一覧と同じく、実行中 ▶・未読 ● を先頭に出す。
+    title.textContent = (isActiveNow(session) ? "▶ " : "") + (unread ? "● " : "")
+      + (session.title || session.id);
     const meta = document.createElement("div");
     meta.className = "d";
-    meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated);
+    const draft = !(currentId === session.id) && hasDraftText(loadDraftFor(session.id));
+    meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
+      + (draft ? " · 下書き" : "");
     item.appendChild(title);
     item.appendChild(meta);
     item.onclick = () => chooseQuick(session.id);
