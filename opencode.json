@@ -4,6 +4,10 @@
       "package-install": {
         "type": "local",
         "command": ["python3", "mcp-package-install"]
+      },
+      "secrets": {
+        "type": "local",
+        "command": ["python3", "mcp-secrets"]
       }
     }
   }

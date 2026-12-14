@@ -6708,7 +6708,7 @@ INDEX_HTML = r"""<!doctype html>
       </section>
       <section class="cfgpane" data-pane="secrets" hidden>
         <h3><span>シークレット</span><button id="secrets-reload" class="secondary">再読込</button></h3>
-        <div class="muted">pod ごとのファイルに保存します。エージェントからは下の pod 内パスで読めます。値はこの画面でのみ扱い、一覧には出しません。</div>
+        <div class="muted">pod ごとのファイルに保存します。エージェントからは下の pod 内パスか、MCP の <code>list_secrets</code> / <code>get_secret</code>（書き込みは <code>put_secret</code> / <code>delete_secret</code>）で扱えます。値はこの画面でのみ扱い、一覧には出しません。</div>
         <label>接続先</label>
         <select id="cfg-secrets-backend"></select>
         <input id="cfg-secrets-filter" class="cfgfilter" placeholder="絞り込み（名前）">
