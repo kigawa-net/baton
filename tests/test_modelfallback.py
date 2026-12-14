@@ -236,6 +236,7 @@ class HandlerBits(unittest.TestCase):
         baton._limit_state["providers"]["opencode-go"] = 9_999_999_999_999
         baton._limit_checked_at = 0.0
         calls = []
+        current = {"providerID": "opencode-go", "id": "a"}
 
         def fake(method, path, body=None, timeout=120):
             calls.append((method, path, body))
@@ -246,13 +247,14 @@ class HandlerBits(unittest.TestCase):
             if path.startswith("/api/session?"):
                 return {"data": [{"id": "ses_1", "time": {"updated": 1}}]}
             if path == "/api/session/ses_1":
-                return {"data": {"model": {"providerID": "opencode-go", "id": "a"}}}
+                return {"data": {"model": dict(current)}}
             if path == "/api/model":
                 return {"data": [{"providerID": "opencode-go", "id": "a"},
                                  {"providerID": "p2", "id": "b"}]}
             if path == "/api/config":
                 return []
             if path == "/api/session/ses_1/model":
+                current.update((body or {}).get("model") or {})
                 return {"data": {}}
             if path == "/api/session/ses_1/prompt":
                 return {"data": {"id": "msg_1"}}
@@ -265,10 +267,14 @@ class HandlerBits(unittest.TestCase):
         self.assertEqual(out["modelSwitched"]["from"], "opencode-go/a")
         self.assertEqual(out["modelSwitched"]["to"], "p2/b")
         self.assertEqual(out["modelSwitched"]["retryAt"], 9_999_999_999_999)
-        self.assertEqual(calls[-1][1], "/api/session/ses_1/prompt")
+        paths = [path for _, path, _ in calls]
+        self.assertIn("/api/session/ses_1/prompt", paths)
+        self.assertLess(paths.index("/api/session/ses_1/model"),
+                        paths.index("/api/session/ses_1/prompt"))
 
     def test_prompt_retries_once_when_send_hits_limit(self):
         attempts = []
+        current = {"providerID": "p1", "id": "m1"}
 
         def fake(method, path, body=None, timeout=120):
             if path == "/api/session/active":
@@ -276,13 +282,14 @@ class HandlerBits(unittest.TestCase):
             if path.startswith("/api/session?"):
                 return {"data": [{"id": "ses_1", "time": {"updated": 1}}]}
             if path == "/api/session/ses_1":
-                return {"data": {"model": {"providerID": "p1", "id": "m1"}}}
+                return {"data": {"model": dict(current)}}
             if path == "/api/model":
                 return {"data": [{"providerID": "p1", "id": "m1"},
                                  {"providerID": "p2", "id": "m2"}]}
             if path == "/api/config":
                 return []
             if path == "/api/session/ses_1/model":
+                current.update((body or {}).get("model") or {})
                 return {"data": {}}
             if path == "/api/session/ses_1/prompt":
                 attempts.append(1)

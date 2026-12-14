@@ -1082,5 +1082,122 @@ console.log("ok");
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
+class MonthlyLimitRecoveryTest(unittest.TestCase):
+    """月次上限（OpenCode Go monthly）は解除が早いので短く見張る。
+
+    OpenCode の 429 は
+    「OpenCode Go monthly usage limit reached. Switch to a free model, or turn
+    on Extra Usage ...」で、`resets at <ISO>` を持たない。既定の6時間で止めると
+    Extra Usage を有効にして解除されても、モデルを選べない・自動で戻らない
+    ままになる（2026-12-14 に実際に踏んだ）。10分だけ避けて次の送信で試す。
+    """
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        self.orig_oc = baton.oc_request
+        self.orig_return = dict(baton.AUTO_RETURN)
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton.AUTO_RETURN.clear()
+        baton.ROUTING_PERSIST = False
+        self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(baton.AUTO_RETURN.clear)
+
+    MONTHLY = ("[429] リクエストが失敗しました（muse-spark-1.3-contributor）: "
+               "OpenCode Go monthly usage limit reached. Switch to a free model, "
+               "or turn on Extra Usage on the Go page in OpenCode Console to keep going.")
+
+    def _remaining(self, provider_id, model_id):
+        until = baton.limit_until(provider_id, model_id)
+        return until - int(time.time() * 1000)
+
+    def test_monthly_without_reset_blocks_briefly(self):
+        self.assertTrue(baton.note_limit_text(self.MONTHLY, "opencode-go",
+                                              "muse-spark-1.3-contributor"))
+        remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
+        self.assertGreater(remaining, 9 * 60 * 1000)
+        self.assertLess(remaining, 11 * 60 * 1000)
+        # プロバイダ全体（Go はプラン単位）を避ける点は変えない。
+        self.assertTrue(baton.is_model_limited("opencode-go", "deepseek-v4.1-flash"))
+
+    def test_weekly_without_reset_keeps_default(self):
+        self.assertTrue(baton.note_limit_text("quota exhausted", "p1", "m1"))
+        remaining = self._remaining("p1", "m1")
+        self.assertGreater(remaining, 5 * 3600 * 1000)
+
+    def test_monthly_with_explicit_reset_uses_it(self):
+        reset = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=2)
+        text = self.MONTHLY.replace(
+            "to keep going.", "to keep going. resets at "
+            + reset.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertTrue(baton.note_limit_text(text, "opencode-go", "muse-spark-1.3-contributor"))
+        remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
+        self.assertGreater(remaining, 47 * 3600 * 1000)
+
+    def _fake_oc(self, prompts=None):
+        """送信は必ず通り、他は空を返す偽の OpenCode。"""
+        prompts = prompts if prompts is not None else []
+
+        def fake(method, path, body=None, timeout=120):
+            if path == "/api/session/ses_1/prompt":
+                prompts.append(body)
+                return {"data": {"id": "msg_1"}}
+            if path == "/api/session/ses_1":
+                return {"data": {"model": {"providerID": "opencode-go",
+                                           "id": "muse-spark-1.3-contributor"}}}
+            if path == "/api/model":
+                return {"data": [{"providerID": "opencode-go",
+                                  "id": "muse-spark-1.3-contributor"}]}
+            if path.startswith("/api/session/ses_1/message"):
+                return {"data": []}
+            if path == "/api/session/active":
+                return {"data": {}}
+            if path == "/api/config":
+                return []
+            return {}
+
+        return fake
+
+    def test_successful_send_clears_limit(self):
+        baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
+        baton.oc_request = self._fake_oc()
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        out = handler.prompt({"sessionID": "ses_1", "text": "hi"})
+        self.assertEqual(out["itemID"], "msg_1")
+        self.assertFalse(baton.is_model_limited("opencode-go", "muse-spark-1.3-contributor"))
+        self.assertNotIn("opencode-go", baton.limit_state()["providers"])
+
+    def test_successful_send_keeps_other_provider_limit(self):
+        baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
+        baton.note_limit_text("quota exhausted", "p2", "m2")
+        baton.oc_request = self._fake_oc()
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        handler.prompt({"sessionID": "ses_1", "text": "hi"})
+        # 通ったモデルのプロバイダだけ消す。無関係な制限は残す。
+        self.assertTrue(baton.is_model_limited("p2", "m2"))
+
+    def test_manual_switch_clears_limit(self):
+        baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
+
+        def fake(method, path, body=None, timeout=120):
+            self.assertEqual(path, "/api/session/ses_1/model")
+            return {"data": {}}
+
+        baton.oc_request = fake
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        handler.switch_session_model("ses_1", {"providerID": "opencode-go",
+                                               "id": "muse-spark-1.3-contributor"})
+        self.assertFalse(baton.is_model_limited("opencode-go", "muse-spark-1.3-contributor"))
+
+    def test_cleared_limit_allows_sending_again(self):
+        baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
+        self.assertTrue(baton.clear_limit("opencode-go", "muse-spark-1.3-contributor"))
+        self.assertEqual(baton.limit_state(), {"providers": {}, "models": {}})
+        self.assertFalse(baton.clear_limit("opencode-go", "muse-spark-1.3-contributor"))
+
+
 if __name__ == "__main__":
     unittest.main()
