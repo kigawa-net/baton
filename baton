@@ -15180,6 +15180,9 @@ $("reserve-toggle").onclick = () => {
     $("reserve-when").value = soon.getFullYear() + "-" + pad(soon.getMonth() + 1) + "-" + pad(soon.getDate())
       + "T" + pad(soon.getHours()) + ":" + pad(soon.getMinutes());
   }
+  // セッション未選択で「いまのセッション」を選ぶと保存時に失敗するため、新規を既定にする。
+  if (show && !state.current) $("reserve-target").value = "new";
+  if (show) reserveStatus("");
 };
 $("reserve-save").onclick = reserveFromComposer;
 $("terminal").onclick = toggleTerminal;
