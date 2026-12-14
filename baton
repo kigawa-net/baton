@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.238"
+VERSION = "0.10.239"
 HOME = Path.home()
 
 
@@ -8974,18 +8974,23 @@ function updateHeader() {
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
+    $("title").title = "";
     $("meta").textContent = "";
+    $("meta").title = "";
     for (const id of buttons) $(id).disabled = true;
     return;
   }
   const active = isActiveNow(session);
-  $("title").textContent = session.title || session.id;
+  const titleText = session.title || session.id;
+  $("title").textContent = titleText;
+  // 省略表示でも全体が読めるようにツールチップへ入れる。
+  $("title").title = titleText;
   // 実行中は経過時間も出す（ポーリングごとに更新される。一覧の行と同じ書式）。
   const elapsed = active && session.busy ? " " + fmtElapsed(Date.now() - session.busy) : "";
   $("meta").textContent = session.id + " · " + (session.directory || "?")
     + (active ? " · 実行中" + elapsed : "");
-  if (elapsed) $("meta").title = "開始: " + new Date(session.busy).toLocaleString("ja-JP");
-  else if (typeof $("meta").removeAttribute === "function") $("meta").removeAttribute("title");
+  $("meta").title = (elapsed ? "開始: " + new Date(session.busy).toLocaleString("ja-JP") + "\n" : "")
+    + session.id + "\n" + (session.directory || "");
   // 停止は実行中と判定できなくても押せるようにする（検出漏れで止められない事故を防ぐ）。
   // 実行中でないときは stopSession 側で確認を出す。
   for (const id of buttons) $(id).disabled = false;

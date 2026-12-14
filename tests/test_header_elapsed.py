@@ -10,7 +10,12 @@ class HeaderElapsedTest(unittest.TestCase):
         # 実行中は経過時間もヘッダーに出す（一覧の行と同じ書式）。
         self.assertIn('const elapsed = active && session.busy ? " " + fmtElapsed(Date.now() - session.busy) : "";', SOURCE)
         self.assertIn('(active ? " · 実行中" + elapsed : "")', SOURCE)
-        self.assertIn('$("meta").title = "開始: "', SOURCE)
+        self.assertIn('"開始: " + new Date(session.busy).toLocaleString("ja-JP")', SOURCE)
+
+    def test_full_text_in_tooltips(self):
+        # 省略表示でもタイトル・ID・パス全体をツールチップで読める。
+        self.assertIn('$("title").title = titleText;', SOURCE)
+        self.assertIn('+ session.id + "\\n" + (session.directory || "");', SOURCE)
 
 
 if __name__ == "__main__":
