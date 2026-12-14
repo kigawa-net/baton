@@ -138,6 +138,28 @@ class CloneTransformTest(unittest.TestCase):
         self.assertEqual(env["XDG_STATE_HOME"], "/nfs/state/pods/docs")
 
 
+class PodServiceAccountTest(unittest.TestCase):
+    def test_ensure_sets_name(self):
+        deploy = json.loads(json.dumps(DEPLOY_FIXTURE))
+        out = baton.ensure_service_account(deploy)
+        self.assertEqual(out["spec"]["template"]["spec"]["serviceAccountName"],
+                         baton.POD_SERVICE_ACCOUNT)
+
+    def test_ensure_explicit_name(self):
+        out = baton.ensure_service_account(json.loads(json.dumps(DEPLOY_FIXTURE)), "x")
+        self.assertEqual(out["spec"]["template"]["spec"]["serviceAccountName"], "x")
+
+    def test_ensure_missing_spec_is_500(self):
+        with self.assertRaises(baton.RelayError) as ctx:
+            baton.ensure_service_account({"spec": {}})
+        self.assertEqual(ctx.exception.status, 500)
+
+    def test_template_uses_service_account(self):
+        dep = baton._pod_template_deploy("docs")
+        self.assertEqual(dep["spec"]["template"]["spec"]["serviceAccountName"],
+                         baton.POD_SERVICE_ACCOUNT)
+
+
 class KubectlRunTest(unittest.TestCase):
     def test_missing_binary_is_503(self):
         with mock.patch.object(baton.subprocess, "run",
