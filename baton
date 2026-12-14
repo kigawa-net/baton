@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.226"
+VERSION = "0.10.227"
 HOME = Path.home()
 
 
@@ -559,6 +559,11 @@ def create_secret(body):
     if path.exists():
         raise RelayError(f"同名のシークレットがあります: {key}", 409)
     _write_secret_file(path, body.get("value"))
+    # GUI から直接追加したときは、同じ名前の承認待ちリクエストを片付ける。
+    items = _read_secret_requests(short)
+    kept = [item for item in items if item["name"] != key]
+    if len(kept) != len(items):
+        _write_secret_requests(short, kept)
     return {"ok": True, "backend": short, "name": key,
             "podPath": secret_pod_dir(short) + "/" + key}
 
@@ -614,7 +619,122 @@ def delete_secret(name, backend=None):
     return {"ok": True, "backend": short, "name": key}
 
 
-# ---- Pod 管理 (Kubernetes: opencode-backend pod の作成・起動/停止・削除) ----
+# ---- シークレット登録リクエスト（MCP から依頼し、GUI で値を入れて承認する） ----
+# エージェントは値を知らないまま「この名前のシークレットが必要」と依頼できる。
+# 依頼は secret-requests.json に溜め、GUI の「シークレット」に承認待ちとして出る。
+SECRET_REQUEST_REASON_MAX = 1000
+
+
+def secret_requests_path(short):
+    """main ホスト上の登録リクエスト置き場（pod からも NFS 経由で同じ）。"""
+    return POD_PASSWORD_BASE / short / "secret-requests.json"
+
+
+def _read_secret_requests(short):
+    path = secret_requests_path(short)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise RelayError(f"登録リクエストを読めません: {error}", 500)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    out = []
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            name = _check_secret_name(item.get("name"))
+        except RelayError:
+            continue
+        reason = item.get("reason")
+        by = item.get("requestedBy")
+        out.append({
+            "name": name,
+            "reason": reason[:SECRET_REQUEST_REASON_MAX] if isinstance(reason, str) else "",
+            "requestedBy": by[:200] if isinstance(by, str) else "",
+            "requestedAt": int(item.get("requestedAt") or 0),
+        })
+    return out
+
+
+def _write_secret_requests(short, items):
+    path = secret_requests_path(short)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / (path.name + f".tmp-{secrets.token_hex(4)}")
+        tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n",
+                       encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as error:
+        raise RelayError(f"登録リクエストを保存できません: {error}", 500)
+
+
+def list_secret_requests(backend=None):
+    """承認待ちの登録リクエスト一覧。"""
+    short = _check_secret_backend(backend)
+    cfg = load_backends()
+    return {"backend": short, "backends": list(cfg["order"]) if cfg else ["main"],
+            "requests": _read_secret_requests(short)}
+
+
+def create_secret_request(body):
+    """登録リクエストを追加する。同名があれば理由と時刻を更新する。"""
+    if not isinstance(body, dict):
+        raise RelayError("JSON オブジェクトで指定してください。", 400)
+    short = _check_secret_backend(body.get("backend"))
+    key = _check_secret_name(body.get("name"))
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        raise RelayError("reason は文字列で指定してください。", 400)
+    reason = (reason or "").strip()[:SECRET_REQUEST_REASON_MAX]
+    by = body.get("requestedBy")
+    by = by[:200] if isinstance(by, str) else ""
+    items = _read_secret_requests(short)
+    now = int(time.time())
+    for item in items:
+        if item["name"] == key:
+            item.update({"reason": reason, "requestedBy": by, "requestedAt": now})
+            _write_secret_requests(short, items)
+            return {"ok": True, "updated": True, "backend": short, "request": item}
+    item = {"name": key, "reason": reason, "requestedBy": by, "requestedAt": now}
+    items.append(item)
+    items.sort(key=lambda entry: entry["name"])
+    _write_secret_requests(short, items)
+    return {"ok": True, "updated": False, "backend": short, "request": item}
+
+
+def approve_secret_request(name, body):
+    """値を入れて承認する。シークレットを保存し、依頼を消す。"""
+    if not isinstance(body, dict):
+        raise RelayError("JSON オブジェクトで指定してください。", 400)
+    short = _check_secret_backend(body.get("backend"))
+    key = _check_secret_name(name)
+    items = _read_secret_requests(short)
+    if not any(item["name"] == key for item in items):
+        raise RelayError(f"登録リクエストがありません: {key}", 404)
+    path = secret_base_dir(short) / key
+    _write_secret_file(path, body.get("value"))
+    _write_secret_requests(short, [item for item in items if item["name"] != key])
+    return {"ok": True, "backend": short, "name": key,
+            "podPath": secret_pod_dir(short) + "/" + key}
+
+
+def delete_secret_request(name, backend=None):
+    """登録リクエストを却下（削除）する。"""
+    short = _check_secret_backend(backend)
+    key = _check_secret_name(name)
+    items = _read_secret_requests(short)
+    kept = [item for item in items if item["name"] != key]
+    if len(kept) == len(items):
+        raise RelayError(f"登録リクエストがありません: {key}", 404)
+    _write_secret_requests(short, kept)
+    return {"ok": True, "backend": short, "name": key}
+
 # baton は main ホスト上で動き、`kubectl --context prod` で k8s を操作できる。
 # pod 実体 (Deployment/Service/PVC) を作り、backends.json へ自動登録する。
 # 既存 pod (既定は opencode-backend-baton) の live 定義を複製する。
@@ -6708,9 +6828,12 @@ INDEX_HTML = r"""<!doctype html>
       </section>
       <section class="cfgpane" data-pane="secrets" hidden>
         <h3><span>シークレット</span><button id="secrets-reload" class="secondary">再読込</button></h3>
-        <div class="muted">pod ごとのファイルに保存します。エージェントからは下の pod 内パスか、MCP の <code>list_secrets</code> / <code>get_secret</code>（書き込みは <code>put_secret</code> / <code>delete_secret</code>）で扱えます。値はこの画面でのみ扱い、一覧には出しません。</div>
+        <div class="muted">pod ごとのファイルに保存します。エージェントからは下の pod 内パスか、MCP の <code>list_secrets</code> / <code>get_secret</code>（書き込みは <code>put_secret</code> / <code>delete_secret</code>、登録依頼は <code>request_secret</code>）で扱えます。値はこの画面でのみ扱い、一覧には出しません。</div>
         <label>接続先</label>
         <select id="cfg-secrets-backend"></select>
+        <h4>登録リクエスト（MCP から）</h4>
+        <div id="cfg-secret-requests" class="muted" hidden></div>
+        <h4>登録済み</h4>
         <input id="cfg-secrets-filter" class="cfgfilter" placeholder="絞り込み（名前）">
         <div id="cfg-secrets" class="muted">読込中…</div>
         <h4>シークレットの追加</h4>
@@ -13736,6 +13859,7 @@ $("backends-reload").onclick = loadBackends;
 $("cfg-pod-create").onclick = createPodFromPanel;
 // --- 設定画面: シークレット（pod ごとのファイル保存） ---
 let cfgSecrets = null;   // {backend, backends, dir, podDir, secrets: [...]}
+let cfgSecretRequests = [];   // [{name, reason, requestedBy, requestedAt}]
 let secretEditing = null;
 function secretsStatus(text) {
   const el = $("cfg-secrets-status");
@@ -13744,6 +13868,90 @@ function secretsStatus(text) {
 // --- secret pod path (shared, testable) ---
 function secretPodPath(short, name) {
   return "/nfs/state/pods/" + short + "/secrets/" + name;
+}
+function renderSecretRequests() {
+  const box = $("cfg-secret-requests");
+  if (!box) return;
+  box.textContent = "";
+  const items = cfgSecretRequests || [];
+  if (!items.length) {
+    box.hidden = true;
+    box.className = "muted";
+    return;
+  }
+  box.hidden = false;
+  box.className = "";
+  for (const r of items) {
+    const card = document.createElement("div");
+    card.className = "cfgsec";
+    const head = document.createElement("div");
+    head.textContent = "○ " + r.name + "（登録依頼）";
+    card.appendChild(head);
+    if (r.reason) {
+      const why = document.createElement("div");
+      why.className = "muted";
+      why.textContent = r.reason;
+      card.appendChild(why);
+    }
+    const info = document.createElement("div");
+    info.className = "muted";
+    const when = r.requestedAt ? new Date(r.requestedAt * 1000).toLocaleString() : "";
+    info.textContent = [r.requestedBy, when].filter(Boolean).join(" ・ ");
+    card.appendChild(info);
+    const label = document.createElement("label");
+    label.textContent = "値（入力して承認すると " + secretPodPath(cfgSecrets.backend, r.name) + " に保存します）";
+    const input = document.createElement("textarea");
+    input.rows = 2;
+    input.placeholder = "トークン等";
+    card.append(label, input);
+    const row = document.createElement("div");
+    row.className = "schedrow";
+    const approve = document.createElement("button");
+    approve.type = "button";
+    approve.className = "primary";
+    approve.textContent = "承認して保存";
+    approve.onclick = async () => {
+      if (!input.value) {
+        secretsStatus("値を入力してください");
+        return;
+      }
+      const unlock = lockButton(approve, "保存中…");
+      if (!unlock) return;
+      try {
+        await api("/secret-requests/" + encodeURIComponent(r.name) + "/approve",
+          {method: "POST",
+           body: JSON.stringify({backend: cfgSecrets.backend, value: input.value})});
+        secretsStatus(r.name + " を登録しました");
+        await loadSecrets();
+      } catch (error) {
+        secretsStatus("登録に失敗: " + (error.message || error));
+      } finally {
+        unlock();
+      }
+    };
+    const reject = document.createElement("button");
+    reject.type = "button";
+    reject.className = "secondary";
+    reject.textContent = "却下";
+    reject.onclick = async () => {
+      if (!confirm("登録依頼「" + r.name + "」を却下しますか？")) return;
+      const unlock = lockButton(reject, "却下中…");
+      if (!unlock) return;
+      try {
+        await api("/secret-requests/" + encodeURIComponent(r.name)
+          + "?backend=" + encodeURIComponent(cfgSecrets.backend), {method: "DELETE"});
+        secretsStatus(r.name + " の依頼を却下しました");
+        await loadSecrets();
+      } catch (error) {
+        secretsStatus("却下に失敗: " + (error.message || error));
+      } finally {
+        unlock();
+      }
+    };
+    row.append(approve, reject);
+    card.append(row);
+    box.appendChild(card);
+  }
 }
 // --- /secret pod path ---
 function selectedSecretBackend() {
@@ -13755,8 +13963,13 @@ async function loadSecrets() {
   secretsStatus("");
   try {
     const backend = selectedSecretBackend();
-    const data = await api("/secrets" + (backend ? "?backend=" + encodeURIComponent(backend) : ""));
+    const qs = backend ? "?backend=" + encodeURIComponent(backend) : "";
+    const [data, requests] = await Promise.all([
+      api("/secrets" + qs),
+      api("/secret-requests" + qs),
+    ]);
     cfgSecrets = data;
+    cfgSecretRequests = requests.requests || [];
     secretEditing = null;
     renderSecretsPanel();
   } catch (error) {
@@ -13782,6 +13995,7 @@ function renderSecretsPanel() {
   hint.className = "muted";
   hint.textContent = "pod 内パス: " + cfgSecrets.podDir + "/<名前>";
   box.appendChild(hint);
+  renderSecretRequests();
   const q = cfgFilter("secrets");
   const items = (cfgSecrets.secrets || []).filter((s) => !q || s.name.toLowerCase().includes(q));
   if (!items.length) {
@@ -15689,6 +15903,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, list_secrets(
                     (query.get("backend") or [""])[0] or None))
                 return
+            if path == "/secret-requests":
+                self.send_payload(200, list_secret_requests(
+                    (query.get("backend") or [""])[0] or None))
+                return
             parts = path.strip("/").split("/")
             if len(parts) == 2 and parts[0] == "secrets":
                 self.send_payload(200, get_secret(
@@ -15859,6 +16077,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/secrets":
                 self.send_payload(200, create_secret(body or {}))
                 return
+            if path == "/secret-requests":
+                self.send_payload(200, create_secret_request(body or {}))
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) == 3 and parts[0] == "secret-requests" and parts[2] == "approve":
+                self.send_payload(200, approve_secret_request(parts[1], body or {}))
+                return
             if len(parts) == 3 and parts[0] == "pods" and parts[2] in ("start", "stop"):
                 self.send_payload(200, {"ok": True,
                                         "pod": pod_set_running(parts[1],
@@ -15957,6 +16182,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if len(parts) == 2 and parts[0] == "secrets":
                 self.send_payload(200, delete_secret(
+                    parts[1], (query.get("backend") or [""])[0] or None))
+                return
+            if len(parts) == 2 and parts[0] == "secret-requests":
+                self.send_payload(200, delete_secret_request(
                     parts[1], (query.get("backend") or [""])[0] or None))
                 return
             if len(parts) == 2 and parts[0] == "backends":

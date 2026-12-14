@@ -124,6 +124,86 @@ class SecretsBackendTest(unittest.TestCase):
         self.assertEqual(baton.get_secret("main", "A")["value"], "1")
 
 
+class SecretRequestTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.base = pathlib.Path(self.d.name) / "pods"
+        self.f = pathlib.Path(self.d.name) / "backends.json"
+        self.p_base = mock.patch.object(baton, "POD_PASSWORD_BASE", self.base)
+        self.p_file = mock.patch.object(baton, "BACKENDS_FILE", self.f)
+        self.p_base.start()
+        self.p_file.start()
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+
+    def tearDown(self):
+        self.p_base.stop()
+        self.p_file.stop()
+        self.d.cleanup()
+
+    def test_request_list_and_approve(self):
+        out = baton.create_secret_request(
+            {"backend": "main", "name": "GITHUB_TOKEN", "reason": "gh 用"})
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["updated"])
+        path = self.base / "main" / "secret-requests.json"
+        self.assertTrue(path.is_file())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        listed = baton.list_secret_requests("main")
+        self.assertEqual([r["name"] for r in listed["requests"]], ["GITHUB_TOKEN"])
+        self.assertEqual(listed["requests"][0]["reason"], "gh 用")
+        # 承認するとファイルができ、依頼は消える
+        out = baton.approve_secret_request("GITHUB_TOKEN", {"backend": "main", "value": "abc"})
+        self.assertEqual(out["podPath"], "/nfs/state/pods/main/secrets/GITHUB_TOKEN")
+        secret = self.base / "main" / "secrets" / "GITHUB_TOKEN"
+        self.assertEqual(secret.read_text(encoding="utf-8"), "abc")
+        self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o600)
+        self.assertEqual(baton.list_secret_requests("main")["requests"], [])
+
+    def test_request_is_idempotent(self):
+        baton.create_secret_request({"backend": "main", "name": "A", "reason": "1"})
+        out = baton.create_secret_request({"backend": "main", "name": "A", "reason": "2"})
+        self.assertTrue(out["updated"])
+        reqs = baton.list_secret_requests("main")["requests"]
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["reason"], "2")
+
+    def test_approve_without_request(self):
+        with self.assertRaises(baton.RelayError):
+            baton.approve_secret_request("NOPE", {"backend": "main", "value": "v"})
+
+    def test_reject(self):
+        baton.create_secret_request({"backend": "main", "name": "A"})
+        baton.delete_secret_request("A", "main")
+        self.assertEqual(baton.list_secret_requests("main")["requests"], [])
+        with self.assertRaises(baton.RelayError):
+            baton.delete_secret_request("A", "main")
+
+    def test_bad_request_names(self):
+        for bad in ("", "../x", "a/b", "a b", ".", "..", "x" * 129):
+            with self.assertRaises(baton.RelayError, msg=bad):
+                baton.create_secret_request({"backend": "main", "name": bad})
+
+    def test_direct_create_clears_request(self):
+        baton.create_secret_request({"backend": "main", "name": "A"})
+        baton.create_secret({"backend": "main", "name": "A", "value": "v"})
+        self.assertEqual(baton.list_secret_requests("main")["requests"], [])
+
+    def test_routes_wired(self):
+        self.assertIn('if path == "/secret-requests":', SOURCE)
+        self.assertIn("list_secret_requests(", SOURCE)
+        self.assertIn("create_secret_request(body or {})", SOURCE)
+        self.assertIn('parts[2] == "approve"', SOURCE)
+        self.assertIn("approve_secret_request(parts[1], body or {})", SOURCE)
+        self.assertIn("delete_secret_request(", SOURCE)
+
+    def test_gui_wired(self):
+        self.assertIn('id="cfg-secret-requests"', SOURCE)
+        self.assertIn("function renderSecretRequests()", SOURCE)
+        self.assertIn('"/secret-requests" + qs', SOURCE)
+        self.assertIn('"/approve"', SOURCE)
+        self.assertIn("承認して保存", SOURCE)
+
+
 class SecretsRouteTest(unittest.TestCase):
     def test_routes_wired(self):
         self.assertIn('if path == "/secrets":', SOURCE)

@@ -111,13 +111,62 @@ class CrudTest(unittest.TestCase):
                 self.assertTrue(mcp.do_put({"name": "A", "value": "x" * (64 * 1024 + 1)})["isError"])
 
 
+class RequestTest(unittest.TestCase):
+    def test_request_stored_for_gui(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td, "docs"), clear=False):
+                out = mcp.do_request({"name": "GITHUB_TOKEN", "reason": "gh 用"})
+                self.assertFalse(out["isError"])
+                path = Path(td) / "pods" / "docs" / "secret-requests.json"
+                self.assertTrue(path.is_file())
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(data[0]["name"], "GITHUB_TOKEN")
+                self.assertEqual(data[0]["reason"], "gh 用")
+                self.assertNotIn("value", data[0])
+                listing = mcp.do_list_requests({})
+                self.assertIn("GITHUB_TOKEN", listing["content"][0]["text"])
+
+    def test_request_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                mcp.do_request({"name": "A", "reason": "1"})
+                mcp.do_request({"name": "A", "reason": "2"})
+                path = Path(td) / "pods" / "docs" / "secret-requests.json"
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(len(data), 1)
+                self.assertEqual(data[0]["reason"], "2")
+
+    def test_put_clears_request(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                mcp.do_request({"name": "A"})
+                mcp.do_put({"name": "A", "value": "v"})
+                self.assertIn("ありません", mcp.do_list_requests({})["content"][0]["text"])
+
+    def test_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                for bad in ["", "../x", "a/b", "a b", ".", "..", "x" * 129]:
+                    self.assertTrue(mcp.do_request({"name": bad})["isError"], bad)
+                self.assertTrue(mcp.do_request({"name": "A", "reason": 1})["isError"])
+
+    def test_get_missing_hints_request(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                out = mcp.do_get({"name": "NOPE"})
+                self.assertTrue(out["isError"])
+                self.assertIn("request_secret", out["content"][0]["text"])
+
+
 class ProtocolTest(unittest.TestCase):
     def test_initialize_and_list(self):
         init = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(init["result"]["serverInfo"]["name"], "secrets")
         lst = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = [t["name"] for t in lst["result"]["tools"]]
-        self.assertEqual(names, ["list_secrets", "get_secret", "put_secret", "delete_secret"])
+        self.assertEqual(names, ["list_secrets", "get_secret", "put_secret",
+                                 "request_secret", "list_secret_requests", "delete_secret"])
         self.assertIsNone(mcp.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         unknown = mcp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                       "params": {"name": "nope", "arguments": {}}})

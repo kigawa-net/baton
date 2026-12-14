@@ -562,13 +562,16 @@ Service の NodePort は自動採番し、読み戻した URL と
 - 保存先は `~/.local/state/opencode/pods/<接続先>/secrets/<名前>`（`BATON_POD_PASSWORD_BASE` で変更可）。pod 内からは `/nfs/state/pods/<接続先>/secrets/<名前>` で読めます（pod は `/nfs/state` を共有マウント）。`main` はこのホスト上の同等パスです
 - ファイルはパーミッション `0600` で保存します。一覧には名前・サイズ・更新時刻だけを出し、値は返しません（一覧取得）。値の表示・コピーは行ごとの操作で取得します
 - 名前は英数・`_.-`（128文字まで）。値は64KBまで。同名の新規作成は拒否し、上書き・リネーム・削除は確認のうえ行います（リネームは GUI の編集欄）
+- エージェントからの登録依頼（MCP の `request_secret`）は「登録リクエスト」として上に出ます。値を入力して「承認して保存」で確定、不要なら「却下」で消せます（v0.10.227）。依頼には名前・理由・依頼時刻だけを保存し、値は含めません。同じ名前を GUI から直接追加したときは、承認待ちの依頼も自動で消えます
 - API: `GET /secrets?backend=`（一覧）、`GET /secrets/<名前>?backend=`（値の取得）、`POST /secrets`（`backend`, `name`, `value`）、`PATCH /secrets/<名前>`（`backend`, `value?`, `newName?`）、`DELETE /secrets/<名前>?backend=`
+- 登録リクエストの API: `GET /secret-requests?backend=`（一覧）、`POST /secret-requests`（`backend`, `name`, `reason?`, `requestedBy?`）、`POST /secret-requests/<名前>/approve`（`backend`, `value`。保存して依頼を消す）、`DELETE /secret-requests/<名前>?backend=`（却下）
 
 ### シークレットMCP（`mcp-secrets`、v0.10.226）
 
 エージェントからも同じシークレットを読み書きできる stdio MCP（stdlib のみ）。GUI の「シークレット」と保存先・検証規則は共通です。
 
 - ツール: `list_secrets`（一覧。値は返さない）、`get_secret`（値の取得）、`put_secret`（作成・上書き。`0600` で保存）、`delete_secret`
+- 値を知らないときは `request_secret`（`name`, `reason?`）で登録を依頼できます。依頼は GUI の「シークレット」に承認待ちとして出て、利用者が値を入れて承認すると保存されます。`list_secret_requests` で承認待ちを確認できます（v0.10.227）
 - `backend` を省略すると実行環境から接続先を自動判定します（pod 内は `XDG_STATE_HOME` が `/nfs/state/pods/<接続先>` なのでその pod。ホストは `main`）
 - このリポジトリの `opencode.json` に登録済みです。他のプロジェクトからも使うときは、設定画面の「MCPサーバー」で `local` / `python3 /home/kigawa/dev/kigawa-net/baton/mcp-secrets` を追加します（グローバルの `~/.config/opencode/opencode.json` に保存され、pod にも共有されます）
 - GUI で入れた値をエージェントに渡さず、名前だけ伝えて `get_secret` で読ませる使い方ができます。pod 内のファイルは `/nfs/state/pods/<接続先>/secrets/<名前>` です

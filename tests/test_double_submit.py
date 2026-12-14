@@ -53,7 +53,8 @@ class DoubleSubmitWiringTest(unittest.TestCase):
         code_lines = [line.strip() for line in SOURCE.splitlines()]
         # 接続先の保存・Pod作成ボタンも同じガードを使う（4 + 2）。
         # シークレットの取得・削除・保存・追加も同じガードを使う（+ 4）。
-        self.assertEqual(code_lines.count("if (!unlock) return;"), 10)
+        # 登録リクエストの承認・却下も同じガードを使う（+ 2）。
+        self.assertEqual(code_lines.count("if (!unlock) return;"), 12)
 
 
 if __name__ == "__main__":
