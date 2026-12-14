@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.227"
+VERSION = "0.10.228"
 HOME = Path.home()
 
 
@@ -7087,7 +7087,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
@@ -14528,6 +14528,24 @@ function updateLogBottomBtn() {
   if (!btn || !log) return;
   const show = logVisible()
     && logBottomAway(log.scrollHeight, log.scrollTop, log.clientHeight);
+  const total = (state.lastMessages || []).length;
+  const sid = state.current ? state.current.id : null;
+  if (state.bottomSeenFor !== sid) {
+    // セッションを切り替えた直後は、既存の発言数を新着として数えない。
+    state.bottomSeenFor = sid;
+    state.bottomMsgCount = total;
+  }
+  if (!show) {
+    // 最下部にいるときは「ここまで見た」を更新する。
+    state.bottomMsgCount = total;
+    btn.textContent = "⬇ 最新";
+    btn.title = "最新のメッセージの位置へ移動";
+  } else {
+    // 上を読んでいる間に増えた発言数を出す。
+    const added = Math.max(0, total - (state.bottomMsgCount || 0));
+    btn.textContent = added ? "⬇ 最新 (" + added + ")" : "⬇ 最新";
+    btn.title = added ? "新着 " + added + " 件を表示" : "最新のメッセージの位置へ移動";
+  }
   btn.classList.toggle("show", show);
   syncFindbar();
 }
