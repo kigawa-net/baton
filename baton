@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.247"
+VERSION = "0.10.248"
 HOME = Path.home()
 
 
@@ -14331,7 +14331,8 @@ function closeFiles() {
   focusComposer();
 }
 $("settings").onclick = openConfig;
-$("usage-badge").onclick = openConfig;
+// 利用上限バッジは、その詳細（利用状況タブ）を開く。
+$("usage-badge").onclick = () => openConfig("usage");
 $("notify").onclick = toggleNotify;
 document.getElementById("moremenu").addEventListener("click", (event) => {
   if (event.target && event.target.closest && event.target.closest("button")) {
