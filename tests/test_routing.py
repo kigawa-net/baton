@@ -1216,6 +1216,43 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
     def test_clear_limits_when_nothing_recorded(self):
         self.assertEqual(baton.clear_limits()["cleared"], [])
 
+    def test_repeated_scan_keeps_the_same_deadline(self):
+        # 会話を開くたびに /messages の走査で同じ文面を読む。期限が now 起点で
+        # 延びると、開いている間ずっと「上限中」から抜けられない。
+        created = int(time.time() * 1000) - 60_000
+        msg = {"type": "assistant",
+               "model": {"providerID": "opencode-go", "id": "muse-spark-1.3-contributor"},
+               "error": {"type": "provider.go-limit", "message": self.MONTHLY},
+               "time": {"created": created}}
+        self.assertTrue(baton.note_limit_error(msg))
+        first = baton.limit_until("opencode-go", "muse-spark-1.3-contributor")
+        self.assertTrue(baton.note_limit_error(msg))
+        second = baton.limit_until("opencode-go", "muse-spark-1.3-contributor")
+        self.assertEqual(first, second)
+        # 起点は観測時刻なので、1分前の文面なら残りは約9分。
+        self.assertLess(first - int(time.time() * 1000), 10 * 60 * 1000)
+        self.assertGreater(first - int(time.time() * 1000), 8 * 60 * 1000)
+
+    def test_old_monthly_message_no_longer_blocks(self):
+        created = int(time.time() * 1000) - 30 * 60_000
+        msg = {"type": "assistant",
+               "model": {"providerID": "opencode-go", "id": "muse-spark-1.3-contributor"},
+               "error": {"type": "provider.go-limit", "message": self.MONTHLY},
+               "time": {"created": created}}
+        self.assertTrue(baton.note_limit_error(msg))
+        self.assertFalse(baton.is_model_limited("opencode-go",
+                                                "muse-spark-1.3-contributor"))
+
+    def test_half_hour_old_weekly_message_still_blocks(self):
+        created = int(time.time() * 1000) - 30 * 60_000
+        msg = {"type": "assistant", "model": {"providerID": "p1", "id": "m1"},
+               "error": {"type": "provider.quota", "message": "quota exhausted"},
+               "time": {"created": created}}
+        self.assertTrue(baton.note_limit_error(msg))
+        remaining = self._remaining("p1", "m1")
+        self.assertGreater(remaining, 5 * 3600 * 1000)
+        self.assertLess(remaining, 6 * 3600 * 1000)
+
 
 if __name__ == "__main__":
     unittest.main()
