@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.237"
+VERSION = "0.10.238"
 HOME = Path.home()
 
 
@@ -10728,6 +10728,7 @@ function renderAttachments(box, message) {
       request: r,
     });
   }
+  if (!items.length) items.push({key: "__empty", sig: "empty"});
   // 差分更新：変わっていない発言の要素は使い回す（動画の再生継続・入力保持・チラつき防止）。
   // キーのない要素（読み込み表示など）は今回の描画で置き換える。
   const old = new Map();
@@ -10763,6 +10764,12 @@ function renderAttachments(box, message) {
         stop.title = "実行中の操作を停止";
         stop.onclick = stopSession;
         el.appendChild(stop);
+      } else if (item.key === "__empty") {
+        el = document.createElement("div");
+        el.className = "empty chat-empty";
+        const text = document.createElement("div");
+        text.textContent = "まだ発言がありません。下の入力欄から送信してください。";
+        el.appendChild(text);
       } else if (item.key.startsWith("__sreq:")) {
         el = buildSecretRequestMessage(item.request);
       } else {
