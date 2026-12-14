@@ -127,6 +127,22 @@ class RequestTest(unittest.TestCase):
                 listing = mcp.do_list_requests({})
                 self.assertIn("GITHUB_TOKEN", listing["content"][0]["text"])
 
+    def test_request_records_project_dir(self):
+        # GUI が該当プロジェクトの会話にだけ出すため、cwd を依頼に残す。
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td, "docs"), clear=False):
+                with mock.patch.object(mcp.os, "getcwd", return_value="/home/kigawa/dev/x/"):
+                    mcp.do_request({"name": "A"})
+                path = Path(td) / "pods" / "docs" / "secret-requests.json"
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(data[0]["directory"], "/home/kigawa/dev/x")
+                # cwd が不明な / のときは保存しない
+                with mock.patch.object(mcp.os, "getcwd", return_value="/"):
+                    mcp.do_request({"name": "B"})
+                data = json.loads(path.read_text(encoding="utf-8"))
+                by_name = {item["name"]: item for item in data}
+                self.assertNotIn("directory", by_name["B"])
+
     def test_request_is_idempotent(self):
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.dict(os.environ, pod_env(td), clear=False):

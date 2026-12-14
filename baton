@@ -624,6 +624,8 @@ def delete_secret(name, backend=None):
 # エージェントは値を知らないまま「この名前のシークレットが必要」と依頼できる。
 # 依頼は secret-requests.json に溜め、GUI の「シークレット」に承認待ちとして出る。
 SECRET_REQUEST_REASON_MAX = 1000
+# 依頼したプロジェクトのディレクトリ。会話への表示をそのプロジェクトに限るために使う。
+SECRET_REQUEST_DIR_MAX = 500
 
 
 def secret_requests_path(short):
@@ -653,10 +655,13 @@ def _read_secret_requests(short):
             continue
         reason = item.get("reason")
         by = item.get("requestedBy")
+        directory = item.get("directory")
         out.append({
             "name": name,
             "reason": reason[:SECRET_REQUEST_REASON_MAX] if isinstance(reason, str) else "",
             "requestedBy": by[:200] if isinstance(by, str) else "",
+            "directory": directory[:SECRET_REQUEST_DIR_MAX]
+            if isinstance(directory, str) and directory.startswith("/") else "",
             "requestedAt": int(item.get("requestedAt") or 0),
         })
     return out
@@ -695,6 +700,11 @@ def create_secret_request(body):
     reason = (reason or "").strip()[:SECRET_REQUEST_REASON_MAX]
     by = body.get("requestedBy")
     by = by[:200] if isinstance(by, str) else ""
+    directory = body.get("directory")
+    if isinstance(directory, str) and directory.startswith("/"):
+        directory = directory.rstrip("/")[:SECRET_REQUEST_DIR_MAX] or "/"
+    else:
+        directory = ""
     if (secret_base_dir(short) / key).is_file():
         # 既にあるものは依頼にしない（GUI の編集・MCP の put_secret で更新する）。
         return {"ok": True, "alreadyExists": True, "backend": short,
@@ -704,9 +714,12 @@ def create_secret_request(body):
     for item in items:
         if item["name"] == key:
             item.update({"reason": reason, "requestedBy": by, "requestedAt": now})
+            if directory:
+                item["directory"] = directory
             _write_secret_requests(short, items)
             return {"ok": True, "updated": True, "backend": short, "request": item}
-    item = {"name": key, "reason": reason, "requestedBy": by, "requestedAt": now}
+    item = {"name": key, "reason": reason, "requestedBy": by,
+            "directory": directory, "requestedAt": now}
     items.append(item)
     items.sort(key=lambda entry: entry["name"])
     _write_secret_requests(short, items)
@@ -10497,8 +10510,10 @@ function renderMessages(messages, opts) {
   // 回答待ちの質問がある間は実行中バナーを出さない（/active は質問待ちでも載るため）。
   const pendingNow = hasPendingQuestion(messages);
   const active = !!(state.current && isActiveNow(state.current) && !pendingNow);
+  // 依頼は、それを依頼した接続先・プロジェクトの会話にだけ出す（無関係な会話には出さない）。
+  const sreqs = visibleSecretRequests(secretRequestsAll, state.current);
   const sig = messagesSig(messages, active, state.messageLimit)
-    + "|sreq:" + (secretRequestsAll || [])
+    + "|sreq:" + sreqs
       .map((r) => secretRequestKey(r) + "@" + (r.requestedAt || 0) + ":" + (r.reason || ""))
       .join("|");
   const contentSig = messagesContentSig(messages);
@@ -10700,8 +10715,8 @@ function renderAttachments(box, message) {
     if (qgroup) mi += qgroup.length - 1;
   }
   if (state.current && isActiveNow(state.current) && !hasPendingQuestion(messages)) items.push({key: "__running", sig: "run"});
-  // 承認待ちのシークレット依頼は、会話の末尾にメッセージとして並べる。
-  for (const r of secretRequestsAll || []) {
+  // 承認待ちのシークレット依頼は、この会話に関係するものだけ末尾にメッセージとして並べる。
+  for (const r of sreqs) {
     items.push({
       key: "__sreq:" + secretRequestKey(r),
       sig: "sreq:" + (r.requestedAt || 0) + ":" + (r.reason || ""),
@@ -14449,6 +14464,19 @@ function secretsStatus(text) {
 function secretPodPath(short, name) {
   return "/nfs/state/pods/" + short + "/secrets/" + name;
 }
+// 依頼をどの会話に出すか。別の接続先（pod）や別プロジェクトの会話には出さない。
+// 依頼にディレクトリが無い（古い依頼・GUI から作成）ときは、同じ接続先の会話にだけ出す。
+function secretRequestVisible(item, session) {
+  if (!item || !session) return false;
+  if (session.backend && item.backend && item.backend !== session.backend) return false;
+  const dir = String(item.directory || "").replace(/\/+$/, "");
+  if (!dir) return true;
+  const target = String(session.directory || "").replace(/\/+$/, "");
+  return !!target && target === dir;
+}
+function visibleSecretRequests(items, session) {
+  return (items || []).filter((item) => secretRequestVisible(item, session));
+}
 function renderSecretRequests() {
   const box = $("cfg-secret-requests");
   if (!box) return;
@@ -17249,6 +17277,7 @@ class Handler(BaseHTTPRequestHandler):
             "title": session.get("title") or "",
             "projectID": session.get("projectID"),
             "directory": location.get("directory"),
+            "backend": session.get("backend"),
             "created": times.get("created"),
             "updated": times.get("updated"),
             "viewed": times.get("viewed"),

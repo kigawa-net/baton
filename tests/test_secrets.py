@@ -194,6 +194,22 @@ class SecretRequestTest(unittest.TestCase):
         self.assertTrue(out["alreadyExists"])
         self.assertEqual(baton.list_secret_requests("main")["requests"], [])
 
+    def test_request_directory_recorded(self):
+        # 依頼元のディレクトリを保存し、会話への表示を絞り込めるようにする。
+        out = baton.create_secret_request(
+            {"backend": "main", "name": "A", "directory": "/home/kigawa/dev/x/"})
+        self.assertEqual(out["request"]["directory"], "/home/kigawa/dev/x")
+        self.assertEqual(baton.list_secret_requests("main")["requests"][0]["directory"],
+                         "/home/kigawa/dev/x")
+        # 更新でディレクトリ指定が無ければ、記録済みの値を残す。
+        baton.create_secret_request({"backend": "main", "name": "A", "reason": "r"})
+        self.assertEqual(baton.list_secret_requests("main")["requests"][0]["directory"],
+                         "/home/kigawa/dev/x")
+        # 相対パスは保存しない
+        baton.create_secret_request({"backend": "main", "name": "B", "directory": "rel"})
+        reqs = {r["name"]: r for r in baton.list_secret_requests("main")["requests"]}
+        self.assertEqual(reqs["B"]["directory"], "")
+
     def test_routes_wired(self):
         self.assertIn('if path == "/secret-requests":', SOURCE)
         self.assertIn("list_secret_requests(", SOURCE)
@@ -227,6 +243,12 @@ class SecretRequestTest(unittest.TestCase):
         self.assertIn(".msg.sreqmsg {", SOURCE)
         # 上部の固定バナーは廃止（会話の中に出す）。
         self.assertNotIn('id="secret-request-banner"', SOURCE)
+
+    def test_chat_message_scoped_to_session(self):
+        # 無関係なセッションには依頼のカードを出さない（接続先とプロジェクトで絞る）。
+        self.assertIn("function secretRequestVisible(", SOURCE)
+        self.assertIn("visibleSecretRequests(secretRequestsAll, state.current)", SOURCE)
+        self.assertIn('"backend": session.get("backend")', SOURCE)
 
 
 class SecretsRouteTest(unittest.TestCase):
@@ -266,6 +288,17 @@ check("pod-path-main", secretPodPath("main", "A"), "/nfs/state/pods/main/secrets
 check("tab-text", secretRequestTabText(0), "シークレット");
 check("tab-text-2", secretRequestTabText(2), "シークレット（2）");
 check("sreq-key", secretRequestKey({backend: "docs", name: "A"}), "docs/A");
+check("sreq-other-backend", secretRequestVisible(
+  {backend: "docs", name: "A"}, {backend: "main", directory: "/w"}), false);
+check("sreq-same-backend-no-dir", secretRequestVisible(
+  {backend: "docs", name: "A"}, {backend: "docs", directory: "/w"}), true);
+check("sreq-dir-match", secretRequestVisible(
+  {backend: "docs", directory: "/w/x", name: "A"}, {backend: "docs", directory: "/w/x/"}), true);
+check("sreq-dir-other", secretRequestVisible(
+  {backend: "docs", directory: "/w/x", name: "A"}, {backend: "docs", directory: "/w/y"}), false);
+check("sreq-single-backend", secretRequestVisible(
+  {backend: "main", directory: "/w/x", name: "A"}, {directory: "/w/x/"}), true);
+check("sreq-no-session", secretRequestVisible({backend: "main", name: "A"}, null), false);
 console.log("secrets-js OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
