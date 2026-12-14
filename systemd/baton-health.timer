@@ -1,0 +1,10 @@
+[Unit]
+Description=baton health check を15分ごとに実行
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+Unit=baton-health.service
+
+[Install]
+WantedBy=timers.target

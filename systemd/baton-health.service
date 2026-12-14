@@ -1,0 +1,8 @@
+[Unit]
+Description=baton health check (/health と版の確認)
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 @REPO@/scripts/health.py
+# 失敗すると systemctl --user --failed に出る。ログは journal に残る。

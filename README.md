@@ -219,6 +219,32 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `POST` | `/sessions/{id}/interrupt` | 実行中の操作を停止 |
 | `POST` | `/update/check` | 更新チェック（更新があればインストールして再起動） |
 
+## 稼働確認（v0.10.234）
+
+`scripts/health.py` が `/health` を叩いて、動いている版とこのリポジトリの版を比べます。
+baton は既定で 127.0.0.1 だけを待ち受けるため、確認は baton を動かしているホストで行います。
+
+```bash
+python3 scripts/health.py                 # 設定の host/port を見る
+python3 scripts/health.py --json          # 機械向け
+python3 scripts/health.py --strict        # opencode に繋がらないときも失敗にする
+```
+
+| 終了コード | 意味 |
+| --- | --- |
+| 0 | 正常（opencode に繋がらないときは警告だけ） |
+| 1 | 応答がない・応答が壊れている（opencode の異常時は `--strict` で 1） |
+| 2 | 版がずれている（自動更新待ち、または更新後の再起動待ち） |
+
+15分ごとの確認は systemd のタイマーで行います。`install.sh` がユニットを置くので、次で有効にします。
+
+```bash
+systemctl --user enable --now baton-health.timer
+systemctl --user list-timers baton-health.timer
+systemctl --user --failed            # 失敗があれば出る
+journalctl --user -u baton-health -n 20
+```
+
 ## 自動アップデート（v0.7.0）
 
 Baton は `main` ブランチの更新を定期的に取り込んで自分を更新します。
