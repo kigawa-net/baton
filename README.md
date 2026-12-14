@@ -221,6 +221,32 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `POST` | `/sessions/{id}/interrupt` | 実行中の操作を停止 |
 | `POST` | `/update/check` | 更新チェック（更新があればインストールして再起動） |
 
+## 稼働確認（v0.10.234）
+
+`scripts/health.py` が `/health` を叩いて、動いている版とこのリポジトリの版を比べます。
+baton は既定で 127.0.0.1 だけを待ち受けるため、確認は baton を動かしているホストで行います。
+
+```bash
+python3 scripts/health.py                 # 設定の host/port を見る
+python3 scripts/health.py --json          # 機械向け
+python3 scripts/health.py --strict        # opencode に繋がらないときも失敗にする
+```
+
+| 終了コード | 意味 |
+| --- | --- |
+| 0 | 正常（opencode に繋がらないときは警告だけ） |
+| 1 | 応答がない・応答が壊れている（opencode の異常時は `--strict` で 1） |
+| 2 | 版がずれている（自動更新待ち、または更新後の再起動待ち） |
+
+15分ごとの確認は systemd のタイマーで行います。`install.sh` がユニットを置くので、次で有効にします。
+
+```bash
+systemctl --user enable --now baton-health.timer
+systemctl --user list-timers baton-health.timer
+systemctl --user --failed            # 失敗があれば出る
+journalctl --user -u baton-health -n 20
+```
+
 ## 自動アップデート（v0.7.0）
 
 Baton は `main` ブランチの更新を定期的に取り込んで自分を更新します。
@@ -608,7 +634,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 - 名前は英数・`_.-`（128文字まで）。値は64KBまで。同名の新規作成は拒否し、上書き・リネーム・削除は確認のうえ行います（リネームは GUI の編集欄）
 - エージェントからの登録依頼（MCP の `request_secret`）は「登録リクエスト」として上に出ます。値を入力して「承認して保存」で確定、不要なら「却下」で消せます（v0.10.227）。依頼には名前・理由・依頼時刻だけを保存し、値は含めません。同じ名前を GUI から直接追加したときは、承認待ちの依頼も自動で消えます
 - 承認待ちがあると、ヘッダーの「⚙ 設定」に件数の赤バッジが出て、「シークレット」タブにも件数が付きます（全接続先の合計。30秒ごとに更新、v0.10.230）。設定を開かなくても依頼に気づけます
-- 承認待ちは会話の末尾にも「シークレットの登録依頼」というメッセージ（カード）で出て、その場で値を入れて「承認して保存」または「却下」できます（値の入力中も自動更新で消えません。却下は確認ダイアログなしですぐ行います。v0.10.234）。カードは依頼した接続先・プロジェクトの会話にだけ出し、無関係なセッションには出しません（依頼には依頼元のディレクトリを保存します。v0.10.235）
+- 承認待ちは会話の末尾にも「シークレットの登録依頼」というメッセージ（カード）で出て、その場で値を入れて「承認して保存」または「却下」できます（値の入力中も自動更新で消えません。却下は確認ダイアログなしですぐ行います。v0.10.234）。カードは依頼した接続先・プロジェクトの会話にだけ出し、無関係なセッションには出しません（依頼には依頼元のディレクトリを保存します。v0.10.237）
 - API: `GET /secrets?backend=`（一覧）、`GET /secrets/<名前>?backend=`（値の取得）、`POST /secrets`（`backend`, `name`, `value`）、`PATCH /secrets/<名前>`（`backend`, `value?`, `newName?`）、`DELETE /secrets/<名前>?backend=`
 - 登録リクエストの API: `GET /secret-requests?backend=`（一覧）、`POST /secret-requests`（`backend`, `name`, `reason?`, `requestedBy?`）、`POST /secret-requests/<名前>/approve`（`backend`, `value`。保存して依頼を消す）、`DELETE /secret-requests/<名前>?backend=`（却下）
 
@@ -617,7 +643,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 エージェントからも同じシークレットを読み書きできる stdio MCP（stdlib のみ）。GUI の「シークレット」と保存先・検証規則は共通です。
 
 - ツール: `list_secrets`（一覧。値は返さない）、`get_secret`（値の取得）、`put_secret`（作成・上書き。`0600` で保存）、`delete_secret`
-- 値を知らないときは `request_secret`（`name`, `reason?`）で登録を依頼できます。依頼は GUI の「シークレット」に承認待ちとして出て、利用者が値を入れて承認すると保存されます。`list_secret_requests` で承認待ちを確認できます（v0.10.227）。依頼したプロジェクトのディレクトリも記録し、会話のカードは同じプロジェクトのセッションにだけ出ます（v0.10.235）
+- 値を知らないときは `request_secret`（`name`, `reason?`）で登録を依頼できます。依頼は GUI の「シークレット」に承認待ちとして出て、利用者が値を入れて承認すると保存されます。`list_secret_requests` で承認待ちを確認できます（v0.10.227）。依頼したプロジェクトのディレクトリも記録し、会話のカードは同じプロジェクトのセッションにだけ出ます（v0.10.237）
 - `list_secrets` は承認待ちの依頼も「(承認待ち: 理由)」付きで返し、`get_secret` は承認待ちならその旨を返します。既に登録済みの名前を `request_secret` しても依頼は作らず「既に登録済み」と返します（v0.10.231）
 - `backend` を省略すると実行環境から接続先を自動判定します（pod 内は `XDG_STATE_HOME` が `/nfs/state/pods/<接続先>` なのでその pod。ホストは `main`）
 - このリポジトリの `opencode.json` に登録済みです。他のプロジェクトからも使うときは、設定画面の「MCPサーバー」で `local` / `python3 /home/kigawa/dev/kigawa-net/baton/mcp-secrets` を追加します（グローバルの `~/.config/opencode/opencode.json` に保存され、pod にも共有されます）

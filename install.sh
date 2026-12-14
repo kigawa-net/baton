@@ -12,6 +12,12 @@ mkdir -p "$bin_dir" "$config_dir" "$unit_dir"
 install -m 0755 "$repo/baton" "$bin_dir/baton"
 install -m 0644 "$repo/systemd/baton.service" "$unit_dir/baton.service"
 
+# 稼働確認（/health と版の比較）。リポジトリの位置を焼き込んで置く。
+sed "s#@REPO@#$repo#g" "$repo/systemd/baton-health.service" \
+  > "$unit_dir/baton-health.service"
+chmod 0644 "$unit_dir/baton-health.service"
+install -m 0644 "$repo/systemd/baton-health.timer" "$unit_dir/baton-health.timer"
+
 if [ ! -f "$config_dir/baton.json" ]; then
   if [ -f "$HOME/.config/opencode/promptd.json" ]; then
     cp "$HOME/.config/opencode/promptd.json" "$config_dir/baton.json"
@@ -36,9 +42,13 @@ installed:
   $config_dir/baton.json
   $config_dir/shortcuts.json
   $unit_dir/baton.service
+  $unit_dir/baton-health.service
+  $unit_dir/baton-health.timer
 
 next:
   systemctl --user daemon-reload
   systemctl --user enable --now baton
+  systemctl --user enable --now baton-health.timer
   journalctl --user -u baton -f
+  python3 $repo/scripts/health.py
 EOF
