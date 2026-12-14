@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.244"
+VERSION = "0.10.245"
 HOME = Path.home()
 
 
@@ -1864,10 +1864,13 @@ def opencode_usage_limits():
 #   - 失敗メッセージ（usage limit / quota）→ 失敗したモデルまたはプロバイダ
 LIMIT_STATE_TTL = 60  # 秒。usage/limits を取り直す間隔
 LIMIT_DEFAULT_MS = 6 * 3600 * 1000  # 解除時刻が読めないときの既定（6時間）
-# 月次の上限は Extra Usage を有効にすると即座に解除されるので、6時間の推測で
-# 止めると解除後もモデルを選べないままになる。短く見張って次の送信で試す。
-LIMIT_MONTHLY_GUESS_MS = 10 * 60 * 1000
+# 月次の上限は Extra Usage を有効にすれば解除されるが、実際は月の上限が
+# 続くことが多い。解除後すぐ再発するたびに推測を延ばし、「自動復帰→429→
+# 赤いエラー」を繰り返さないようにする（1時間 → 6時間 → 24時間）。
+LIMIT_MONTHLY_LADDER_MS = (1 * 3600 * 1000, 6 * 3600 * 1000, 24 * 3600 * 1000)
+LIMIT_MONTHLY_GUESS_MS = LIMIT_MONTHLY_LADDER_MS[0]
 LIMIT_MONTHLY_MARKERS = ("monthly", "extra usage")
+LIMIT_STRIKE_WINDOW_MS = 24 * 3600 * 1000  # これ以内の再発は同じ制限とみなす
 LIMIT_RESET_RE = re.compile(r"resets at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z?)", re.IGNORECASE)
 LIMIT_ERROR_TYPES = {
     "provider.quota", "provider.go-limit", "provider.free-limit",
@@ -2136,11 +2139,16 @@ def _switch_if_preferred(session_id):
             "reason": "preferred", "retryAt": 0, "retryAfterMs": 0}
 
 
-def limit_guess_ms(text):
-    """解除時刻が読めない文面で、どのくらい避けるか（推測）。"""
+def limit_guess_ms(text, strikes=0):
+    """解除時刻が読めない文面で、どのくらい避けるか（推測）。
+
+    strikes は同じ制限が続けて再発した回数（0 始まり）。月次は再発するほど
+    長く避ける（毎回短く戻すと、自動復帰と 429 を繰り返してしまう）。
+    """
     lowered = str(text or "").lower()
     if any(marker in lowered for marker in LIMIT_MONTHLY_MARKERS):
-        return LIMIT_MONTHLY_GUESS_MS
+        step = max(0, min(int(strikes or 0), len(LIMIT_MONTHLY_LADDER_MS) - 1))
+        return LIMIT_MONTHLY_LADDER_MS[step]
     return LIMIT_DEFAULT_MS
 
 
@@ -2172,7 +2180,7 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
         if now - observed > LIMIT_MESSAGE_STALE_MS:
             return False  # 古い推測で今の状態を上書きしない
     # 履歴の走査は同じ文面を何度も読む。期限を now 起点にすると、会話を
-    # 開いている間ずっと「10分後」に延び続けて解除されない。推測の起点は
+    # 開いている間ずっと期限が延び続けて解除されない。推測の起点は
     # 観測時刻にする（同じ文面なら何度読んでも同じ期限になる）。
     base = min(observed, now) if observed else now
     if "rate limit" in lowered and "usage limit" not in lowered:
@@ -2190,6 +2198,16 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
                 _limit_state["models"][key] = until
         else:
             # 週次上限はプラン単位なので、プロバイダ全体を避ける。
+            strikes = _limit_state.setdefault("strikes", {})
+            previous = strikes.get(provider_id) or {}
+            previous_at = int(previous.get("at") or 0)
+            # 同じ文面を走査し直しただけ（base が同じ）では数えない。
+            repeated = bool(previous_at) and base > previous_at \
+                and base - previous_at <= LIMIT_STRIKE_WINDOW_MS
+            if not explicit:
+                count = int(previous.get("n") or 0) if repeated else 0
+                until = base + limit_guess_ms(text, count)
+                strikes[provider_id] = {"n": count + 1, "at": base}
             if until > _limit_state["providers"].get(provider_id, 0):
                 _limit_state["providers"][provider_id] = until
                 if not explicit:
@@ -2272,6 +2290,11 @@ def clear_limits(provider_id="", model_id=""):
             model_keys = list(_limit_state["models"])
         cleared = [key for key in provider_keys if _limit_state["providers"].pop(key, 0)]
         cleared += [key for key in model_keys if _limit_state["models"].pop(key, 0)]
+        strikes = _limit_state.setdefault("strikes", {})
+        if provider_id:
+            strikes.pop(provider_id, None)
+        else:
+            strikes.clear()
     if cleared:
         save_routing_state()
         print(f"baton limit: cleared {cleared}", file=sys.stderr)
@@ -4148,12 +4171,16 @@ def save_routing_state():
         with LIMIT_LOCK:
             providers = dict(_limit_state["providers"])
             models = dict(_limit_state["models"])
+            strikes = {key: dict(value) for key, value in
+                       (_limit_state.get("strikes") or {}).items()
+                       if isinstance(value, dict)}
             cache = {"at": _limit_cache["at"], "limits": _limit_cache["limits"]}
         with AUTO_RETURN_LOCK:
             auto_return = {sid: dict(value) for sid, value in AUTO_RETURN.items()}
         with AVOID_LOCK:
             avoid = dict(_avoid_until)
         raw = json.dumps({"version": 1, "providers": providers, "models": models,
+                          "strikes": strikes,
                           "auto_return": auto_return, "avoid": avoid,
                           "limits_cache": cache}, ensure_ascii=False)
     except (TypeError, ValueError) as error:
@@ -4190,6 +4217,17 @@ def load_routing_state():
             for key, value in (data.get("models") or {}).items():
                 if isinstance(value, (int, float)) and value > now_ms:
                     _limit_state["models"][key] = int(value)
+            strikes = _limit_state.setdefault("strikes", {})
+            for key, value in (data.get("strikes") or {}).items():
+                if not isinstance(value, dict):
+                    continue
+                at = value.get("at")
+                count = value.get("n")
+                if not isinstance(at, (int, float)) or not isinstance(count, (int, float)):
+                    continue
+                if now_ms - int(at) > LIMIT_STRIKE_WINDOW_MS:
+                    continue  # 古い「再発」は数えない
+                strikes[key] = {"n": int(count), "at": int(at)}
             cache = data.get("limits_cache") or {}
             if isinstance(cache.get("limits"), dict):
                 _limit_cache["at"] = float(cache.get("at") or 0)
