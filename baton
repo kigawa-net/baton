@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.229"
+VERSION = "0.10.230"
 HOME = Path.home()
 
 
@@ -6146,6 +6146,7 @@ INDEX_HTML = r"""<!doctype html>
   .brand { padding:12px 14px; font-weight:700; color:var(--accent); display:flex; justify-content:space-between; align-items:center; }
   .brand-right { display:flex; align-items:center; gap:8px; min-width:0; }
   .usagebadge { background:var(--input); color:var(--muted); border:1px solid var(--line); border-radius:10px; padding:1px 7px; font-size:11px; font-weight:600; line-height:1.5; }
+  .sreqbadge { margin-left:6px; min-width:16px; padding:0 5px; border-radius:999px; background:var(--danger); color:var(--bg); font-size:11px; font-weight:700; line-height:16px; text-align:center; display:inline-block; }
   .usagebadge:hover { color:var(--fg); }
   .usagebadge.limited { color:var(--danger); border-color:var(--danger); }
   .brand .online { color:var(--accent); }
@@ -13911,6 +13912,8 @@ $("cfg-pod-create").onclick = createPodFromPanel;
 let cfgSecrets = null;   // {backend, backends, dir, podDir, secrets: [...]}
 let cfgSecretRequests = [];   // [{name, reason, requestedBy, requestedAt}]
 let secretEditing = null;
+let secretRequestCount = 0;   // 全接続先の承認待ち件数（設定ボタンのバッジ）
+let secretRequestFetching = false;
 function secretsStatus(text) {
   const el = $("cfg-secrets-status");
   if (el) el.textContent = text || "";
@@ -14003,6 +14006,52 @@ function renderSecretRequests() {
     box.appendChild(card);
   }
 }
+function secretRequestTabText(count) {
+  return count > 0 ? "シークレット（" + count + "）" : "シークレット";
+}
+async function refreshSecretRequestBadge() {
+  if (secretRequestFetching) return;
+  secretRequestFetching = true;
+  try {
+    const first = await api("/secret-requests");
+    let total = (first.requests || []).length;
+    for (const name of first.backends || []) {
+      if (name === first.backend) continue;
+      try {
+        const data = await api("/secret-requests?backend=" + encodeURIComponent(name));
+        total += (data.requests || []).length;
+      } catch (error) {
+        // 1つの接続先が落ちていても、他は数える。
+      }
+    }
+    secretRequestCount = total;
+    renderSecretRequestBadge();
+  } catch (error) {
+    // 取得できないときは前回のバッジを保つ（点滅させない）。
+  } finally {
+    secretRequestFetching = false;
+  }
+}
+function renderSecretRequestBadge() {
+  const btn = $("settings");
+  if (btn) {
+    let badge = btn.querySelector(".sreqbadge");
+    if (!secretRequestCount) {
+      if (badge) badge.remove();
+      btn.title = "設定";
+    } else {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "sreqbadge";
+        btn.appendChild(badge);
+      }
+      badge.textContent = String(secretRequestCount);
+      btn.title = "設定（シークレットの登録依頼 " + secretRequestCount + " 件）";
+    }
+  }
+  const tab = document.querySelector('.cfgtab[data-tab="secrets"]');
+  if (tab) tab.textContent = secretRequestTabText(secretRequestCount);
+}
 // --- /secret pod path ---
 function selectedSecretBackend() {
   const el = $("cfg-secrets-backend");
@@ -14022,6 +14071,7 @@ async function loadSecrets() {
     cfgSecretRequests = requests.requests || [];
     secretEditing = null;
     renderSecretsPanel();
+    refreshSecretRequestBadge();
   } catch (error) {
     box.textContent = "読み込みに失敗: " + (error.message || error);
     box.className = "muted";
@@ -15448,6 +15498,8 @@ $("text").addEventListener("keydown", (event) => {
   setInterval(() => { if (!document.hidden) loadUsageBadge(); }, 300000);
   checkClientVersion();
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
+  refreshSecretRequestBadge();
+  setInterval(() => { if (!document.hidden) refreshSecretRequestBadge(); }, 30000);
 })();
 </script>
 </body>

@@ -564,6 +564,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 - ファイルはパーミッション `0600` で保存します。一覧には名前・サイズ・更新時刻だけを出し、値は返しません（一覧取得）。値の表示・コピーは行ごとの操作で取得します
 - 名前は英数・`_.-`（128文字まで）。値は64KBまで。同名の新規作成は拒否し、上書き・リネーム・削除は確認のうえ行います（リネームは GUI の編集欄）
 - エージェントからの登録依頼（MCP の `request_secret`）は「登録リクエスト」として上に出ます。値を入力して「承認して保存」で確定、不要なら「却下」で消せます（v0.10.227）。依頼には名前・理由・依頼時刻だけを保存し、値は含めません。同じ名前を GUI から直接追加したときは、承認待ちの依頼も自動で消えます
+- 承認待ちがあると、ヘッダーの「⚙ 設定」に件数の赤バッジが出て、「シークレット」タブにも件数が付きます（全接続先の合計。30秒ごとに更新、v0.10.230）。設定を開かなくても依頼に気づけます
 - API: `GET /secrets?backend=`（一覧）、`GET /secrets/<名前>?backend=`（値の取得）、`POST /secrets`（`backend`, `name`, `value`）、`PATCH /secrets/<名前>`（`backend`, `value?`, `newName?`）、`DELETE /secrets/<名前>?backend=`
 - 登録リクエストの API: `GET /secret-requests?backend=`（一覧）、`POST /secret-requests`（`backend`, `name`, `reason?`, `requestedBy?`）、`POST /secret-requests/<名前>/approve`（`backend`, `value`。保存して依頼を消す）、`DELETE /secret-requests/<名前>?backend=`（却下）
 

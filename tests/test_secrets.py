@@ -203,6 +203,14 @@ class SecretRequestTest(unittest.TestCase):
         self.assertIn('"/approve"', SOURCE)
         self.assertIn("承認して保存", SOURCE)
 
+    def test_badge_wired(self):
+        # 承認待ちは設定ボタンとタブに件数で出す（開かなくても気づける）。
+        self.assertIn(".sreqbadge", SOURCE)
+        self.assertIn("function refreshSecretRequestBadge()", SOURCE)
+        self.assertIn("function secretRequestTabText(", SOURCE)
+        self.assertIn("refreshSecretRequestBadge();", SOURCE)
+        self.assertIn('id="settings"', SOURCE)
+
 
 class SecretsRouteTest(unittest.TestCase):
     def test_routes_wired(self):
@@ -238,6 +246,8 @@ function check(name, actual, expected) {
 }
 check("pod-path", secretPodPath("docs", "GITHUB_TOKEN"), "/nfs/state/pods/docs/secrets/GITHUB_TOKEN");
 check("pod-path-main", secretPodPath("main", "A"), "/nfs/state/pods/main/secrets/A");
+check("tab-text", secretRequestTabText(0), "シークレット");
+check("tab-text-2", secretRequestTabText(2), "シークレット（2）");
 console.log("secrets-js OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
