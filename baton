@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.249"
+VERSION = "0.10.250"
 HOME = Path.home()
 
 
@@ -15879,7 +15879,13 @@ $("reserve-toggle").onclick = () => {
   }
   // セッション未選択で「いまのセッション」を選ぶと保存時に失敗するため、新規を既定にする。
   if (show && !state.current) $("reserve-target").value = "new";
-  if (show) reserveStatus("");
+  if (show) {
+    reserveStatus("");
+    // スマホでは送信欄の下に隠れやすいので、開いたら見える位置へ寄せる。
+    if (box.scrollIntoView) {
+      try { box.scrollIntoView({block: "nearest"}); } catch (error) {}
+    }
+  }
 };
 $("reserve-save").onclick = reserveFromComposer;
 $("terminal").onclick = toggleTerminal;
