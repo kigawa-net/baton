@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.232"
+VERSION = "0.10.233"
 HOME = Path.home()
 
 
@@ -6420,12 +6420,6 @@ INDEX_HTML = r"""<!doctype html>
   #findbar button { flex:none; width:auto; }
   #chat-loadbar { display:flex; gap:8px; align-items:center; padding:6px 14px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--line); background:var(--panel); }
   #chat-loadbar .spin { width:12px; height:12px; flex:none; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:batonspin .8s linear infinite; }
-  #secret-request-banner { display:grid; gap:8px; padding:10px 14px; border-bottom:1px solid var(--line); background:#2b332b; max-height:45vh; overflow:auto; }
-  #secret-request-banner .sreqcard { display:grid; gap:6px; border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:var(--panel); }
-  #secret-request-banner .sreqhead { font-size:13px; }
-  #secret-request-banner textarea { width:100%; box-sizing:border-box; }
-  #secret-request-banner .sreqrow { display:flex; gap:8px; align-items:center; }
-  #secret-request-banner .sreqrow button { flex:1; }
   @keyframes batonspin { to { transform:rotate(360deg); } }
   @media (prefers-reduced-motion:reduce) { #chat-loadbar .spin { animation:none; } }
   .msg { margin:0 0 14px; padding:12px 14px; border-radius:8px; background:var(--panel); word-break:break-word; }
@@ -6433,6 +6427,11 @@ INDEX_HTML = r"""<!doctype html>
   .msg.assistant { border-left:3px solid var(--blue); }
   .msg.question { border-left:3px solid var(--danger); }
   .msg.error { border-left:3px solid var(--danger); background:#2a1f22; }
+  .msg.sreqmsg { border-left:3px solid var(--accent); background:#26302a; }
+  .msg.sreqmsg .sreqbody { display:grid; gap:6px; margin-top:6px; }
+  .msg.sreqmsg textarea { width:100%; box-sizing:border-box; }
+  .msg.sreqmsg .sreqrow { display:flex; gap:8px; }
+  .msg.sreqmsg .sreqrow button { flex:1; }
   .msg.error .erretry { margin-top:6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .msg.error .erretry .muted { flex:1 1 240px; font-size:12px; }
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
@@ -6709,7 +6708,6 @@ INDEX_HTML = r"""<!doctype html>
     </header>
 
     <div id="err-banner" style="display:none"></div>
-    <div id="secret-request-banner" role="region" aria-label="シークレットの登録依頼" style="display:none"></div>
     <div id="findbar" style="display:none">
       <input id="find-input" placeholder="会話内を検索" title="Enterで次へ・Shift+Enterで前へ・Escで閉じる" autocomplete="off">
       <span id="find-count" class="muted"></span>
@@ -10033,7 +10031,10 @@ function renderMessages(messages, opts) {
   // 回答待ちの質問がある間は実行中バナーを出さない（/active は質問待ちでも載るため）。
   const pendingNow = hasPendingQuestion(messages);
   const active = !!(state.current && isActiveNow(state.current) && !pendingNow);
-  const sig = messagesSig(messages, active, state.messageLimit);
+  const sig = messagesSig(messages, active, state.messageLimit)
+    + "|sreq:" + (secretRequestsAll || [])
+      .map((r) => secretRequestKey(r) + "@" + (r.requestedAt || 0) + ":" + (r.reason || ""))
+      .join("|");
   const contentSig = messagesContentSig(messages);
   const stateOnly = state.messagesContentSig === contentSig;
   state.messagesContentSig = contentSig;
@@ -10233,6 +10234,14 @@ function renderAttachments(box, message) {
     if (qgroup) mi += qgroup.length - 1;
   }
   if (state.current && isActiveNow(state.current) && !hasPendingQuestion(messages)) items.push({key: "__running", sig: "run"});
+  // 承認待ちのシークレット依頼は、会話の末尾にメッセージとして並べる。
+  for (const r of secretRequestsAll || []) {
+    items.push({
+      key: "__sreq:" + secretRequestKey(r),
+      sig: "sreq:" + (r.requestedAt || 0) + ":" + (r.reason || ""),
+      request: r,
+    });
+  }
   // 差分更新：変わっていない発言の要素は使い回す（動画の再生継続・入力保持・チラつき防止）。
   // キーのない要素（読み込み表示など）は今回の描画で置き換える。
   const old = new Map();
@@ -10268,6 +10277,8 @@ function renderAttachments(box, message) {
         stop.title = "実行中の操作を停止";
         stop.onclick = stopSession;
         el.appendChild(stop);
+      } else if (item.key.startsWith("__sreq:")) {
+        el = buildSecretRequestMessage(item.request);
       } else {
         el = buildDiv(item.message, item.qgroup);
       }
@@ -13925,8 +13936,7 @@ let cfgSecrets = null;   // {backend, backends, dir, podDir, secrets: [...]}
 let cfgSecretRequests = [];   // [{name, reason, requestedBy, requestedAt}]
 let secretEditing = null;
 let secretRequestCount = 0;   // 全接続先の承認待ち件数（設定ボタンのバッジ）
-let secretRequestsAll = [];   // 承認待ち（接続先名つき）。チャット上部にも出す
-let secretRequestRenderKey = "";   // 同じ内容の再描画で入力中の値を消さないためのキー
+let secretRequestsAll = [];   // 承認待ち（接続先名つき）。会話の末尾にメッセージとして出す
 let secretRequestFetching = false;
 function secretsStatus(text) {
   const el = $("cfg-secrets-status");
@@ -14043,7 +14053,7 @@ async function refreshSecretRequestBadge() {
     secretRequestsAll = items;
     secretRequestCount = items.length;
     renderSecretRequestBadge();
-    renderChatSecretRequests();
+    if (state.current && state.lastMessages) renderMessages(state.lastMessages);
   } catch (error) {
     // 取得できないときは前回の表示を保つ（点滅させない）。
   } finally {
@@ -14074,54 +14084,42 @@ function secretRequestKey(item) {
   return item.backend + "/" + item.name;
 }
 // 承認待ちの依頼をチャット上部に出す。値の入力と承認・却下もここでできる。
-function renderChatSecretRequests() {
-  const box = $("secret-request-banner");
-  if (!box) return;
-  const items = secretRequestsAll || [];
-  const key = items.map((r) => secretRequestKey(r) + "@" + (r.requestedAt || 0)).join("|");
-  // 同じ内容なら触らない（30秒ごとの更新で入力途中の値を消さない）。
-  if (key && key === secretRequestRenderKey && box.dataset.rendered === "1") return;
-  const drafts = {};
-  for (const area of box.querySelectorAll("textarea[data-sreq]")) {
-    drafts[area.dataset.sreq] = area.value;
-  }
-  box.textContent = "";
-  secretRequestRenderKey = key;
-  box.dataset.rendered = "1";
-  if (!items.length) {
-    box.style.display = "none";
-    return;
-  }
-  box.style.display = "grid";
-  for (const r of items) {
-    box.appendChild(secretRequestCard(r, drafts[secretRequestKey(r)] || ""));
-  }
-}
-function secretRequestCard(item, draft) {
+// 承認待ちの依頼を会話の末尾にメッセージとして出す（値の入力と承認・却下もここで）。
+function buildSecretRequestMessage(item) {
   const card = document.createElement("div");
-  card.className = "sreqcard";
+  card.className = "msg sreqmsg";
   const head = document.createElement("div");
-  head.className = "sreqhead";
-  const title = document.createElement("b");
-  title.textContent = "🔑 " + item.name + " の登録依頼";
-  const meta = document.createElement("span");
-  meta.className = "muted";
-  const when = item.requestedAt ? new Date(item.requestedAt * 1000).toLocaleString() : "";
-  meta.textContent = "（" + item.backend + (when ? " ・ " + when : "") + "）";
-  head.append(title, document.createTextNode(" "), meta);
+  head.className = "tagrow";
+  const tag = document.createElement("span");
+  tag.className = "tag";
+  tag.textContent = "🔑 シークレットの登録依頼";
+  head.appendChild(tag);
+  const when = document.createElement("span");
+  when.className = "msgtime";
+  when.textContent = item.requestedAt
+    ? new Date(item.requestedAt * 1000).toLocaleString("ja-JP")
+    : item.backend;
+  if (item.requestedAt) when.title = when.textContent;
+  head.appendChild(when);
   card.appendChild(head);
+  const body = document.createElement("div");
+  body.className = "sreqbody";
+  const what = document.createElement("div");
+  const name = document.createElement("b");
+  name.textContent = item.name;
+  what.append(name, document.createTextNode(
+    " の値を入力してください（" + item.backend + "）"));
+  body.appendChild(what);
   if (item.reason) {
     const why = document.createElement("div");
     why.className = "muted";
     why.textContent = item.reason;
-    card.appendChild(why);
+    body.appendChild(why);
   }
   const input = document.createElement("textarea");
   input.rows = 2;
-  input.placeholder = "値を入力（ここで承認すると " + secretPodPath(item.backend, item.name) + " に保存）";
-  input.dataset.sreq = secretRequestKey(item);
-  input.value = draft || "";
-  card.appendChild(input);
+  input.placeholder = "値を入力（承認すると " + secretPodPath(item.backend, item.name) + " に保存）";
+  body.appendChild(input);
   const row = document.createElement("div");
   row.className = "sreqrow";
   const approve = document.createElement("button");
@@ -14167,11 +14165,11 @@ function secretRequestCard(item, draft) {
     }
   };
   row.append(approve, reject);
-  card.appendChild(row);
+  body.appendChild(row);
+  card.appendChild(body);
   return card;
 }
 async function afterSecretRequestChange() {
-  secretRequestRenderKey = "";   // 依頼が減ったので作り直す
   await refreshSecretRequestBadge();
   if ($("config-detail") && $("config-detail").open) loadSecrets();
 }

@@ -217,17 +217,16 @@ class SecretRequestTest(unittest.TestCase):
         self.assertIn("refreshSecretRequestBadge();", SOURCE)
         self.assertIn('id="settings"', SOURCE)
 
-    def test_chat_banner_wired(self):
-        # 依頼はチャット上部にも出し、その場で承認・却下できる。
-        self.assertIn('id="secret-request-banner"', SOURCE)
-        self.assertIn("function renderChatSecretRequests()", SOURCE)
-        self.assertIn("function secretRequestCard(", SOURCE)
+    def test_chat_message_wired(self):
+        # 依頼は会話の末尾にメッセージとして出し、その場で承認・却下できる。
+        self.assertIn("function buildSecretRequestMessage(", SOURCE)
+        self.assertIn('"msg sreqmsg"', SOURCE)
+        self.assertIn('"__sreq:" + secretRequestKey(r)', SOURCE)
         self.assertIn("secretRequestsAll", SOURCE)
         self.assertIn("afterSecretRequestChange", SOURCE)
-        self.assertIn("#secret-request-banner {", SOURCE)
-        # チャット（#log）より上に置く。
-        self.assertLess(SOURCE.index('id="secret-request-banner"'),
-                        SOURCE.index('id="log"'))
+        self.assertIn(".msg.sreqmsg {", SOURCE)
+        # 上部の固定バナーは廃止（会話の中に出す）。
+        self.assertNotIn('id="secret-request-banner"', SOURCE)
 
 
 class SecretsRouteTest(unittest.TestCase):
