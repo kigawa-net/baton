@@ -135,5 +135,22 @@ class ProtocolTest(unittest.TestCase):
                 self.assertTrue(get["result"]["content"][0]["text"].endswith("\nv"))
 
 
+class RegistrationTest(unittest.TestCase):
+    def test_project_config_registers_secrets(self):
+        # このリポジトリを開くだけで、エージェントから secrets ツールを使える。
+        cfg = json.loads((ROOT / "opencode.json").read_text(encoding="utf-8"))
+        server = cfg["mcp"]["servers"]["secrets"]
+        self.assertEqual(server["type"], "local")
+        self.assertEqual(server["command"][0], "python3")
+        self.assertTrue(server["command"][1].endswith("mcp-secrets"))
+
+    def test_gui_mentions_mcp_tools(self):
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+        start = source.index('data-pane="secrets"')
+        pane = source[start:start + 900]
+        for name in ("list_secrets", "get_secret", "put_secret", "delete_secret"):
+            self.assertIn(name, pane)
+
+
 if __name__ == "__main__":
     unittest.main()
