@@ -284,7 +284,7 @@ class FastFirstPaintTest(unittest.TestCase):
     def test_first_load_renders_tail_before_full_history(self):
         # 初めて開くセッションは、全履歴より先に最新100件を出して待ち時間を減らす。
         self.assertIn('"&limit=100&tail=1"', SOURCE)
-        self.assertIn("loadMessages({fast: !cached && !state.restoreScrollFor})", SOURCE)
+        self.assertIn("loadMessages({fast: !cached && !state.restoreScrollFor, loading: true})", SOURCE)
         self.assertIn("loadSeq", SOURCE)
         self.assertIn("seq !== state.loadSeq", SOURCE)
         # 古い応答は捨てる（切替後に前のセッションを描かない）。

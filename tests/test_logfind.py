@@ -66,6 +66,9 @@ class LogFindWiringTest(unittest.TestCase):
         # 会話が無いときは 🔍 を押せない／切り替え時は先頭から探し直す。
         self.assertIn('"inbox", "remove", "send", "stop", "find-open"]', SOURCE)
         self.assertIn("if (findState.open) refreshFind(true);", SOURCE)
+        # 本文を選択したまま開いたら、その語で検索を始める。
+        self.assertIn("function findSelectionText()", SOURCE)
+        self.assertIn("const picked = findSelectionText();", SOURCE)
         self.assertIn('$("find-open").onclick = openFind;', SOURCE)
         self.assertIn("maybeRefreshFind();", SOURCE)
         self.assertIn('"ui:find"', SOURCE)

@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.223"
+VERSION = "0.10.225"
 HOME = Path.home()
 
 
@@ -6125,6 +6125,7 @@ INDEX_HTML = r"""<!doctype html>
   #filter-count:empty { display:none; }
   #list-status { font-size:11px; color:var(--accent); padding:0 10px 6px; }
   #list-status:empty { display:none; }
+  #list-status.danger { color:var(--danger); }
   #projbox { padding:0 14px 10px; }
   #projbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:2px 0; }
   #projects { display:grid; gap:6px; margin-top:6px; max-height:24vh; overflow:auto; }
@@ -6270,6 +6271,10 @@ INDEX_HTML = r"""<!doctype html>
   #findbar input { flex:1; min-width:0; }
   #findbar .muted { font-size:12px; white-space:nowrap; }
   #findbar button { flex:none; width:auto; }
+  #chat-loadbar { display:flex; gap:8px; align-items:center; padding:6px 14px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--line); background:var(--panel); }
+  #chat-loadbar .spin { width:12px; height:12px; flex:none; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:batonspin .8s linear infinite; }
+  @keyframes batonspin { to { transform:rotate(360deg); } }
+  @media (prefers-reduced-motion:reduce) { #chat-loadbar .spin { animation:none; } }
   .msg { margin:0 0 14px; padding:12px 14px; border-radius:8px; background:var(--panel); word-break:break-word; }
   .msg.user { border-left:3px solid var(--accent); }
   .msg.assistant { border-left:3px solid var(--blue); }
@@ -6329,7 +6334,9 @@ INDEX_HTML = r"""<!doctype html>
   .md pre .copybtn { position:absolute; top:6px; right:6px; font-size:11px; padding:2px 8px; border-radius:4px; background:#2a312a; color:var(--muted); border:1px solid var(--line); cursor:pointer; opacity:0; transition:opacity .15s; }
   .md pre:hover .copybtn, .md pre:focus-within .copybtn { opacity:1; }
   .md pre .copybtn:focus-visible { opacity:1; }
-  .md pre .runbtn + .copybtn { right:64px; }
+  /* 右上に [対話][実行][コピー] の順で並べる（right が大きいほど左）。 */
+  .md pre .runbtn { right:64px; }
+  .md pre .termbtn { right:112px; }
   .md blockquote { border-left:3px solid var(--line); margin:.6em 0; padding:.2em 0 .2em 12px; color:var(--muted); }
   .md a { color:var(--blue); }
   .md table { border-collapse:collapse; margin:.5em 0; display:block; overflow:auto; }
@@ -6482,7 +6489,7 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="filter">
-      <span class="searchwrap"><input id="search" type="text" placeholder="タイトルで検索（/）" title="Enterで先頭を開く・×/Escでクリア" autocomplete="off"><button id="search-clear" type="button" title="検索をクリア" style="display:none">×</button></span>
+      <span class="searchwrap"><input id="search" type="text" placeholder="タイトル・パスで検索（/）" title="Enterで先頭を開く・×/Escでクリア" autocomplete="off"><button id="search-clear" type="button" title="検索をクリア" style="display:none">×</button></span>
       <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
       <button id="keys-open" class="secondary" title="キーボードショートカット（?）">?</button>
       <label class="check"><input id="archived" type="checkbox"> アーカイブ</label>
@@ -6555,8 +6562,8 @@ INDEX_HTML = r"""<!doctype html>
       <button id="find-next" class="secondary" title="次の一致">↓</button>
       <button id="find-close" class="secondary" title="閉じる">×</button>
     </div>
+    <div id="chat-loadbar" role="status" aria-live="polite" style="display:none"><span class="spin"></span><span>会話を読み込み中…</span></div>
     <div id="log" class="log"><div class="empty">セッションを選んでください</div></div>
-
     <div id="termbox" style="display:none">
       <div class="termbar">
         <span id="term-status" class="muted">未接続</span>
@@ -6880,7 +6887,7 @@ INDEX_HTML = r"""<!doctype html>
   </div>
 </dialog>
 <dialog id="quick-dialog">
-  <h3>セッション切替 <span class="muted">Ctrl/⌘+K</span></h3>
+  <h3>セッション切替 <span class="muted"><span id="quick-count"></span> Ctrl/⌘+K</span></h3>
   <input id="quick-input" placeholder="タイトル・パスで絞り込み" autocomplete="off">
   <div id="quick-list"></div>
 </dialog>
@@ -6935,17 +6942,19 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) { $("status").textContent = text || ""; }
 // 一覧側の操作（並び替え・既読・修復）の結果。スマホではチャット（送信欄）が
 // 隠れているため、サイドバーの一覧の下にも出す。しばらくすると自動で消す。
+// danger=true は接続エラー等（消えるまで残す）。
 let listStatusTimer = null;
-function setListStatus(text, ms) {
+function setListStatus(text, ms, danger) {
   const el = $("list-status");
   if (!el) return;
   el.textContent = text || "";
+  if (el.classList) el.classList.toggle("danger", !!danger && !!text);
   if (listStatusTimer) { clearTimeout(listStatusTimer); listStatusTimer = null; }
   if (text && ms !== 0) {
     listStatusTimer = setTimeout(() => { el.textContent = ""; listStatusTimer = null; }, ms || 5000);
@@ -7037,10 +7046,17 @@ function errBannerVisible(consecFails) {
 
 function showErrBanner(error) {
   const el = $("err-banner");
-  el.textContent = "リクエストエラー: " + (error && error.message ? error.message : error) + "（自動で再試行します）";
+  const text = "リクエストエラー: " + (error && error.message ? error.message : error) + "（自動で再試行します）";
+  el.textContent = text;
   el.style.display = "";
+  // スマホの一覧画面ではチャット側の帯が見えないため、一覧の下にも出す。
+  setListStatus(text, 0, true);
 }
-function hideErrBanner() { $("err-banner").style.display = "none"; }
+function hideErrBanner() {
+  $("err-banner").style.display = "none";
+  const el = $("list-status");
+  if (el && el.classList && el.classList.contains("danger")) setListStatus("", 0);
+}
 
 // --- api timeout (shared, testable) ---
 const API_TIMEOUT_MS = 120000;
@@ -7114,26 +7130,27 @@ async function loadHealth() {
 async function loadSessions(quiet) {
   try {
     const params = new URLSearchParams({limit: "50"});
-    const query = $("search").value.trim();
-    if (query) params.set("search", query);
     params.set("archived", $("archived").checked ? "all" : "false");
     const data = await api("/sessions?" + params.toString());
-    const finished = detectFinished(state.sessions, data.sessions || []);
-    state.sessions = data.sessions || [];
+    const fetched = data.sessions || [];
+    const finished = detectFinished(state.allSessions.length ? state.allSessions : state.sessions, fetched);
+    // 検索は取得済みの一覧に対してその場で絞る（パス・ID も対象。入力ごとの再取得を避ける）。
+    state.allSessions = fetched;
+    state.sessions = filterSessionsByQuery(state.allSessions, $("search").value.trim());
     if (finished.length) {
       const byId = {};
-      for (const s of state.sessions) { if (s && s.id) byId[s.id] = s; }
+      for (const s of state.allSessions) { if (s && s.id) byId[s.id] = s; }
       for (const id of finished) markSessionUnread(byId[id] || {id}, localStorage);
     }
     renderSessions();
     refreshPendingQ();
     if (state.current) {
-      const fresh = state.sessions.find((s) => s.id === state.current.id);
+      const fresh = state.allSessions.find((s) => s.id === state.current.id);
       if (fresh) { state.current = fresh; updateHeader(); }
     }
   } catch (error) {
     if (!quiet) fail(error);
-    if (!state.sessions.length) {
+    if (!state.allSessions.length && !state.sessions.length) {
       const box = $("sessions");
       box.textContent = "";
       const empty = document.createElement("div");
@@ -7845,6 +7862,21 @@ function listEmptyText(kind) {
 function hasListFilter(searching, runningOnly, unreadOnly) {
   return !!(searching || runningOnly || unreadOnly);
 }
+// 一覧の検索。タイトル・ディレクトリ・ID を空白区切りの語で絞る（すべて含む）。
+// サーバーへ問い合わせ直さず、取得済みの一覧をその場で絞る（入力に即応する）。
+function sessionMatchesQuery(session, query) {
+  const parts = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!parts.length) return true;
+  const hay = (((session && session.title) || "") + " "
+    + ((session && session.directory) || "") + " "
+    + ((session && session.id) || "")).toLowerCase();
+  return parts.every((part) => hay.indexOf(part) >= 0);
+}
+function filterSessionsByQuery(sessions, query) {
+  const list = sessions || [];
+  if (!String(query || "").trim()) return list.slice();
+  return list.filter((s) => sessionMatchesQuery(s, query));
+}
 function sessionAriaLabel(session, flags) {
   const title = (session && (session.title || session.id)) || "";
   const bits = [];
@@ -7887,7 +7919,7 @@ function renderSessions() {
   const scrollTop = box.scrollTop;
   const anchor = listScrollAnchor(box, state.revealOnRender);
   state.revealOnRender = null;
-  const totalCount = (state.sessions || []).length;
+  const totalCount = (state.allSessions.length ? state.allSessions : state.sessions).length;
   const countEl = $("filter-count");
   if (countEl && countEl.textContent !== undefined) {
     countEl.textContent = filterCountText(0, 0); // 一旦消し、後で確定値を入れる
@@ -7898,7 +7930,7 @@ function renderSessions() {
   }
   const markBtn = $("mark-read");
   if (markBtn) {
-    const unreadTotal = countUnread(state.sessions, readState, currentId);
+    const unreadTotal = countUnread(state.allSessions.length ? state.allSessions : state.sessions, readState, currentId);
     markBtn.disabled = !unreadTotal;
     markBtn.title = unreadTotal
       ? "未読 " + unreadTotal + "件をすべて既読にする（回答待ちは除く）"
@@ -8175,6 +8207,9 @@ function renderSessions() {
       meta.appendChild(when);
       const tail = [];
       if (session.archived) tail.push("アーカイブ");
+      // 開いたまま送っていない下書きが残っている（入力欄の中身は見えないため）。
+      if (!(state.current && state.current.id === session.id)
+          && hasDraftText(loadDraftFor(session.id))) tail.push("下書き");
       if (active && session.busy) tail.push("実行中 " + fmtElapsed(Date.now() - session.busy));
       const sessionCost = Number(session.cost) || 0;
       if (sessionCost >= 0.01) tail.push(formatMoney(sessionCost));
@@ -8259,8 +8294,12 @@ function updateHeader() {
   }
   const active = isActiveNow(session);
   $("title").textContent = session.title || session.id;
+  // 実行中は経過時間も出す（ポーリングごとに更新される。一覧の行と同じ書式）。
+  const elapsed = active && session.busy ? " " + fmtElapsed(Date.now() - session.busy) : "";
   $("meta").textContent = session.id + " · " + (session.directory || "?")
-    + (active ? " · 実行中" : "");
+    + (active ? " · 実行中" + elapsed : "");
+  if (elapsed) $("meta").title = "開始: " + new Date(session.busy).toLocaleString("ja-JP");
+  else if (typeof $("meta").removeAttribute === "function") $("meta").removeAttribute("title");
   // 停止は実行中と判定できなくても押せるようにする（検出漏れで止められない事故を防ぐ）。
   // 実行中でないときは stopSession 側で確認を出す。
   for (const id of buttons) $(id).disabled = false;
@@ -8376,7 +8415,7 @@ function saveLogScroll() {
   else state.logScroll[state.current.id] = log.scrollTop;
 }
 async function selectSession(id, opts) {
-  const session = state.sessions.find((s) => s.id === id);
+  const session = state.allSessions.find((s) => s.id === id) || state.sessions.find((s) => s.id === id);
   if (!session) return;
   const hadCurrent = !!state.current;
   const changed = !state.current || state.current.id !== id;
@@ -8419,7 +8458,7 @@ async function selectSession(id, opts) {
   updateHeader();
   // 選択したセッションが折りたたまれたプロジェクト内なら、開いて見えるようにする。
   try {
-    const group = visibleGroups(state.sessions, state.projects, state.projects.map((p) => p.id), isFlatView())
+    const group = visibleGroups(state.allSessions.length ? state.allSessions : state.sessions, state.projects, state.projects.map((p) => p.id), isFlatView())
       .find((g) => g.sessions.some((s) => s.id === id));
     if (group && state.treeCollapsed[group.id]) {
       state.treeCollapsed[group.id] = false;
@@ -8437,7 +8476,7 @@ async function selectSession(id, opts) {
   state.messagesContentSig = null;
   // 会話内検索を開いたまま切り替えたら、前の会話の位置ではなく先頭から探し直す。
   if (findState.open) refreshFind(true);
-  // 前回開いたときの会話があれば、通信を待たずに即表示する。
+  // 前回開いたときの会話があれば、通信を待たずに即表示する（読み込み中バーは別途出す）。
   if (cached) renderMessages(cached.messages || []);
   if (!cached) state.loadTimer = setTimeout(() => {
     state.loadTimer = null;
@@ -8445,12 +8484,12 @@ async function selectSession(id, opts) {
     const cur = $("log");
     cur.textContent = "";
     const loading = document.createElement("div");
-    loading.className = "empty";
-    loading.textContent = "読込中…";
+    loading.className = "empty loading";
+    loading.textContent = "会話を読み込み中…";
     cur.appendChild(loading);
   }, 250);
   // 記憶位置の復元があるときは、先出し表示で位置がずれるため全件を待つ。
-  try { await loadMessages({fast: !cached && !state.restoreScrollFor}); } catch (error) {
+  try { await loadMessages({fast: !cached && !state.restoreScrollFor, loading: true}); } catch (error) {
     fail(error);
     if (state.current && state.current.id === id && log.querySelector(".empty") && !log.querySelector(".msg")) {
       log.textContent = "";
@@ -8504,7 +8543,7 @@ window.addEventListener("popstate", () => {
     return;
   }
   if (state.current && state.current.id === sid) return;
-  if (state.sessions.some((s) => s.id === sid)) selectSession(sid);
+  if ((state.allSessions.length ? state.allSessions : state.sessions).some((s) => s.id === sid)) selectSession(sid);
 });
 // --- /mobile view ---
 // --- pwa (shared, testable) ---
@@ -8527,6 +8566,7 @@ function clearSelection() {
   setChatOpen(false);
   // 会話が無くなったら検索バーも閉じる（前の会話の検索語で空振りしない）。
   if (findState.open) closeFind();
+  setChatLoading(false);
   state.messageRunning = false;
   state.notifyInit = null;
   state.current = null;
@@ -8553,6 +8593,31 @@ function clearSelection() {
 }
 
 async function loadMessages(opts) {
+  // 会話の取得中は上部に細いバーを出す（ポーリングでは出さない）。
+  // 速い取得でちらつかないよう、200ms を超えたときだけ表示する。
+  const showLoading = !!(opts && opts.loading);
+  if (showLoading) setChatLoading(true, 200);
+  try {
+    return await loadMessagesInner(opts);
+  } finally {
+    if (showLoading) setChatLoading(false);
+  }
+}
+let chatLoadTimer = null;
+function setChatLoading(on, delayMs) {
+  const el = $("chat-loadbar");
+  if (!el) return;
+  if (chatLoadTimer) { clearTimeout(chatLoadTimer); chatLoadTimer = null; }
+  if (!on) { el.style.display = "none"; return; }
+  const show = () => {
+    chatLoadTimer = null;
+    if (!logVisible()) return;  // ファイル・ターミナル表示中は出さない
+    el.style.display = "";
+  };
+  if (delayMs > 0) chatLoadTimer = setTimeout(show, delayMs);
+  else show();
+}
+async function loadMessagesInner(opts) {
   if (!state.current) return;
   const sid = state.current.id;
   const seq = ++state.loadSeq;
@@ -9320,6 +9385,13 @@ function decorateCodeBlocks(container) {
     btn.onclick = () => copyMessage(code.textContent, btn);
     pre.insertBefore(btn, pre.firstChild);
     if (CODE_RUN_LANGS.indexOf(codeBlockLanguage(code)) >= 0) {
+      const tty = document.createElement("button");
+      tty.type = "button";
+      tty.className = "copybtn termbtn";
+      tty.textContent = "対話";
+      tty.title = "このコードをターミナルで実行（入力を求められたら応答できる）";
+      tty.onclick = () => runCodeBlockInTerminal(code.textContent);
+      pre.insertBefore(tty, pre.firstChild);
       const run = document.createElement("button");
       run.type = "button";
       run.className = "copybtn runbtn";
@@ -9408,6 +9480,55 @@ async function runCodeBlock(command, button) {
     if (typeof fail === "function") fail(error);
   } finally {
     if (button) button.disabled = false;
+  }
+}
+// ターミナルで対話的に実行する（入力を求められたら応答できる）。
+function termSendText(entry, text) {
+  if (!entry || !entry.ws || entry.ws.readyState !== 1) return false;
+  try {
+    entry.ws.send(new TextEncoder().encode(text));
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+function waitTermReady(entry, timeoutMs) {
+  const deadline = Date.now() + Math.max(500, timeoutMs || 10000);
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (entry && entry.ws && entry.ws.readyState === 1) return resolve(true);
+      if (Date.now() >= deadline) return resolve(false);
+      setTimeout(tick, 100);
+    };
+    tick();
+  });
+}
+async function runCodeBlockInTerminal(command) {
+  const text = stripShellPrompts(String(command || "").replace(/\s+$/, ""));
+  if (!text.trim()) return;
+  if (!state.current) {
+    if (typeof setStatus === "function") setStatus("セッションを選んでから実行してください");
+    return;
+  }
+  if (typeof usageRecord === "function" && typeof localStorage !== "undefined") {
+    usageRecord(localStorage, "ui:code-run-term");
+  }
+  if (typeof usageRecordServer === "function") usageRecordServer("ui:code-run-term");
+  try {
+    // 端末はセッションのディレクトリ（pod のセッションなら pod 内）で開く。
+    if (!termOpen()) await toggleTerminal();
+    else await openTerm({ focus: true });
+    const entry = activeTerm();
+    if (!entry) throw new Error("ターミナルを開けませんでした");
+    if (!(await waitTermReady(entry, 10000))) {
+      throw new Error("ターミナルに接続できませんでした（接続状態を確認してください）");
+    }
+    entry.term.focus();
+    if (!termSendText(entry, text + "\r")) throw new Error("ターミナルへ送信できませんでした");
+    if (typeof setStatus === "function") setStatus("ターミナルで実行しました");
+  } catch (error) {
+    if (typeof fail === "function") fail(error);
+    else if (typeof setStatus === "function") setStatus("実行できませんでした: " + error.message);
   }
 }
 // --- /code copy ---
@@ -10150,11 +10271,12 @@ function renderProjectsPanel() {
     box.className = "muted";
     return;
   }
-  const groups = groupSessions(state.sessions, state.projects, state.projects.map((p) => p.id));
+  const all = state.allSessions.length ? state.allSessions : state.sessions;
+  const groups = groupSessions(all, state.projects, state.projects.map((p) => p.id));
   const costById = {};
   for (const g of groups) costById[g.id] = sumCost(g.sessions);
   const q = (typeof cfgFilter === "function" ? cfgFilter("projects") : "");
-  const rows = projectStatsRows(state.projects, groups, state.sessions)
+  const rows = projectStatsRows(state.projects, groups, all)
     .filter((row) => !q || (row.name || "").toLowerCase().includes(q)
       || (row.directory || "").toLowerCase().includes(q));
   if (!rows.length) {
@@ -10573,7 +10695,7 @@ async function toggleArchive() {
       ? (active ? "アーカイブしました（実行は継続中）" : "アーカイブしました")
       : "復元しました");
     await loadSessions(true);
-    if (state.sessions.some((s) => s.id === id)) await selectSession(id);
+    if ((state.allSessions.length ? state.allSessions : state.sessions).some((s) => s.id === id)) await selectSession(id);
     else clearSelection();
   } catch (error) { fail(error); }
 }
@@ -10778,6 +10900,13 @@ async function stopSession() {
   }
 }
 function draftKey() { return "baton-draft-" + (state.current ? state.current.id : "none"); }
+function draftKeyFor(sessionId) { return "baton-draft-" + sessionId; }
+// 一覧の「下書き」表示用。空白だけの下書きは出さない。
+function hasDraftText(text) { return !!(text && String(text).trim()); }
+function loadDraftFor(sessionId, storage) {
+  try { return (storage || localStorage).getItem(draftKeyFor(sessionId)) || ""; }
+  catch (error) { return ""; }
+}
 function saveDraft() {
   try {
     const value = $("text").value;
@@ -10988,7 +11117,7 @@ function editSchedule(id) {
   renderSchedules();
 }
 async function gotoScheduleTarget(sessionID) {
-  const pick = () => state.sessions.find((s) => s.id === sessionID);
+  const pick = () => (state.allSessions.length ? state.allSessions : state.sessions).find((s) => s.id === sessionID);
   if (!pick()) {
     schedStatus("対象を探しています…");
     try { await loadSessions(true); } catch (error) { fail(error); return; }
@@ -12675,7 +12804,7 @@ if (typeof ResizeObserver !== "undefined") {
 // スマホのキーボード表示は window の resize が来ないことがある。
 if (window.visualViewport) window.visualViewport.addEventListener("resize", refitTerminal);
 // --- ファイル編集 ---
-const fileUI = { cwd: ".", file: null, root: "", expanded: {}, preview: null, forceEdit: false };
+const fileUI = { cwd: ".", file: null, root: "", expanded: {}, preview: null, forceEdit: false, dirty: false };
 // --- file path (shared, testable) ---
 function parentDir(path) {
   if (!path || path === "/") return path || ".";
@@ -13190,12 +13319,18 @@ function toggleFileDir(kidsEl, caretEl, rel) {
   fillFileKids(kidsEl, rel);
 }
 async function openFile(rel, rowEl) {
+  // 未保存の変更があるまま別のファイルへ移ると消えるため、先に確認する。
+  if (fileUI.dirty && fileUI.file && fileUI.file !== rel
+      && !confirm("「" + fileUI.file + "」の変更は保存されていません。破棄して別のファイルを開きますか？")) {
+    return;
+  }
   try {
     fileStatus("読込中…");
     hideFilePreview();
     const data = await api("/file?path=" + encodeURIComponent(rel) + fileDirParam());
     if (data.root) fileUI.root = data.root;
     fileUI.file = data.path;
+    fileUI.dirty = false;
     document.querySelectorAll("#filelist .fnode.selected").forEach((el) => el.classList.remove("selected"));
     if (rowEl) rowEl.classList.add("selected");
     // HTML は既定でプレビュー表示にする（ソースを見たいときは「編集」で切り替え）。
@@ -13241,6 +13376,7 @@ async function saveFile() {
   try {
     fileStatus("保存中…");
     const data = await api("/file", { method: "POST", body: JSON.stringify({ path: fileUI.file, text: $("filetext").value, dir: fileUI.root || undefined }) });
+    fileUI.dirty = false;
     fileStatus(data.path + " を保存しました（" + fmtSize(data.size) + "）");
     await renderFileTree();
   } catch (error) {
@@ -14100,7 +14236,11 @@ function updateLogBottomBtn() {
 (function watchFindbar() {
   const targets = [$("log"), $("mainbox")];
   if (typeof MutationObserver !== "function") return;
-  const observer = new MutationObserver(() => syncFindbar());
+  const observer = new MutationObserver(() => {
+    syncFindbar();
+    // 会話が隠れたら読み込み中バーも引っ込める。
+    if (!logVisible()) setChatLoading(false);
+  });
   for (const el of targets) {
     if (el) observer.observe(el, {attributes: true, attributeFilter: ["style", "class"]});
   }
@@ -14385,7 +14525,10 @@ function openQuickSwitch() {
 function renderQuickList() {
   const list = $("quick-list");
   list.textContent = "";
-  quickItems = quickFilter(state.sessions, $("quick-input").value, 60);
+  quickItems = quickFilter(state.allSessions.length ? state.allSessions : state.sessions, $("quick-input").value, 60);
+  const countEl = $("quick-count");
+  if (countEl) countEl.textContent = filterCountText(quickItems.length, (state.sessions || []).length)
+    ? filterCountText(quickItems.length, (state.sessions || []).length) + " · " : "";
   if (!quickItems.length) {
     const empty = document.createElement("div");
     empty.className = "empty";
@@ -14613,6 +14756,13 @@ $("quick-input").addEventListener("keydown", (event) => {
 document.getElementById("quick-dialog").addEventListener("click", (event) => {
   if (event.target.id === "quick-dialog") event.target.close();
 });
+document.getElementById("quick-dialog").addEventListener("keydown", (event) => {
+  // 一覧項目はボタンなので、フォーカスが入力欄から外れても Esc で閉じられるようにする。
+  if (event.key === "Escape") {
+    event.preventDefault();
+    $("quick-dialog").close();
+  }
+});
 $("keys-open").onclick = openKeysHelp;
 $("keys-close").onclick = () => document.getElementById("keys-dialog").close();
 document.getElementById("keys-dialog").addEventListener("click", (event) => {
@@ -14689,6 +14839,15 @@ document.addEventListener("keydown", (event) => {
     if (state.current && logVisible()) {
       event.preventDefault();
       openFind();
+      return;
+    }
+  }
+  if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "s") {
+    // ファイルパネルで編集中なら保存する（ブラウザの「ページを保存」は抑止）。
+    const filebox = $("filebox");
+    if (filebox && filebox.style.display !== "none") {
+      event.preventDefault();
+      saveFile();
       return;
     }
   }
@@ -14781,14 +14940,26 @@ $("file-preview-toggle").onclick = () => {
   openFile(fileUI.file).finally(() => { fileUI.forceEdit = false; });
 };
 $("file-save").onclick = saveFile;
+$("filetext").addEventListener("input", () => {
+  if (!fileUI.file) return;
+  fileUI.dirty = true;
+  fileStatus("未保存の変更があります（Ctrl/⌘+S で保存）");
+});
 $("file-close").onclick = closeFiles;
 $("term-close").onclick = closeTerminal;
 $("search").addEventListener("input", () => {
   clearTimeout(state.searchTimer);
   const clearBtn = $("search-clear");
   if (clearBtn && clearBtn.style) clearBtn.style.display = $("search").value ? "" : "none";
-  state.searchTimer = setTimeout(() => loadSessions(true), 300);
+  state.searchTimer = setTimeout(() => applySessionSearch(), 120);
 });
+// 取得済みの一覧を検索語で絞り直す（通信しない）。
+function applySessionSearch() {
+  state.sessions = filterSessionsByQuery(state.allSessions.length ? state.allSessions : state.sessions,
+    $("search").value.trim());
+  state.sessionsSig = null;
+  renderSessions();
+}
 function clearListFilters(focusSearch) {
   try { $("search").value = ""; } catch (error) {}
   const clearBtn = $("search-clear");
@@ -14837,12 +15008,13 @@ $("unread").addEventListener("change", () => {
   renderSessions();
 });
 $("mark-read").onclick = () => {
-  const skip = (state.sessions || []).filter((s) => isPendingQ(s.id)).map((s) => s.id);
-  const changed = markAllRead(state.sessions, localStorage, skip);
+  const all = state.allSessions.length ? state.allSessions : state.sessions;
+  const skip = (all || []).filter((s) => isPendingQ(s.id)).map((s) => s.id);
+  const changed = markAllRead(all, localStorage, skip);
   usageRecord(localStorage, "ui:mark-all-read");
   usageRecordServer("ui:mark-all-read");
   // 未読のみ表示のまま既読にすると空の一覧になるため、残りが無ければ解除する。
-  const left = countUnread(state.sessions, loadReadState(localStorage),
+  const left = countUnread(all, loadReadState(localStorage),
     state.current ? state.current.id : null);
   if (isUnreadOnly() && !left) {
     $("unread").checked = false;
@@ -14912,11 +15084,11 @@ $("text").addEventListener("keydown", (event) => {
   const explicit = params.get("session");
   const saved = explicit || localStorage.getItem("baton-session");
   const autoOpen = shouldAutoOpenSession(explicit, isNarrowScreen());
-  if (saved && state.sessions.some((s) => s.id === saved) && autoOpen) {
+  if (saved && (state.allSessions.length ? state.allSessions : state.sessions).some((s) => s.id === saved) && autoOpen) {
     await selectSession(saved);
-  } else if (state.sessions.length && autoOpen) {
+  } else if ((state.allSessions.length ? state.allSessions : state.sessions).length && autoOpen) {
     // 端末の TUI で最後に見たセッションを引き継ぐ
-    const recent = [...state.sessions].sort((a, b) =>
+    const recent = [...(state.allSessions.length ? state.allSessions : state.sessions)].sort((a, b) =>
       ((b.viewed || 0) - (a.viewed || 0)) || ((b.updated || 0) - (a.updated || 0))
     )[0];
     if (recent) await selectSession(recent.id);

@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import os
 import shutil
 import subprocess
 import tempfile
@@ -52,6 +53,12 @@ class LocatePathTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
+        # 実環境のホーム（他の作業ディレクトリ）を検索しないよう、テスト内の
+        # ホームに差し替える。HOME 基準の展開は os.path.expanduser が読む。
+        self._old_home = os.environ.get("HOME")
+        self.home = self.root / "home"
+        self.home.mkdir()
+        os.environ["HOME"] = str(self.home)
         self.repo_a = self.root / "org" / "repo-a"
         self.repo_b = self.root / "org" / "repo-b"
         (self.repo_a / "src").mkdir(parents=True)
@@ -63,6 +70,10 @@ class LocatePathTest(unittest.TestCase):
         (self.repo_b / "docs" / "guide.md").write_text("g", encoding="utf-8")
 
     def tearDown(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
         self.tmp.cleanup()
 
     def locate(self, rel, session=None):
