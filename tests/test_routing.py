@@ -1083,13 +1083,13 @@ console.log("ok");
 
 
 class MonthlyLimitRecoveryTest(unittest.TestCase):
-    """月次上限（OpenCode Go monthly）は解除が早いので短く見張る。
+    """月次上限（OpenCode Go monthly）を長めに避け、再発で延ばす。
 
     OpenCode の 429 は
     「OpenCode Go monthly usage limit reached. Switch to a free model, or turn
-    on Extra Usage ...」で、`resets at <ISO>` を持たない。既定の6時間で止めると
-    Extra Usage を有効にして解除されても、モデルを選べない・自動で戻らない
-    ままになる（2026-12-14 に実際に踏んだ）。10分だけ避けて次の送信で試す。
+    on Extra Usage ...」で、`resets at <ISO>` を持たない。短く避けると
+    自動復帰→429→赤いエラーを繰り返すので、1時間→6時間→24時間と延ばす
+    （解除済みならモデル選択か「上限の記録を消す」で即解除できる）。
     """
 
     def setUp(self):
@@ -1111,12 +1111,18 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
         until = baton.limit_until(provider_id, model_id)
         return until - int(time.time() * 1000)
 
-    def test_monthly_without_reset_blocks_briefly(self):
+    def _message(self, text, created, provider="opencode-go",
+                 model="muse-spark-1.3-contributor", etype="provider.go-limit"):
+        return {"type": "assistant", "model": {"providerID": provider, "id": model},
+                "error": {"type": etype, "message": text},
+                "time": {"created": created}}
+
+    def test_monthly_without_reset_blocks_an_hour(self):
         self.assertTrue(baton.note_limit_text(self.MONTHLY, "opencode-go",
                                               "muse-spark-1.3-contributor"))
         remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
-        self.assertGreater(remaining, 9 * 60 * 1000)
-        self.assertLess(remaining, 11 * 60 * 1000)
+        self.assertGreater(remaining, 59 * 60 * 1000)
+        self.assertLess(remaining, 61 * 60 * 1000)
         # プロバイダ全体（Go はプラン単位）を避ける点は変えない。
         self.assertTrue(baton.is_model_limited("opencode-go", "deepseek-v4.1-flash"))
 
@@ -1220,28 +1226,51 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
         # 会話を開くたびに /messages の走査で同じ文面を読む。期限が now 起点で
         # 延びると、開いている間ずっと「上限中」から抜けられない。
         created = int(time.time() * 1000) - 60_000
-        msg = {"type": "assistant",
-               "model": {"providerID": "opencode-go", "id": "muse-spark-1.3-contributor"},
-               "error": {"type": "provider.go-limit", "message": self.MONTHLY},
-               "time": {"created": created}}
+        msg = self._message(self.MONTHLY, created)
         self.assertTrue(baton.note_limit_error(msg))
         first = baton.limit_until("opencode-go", "muse-spark-1.3-contributor")
         self.assertTrue(baton.note_limit_error(msg))
         second = baton.limit_until("opencode-go", "muse-spark-1.3-contributor")
         self.assertEqual(first, second)
-        # 起点は観測時刻なので、1分前の文面なら残りは約9分。
-        self.assertLess(first - int(time.time() * 1000), 10 * 60 * 1000)
-        self.assertGreater(first - int(time.time() * 1000), 8 * 60 * 1000)
+        # 起点は観測時刻なので、1分前の文面なら残りは約59分。
+        remaining = first - int(time.time() * 1000)
+        self.assertGreater(remaining, 58 * 60 * 1000)
+        self.assertLess(remaining, 60 * 60 * 1000)
 
-    def test_old_monthly_message_no_longer_blocks(self):
+    def test_monthly_repeats_escalate_the_block(self):
+        # 解除後すぐ再発するたびに長く避ける（1時間 → 6時間）。
+        now = int(time.time() * 1000)
+        self.assertTrue(baton.note_limit_error(self._message(self.MONTHLY, now - 120_000)))
+        self.assertLess(self._remaining("opencode-go", "muse-spark-1.3-contributor"),
+                        61 * 60 * 1000)
+        self.assertTrue(baton.note_limit_error(self._message(self.MONTHLY, now - 60_000)))
+        remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
+        self.assertGreater(remaining, 5 * 3600 * 1000)
+        self.assertLess(remaining, 6 * 3600 * 1000)
+
+    def test_monthly_third_hit_caps_at_a_day(self):
+        now = int(time.time() * 1000)
+        for offset in (180_000, 120_000, 60_000):
+            baton.note_limit_error(self._message(self.MONTHLY, now - offset))
+        remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
+        self.assertGreater(remaining, 23 * 3600 * 1000)
+        self.assertLessEqual(remaining, 24 * 3600 * 1000)
+
+    def test_clear_resets_escalation(self):
+        now = int(time.time() * 1000)
+        baton.note_limit_error(self._message(self.MONTHLY, now - 120_000))
+        baton.note_limit_error(self._message(self.MONTHLY, now - 60_000))
+        baton.clear_limits("opencode-go")
+        self.assertTrue(baton.note_limit_error(self._message(self.MONTHLY, now)))
+        remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
+        self.assertLess(remaining, 61 * 60 * 1000)
+
+    def test_half_hour_old_monthly_message_still_blocks(self):
         created = int(time.time() * 1000) - 30 * 60_000
-        msg = {"type": "assistant",
-               "model": {"providerID": "opencode-go", "id": "muse-spark-1.3-contributor"},
-               "error": {"type": "provider.go-limit", "message": self.MONTHLY},
-               "time": {"created": created}}
-        self.assertTrue(baton.note_limit_error(msg))
-        self.assertFalse(baton.is_model_limited("opencode-go",
-                                                "muse-spark-1.3-contributor"))
+        self.assertTrue(baton.note_limit_error(self._message(self.MONTHLY, created)))
+        remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
+        self.assertGreater(remaining, 28 * 60 * 1000)
+        self.assertLess(remaining, 31 * 60 * 1000)
 
     def test_half_hour_old_weekly_message_still_blocks(self):
         created = int(time.time() * 1000) - 30 * 60_000
