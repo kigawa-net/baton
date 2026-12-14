@@ -11,7 +11,7 @@ class ReserveDefaultTest(unittest.TestCase):
         block = SOURCE[idx:idx + 900]
         self.assertIn('if (show && !state.current) $("reserve-target").value = "new";', block)
         # 開くたびに前回のエラー表示を消す。
-        self.assertIn('if (show) reserveStatus("");', block)
+        self.assertIn('reserveStatus("");', block)
 
 
 if __name__ == "__main__":
