@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.279"
+VERSION = "0.10.280"
 HOME = Path.home()
 
 
@@ -9522,7 +9522,6 @@ function saveLogScroll() {
 async function selectSession(id, opts) {
   const session = state.allSessions.find((s) => s.id === id) || state.sessions.find((s) => s.id === id);
   if (!session) return;
-  const hadCurrent = !!state.current;
   const changed = !state.current || state.current.id !== id;
   if (opts && opts.reveal) state.revealOnRender = session.id;
   if (changed) saveLogScroll();
@@ -9549,9 +9548,16 @@ async function selectSession(id, opts) {
   state.inboxCount = cached && typeof cached.inbox === "number" ? cached.inbox : 0;
   localStorage.setItem("baton-session", session.id);
   localStorage.setItem("baton-dir", session.directory || "");
-  const mode = historyMode(isNarrowScreen(), hadCurrent, !!state.sessionHistoryReady);
-  if (mode === "push") history.pushState({ session: session.id }, "", sessionUrl(session.id));
-  else history.replaceState({ session: session.id }, "", sessionUrl(session.id));
+  // ブラウザ/OS の戻る・進むで行き来できるよう、セッションを開くたびに履歴を積む。
+  // 戻る/進むで開いたときは URL が既に変わっているので触らない。
+  const seeded = historySeed(!!state.sessionHistoryReady, isNarrowScreen(), changed);
+  // スマホで共有リンク（?session=）から開いた初回は、戻り先として一覧を残す。
+  if (seeded) history.replaceState(null, "", location.pathname);
+  if (!(opts && opts.fromHistory) && changed) {
+    const mode = historyMode(!!state.sessionHistoryReady || seeded, changed);
+    if (mode === "push") history.pushState({ session: session.id }, "", sessionUrl(session.id));
+    else history.replaceState({ session: session.id }, "", sessionUrl(session.id));
+  }
   state.sessionHistoryReady = true;
   if (session.directory) $("new-dir").value = session.directory;
   histResetForSession(session.id, localStorage);
@@ -9616,9 +9622,23 @@ async function selectSession(id, opts) {
 function sessionUrl(id) {
   return "?session=" + encodeURIComponent(id);
 }
-function historyMode(narrow, hadCurrent, ready) {
-  // スマホでは一覧→チャットだけ履歴を積む（戻るで一覧へ）。初回は置き換える。
-  return (narrow && !hadCurrent && ready) ? "push" : "replace";
+function historyMode(ready, changed) {
+  // 画面幅を問わず、セッションを開くたびに履歴を積む（戻るで前の会話・一覧へ）。
+  // 初回表示は URL を置き換えるだけにして、履歴を二重に積まない。
+  if (!ready) return "replace";
+  return changed ? "push" : "replace";
+}
+function historySeed(ready, narrow, changed) {
+  // 初回表示でスマホの共有リンク（?session=）を開いたときは、戻り先として一覧を残す。
+  return !ready && narrow && changed;
+}
+function popTarget(search, currentId, ids) {
+  // 戻る/進むで表示すべきセッション ID。null は一覧、undefined は変更なし。
+  const sid = new URLSearchParams(search).get("session");
+  if (!sid) return currentId ? null : undefined;
+  if (currentId && currentId === sid) return undefined;
+  const known = Array.isArray(ids) && ids.indexOf(sid) >= 0;
+  return known ? sid : (currentId ? null : undefined);
 }
 function shouldAutoOpenSession(explicitId, narrow) {
   // スマホでは一覧から始める（URLで ?session= を明示したときだけ開く）。
@@ -9686,16 +9706,16 @@ function watchAppHeight(win) {
   } catch (error) {}
   apply();
 }
-// ブラウザ/OS の戻る（Android の戻る・iOS のスワイプ）で一覧へ戻す。
+// ブラウザ/OS の戻る（Android の戻る・iOS のスワイプ・PC の戻る）で一覧・前の会話へ戻す。
 window.addEventListener("popstate", () => {
-  if (!isNarrowScreen()) return;
-  const sid = new URLSearchParams(location.search).get("session");
-  if (!sid) {
-    if (state.current) clearSelection();
+  const ids = (state.allSessions.length ? state.allSessions : state.sessions).map((s) => s.id);
+  const target = popTarget(location.search, state.current ? state.current.id : null, ids);
+  if (target === undefined) return;
+  if (target === null) {
+    if (state.current) clearSelection({ fromHistory: true });
     return;
   }
-  if (state.current && state.current.id === sid) return;
-  if ((state.allSessions.length ? state.allSessions : state.sessions).some((s) => s.id === sid)) selectSession(sid);
+  selectSession(target, { fromHistory: true });
 });
 // --- /mobile view ---
 // --- pwa (shared, testable) ---
@@ -9711,7 +9731,7 @@ function registerServiceWorker() {
   });
 }
 // --- /pwa ---
-function clearSelection() {
+function clearSelection(opts) {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   saveLogScroll();
@@ -9731,7 +9751,8 @@ function clearSelection() {
   state.histDraft = "";
   renderRecent([]);
   localStorage.removeItem("baton-session");
-  history.replaceState(null, "", location.pathname);
+  // 戻る/進むで一覧へ来たときは URL が既に一覧なので、履歴を書き換えない。
+  if (!(opts && opts.fromHistory)) history.replaceState(null, "", location.pathname);
   updateHeader();
   renderSessions();
   syncComposerModel();
