@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.256"
+VERSION = "0.10.257"
 HOME = Path.home()
 
 
@@ -7222,7 +7222,10 @@ INDEX_HTML = r"""<!doctype html>
   .chips.recent button { border-style:dashed; }
   .attachtags { display:flex; flex-wrap:wrap; gap:6px; }
   .attachtags:empty { display:none; }
-  .attachtags span { font-size:11px; color:var(--accent); background:var(--input); border:1px solid var(--line); border-radius:4px; padding:2px 7px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .attachtags .attachtag { display:inline-flex; align-items:center; gap:4px; font-size:11px; color:var(--accent); background:var(--input); border:1px solid var(--line); border-radius:4px; padding:2px 4px 2px 7px; max-width:100%; }
+  .attachtags .attachtag-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .attachtags .attachtag-x { flex:none; width:auto; min-width:18px; padding:0 2px; border:0; background:transparent; color:var(--muted); font-size:14px; line-height:1; cursor:pointer; }
+  .attachtags .attachtag-x:hover { color:var(--danger); background:transparent; }
   .composer details { font-size:12px; color:var(--muted); }
   .composer details textarea { min-height:44px; width:100%; margin:3px 0 6px; }
   .sendrow { display:flex; justify-content:flex-end; align-items:center; gap:8px; flex-wrap:wrap; }
@@ -7908,19 +7911,43 @@ function usageOrder(ids, counts) {
   return (ids || []).slice().sort((a, b) => (counts[b] || 0) - (counts[a] || 0));
 }
 // --- /usage ---
+function removeAttachItem(kind, value) {
+  const removeLine = (el, target) => {
+    const kept = String(el.value || "").split("\n")
+      .map((s) => s.trim())
+      .filter((s) => s && s !== target);
+    el.value = kept.join("\n");
+  };
+  if (kind === "files") removeLine($("files"), value);
+  else if (kind === "urls") removeLine($("urls"), value);
+  else if (kind === "clip") $("clip").checked = false;
+  renderAttachTags();
+}
 function renderAttachTags() {
   const box = $("attachtags");
   if (!box) return;
   box.textContent = "";
   const lines = (v) => (v || "").split("\n").map((s) => s.trim()).filter(Boolean);
   const items = [];
-  for (const p of lines($("files").value)) items.push("📎 " + p);
-  for (const u of lines($("urls").value)) items.push("🔗 " + u);
-  if ($("clip").checked) items.push("📋 クリップボード");
-  for (const text of items) {
+  for (const p of lines($("files").value)) items.push({kind: "files", value: p, text: "📎 " + p});
+  for (const u of lines($("urls").value)) items.push({kind: "urls", value: u, text: "🔗 " + u});
+  if ($("clip").checked) items.push({kind: "clip", value: "", text: "📋 クリップボード"});
+  for (const item of items) {
     const span = document.createElement("span");
-    span.textContent = text;
-    span.title = text;
+    span.className = "attachtag";
+    span.title = item.text;
+    const label = document.createElement("span");
+    label.className = "attachtag-label";
+    label.textContent = item.text;
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "attachtag-x";
+    cancel.textContent = "×";
+    cancel.title = "添付を取り消す";
+    cancel.setAttribute("aria-label", item.text + " の添付を取り消す");
+    cancel.onclick = () => removeAttachItem(item.kind, item.value);
+    span.appendChild(label);
+    span.appendChild(cancel);
     box.appendChild(span);
   }
 }
