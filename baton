@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.294"
+VERSION = "0.10.296"
 HOME = Path.home()
 
 
@@ -3645,6 +3645,60 @@ def last_user_message_id(session_id):
         if not cursor:
             break
     return None
+
+
+# --- fork notice（fork 直後の自動実行よけ） ---
+# OpenCode はフォークを作ると fork-notice を「未配信の入力」として積む。これは
+# セッションの場所が起動したとき（移動や pod の起こし直し）に配信され、エージェントが
+# コピーした会話の続きを勝手に実行してしまう。フォーク直後に取り消し、最初の送信の
+# 直前に積み直す（文面はサーバーが作ったものをそのまま使う）。
+FORK_NOTICE_PREFIX = "msg_fork_notice_"
+FORK_NOTICES = {}  # セッション ID -> notice 本文（プロセス内だけ。消えても害はない）
+FORK_NOTICE_LOCK = threading.Lock()
+FORK_NOTICE_MAX = 200
+
+
+def cancel_fork_notice(session_id):
+    """未配信の fork-notice を取り消す。取り消せたら True。"""
+    try:
+        data = oc_request("GET", f"/api/session/{session_id}/inbox", timeout=15)
+    except RelayError:
+        return False
+    for item in (data or {}).get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id") or ""
+        if not str(item_id).startswith(FORK_NOTICE_PREFIX):
+            continue
+        text = ((item.get("payload") or {}).get("text") or "").strip()
+        try:
+            oc_request("DELETE", f"/api/session/{session_id}/inbox/{item_id}", timeout=15)
+        except RelayError:
+            return False
+        if text:
+            with FORK_NOTICE_LOCK:
+                FORK_NOTICES[session_id] = text
+                while len(FORK_NOTICES) > FORK_NOTICE_MAX:
+                    FORK_NOTICES.pop(next(iter(FORK_NOTICES)))
+        return True
+    return False
+
+
+def restore_fork_notice(session_id):
+    """取り消した fork-notice を、次の送信の直前に積み直す（単体では実行させない）。"""
+    with FORK_NOTICE_LOCK:
+        text = FORK_NOTICES.get(session_id)
+    if not text:
+        return False
+    try:
+        oc_request("POST", f"/api/session/{session_id}/synthetic",
+                   {"text": text, "delivery": "steer", "resume": False}, timeout=15)
+    except RelayError:
+        return False
+    with FORK_NOTICE_LOCK:
+        if FORK_NOTICES.get(session_id) == text:
+            FORK_NOTICES.pop(session_id, None)
+    return True
 
 
 def session_has_finished(session):
@@ -19967,6 +20021,9 @@ class Handler(BaseHTTPRequestHandler):
         if not item.get("id"):
             raise RelayError("フォークできませんでした。", 500)
         session_id_new = item.get("id")
+        # コピーした会話の続きが勝手に走らないよう、未配信の fork-notice を止める。
+        # 文面は入力履歴として覚えておき、最初の送信の直前に積み直す。
+        cancel_fork_notice(session_id_new)
         if trimmed:
             # 完了済みのやり取りが無い実行中セッションでは、切り詰めると空の
             # フォークになる。空セッションへ切り替えるより、理由を返す。
@@ -19994,6 +20051,9 @@ class Handler(BaseHTTPRequestHandler):
         target = validate_directory(directory)
         if not target:
             raise RelayError("移動先ディレクトリを指定してください。", 400)
+        # 未配信の fork-notice が残っていると、移動（場所の起動）で配信されて
+        # コピーした会話の続きが勝手に走る。先に止めておく（送信時に積み直す）。
+        cancel_fork_notice(session_id)
         oc_request("POST", f"/api/session/{session_id}/move", {"directory": target}, timeout=60)
         return {"sessionID": session_id, "directory": target}
 
@@ -20499,6 +20559,10 @@ class Handler(BaseHTTPRequestHandler):
             agent=body.get("agent"),
             model=body.get("model"),
         )
+
+        # フォーク直後に止めた fork-notice は、この送信に合わせて積み直す
+        # （未配信のまま残すと、場所の起動時に勝手に実行される）。
+        restore_fork_notice(session_id)
 
         # サブスク上限に当たったモデルなら、送信前に許可リストの別モデルへ替える。
         switched = None

@@ -316,6 +316,8 @@ class ForkTest(unittest.TestCase):
             calls.append((method, path, body))
             if path.endswith("/fork"):
                 return {"data": {"id": "ses_2"}}
+            if path.endswith("/inbox"):
+                return {"data": []}
             if "/message?limit=1" in path:
                 return {"data": []}
             if method == "DELETE" and path == "/api/session/ses_2":

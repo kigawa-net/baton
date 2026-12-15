@@ -39,7 +39,9 @@ class MoveSessionTest(unittest.TestCase):
         finally:
             baton.oc_request = orig
         self.assertEqual(out, {"sessionID": "ses_1", "directory": target})
-        self.assertEqual(calls, [("POST", "/api/session/ses_1/move", {"directory": target})])
+        # 未配信の fork-notice は無いので削除は呼ばず、最後に移動する。
+        self.assertFalse([c for c in calls if c[0] == "DELETE"])
+        self.assertEqual(calls[-1], ("POST", "/api/session/ses_1/move", {"directory": target}))
 
     def test_move_bad_session(self):
         with self.assertRaises(baton.RelayError):
