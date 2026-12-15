@@ -51,7 +51,13 @@ class SessionListWiringTest(unittest.TestCase):
         self.assertIn('aria-expanded', SOURCE)
         self.assertIn('aria-label", sessionAriaLabel', SOURCE)
         self.assertIn('aria-current', SOURCE)
-        self.assertIn("fbadge", SOURCE)
+        # プロジェクト見出しの未読・実行中は件数の表示だけにし、絞り込みボタンにはしない。
+        self.assertIn('const ubadge = document.createElement("span");', SOURCE)
+        self.assertIn('ubadge.className = "ubadge";', SOURCE)
+        self.assertIn('const rbadge = document.createElement("span");', SOURCE)
+        self.assertIn('rbadge.className = "rbadge";', SOURCE)
+        self.assertNotIn("未読のみに絞り込む", SOURCE)
+        self.assertNotIn("実行中のみに絞り込む", SOURCE)
 
 
 if __name__ == "__main__":

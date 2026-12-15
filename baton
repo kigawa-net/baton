@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.266"
+VERSION = "0.10.269"
 HOME = Path.home()
 
 
@@ -7038,16 +7038,13 @@ INDEX_HTML = r"""<!doctype html>
   .treenode .gcost { margin-left:auto; flex:none; padding-left:6px; font-size:11px; font-weight:600; color:var(--muted); }
   .treenode .pset { flex:none; width:auto; min-height:0; padding:2px 7px; font-size:12px; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--muted); }
   .treenode .pset:hover { color:var(--fg); border-color:var(--line); }
-  .treenode .pmove { flex:none; width:auto; min-height:0; padding:2px 7px; font-size:12px; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--muted); }
-  .treenode .pmove:hover { color:var(--fg); border-color:var(--line); }
-  .treenode .pmove:disabled { opacity:.3; }
-  .treenode .pmove:disabled:hover { color:var(--muted); border-color:transparent; }
+  .treenode .padd { flex:none; width:auto; min-height:0; padding:2px 7px; font-size:12px; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--muted); }
+  .treenode .padd:hover { color:var(--fg); border-color:var(--line); }
   .treenode .pbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--accent); cursor:pointer; background:transparent; border:1px solid var(--line); border-radius:4px; width:auto; min-height:0; }
   .treenode .pbadge:hover { border-color:var(--accent); }
   .treenode .draftbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--muted); border:1px solid var(--line); border-radius:4px; }
-  .treenode .fbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--muted); cursor:pointer; background:transparent; border:1px solid transparent; border-radius:4px; width:auto; min-height:0; }
-  .treenode .fbadge:hover { color:var(--fg); border-color:var(--line); }
-  .treenode .fbadge.on { color:var(--accent); border-color:var(--accent); }
+  .treenode .ubadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--accent); border:1px solid var(--line); border-radius:4px; }
+  .treenode .rbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--muted); border:1px solid var(--line); border-radius:4px; }
   .treenode.unread .t { color:var(--accent); }
   .tree-children { margin-left:10px; border-left:1px solid var(--line); padding-left:4px; }
   .proj { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
@@ -7356,7 +7353,7 @@ INDEX_HTML = r"""<!doctype html>
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:36px; }
     .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove,
-    .treenode .pset, .treenode .pmove, .treenode .fbadge, .treenode .pbadge { min-height:0; }
+    .treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; }
     header .titles { flex:1 1 auto; min-width:0; }
@@ -9128,10 +9125,10 @@ function renderSessions() {
         header.click();
       } else if (event.altKey && event.key === "ArrowUp" && header.draggable) {
         event.preventDefault();
-        moveProjectFromTree(group.id, -1, "up");
+        moveProjectFromTree(group.id, -1);
       } else if (event.altKey && event.key === "ArrowDown" && header.draggable) {
         event.preventDefault();
-        moveProjectFromTree(group.id, 1, "down");
+        moveProjectFromTree(group.id, 1);
       }
     });
     const caret = document.createElement("span");
@@ -9149,37 +9146,17 @@ function renderSessions() {
     header.appendChild(caret);
     header.appendChild(label);
     if (unread > 0) {
-      const ubadge = document.createElement("button");
-      ubadge.type = "button";
-      ubadge.className = "fbadge" + (isUnreadOnly() ? " on" : "");
+      const ubadge = document.createElement("span");
+      ubadge.className = "ubadge";
       ubadge.textContent = "●" + unread;
-      ubadge.title = "未読のみに絞り込む / 解除";
-      ubadge.setAttribute("aria-pressed", String(isUnreadOnly()));
-      ubadge.onclick = (event) => {
-        event.stopPropagation();
-        const next = !$("unread").checked;
-        $("unread").checked = next;
-        setUnreadOnly(next);
-        usageRecord(localStorage, "ui:unread");
-        usageRecordServer("ui:unread");
-        renderSessions();
-      };
+      ubadge.title = "未読 " + unread + "件";
       header.appendChild(ubadge);
     }
     if (running > 0) {
-      const rbadge = document.createElement("button");
-      rbadge.type = "button";
-      rbadge.className = "fbadge" + (isRunningOnly() ? " on" : "");
+      const rbadge = document.createElement("span");
+      rbadge.className = "rbadge";
       rbadge.textContent = "▶" + running;
-      rbadge.title = "実行中のみに絞り込む / 解除";
-      rbadge.setAttribute("aria-pressed", String(isRunningOnly()));
-      rbadge.onclick = (event) => {
-        event.stopPropagation();
-        const next = !$("running").checked;
-        $("running").checked = next;
-        setRunningOnly(next);
-        renderSessions();
-      };
+      rbadge.title = "実行中 " + running + "件";
       header.appendChild(rbadge);
     }
     if (pendingCount > 0) {
@@ -9214,6 +9191,20 @@ function renderSessions() {
       header.appendChild(costEl);
     }
     if (movable) {
+      // このプロジェクトのディレクトリを引き継いでセッションを作る。
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "padd";
+      addBtn.textContent = "＋";
+      addBtn.title = "このプロジェクトにセッションを作成";
+      addBtn.setAttribute("aria-label", "このプロジェクトにセッションを作成: " + group.name);
+      addBtn.onclick = (event) => {
+        event.stopPropagation();
+        usageRecord(localStorage, "ui:session-create");
+        usageRecordServer("ui:session-create");
+        openCreateModal(group.directory || "");
+      };
+      header.appendChild(addBtn);
       const setBtn = document.createElement("button");
       setBtn.type = "button";
       setBtn.className = "pset";
@@ -9227,37 +9218,6 @@ function renderSessions() {
         openProjectSettings(group.id);
       };
       header.appendChild(setBtn);
-      // サイドバーから直接並び替え（ドラッグ不可の端末・キーボード用。検索中は隠す）。
-      if (!searching) {
-        const movableIds = groups
-          .filter((g) => g.id !== "__other" && !String(g.id || "").startsWith("d:"))
-          .map((g) => g.id);
-        const pos = movableIds.indexOf(group.id);
-        const upBtn = document.createElement("button");
-        upBtn.type = "button";
-        upBtn.className = "pmove pmove-up";
-        upBtn.textContent = "↑";
-        upBtn.title = "プロジェクトを上に移動";
-        upBtn.setAttribute("aria-label", "プロジェクトを上に移動: " + group.name);
-        upBtn.disabled = pos <= 0;
-        upBtn.onclick = (event) => {
-          event.stopPropagation();
-          moveProjectFromTree(group.id, -1, "up");
-        };
-        const downBtn = document.createElement("button");
-        downBtn.type = "button";
-        downBtn.className = "pmove pmove-down";
-        downBtn.textContent = "↓";
-        downBtn.title = "プロジェクトを下に移動";
-        downBtn.setAttribute("aria-label", "プロジェクトを下に移動: " + group.name);
-        downBtn.disabled = pos < 0 || pos >= movableIds.length - 1;
-        downBtn.onclick = (event) => {
-          event.stopPropagation();
-          moveProjectFromTree(group.id, 1, "down");
-        };
-        header.appendChild(upBtn);
-        header.appendChild(downBtn);
-      }
     }
     box.appendChild(header);
     } // if (!flat)
@@ -11588,9 +11548,8 @@ async function assignProjectBackend(directory, backend, sel) {
     if (sel) syncPanelBackendOptions();
   }
 }
-// サイドバーからの並び替え。設定パネルの移動と保存先は同じ。
-// 再描画で作り直されるため、操作したボタンにフォーカスを戻す。
-async function moveProjectFromTree(id, delta, which) {
+// サイドバーの見出し（Alt+↑/↓）からの並び替え。設定パネルの移動と保存先は同じ。
+async function moveProjectFromTree(id, delta) {
   usageRecord(localStorage, "ui:project-move");
   usageRecordServer("ui:project-move");
   const ok = await moveProjectInPanel(id, delta);
@@ -11599,12 +11558,6 @@ async function moveProjectFromTree(id, delta, which) {
     // 順番が変わらない no-op（null）は何もしない。
     setListStatus("プロジェクトの順番を保存できませんでした");
     fail(new Error("プロジェクトの順番を保存できませんでした"));
-    return;
-  }
-  const btn = document.querySelector(
-    '#sessions .treenode[data-key="g:' + id + '"] button.pmove-' + which);
-  if (btn && !btn.disabled && btn.focus) {
-    try { btn.focus({preventScroll: true}); } catch (error) {}
   }
 }
 async function moveProjectInPanel(id, delta) {
@@ -11745,8 +11698,11 @@ function updateNewBackendNote() {
   }
 }
 
-function openCreateModal() {
-  if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || "";
+function openCreateModal(dir) {
+  // 第1引数のディレクトリ（プロジェクトの「＋」などから）を優先する。
+  const preset = moveNormalize(dir || "");
+  if (preset) $("new-dir").value = preset;
+  else if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || "";
   $("new-title").value = "";
   syncNewProjectOptions();
   const start = moveNormalize($("new-dir").value) || newDefaultDir();

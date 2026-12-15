@@ -121,17 +121,16 @@ class ProjectPanelWiringTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("opener OK", result.stdout)
 
-    def test_tree_reorder_buttons(self):
-        # サイドバーの見出しから直接並び替え（ドラッグ不可の端末・キーボード用）。
-        self.assertIn("async function moveProjectFromTree(id, delta, which)", SOURCE)
-        self.assertIn('upBtn.className = "pmove pmove-up";', SOURCE)
-        self.assertIn('downBtn.className = "pmove pmove-down";', SOURCE)
-        self.assertIn("moveProjectFromTree(group.id, -1,", SOURCE)
-        self.assertIn("moveProjectFromTree(group.id, 1,", SOURCE)
+    def test_tree_reorder(self):
+        # サイドバーの見出しはドラッグと Alt+↑/↓ で並び替えられる（ボタンは置かない）。
+        self.assertIn("async function moveProjectFromTree(id, delta)", SOURCE)
+        self.assertNotIn("pmove-up", SOURCE)
+        self.assertNotIn("pmove-down", SOURCE)
+        self.assertIn("moveProjectFromTree(group.id, -1)", SOURCE)
+        self.assertIn("moveProjectFromTree(group.id, 1)", SOURCE)
         self.assertIn('"ui:project-move"', SOURCE)
         self.assertIn('event.key === "ArrowUp" && header.draggable', SOURCE)
         self.assertIn('event.key === "ArrowDown" && header.draggable', SOURCE)
-        self.assertIn(".treenode .pmove:disabled", SOURCE)
         # 保存の成否を呼び出し元に返す（サイドバーは設定パネルを開かず失敗に気づけない）。
         self.assertIn("if (!next) return null;", SOURCE)
         self.assertIn("ok === false", SOURCE)
@@ -148,7 +147,7 @@ class ProjectPanelWiringTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is required")
     def test_tree_mover_syntax(self):
         # DOM 依存のため実行はしないが、構文は node で確認する。
-        start = SOURCE.index("async function moveProjectFromTree(id, delta, which)")
+        start = SOURCE.index("async function moveProjectFromTree(id, delta)")
         depth, i = 0, SOURCE.index("{", start)
         while True:
             ch = SOURCE[i]
