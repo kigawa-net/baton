@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.265"
+VERSION = "0.10.266"
 HOME = Path.home()
 
 
@@ -7491,6 +7491,7 @@ INDEX_HTML = r"""<!doctype html>
         <span id="term-status" class="muted">未接続</span>
         <span id="term-cwd" class="muted"></span>
         <button id="term-conn" class="secondary">接続</button>
+        <button id="term-clear" class="secondary" title="表示を消す（シェルは続行します）">クリア</button>
         <button id="term-close" class="secondary">閉じる</button>
       </div>
       <div id="term"></div>
@@ -13355,7 +13356,7 @@ const USAGE_LABELS = {
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
   "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
-  "ui:term-conn": "ターミナル接続", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
+  "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:project-settings": "プロジェクト設定",
@@ -16644,6 +16645,14 @@ $("filetext").addEventListener("input", () => {
 });
 $("file-close").onclick = closeFiles;
 $("term-close").onclick = closeTerminal;
+// 画面の出力が長くなったときに見通しを良くする（シェル自体は止めない）。
+$("term-clear").onclick = () => {
+  const entry = activeTerm();
+  if (!entry || !entry.term) return;
+  try { entry.term.clear(); } catch (error) {}
+  usageRecord(localStorage, "ui:term-clear");
+  usageRecordServer("ui:term-clear");
+};
 $("search").addEventListener("input", () => {
   clearTimeout(state.searchTimer);
   const clearBtn = $("search-clear");
