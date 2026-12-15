@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.252"
+VERSION = "0.10.253"
 HOME = Path.home()
 
 
@@ -7664,7 +7664,7 @@ INDEX_HTML = r"""<!doctype html>
       </details>
       <div class="sendrow tools">
         <select id="model-sel" title="使うモデル"><option>モデル</option></select>
-        <button id="model-pin" class="secondary" title="選んだモデルを新規セッションの既定にする">既定</button>
+        <button id="model-pin" class="secondary" title="選んだモデルを新規セッションの既定にする">既定にする</button>
         <select id="delivery" title="実行中のセッションへの送り方">
           <option value="">自動</option>
           <option value="queue">キュー</option>
