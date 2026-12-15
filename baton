@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.288"
+VERSION = "0.10.289"
 HOME = Path.home()
 
 
@@ -3786,6 +3786,96 @@ def message_has_live_tool(message):
     if not isinstance(message, dict):
         return False
     return any(tool_is_live(p) for p in (message.get("content") or []))
+
+
+RUN_DETAIL_LIMIT = 160
+RUN_INPUT_KEYS = ("command", "filePath", "file_path", "path", "pattern",
+                  "url", "query", "description")
+
+
+def clip_run_text(value, limit=RUN_DETAIL_LIMIT):
+    """実行中バーの詳細に出す1行。改行はつぶし、長すぎるものは切る。"""
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - 1)] + "…"
+
+
+def tool_input_head(raw):
+    """ツールの入力を1行の要約にする（コマンド優先）。"""
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("{"):
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                return clip_run_text(text)
+        else:
+            return clip_run_text(text)
+    if not isinstance(raw, dict):
+        return ""
+    for key in RUN_INPUT_KEYS:
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return clip_run_text(value)
+    for value in raw.values():
+        if isinstance(value, str) and value.strip():
+            return clip_run_text(value)
+    return ""
+
+
+def tool_run_info(part, message_at=0):
+    """実行中バーに出すツール1件の要約。対象外なら None。"""
+    if not isinstance(part, dict) or part.get("type") != "tool":
+        return None
+    name = str(part.get("name") or "").strip()
+    if not name:
+        return None
+    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    times = state.get("time") if isinstance(state.get("time"), dict) else {}
+    try:
+        start = int(times.get("start") or 0)
+    except (TypeError, ValueError):
+        start = 0
+    status = str(state.get("status") or "")
+    detail = tool_input_head(state.get("input"))
+    if not detail:
+        detail = clip_run_text(state.get("title"))
+    return {
+        "name": name,
+        "detail": detail,
+        "status": status,
+        "running": tool_is_live(part),
+        "start": start,
+        "at": message_at,
+    }
+
+
+def running_tool_info(messages):
+    """実行中の run で今動いているツール（無ければ直近のツール）を返す。
+
+    質問は会話側に表示するため対象外。見つからなければ None。"""
+    latest = None
+    for message in reversed(list(messages or [])):
+        if not isinstance(message, dict):
+            continue
+        at = message_time(message)
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in reversed(content):
+            if not isinstance(part, dict) or part.get("type") != "tool":
+                continue
+            if part.get("name") == "question":
+                continue
+            info = tool_run_info(part, at)
+            if info is None:
+                continue
+            if info["running"]:
+                return info
+            if latest is None:
+                latest = info
+    return latest
 
 
 def active_session_ids():
@@ -7987,8 +8077,18 @@ INDEX_HTML = r"""<!doctype html>
   .md th, .md td { border:1px solid var(--line); padding:6px 10px; }
   .md hr { border:0; border-top:1px solid var(--line); margin:.8em 0; }
   .running { color:var(--muted); font-size:12px; padding:4px 2px; }
+  .running .runline { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .running .runtext { flex:1 1 auto; min-width:0; }
+  .running .rundetail { width:auto; margin-left:auto; padding:2px 8px; font-size:11px; vertical-align:middle; }
+  .running .rundetailbox { margin:6px 0 2px; padding:6px 10px; border:1px solid var(--line);
+    border-left:2px solid var(--accent); border-radius:5px; background:var(--input);
+    color:var(--fg); font-size:12px; line-height:1.55; word-break:break-word; }
+  .running .rundetailbox[hidden] { display:none; }
+  .running .rundetailbox .drow { display:flex; gap:8px; }
+  .running .rundetailbox .dk { flex:none; min-width:6.5em; color:var(--muted); }
+  .running .rundetailbox .dv { flex:1 1 auto; min-width:0; }
   .running .stoprunning { width:auto; margin-left:8px; padding:2px 10px; font-size:11px; vertical-align:middle; }
-  .running::before { content:"●"; color:var(--accent); margin-right:6px; animation:pulse 1.2s ease-in-out infinite; }
+  .running .runtext::before { content:"●"; color:var(--accent); margin-right:6px; animation:pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
   #update-banner { border-top:1px solid var(--line); background:#2f3828; padding:10px 16px; display:flex; gap:8px; align-items:center; font-size:13px; }
   #update-banner button { flex:none; }
@@ -8633,7 +8733,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -10145,6 +10245,72 @@ function syncMenuBadge() {
     : "その他の操作";
   summary.classList.toggle("hasbadge", !!state.inboxCount);
 }
+function runDetailPref() {
+  try { return localStorage.getItem("baton-rundetail") === "1"; } catch (error) { return false; }
+}
+function runToolLine(info, now) {
+  if (!info || !info.name) return "—";
+  let text = info.name;
+  if (info.detail) text += " · " + info.detail;
+  if (info.running) {
+    const spent = info.start ? " " + fmtElapsed((now || Date.now()) - info.start) : "";
+    text += "（実行中" + spent + "）";
+  } else if (info.status === "completed") {
+    text += "（完了）";
+  } else if (info.status) {
+    text += "（" + info.status + "）";
+  }
+  return text;
+}
+// 実行中バーの「詳細」に出す行。値が無いものは出さない。
+function runningDetailRows(session, info, now) {
+  const rows = [];
+  const busy = session && session.busy;
+  if (busy) {
+    rows.push(["経過時間", fmtElapsed(now - busy)]);
+    rows.push(["開始", new Date(busy).toLocaleString("ja-JP")]);
+  }
+  const model = (session && session.model) || {};
+  if (model.id) {
+    rows.push(["モデル", (model.providerID ? model.providerID + "/" : "") + model.id]);
+  }
+  rows.push(["直近のツール", runToolLine(info, now)]);
+  const tokens = (session && session.tokens) || {};
+  const cache = tokens.cache || {};
+  const parts = [];
+  if (Number(tokens.input)) parts.push("入力 " + formatCount(tokens.input));
+  if (Number(tokens.output)) parts.push("出力 " + formatCount(tokens.output));
+  if (Number(tokens.reasoning)) parts.push("推論 " + formatCount(tokens.reasoning));
+  if (Number(cache.read)) parts.push("キャッシュ " + formatCount(cache.read));
+  if (parts.length) rows.push(["トークン", parts.join(" / ")]);
+  if (Number(session && session.cost)) rows.push(["コスト", formatMoney(session.cost)]);
+  if (session && session.id) rows.push(["セッション", session.id]);
+  if (session && session.directory) rows.push(["ディレクトリ", session.directory]);
+  return rows;
+}
+// バーは描画のたびに作り直さない（オブジェクトは使い回す）ため、
+// 詳細の中身は開いているときにここで更新する。
+function fillRunningDetail(box) {
+  if (!box || !state.current) return;
+  box.textContent = "";
+  for (const [key, value] of runningDetailRows(state.current, state.run, Date.now())) {
+    const row = document.createElement("div");
+    row.className = "drow";
+    const k = document.createElement("span");
+    k.className = "dk";
+    k.textContent = key;
+    const v = document.createElement("span");
+    v.className = "dv";
+    v.textContent = value;
+    row.appendChild(k);
+    row.appendChild(v);
+    box.appendChild(row);
+  }
+}
+function paintRunningDetail() {
+  if (!state.runDetailOpen) return;
+  fillRunningDetail(document.querySelector("#log .running .rundetailbox"));
+}
 function updateHeader() {
   const session = state.current;
   const buttons = ["rename", "move", "archive", "link", "copyid", "copyall", "fork", "model", "inbox", "remove", "send", "stop", "find-open"];
@@ -10362,6 +10528,7 @@ async function selectSession(id, opts) {
   const cached = cachedMessages(state.msgCache, session.id);
   state.current = session;
   state.messageRunning = cached ? !!cached.running : false;
+  state.run = cached ? (cached.run || null) : null;
   state.restoreScrollFor = null;
   state.jumpToBottom = false;
   // 一覧で選んだ瞬間に未読→既読へ移動して並びが変わらないよう、選択時点の未読位置を保つ。
@@ -10640,6 +10807,7 @@ async function loadMessagesInner(opts) {
         // 先に出せたので「読込中…」のタイマーは止める。
         if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
         state.messageRunning = !!tail.running;
+        state.run = tail.run || null;
         if (state.current && state.current.id === sid) setPendingQ(sid, hasPendingQuestion(tail.messages), state.current.updated);
         renderMessages(tail.messages || []);
       }
@@ -10650,12 +10818,14 @@ async function loadMessagesInner(opts) {
   let wasRunning = state.messageRunning;
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
+    state.run = data.run || null;
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
   }
   state.msgCache = cacheMessages(state.msgCache, sid, {
     sessionID: sid,
     messages: (data.messages || []).slice(-MESSAGE_CACHE_MAX_MSGS),
     running: !!data.running,
+    run: data.run || null,
     inbox: data.inbox,
     at: Date.now(),
   }, MESSAGE_CACHE_MAX);
@@ -10673,6 +10843,7 @@ async function loadMessagesInner(opts) {
   notifyCheck(data);
   renderSessions();
   updateHeader();
+  paintRunningDetail();
 }
 function fmtInboxTime(ms) {
   if (!ms) return "";
@@ -12157,13 +12328,40 @@ function renderAttachments(box, message) {
       } else if (item.key === "__running") {
         el = document.createElement("div");
         el.className = "running";
-        el.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
+        const line = document.createElement("div");
+        line.className = "runline";
+        const text = document.createElement("span");
+        text.className = "runtext";
+        text.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
+        line.appendChild(text);
+        const detail = document.createElement("div");
+        detail.className = "rundetailbox";
+        const detailBtn = document.createElement("button");
+        detailBtn.type = "button";
+        detailBtn.className = "secondary rundetail";
+        detailBtn.title = "実行中の詳細を開閉（経過時間・モデル・直近のツール）";
+        const syncDetail = (open) => {
+          state.runDetailOpen = open;
+          detail.hidden = !open;
+          detailBtn.setAttribute("aria-expanded", open ? "true" : "false");
+          detailBtn.textContent = open ? "詳細 ▴" : "詳細 ▾";
+          if (open) fillRunningDetail(detail);
+        };
+        detailBtn.onclick = () => {
+          syncDetail(!state.runDetailOpen);
+          try { localStorage.setItem("baton-rundetail", state.runDetailOpen ? "1" : "0"); } catch (error) {}
+        };
+        line.appendChild(detailBtn);
         const stop = document.createElement("button");
         stop.className = "secondary danger stoprunning";
         stop.textContent = "停止";
         stop.title = "実行中の操作を停止";
         stop.onclick = stopSession;
-        el.appendChild(stop);
+        line.appendChild(stop);
+        el.appendChild(line);
+        el.appendChild(detail);
+        // 前回の開閉状態を引き継ぐ。中身は paintRunningDetail が埋める。
+        syncDetail(runDetailPref());
       } else if (item.key === "__empty") {
         el = document.createElement("div");
         el.className = "empty chat-empty";
@@ -19609,6 +19807,8 @@ class Handler(BaseHTTPRequestHandler):
         # ツールの running 状態だけで判断すると、中断・失敗した run の
         # 取り残しで終了済みが実行中のままになる。/active を正とする。
         running = session_id in active_session_ids()
+        # 実行中バーの「詳細」に出す、今動いている（無ければ直近の）ツール。
+        run = running_tool_info(messages) if running else None
         # 質問より後にユーザーの発言があれば、その質問はもう有効でない
         # （回答・割込・別件送信のいずれかで会話が進んでいる）。
         later_user = [False] * len(messages)
@@ -19671,7 +19871,8 @@ class Handler(BaseHTTPRequestHandler):
             inbox_count = len(inbox)
         except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
             inbox_count = None
-        return {"sessionID": session_id, "messages": result, "running": running, "inbox": inbox_count}
+        return {"sessionID": session_id, "messages": result, "running": running,
+                "run": run, "inbox": inbox_count}
 
     def prompt(self, body):
         directory = validate_directory(body.get("directory") or self.server.directory)
