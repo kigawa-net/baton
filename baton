@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.302"
+VERSION = "0.10.303"
 HOME = Path.home()
 
 
@@ -8872,7 +8872,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="file-del" class="secondary danger">削除</button>
         <button id="file-collapse" class="secondary">全て閉じる</button>
         <button id="file-reload" class="secondary">再読込</button>
-        <button id="file-preview-toggle" class="secondary" title="HTML のプレビューとソースを切り替え">プレビュー</button>
+        <button id="file-preview-toggle" class="secondary" disabled title="プレビューできるのは HTML・Markdown・メディアのファイルです">プレビュー</button>
         <button id="file-save" class="secondary" disabled title="未保存の変更はありません">保存</button>
         <button id="file-close" class="secondary">閉じる</button>
       </div>
@@ -11170,6 +11170,8 @@ async function selectSession(id, opts) {
   const changed = !state.current || state.current.id !== id;
   if (opts && opts.reveal) state.revealOnRender = session.id;
   if (changed) saveLogScroll();
+  // 前のセッションの結果表示（送信しました等）を持ち越さない。
+  if (changed) setStatus("");
   setChatOpen(true);
   const cached = cachedMessages(state.msgCache, session.id);
   state.current = session;
@@ -16006,6 +16008,21 @@ function filePreviewBase(rel) {
 function isMarkdownFile(rel) {
   return /\.(md|markdown|mdx)$/i.test(rel || "");
 }
+// プレビューとソースを行き来できるファイルか（HTML・Markdown・メディア）。
+function canTogglePreview(rel, preview) {
+  if (!rel) return false;
+  if (preview === "html" || preview === "md" || preview === "media") return true;
+  return isHtmlFile(rel) || isMarkdownFile(rel);
+}
+function syncFilePreviewButton() {
+  const btn = $("file-preview-toggle");
+  if (!btn) return;
+  const can = canTogglePreview(fileUI.file, fileUI.preview);
+  btn.disabled = !can;
+  btn.title = can
+    ? "プレビューとソースを切り替え"
+    : "プレビューできるのは HTML・Markdown・メディアのファイルです";
+}
 const MD_PREVIEW_MAX = 2 * 1024 * 1024; // 2MB を超える Markdown はレンダリングしない
 // --- /file path ---
 function fileDirParam() {
@@ -16329,6 +16346,7 @@ function showHtmlPreview(rel) {
   box.style.display = "";
   fileUI.preview = isHtmlFile(rel) ? "html" : "media";
   if ($("file-preview-toggle")) $("file-preview-toggle").textContent = "編集";
+  syncFilePreviewButton();
   fileStatus(rel + "（プレビュー表示中。編集はできません）");
 }
 function showMarkdownPreview(rel, text) {
@@ -16369,6 +16387,7 @@ function showMarkdownPreview(rel, text) {
   box.style.display = "";
   fileUI.preview = "md";
   if ($("file-preview-toggle")) $("file-preview-toggle").textContent = "編集";
+  syncFilePreviewButton();
   fileStatus(rel + "（Markdown プレビュー。「編集」でソース表示）");
 }
 function showFilePreview(rel) {
@@ -16507,6 +16526,7 @@ async function openFile(rel, rowEl) {
     fileUI.file = data.path;
     fileUI.dirty = false;
     syncFileSave();
+    syncFilePreviewButton();
     document.querySelectorAll("#filelist .fnode.selected").forEach((el) => el.classList.remove("selected"));
     if (rowEl) rowEl.classList.add("selected");
     // HTML は既定でプレビュー表示にする（ソースを見たいときは「編集」で切り替え）。
@@ -16529,6 +16549,7 @@ async function openFile(rel, rowEl) {
       try {
         showFilePreview(rel);
         fileUI.file = rel;
+        syncFilePreviewButton();
         document.querySelectorAll("#filelist .fnode.selected").forEach((el) => el.classList.remove("selected"));
         if (rowEl) rowEl.classList.add("selected");
         return;
@@ -16635,6 +16656,7 @@ async function toggleFiles() {
     fileUI.dirty = false;
     $("file-jump").value = fileUI.root;
     syncFileSave();
+    syncFilePreviewButton();
     renderFileTree();
   }
 }
