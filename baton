@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.253"
+VERSION = "0.10.255"
 HOME = Path.home()
 
 
@@ -7118,6 +7118,7 @@ INDEX_HTML = r"""<!doctype html>
   #findbar { display:flex; gap:6px; align-items:center; padding:8px 14px 0; }
   #findbar input { flex:1; min-width:0; }
   #findbar .muted { font-size:12px; white-space:nowrap; }
+  #findbar #find-count.warn { color:var(--danger); font-weight:600; }
   #findbar button { flex:none; width:auto; }
   #chat-loadbar { display:flex; gap:8px; align-items:center; padding:6px 14px; font-size:12px; color:var(--muted); border-bottom:1px solid var(--line); background:var(--panel); }
   #chat-loadbar .spin { width:12px; height:12px; flex:none; border:2px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:batonspin .8s linear infinite; }
@@ -7415,7 +7416,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="err-banner" style="display:none"></div>
     <div id="findbar" style="display:none">
       <input id="find-input" placeholder="会話内を検索" title="Enterで次へ・Shift+Enterで前へ・Escで閉じる" autocomplete="off">
-      <span id="find-count" class="muted"></span>
+      <span id="find-count" class="muted" aria-live="polite"></span>
       <button id="find-prev" class="secondary" title="前の一致" aria-label="前の一致">↑</button>
       <button id="find-next" class="secondary" title="次の一致" aria-label="次の一致">↓</button>
       <button id="find-close" class="secondary" title="閉じる" aria-label="会話内検索を閉じる">×</button>
@@ -11134,11 +11135,17 @@ function findCountText(total, pos, hasQuery) {
   if (!total) return hasQuery ? "0件" : "";
   return (pos + 1) + "/" + total + "件";
 }
+function updateFindCount(hits, hasQuery) {
+  const el = $("find-count");
+  el.textContent = findCountText(hits.length, findState.pos, hasQuery);
+  // 0件は「見つからない」ことが一目で分かるように警告色にする。
+  el.classList.toggle("warn", !!hasQuery && !hits.length);
+}
 function refreshFind(reset) {
   const hits = findMessageHits(state.lastMessages, $("find-input").value);
   if (reset) findState.pos = 0;
   if (findState.pos >= hits.length) findState.pos = 0;
-  $("find-count").textContent = findCountText(hits.length, findState.pos, !!$("find-input").value.trim());
+  updateFindCount(hits, !!$("find-input").value.trim());
   return hits;
 }
 function ensureMessageRendered(idx) {
@@ -11165,7 +11172,7 @@ function moveFind(delta) {
   const hits = refreshFind(false);
   if (!hits.length) return;
   findState.pos = (((findState.pos + delta) % hits.length) + hits.length) % hits.length;
-  $("find-count").textContent = findCountText(hits.length, findState.pos, true);
+  updateFindCount(hits, true);
   const message = ensureMessageRendered(hits[findState.pos]);
   if (message) flashMessage(message);
 }
