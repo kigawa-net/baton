@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.296"
+VERSION = "0.10.297"
 HOME = Path.home()
 
 
@@ -8944,7 +8944,7 @@ INDEX_HTML = r"""<!doctype html>
           <button id="config-save" class="secondary">保存</button>
           <button id="config-restart" class="secondary">保存して再起動</button>
         </div>
-        <div id="config-status" class="muted"></div>
+        <div id="config-status" class="muted" role="status" aria-live="polite"></div>
       </section>
       <section class="cfgpane" data-pane="projects" hidden>
         <h3><span>プロジェクト</span><span><button id="projects-reload" class="secondary">再読込</button> <button id="projects-order-reset" class="secondary" title="並び順の記憶を消して更新日時順に戻す">並びをリセット</button></span></h3>
@@ -9068,7 +9068,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="sched-run" class="secondary" disabled>今すぐ実行</button>
         <button id="sched-del" class="secondary danger" disabled>削除</button>
       </div>
-      <div id="sched-status" class="muted"></div>
+      <div id="sched-status" class="muted" role="status" aria-live="polite"></div>
     </div>
 
     <div class="composer" id="composerbox">
@@ -9133,8 +9133,9 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         <div class="schedrow">
           <button id="reserve-save" class="secondary">この内容を予約する</button>
+          <button id="reserve-close" class="secondary" title="予約フォームを閉じる（入力は残ります）">閉じる</button>
         </div>
-        <div id="reserve-status" class="muted"></div>
+        <div id="reserve-status" class="muted" role="status" aria-live="polite"></div>
       </div>
     </div>
     <div id="dropzone" style="display:none"><span>📎 ここにドロップして添付</span></div>
@@ -18210,6 +18211,11 @@ $("reserve-toggle").onclick = () => {
   else box.style.display = "none";
 };
 $("reserve-save").onclick = reserveFromComposer;
+// 予約せずに閉じる（入力内容は次に開いたときも残る）。
+$("reserve-close").onclick = () => {
+  $("reservebox").style.display = "none";
+  reserveStatus("");
+};
 $("terminal").onclick = toggleTerminal;
 $("backlist").onclick = backToList;
 $("term-conn").onclick = () => {
