@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.274"
+VERSION = "0.10.275"
 HOME = Path.home()
 
 
@@ -7245,6 +7245,10 @@ INDEX_HTML = r"""<!doctype html>
   .md pre .copybtn { position:absolute; top:6px; right:6px; font-size:11px; padding:2px 8px; border-radius:4px; background:#2a312a; color:var(--muted); border:1px solid var(--line); cursor:pointer; opacity:0; transition:opacity .15s; }
   .md pre:hover .copybtn, .md pre:focus-within .copybtn { opacity:1; }
   .md pre .copybtn:focus-visible { opacity:1; }
+  .md pre.collapsed { max-height:22em; overflow:hidden; }
+  .md .codemore { display:block; width:auto; margin:-6px 0 10px; padding:2px 10px; font-size:11px;
+    background:#2a312a; color:var(--muted); border:1px solid var(--line); border-radius:0 0 6px 6px; cursor:pointer; }
+  .md .codemore:hover { color:var(--fg); border-color:var(--accent); }
   /* 右上に [対話][実行][コピー] の順で並べる（right が大きいほど左）。 */
   .md pre .runbtn { right:64px; }
   .md pre .termbtn { right:112px; }
@@ -10499,6 +10503,16 @@ async function copyMessage(text, button) {
 // python 等は shell=True でそのまま動かないため実行ボタンを出さない。
 const CODE_RUN_LANGS = ["", "bash", "sh", "shell", "zsh", "ash", "dash", "ksh",
   "console", "terminal", "shellsession", "text", "plaintext"];
+// 長いコードは会話を覆い隠すので、既定で折りたたむ行数のしきい値。
+const CODE_COLLAPSE_LINES = 30;
+function codeLineCount(text) {
+  const src = String(text || "");
+  if (!src) return 0;
+  return src.replace(/\n$/, "").split("\n").length;
+}
+function shouldCollapseCode(text, limit) {
+  return codeLineCount(text) > (typeof limit === "number" ? limit : CODE_COLLAPSE_LINES);
+}
 function codeBlockLanguage(code) {
   const m = (code.className || "").match(/language-([A-Za-z0-9_+-]+)/);
   return (m ? m[1] : "").toLowerCase();
@@ -10525,6 +10539,21 @@ function decorateCodeBlocks(container) {
     btn.title = "コードをコピー";
     btn.onclick = () => copyMessage(code.textContent, btn);
     pre.insertBefore(btn, pre.firstChild);
+    // 長すぎるコードは折りたたみ、必要なときだけ広げられるようにする。
+    if (shouldCollapseCode(code.textContent)) {
+      const total = codeLineCount(code.textContent);
+      pre.classList.add("collapsed");
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "codemore";
+      more.textContent = "全体を表示（" + total + "行）";
+      more.title = "長いコードは折りたたんでいます";
+      more.onclick = () => {
+        const folded = pre.classList.toggle("collapsed");
+        more.textContent = folded ? "全体を表示（" + total + "行）" : "折りたたむ";
+      };
+      if (pre.parentNode) pre.parentNode.insertBefore(more, pre.nextSibling);
+    }
     if (CODE_RUN_LANGS.indexOf(codeBlockLanguage(code)) >= 0) {
       const tty = document.createElement("button");
       tty.type = "button";
