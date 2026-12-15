@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.285"
+VERSION = "0.10.286"
 HOME = Path.home()
 
 
@@ -10207,7 +10207,12 @@ function sendBackgroundNotification(title, body) {
     if (!notifyEnabled()) return;
     if (!("Notification" in window) || Notification.permission !== "granted") return;
     const n = new Notification(title, {body: body || "", tag: "baton-" + title});
-    n.onclick = () => { try { window.focus(); } catch (error) {} try { n.close(); } catch (error) {} };
+    n.onclick = () => {
+      try { window.focus(); } catch (error) {}
+      try { n.close(); } catch (error) {}
+      // 通知を押したら、新しい返答が見える位置（最下部）へ寄せる。
+      try { jumpToLatestLog(); } catch (error) {}
+    };
   } catch (error) {}
 }
 function notifyCheck(data) {
@@ -16818,12 +16823,18 @@ function updateQuestionJump() {
     if (el) observer.observe(el, {attributes: true, attributeFilter: ["style", "class"]});
   }
 })();
-$("logbottom").onclick = () => {
+// 最新（最下部）へ移動する。通知から戻ったときにも使う。
+function jumpToLatestLog() {
   const log = $("log");
+  if (!log) return;
   cancelPendingScroll();
   state.expectTop = log.scrollHeight;
   try { log.scrollTo({top: log.scrollHeight, behavior: "smooth"}); }
   catch (error) { log.scrollTop = log.scrollHeight; }
+  state.jumpToBottom = true;
+}
+$("logbottom").onclick = () => {
+  jumpToLatestLog();
   usageRecord(localStorage, "ui:logbottom");
   usageRecordServer("ui:logbottom");
 };
