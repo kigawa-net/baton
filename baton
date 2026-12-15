@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.260"
+VERSION = "0.10.261"
 HOME = Path.home()
 
 
@@ -7150,7 +7150,11 @@ INDEX_HTML = r"""<!doctype html>
   .tokenbox { padding:10px 14px; border-top:1px solid var(--line); display:grid; gap:8px; }
   .updrow { display:flex; justify-content:space-between; align-items:center; gap:6px; font-size:11px; }
   .updrow button { flex:none; }
-  main { display:flex; flex-direction:column; min-width:0; min-height:0; }
+  main { display:flex; flex-direction:column; min-width:0; min-height:0; position:relative; }
+  #dropzone { position:absolute; inset:0; display:none; align-items:center; justify-content:center; z-index:30;
+    background:rgba(29,33,30,.72); border:2px dashed var(--accent); border-radius:8px; pointer-events:none; }
+  #dropzone span { padding:10px 16px; border-radius:999px; background:var(--panel); border:1px solid var(--accent);
+    color:var(--accent); font-weight:600; }
   header { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:12px 16px; border-bottom:1px solid var(--line); }
   .titles { min-width:0; }
   #title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -7730,7 +7734,7 @@ INDEX_HTML = r"""<!doctype html>
           <option value="steer">割り込む</option>
         </select>
         <input id="picker" type="file" multiple style="display:none">
-        <button id="attach" class="secondary" title="ファイルを選択して添付">📎 添付</button>
+        <button id="attach" class="secondary" title="ファイルを選択して添付（チャット側へのドラッグ＆ドロップでも添付できます）">📎 添付</button>
       </div>
       <div class="sendrow">
         <span id="status" class="muted"></span>
@@ -7772,6 +7776,7 @@ INDEX_HTML = r"""<!doctype html>
         <div id="reserve-status" class="muted"></div>
       </div>
     </div>
+    <div id="dropzone" style="display:none"><span>📎 ここにドロップして添付</span></div>
   </main>
 </div>
 <dialog id="create-dialog">
@@ -16479,13 +16484,50 @@ $("picker").addEventListener("change", (event) => {
   uploadFiles(event.target.files);
   event.target.value = "";
 });
-$("text").addEventListener("dragover", (event) => event.preventDefault());
-$("text").addEventListener("drop", (event) => {
-  event.preventDefault();
-  if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
-    uploadFiles(event.dataTransfer.files);
-  }
-});
+// チャット側のどこに落としても添付できるようにする（案内を重ねて出す）。
+let dropDepth = 0;
+function dropHasFiles(data) {
+  if (!data) return false;
+  const types = data.types ? Array.from(data.types) : [];
+  return types.indexOf("Files") >= 0 || !!(data.files && data.files.length);
+}
+function showDropzone(on) {
+  const zone = $("dropzone");
+  if (zone) zone.style.display = on ? "flex" : "none";
+}
+function bindDropping(el) {
+  if (!el) return;
+  el.addEventListener("dragenter", (event) => {
+    if (!dropHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dropDepth += 1;
+    showDropzone(true);
+  });
+  el.addEventListener("dragover", (event) => {
+    if (!dropHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    showDropzone(true);
+  });
+  el.addEventListener("dragleave", (event) => {
+    if (!dropHasFiles(event.dataTransfer)) return;
+    dropDepth = Math.max(0, dropDepth - 1);
+    if (!dropDepth) showDropzone(false);
+  });
+  el.addEventListener("drop", (event) => {
+    if (!dropHasFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    dropDepth = 0;
+    showDropzone(false);
+    if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
+      uploadFiles(event.dataTransfer.files);
+    }
+  });
+}
+bindDropping($("mainbox"));
+// ウィンドウ外へ出た・取り消されたときに案内が残らないようにする。
+window.addEventListener("dragend", () => { dropDepth = 0; showDropzone(false); });
+window.addEventListener("drop", () => { dropDepth = 0; showDropzone(false); });
 $("text").addEventListener("paste", (event) => {
   const files = event.clipboardData && event.clipboardData.files;
   if (files && files.length) {
