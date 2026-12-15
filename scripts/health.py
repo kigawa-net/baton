@@ -64,7 +64,78 @@ def fetch_health(url: str, timeout: float = 5.0) -> dict[str, Any]:
     return data
 
 
-def check(url: str, expected: str, timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # noqa: D401 - urllib の作法
+        return None
+
+
+def _base_url(url: str) -> str:
+    return url[:-len("/health")] if url.endswith("/health") else url.rstrip("/")
+
+
+def config_oidc(config_path: Path) -> bool:
+    """設定で OIDC ログインが有効か。"""
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return bool(isinstance(cfg, dict) and cfg.get("oidc"))
+
+
+def check_oidc(url: str, expected: bool, timeout: float = 5.0) -> dict[str, Any]:
+    """OIDC の設定と /auth/login のリダイレクトを確認する。
+
+    - `/auth/status` の oidc が設定と一致するか
+    - 有効なら `/auth/login` が IdP へ 302 するか（署名済み state 付き）
+    """
+    base = _base_url(url)
+    result: dict[str, Any] = {"configured": expected, "enabled": False, "ok": False,
+                              "error": "", "login": ""}
+    try:
+        request = urllib.request.Request(base + "/auth/status",
+                                         headers={"User-Agent": "baton-health"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = json.loads(response.read())
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as error:
+        reason = getattr(error, "reason", error)
+        result["error"] = f"/auth/status を読めません: {reason}"
+        return result
+    result["enabled"] = bool(isinstance(status, dict) and status.get("oidc"))
+    if result["enabled"] != expected:
+        result["error"] = ("OIDC が設定されているのに無効です" if expected
+                           else "OIDC が未設定なのに有効です")
+        return result
+    if not expected:
+        result["ok"] = True
+        return result
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(urllib.request.Request(base + "/auth/login",
+                                                headers={"User-Agent": "baton-health"}),
+                         timeout=timeout) as response:
+            code = response.status
+            location = response.headers.get("Location") or ""
+    except urllib.error.HTTPError as error:
+        code = error.code
+        location = error.headers.get("Location") or ""
+    except (urllib.error.URLError, OSError) as error:
+        reason = getattr(error, "reason", error)
+        result["error"] = f"/auth/login に失敗: {reason}"
+        return result
+    result["login"] = location
+    if not (300 <= code < 400) or not location.startswith(("http://", "https://")):
+        result["error"] = f"/auth/login が IdP へリダイレクトしません（{code}）"
+        return result
+    if "client_id=" not in location or "redirect_uri=" not in location:
+        result["error"] = "/auth/login のリダイレクトに client_id / redirect_uri がありません"
+        return result
+    result["ok"] = True
+    return result
+
+
+def check(url: str, expected: str, timeout: float = 5.0,
+          oidc_expected: bool | None = None) -> tuple[int, dict[str, Any]]:
     """1回の確認。戻り値は (終了コード, 表示用の結果)。"""
     try:
         data = fetch_health(url, timeout)
@@ -86,6 +157,12 @@ def check(url: str, expected: str, timeout: float = 5.0) -> tuple[int, dict[str,
     if expected and running and running != expected:
         result["status"] = "stale"
         return 2, result
+    if oidc_expected is not None:
+        oidc = check_oidc(url, oidc_expected, timeout)
+        result["oidc"] = oidc
+        if not oidc.get("ok"):
+            result["status"] = "oidc-broken"
+            return 1, result
     return 0, result
 
 
@@ -94,12 +171,19 @@ def describe(result: dict[str, Any]) -> str:
     status = result.get("status")
     if status == "down":
         return f"baton 応答なし {result.get('url')}: {result.get('error')}"
+    if status == "oidc-broken":
+        oidc = result.get("oidc") or {}
+        return (f"baton OIDC 異常 {result.get('url')}"
+                f"（{oidc.get('error') or 'ログインを確認できません'}）")
     opencode = result.get("opencode") or {}
     if not opencode.get("ok"):
         detail = opencode.get("error") or "接続できません"
         note = f"opencode に繋がりません（{detail}）"
     else:
         note = f"opencode {opencode.get('version') or '?'}"
+    oidc = result.get("oidc")
+    if isinstance(oidc, dict):
+        note += "、OIDC " + ("有効" if oidc.get("enabled") else "無効")
     head = f"baton {result.get('version') or '?'} {result.get('url')}"
     if status == "stale":
         return (f"baton 版ずれ 実行中 {result.get('version') or '?'}"
@@ -125,7 +209,8 @@ def main(argv: list[str] | None = None) -> int:
         url = f"http://{host}:{port}/health"
 
     expected = args.expected if args.expected is not None else repo_version()
-    code, result = check(url, expected, args.timeout)
+    oidc_expected = config_oidc(config_path)
+    code, result = check(url, expected, args.timeout, oidc_expected=oidc_expected)
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

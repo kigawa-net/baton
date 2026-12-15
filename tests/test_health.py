@@ -101,6 +101,106 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(code, 1)
 
 
+def routed_server(routes):
+    """パスごとの (status, headers, payload) を返すサーバー。"""
+    from urllib.parse import urlsplit
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server の作法
+            path = urlsplit(self.path).path
+            status, headers, payload = routes.get(path, (404, {}, b""))
+            raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            for key, value in headers.items():
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:" + str(server.server_address[1])
+
+    def stop():
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+    return base, stop
+
+
+class OidcHealthTest(unittest.TestCase):
+    def health_payload(self):
+        return {"ok": True, "version": "1.2.3", "opencode": {"ok": True, "version": "9"}}
+
+    def test_oidc_enabled_and_login_redirects(self):
+        base, stop = routed_server({
+            "/health": (200, {"Content-Type": "application/json"}, self.health_payload()),
+            "/auth/status": (200, {"Content-Type": "application/json"}, {"oidc": True}),
+            "/auth/login": (302, {"Location": "https://idp.example/auth?client_id=baton&redirect_uri=x"}, b""),
+        })
+        try:
+            code, result = health.check(base + "/health", "1.2.3", 3, oidc_expected=True)
+        finally:
+            stop()
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result["oidc"]["ok"])
+        self.assertIn("OIDC 有効", health.describe(result))
+
+    def test_oidc_broken_login_is_failure(self):
+        base, stop = routed_server({
+            "/health": (200, {"Content-Type": "application/json"}, self.health_payload()),
+            "/auth/status": (200, {"Content-Type": "application/json"}, {"oidc": True}),
+            "/auth/login": (500, {"Content-Type": "text/plain"}, b"boom"),
+        })
+        try:
+            code, result = health.check(base + "/health", "1.2.3", 3, oidc_expected=True)
+        finally:
+            stop()
+        self.assertEqual(code, 1)
+        self.assertIn("OIDC 異常", health.describe(result))
+
+    def test_oidc_mismatch_is_failure(self):
+        base, stop = routed_server({
+            "/health": (200, {"Content-Type": "application/json"}, self.health_payload()),
+            "/auth/status": (200, {"Content-Type": "application/json"}, {"oidc": False}),
+        })
+        try:
+            code, result = health.check(base + "/health", "1.2.3", 3, oidc_expected=True)
+        finally:
+            stop()
+        self.assertEqual(code, 1)
+        self.assertIn("OIDC が設定されているのに無効", result["oidc"]["error"])
+
+    def test_oidc_disabled_ok(self):
+        base, stop = routed_server({
+            "/health": (200, {"Content-Type": "application/json"}, self.health_payload()),
+            "/auth/status": (200, {"Content-Type": "application/json"}, {"oidc": False}),
+        })
+        try:
+            code, result = health.check(base + "/health", "1.2.3", 3, oidc_expected=False)
+        finally:
+            stop()
+        self.assertEqual(code, 0, result)
+        self.assertIn("OIDC 無効", health.describe(result))
+
+    def test_config_oidc(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "baton.json"
+            path.write_text(json.dumps({"oidc": {"issuer": "https://idp"}}), encoding="utf-8")
+            self.assertTrue(health.config_oidc(path))
+            path.write_text(json.dumps({"oidc": None}), encoding="utf-8")
+            self.assertFalse(health.config_oidc(path))
+            path.write_text("{", encoding="utf-8")
+            self.assertFalse(health.config_oidc(path))
+
+
 class VersionAndConfigTest(unittest.TestCase):
     def test_repo_version_matches_baton(self):
         expected = ""
