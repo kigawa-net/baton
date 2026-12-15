@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.290"
+VERSION = "0.10.291"
 HOME = Path.home()
 
 
@@ -9054,7 +9054,9 @@ function showOfflineBar(data) {
   if (label) {
     // cachedAt は epoch 秒（サーバー側）。JS の Date はミリ秒なので直す。
     const at = data.cachedAt ? new Date(data.cachedAt * 1000).toLocaleString("ja-JP") : "";
-    label.textContent = "💤 停止中: " + (at ? at + " 時点の" : "") + "保存した会話を表示しています（送信すると起動します）";
+    label.textContent = at
+      ? "💤 停止中: " + at + " 時点の保存した会話を表示しています（送信すると起動します）"
+      : "💤 停止中: この会話はまだ保存していません（「起動して読み込む」で読めます）";
   }
   bar.style.display = "";
 }
@@ -19973,10 +19975,11 @@ class Handler(BaseHTTPRequestHandler):
             backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
             entry = message_cache_disk_get(session_id)
             if (getattr(error, "status", 0) != 503 or error.extra.get("waking")
-                    or entry is None or not coldstart_is_target(backend)):
+                    or not coldstart_is_target(backend)):
                 raise
-            messages = entry["messages"]
-            cached_at = entry["at"]
+            # まだ保存していない会話は、空のまま「停止中」と伝える（怒らない）。
+            messages = list(entry["messages"]) if entry else []
+            cached_at = (entry or {}).get("at") or 0
             offline = True
         seen = set()
         unique = []

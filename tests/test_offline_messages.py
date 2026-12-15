@@ -133,6 +133,18 @@ class ListMessagesOfflineTest(OfflineBase):
                 self.handler.list_messages({"sessionID": ["ses_a"], "limit": ["100"]})
         self.assertTrue(caught.exception.extra.get("waking"))
 
+    def test_cold_backend_without_cache_is_empty_but_offline(self):
+        baton._MSG_DISK["seen"].clear()
+        path = self.msgdir / "ses_a.json"
+        if path.exists():
+            path.unlink()
+        with mock.patch.object(baton, "oc_request",
+                               side_effect=baton.RelayError("接続できません", 503)):
+            out = self.handler.list_messages({"sessionID": ["ses_a"], "limit": ["100"]})
+        self.assertTrue(out["offline"])
+        self.assertEqual(out["messages"], [])
+        self.assertEqual(out["cachedAt"], 0)
+
     def test_unknown_backend_is_not_hidden(self):
         baton.SESSION_BACKEND.pop("ses_a", None)
         with mock.patch.object(baton, "oc_request",
