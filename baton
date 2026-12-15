@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.292"
+VERSION = "0.10.293"
 HOME = Path.home()
 
 
@@ -3918,6 +3918,9 @@ def message_has_live_tool(message):
 
 RUN_DETAIL_LIMIT = 160
 RUN_STEPS_LIMIT = 12
+RUN_OUTPUT_LIMIT = 360
+RUN_OUTPUT_LINES = 3
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 RUN_INPUT_KEYS = ("command", "filePath", "file_path", "path", "pattern",
                   "url", "query", "description")
 
@@ -3970,6 +3973,58 @@ def tool_error_note(state):
     return clip_run_text(err)
 
 
+def clip_output_text(text, limit=RUN_OUTPUT_LIMIT, lines=RUN_OUTPUT_LINES):
+    """ツール出力の要点。先頭の数行だけ残し、長い行・空行を整える。"""
+    raw = ANSI_RE.sub("", str(text or ""))
+    rows = [row.rstrip() for row in raw.replace("\r\n", "\n").replace("\r", "\n")
+            .expandtabs(4).split("\n")]
+    while rows and not rows[0].strip():
+        rows.pop(0)
+    while rows and not rows[-1].strip():
+        rows.pop()
+    if not rows:
+        return ""
+    head = []
+    for row in rows[:lines]:
+        # インデントは残す（テスト結果や diff の読みやすさを保つ）。
+        head.append(row if len(row) <= RUN_DETAIL_LIMIT else row[:RUN_DETAIL_LIMIT - 1] + "…")
+    if len(rows) > lines:
+        head.append("…（残り " + str(len(rows) - lines) + " 行）")
+    text = "\n".join(head)
+    if len(text) > limit:
+        text = text[:max(0, limit - 1)] + "…"
+    return text
+
+
+def tool_output_summary(state):
+    """終了したツールの出力の要点。実行中と失敗は出さない（失敗は note に出す）。"""
+    if not isinstance(state, dict):
+        return ""
+    status = state.get("status") or ""
+    if status in ("", "running", "pending", "error"):
+        return ""
+    text = ""
+    out = state.get("output")
+    if isinstance(out, str):
+        text = out
+    elif isinstance(out, dict):
+        for key in ("output", "stdout", "content", "text", "message"):
+            value = out.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value
+                break
+    if not text.strip():
+        # ツールによっては metadata 側に出力が入る。
+        meta = state.get("metadata")
+        if isinstance(meta, dict):
+            for key in ("output", "stdout"):
+                value = meta.get(key)
+                if isinstance(value, str) and value.strip():
+                    text = value
+                    break
+    return clip_output_text(text)
+
+
 def tool_run_info(part, message_at=0):
     """実行中バーに出すツール1件の要約。対象外なら None。"""
     if not isinstance(part, dict) or part.get("type") != "tool":
@@ -4001,6 +4056,7 @@ def tool_run_info(part, message_at=0):
         "start": start,
         "end": end,
         "note": tool_error_note(state),
+        "output": tool_output_summary(state),
         "at": message_at,
     }
 
@@ -8273,11 +8329,15 @@ INDEX_HTML = r"""<!doctype html>
   .running .rundetailbox .dk { flex:none; min-width:6.5em; color:var(--muted); }
   .running .rundetailbox .dv { flex:1 1 auto; min-width:0; }
   .running .rundetailbox .dhead { margin-top:5px; padding-top:4px; border-top:1px solid var(--line); color:var(--muted); }
-  .running .rundetailbox .dstep { display:flex; gap:6px; align-items:baseline; }
+  .running .rundetailbox .dstep { margin-top:2px; }
+  .running .rundetailbox .dstepline { display:flex; gap:6px; align-items:baseline; }
   .running .rundetailbox .dmark { flex:none; width:1.1em; color:var(--muted); }
   .running .rundetailbox .dstep.on .dmark { color:var(--accent); }
   .running .rundetailbox .dstep.err .dmark { color:var(--danger); }
   .running .rundetailbox .dbody { flex:1 1 auto; min-width:0; }
+  .running .rundetailbox .dout { margin:1px 0 3px 1.7em; color:var(--muted); font-size:11px;
+    font-family:ui-monospace, SFMono-Regular, Menlo, monospace; white-space:pre-wrap;
+    word-break:break-word; border-left:2px solid var(--line); padding-left:6px; }
   .running .stoprunning { width:auto; margin-left:8px; padding:2px 10px; font-size:11px; vertical-align:middle; }
   .running .runtext::before { content:"●"; color:var(--accent); margin-right:6px; animation:pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
@@ -10540,9 +10600,11 @@ function appendRunningSteps(box, steps, now) {
     + (steps.length >= RUN_STEPS_DISPLAY ? "（直近" + RUN_STEPS_DISPLAY + "件）" : "");
   box.appendChild(head);
   for (const step of steps) {
-    const row = document.createElement("div");
-    row.className = "dstep" + (step.status === "error" ? " err" : "")
+    const item = document.createElement("div");
+    item.className = "dstep" + (step.status === "error" ? " err" : "")
       + (step.running ? " on" : "");
+    const row = document.createElement("div");
+    row.className = "dstepline";
     const mark = document.createElement("span");
     mark.className = "dmark";
     mark.textContent = runStepMark(step);
@@ -10551,7 +10613,15 @@ function appendRunningSteps(box, steps, now) {
     body.textContent = runStepLine(step, now);
     row.appendChild(mark);
     row.appendChild(body);
-    box.appendChild(row);
+    item.appendChild(row);
+    // 終了したツールは出力の要点も出す（実行結果を見たいとき用）。
+    if (step.output) {
+      const out = document.createElement("div");
+      out.className = "dout";
+      out.textContent = step.output;
+      item.appendChild(out);
+    }
+    box.appendChild(item);
   }
 }
 // バーは描画のたびに作り直さない（オブジェクトは使い回す）ため、

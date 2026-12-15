@@ -19,7 +19,7 @@ SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 
 
 def tool(name, status="running", executed=False, input=None, title="",
-         start=0, end=0, error=None):
+         start=0, end=0, error=None, output=None, metadata=None):
     state = {"status": status}
     if input is not None:
         state["input"] = input
@@ -29,6 +29,10 @@ def tool(name, status="running", executed=False, input=None, title="",
         state["time"] = {"start": start, "end": end}
     if error is not None:
         state["error"] = error
+    if output is not None:
+        state["output"] = output
+    if metadata is not None:
+        state["metadata"] = metadata
     return {"type": "tool", "id": "call_" + name, "name": name,
             "executed": executed, "state": state}
 
@@ -104,6 +108,44 @@ class RunningToolInfoTest(unittest.TestCase):
         self.assertEqual(ok["note"], "")
 
 
+class ToolOutputTest(unittest.TestCase):
+    def output(self, state):
+        return baton.tool_output_summary(state)
+
+    def test_shows_head_lines_and_remaining_count(self):
+        self.assertEqual(self.output({"status": "completed", "output": "a\nb\nc\nd\ne"}),
+                         "a\nb\nc\n…（残り 2 行）")
+
+    def test_dict_and_metadata_output(self):
+        self.assertEqual(self.output({"status": "completed", "output": {"stdout": "ok"}}),
+                         "ok")
+        self.assertEqual(self.output({"status": "completed", "output": {},
+                                      "metadata": {"output": "meta"}}), "meta")
+
+    def test_long_line_and_ansi_are_cleaned(self):
+        line = "\x1b[31m" + "x" * 400 + "\x1b[0m"
+        out = self.output({"status": "completed", "output": line})
+        self.assertNotIn("\x1b", out)
+        self.assertLessEqual(len(out), baton.RUN_OUTPUT_LIMIT)
+        self.assertTrue(out.endswith("…"))
+        self.assertEqual(self.output({"status": "completed", "output": "\n\n  \n"}), "")
+
+    def test_skips_running_and_failed(self):
+        self.assertEqual(self.output({"status": "running", "output": "x"}), "")
+        self.assertEqual(self.output({"status": "pending", "output": "x"}), "")
+        self.assertEqual(self.output({"status": "error", "output": "x"}), "")
+        self.assertEqual(self.output({}), "")
+
+    def test_keeps_indentation(self):
+        self.assertEqual(self.output({"status": "completed", "output": "  a\n\tb"}),
+                         "  a\n    b")
+
+    def test_info_includes_output(self):
+        info = baton.tool_run_info(
+            tool("bash", status="completed", executed=True, output={"output": "done"}))
+        self.assertEqual(info["output"], "done")
+
+
 class RecentStepsTest(unittest.TestCase):
     def test_only_current_turn_and_oldest_first(self):
         messages = [
@@ -164,13 +206,17 @@ class ListMessagesRunTest(unittest.TestCase):
     def test_run_is_included_while_running(self):
         # OpenCode の /message は新しい順に返す（baton 側で反転する）。
         messages = [{"type": "assistant", "id": "m1",
-                     "content": [tool("bash", input={"command": "npm test"})]},
+                     "content": [
+                         tool("read", status="completed", executed=True,
+                              input={"filePath": "a.py"}, output={"content": "hello"}),
+                         tool("bash", input={"command": "npm test"})]},
                     {"type": "user", "id": "u1", "text": "go"}]
         data = self.run_list({"ses_1"}, messages)
         self.assertTrue(data["running"])
         self.assertEqual(data["run"]["name"], "bash")
         self.assertEqual(data["run"]["detail"], "npm test")
-        self.assertEqual([s["name"] for s in data["steps"]], ["bash"])
+        self.assertEqual([s["name"] for s in data["steps"]], ["read", "bash"])
+        self.assertEqual(data["steps"][0]["output"], "hello")
 
     def test_run_is_null_when_idle(self):
         # 終了済みでツールが running のまま残っていても詳細は出さない。
@@ -198,6 +244,11 @@ class RunningDetailSourceTest(unittest.TestCase):
         self.assertIn("steps: Array.isArray(data.steps) ? data.steps : [],", SOURCE)
         self.assertIn("function appendRunningSteps(", SOURCE)
         self.assertIn('head.textContent = "最近の動作"', SOURCE)
+
+    def test_step_output_is_painted(self):
+        self.assertIn("out.className = \"dout\";", SOURCE)
+        self.assertIn("out.textContent = step.output;", SOURCE)
+        self.assertIn('"output": tool_output_summary(state),', SOURCE)
 
     def test_limits_match_server(self):
         self.assertEqual(baton.RUN_STEPS_LIMIT, 12)
