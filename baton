@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.299"
+VERSION = "0.10.300"
 HOME = Path.home()
 
 
@@ -8816,6 +8816,7 @@ INDEX_HTML = r"""<!doctype html>
           <div class="menuitems">
             <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
+            <button id="pin" class="secondary" disabled title="このセッションをプロジェクトの先頭に固定する">先頭に固定</button>
             <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
             <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
             <button id="copyall" class="secondary" disabled>会話をコピー</button>
@@ -9263,7 +9264,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pinned: [] };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -9900,8 +9901,21 @@ function visibleGroups(sessions, projects, order, flat) {
   return groupSessions(sessions, projects, order);
 }
 // --- session sort (shared, testable) ---
-function sessionRank(isPending, isUnread, isActive) {
-  // 選択肢（未回答の質問）→ 未読 → 既読 → 実行中の順。選択肢つきは実行中でも一番上。
+function isPinned(id) {
+  return !!(id && (state.pinned || []).includes(id));
+}
+function togglePinned(id) {
+  if (!id) return;
+  state.pinned = pinToggle(state.pinned, id);
+  try { localStorage.setItem("baton-pinned", JSON.stringify(state.pinned)); } catch (error) {}
+  state.sessionsSig = null;
+  renderSessions();
+  updateHeader();
+  setStatus(isPinned(id) ? "先頭に固定しました" : "固定を解除しました");
+}
+function sessionRank(isPending, isUnread, isActive, pinned) {
+  // 固定 → 選択肢（未回答の質問）→ 未読 → 既読 → 実行中の順。
+  if (pinned) return -1;
   if (isPending) return 0;
   if (isActive) return 3;
   return isUnread ? 1 : 2;
@@ -9912,8 +9926,24 @@ function sortSessionsVisible(sessions, flagFn) {
   list.sort((a, b) => {
     const fa = flagFn(a);
     const fb = flagFn(b);
-    return sessionRank(!!fa.pending, fa.unread, fa.active) - sessionRank(!!fb.pending, fb.unread, fb.active);
+    return sessionRank(!!fa.pending, fa.unread, fa.active, !!fa.pinned)
+      - sessionRank(!!fb.pending, fb.unread, fb.active, !!fb.pinned);
   });
+  return list;
+}
+// セッションの固定（プロジェクト内の先頭に置く）。端末内に記憶する。
+function loadPinnedIds(storage) {
+  try {
+    const raw = storage.getItem("baton-pinned");
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string" && id) : [];
+  } catch (error) { return []; }
+}
+function pinToggle(ids, id) {
+  const list = Array.isArray(ids) ? ids.slice() : [];
+  const at = list.indexOf(id);
+  if (at >= 0) list.splice(at, 1);
+  else if (id) list.push(id);
   return list;
 }
 // --- /session sort ---
@@ -10497,7 +10527,7 @@ function renderSessions() {
   let pendingTotal = 0;
   let unreadTotal = 0;
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
-  const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
+  const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id), pinned: isPinned(s.id) });
   const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
     .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
   if (!flat) {
@@ -10688,7 +10718,7 @@ function renderSessions() {
     for (const session of group.sessions) {
       const unread = isUnread(session, readState[session.id], state.current && state.current.id === session.id);
       if (unread) hasUnread = true;
-      const flags = { unread, active: isActiveNow(session), pending: isPendingQ(session.id) };
+      const flags = { unread, active: isActiveNow(session), pending: isPendingQ(session.id), pinned: isPinned(session.id) };
       const item = document.createElement("button");
       item.className = "session"
         + (state.current && state.current.id === session.id ? " selected" : "")
@@ -10698,8 +10728,8 @@ function renderSessions() {
       if (state.current && state.current.id === session.id) item.setAttribute("aria-current", "true");
       const title = document.createElement("div");
       title.className = "t";
-      fillHighlight(title, (flags.pending ? "❓ " : "") + (unread ? "● " : "") + (flags.active ? "▶ " : "")
-        + (session.title || session.id), $("search").value);
+      fillHighlight(title, (flags.pinned ? "📌 " : "") + (flags.pending ? "❓ " : "") + (unread ? "● " : "")
+        + (flags.active ? "▶ " : "") + (session.title || session.id), $("search").value);
       if (isScheduledNow(session)) {
         const badge = document.createElement("span");
         badge.className = "schedbadge";
@@ -10924,7 +10954,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "move", "archive", "link", "copyid", "copyall", "fork", "model", "inbox", "remove", "send", "stop", "find-open"];
+  const buttons = ["rename", "pin", "move", "archive", "link", "copyid", "copyall", "fork", "model", "inbox", "remove", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -10950,6 +10980,10 @@ function updateHeader() {
   for (const id of buttons) $(id).disabled = false;
   $("inbox").textContent = "待機" + (state.inboxCount ? " (" + state.inboxCount + ")" : "");
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
+  $("pin").textContent = isPinned(session.id) ? "固定を解除" : "先頭に固定";
+  $("pin").title = isPinned(session.id)
+    ? "プロジェクト内の先頭に固定するのをやめる"
+    : "このセッションをプロジェクトの先頭に固定する";
 }
 
 // --- background notify (browser) ---
@@ -15229,7 +15263,7 @@ const USAGE_LABELS = {
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
-  "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
+  "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:pin": "先頭に固定", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
   "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
@@ -17746,6 +17780,13 @@ $("log").addEventListener("scroll", () => {
 });
 window.addEventListener("resize", updateLogBottomBtn);
 $("rename").onclick = renameSession;
+$("pin").onclick = () => {
+  if (!state.current) return;
+  usageRecord(localStorage, "ui:pin");
+  usageRecordServer("ui:pin");
+  togglePinned(state.current.id);
+  document.getElementById("moremenu").open = false;
+};
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
@@ -18053,9 +18094,9 @@ function renderQuickList() {
     const unread = isUnread(session, readState[session.id], currentId);
     const title = document.createElement("div");
     title.className = "t";
-    // 一覧と同じく、回答待ち ❓・実行中 ▶・未読 ● を先頭に出す。
-    title.textContent = (isPendingQ(session.id) ? "❓ " : "") + (isActiveNow(session) ? "▶ " : "")
-      + (unread ? "● " : "") + (session.title || session.id);
+    // 一覧と同じく、固定 📌・回答待ち ❓・実行中 ▶・未読 ● を先頭に出す。
+    title.textContent = (isPinned(session.id) ? "📌 " : "") + (isPendingQ(session.id) ? "❓ " : "")
+      + (isActiveNow(session) ? "▶ " : "") + (unread ? "● " : "") + (session.title || session.id);
     const meta = document.createElement("div");
     meta.className = "d";
     const draft = !(currentId === session.id) && hasDraftText(loadDraftFor(session.id));
@@ -18703,6 +18744,7 @@ $("text").addEventListener("keydown", (event) => {
   await safe(registerServiceWorker);
   await safe(async () => { watchAppHeight(window); });
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
+  await safe(async () => { state.pinned = loadPinnedIds(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });
   await safe(async () => { $("unread").checked = isUnreadOnly(); });

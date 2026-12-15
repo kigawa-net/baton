@@ -30,6 +30,7 @@ globalThis.$ = (id) => (els[id] = els[id] || { disabled: true, textContent: "", 
 globalThis.syncMenuBadge = () => {};
 let active = false;
 globalThis.isActiveNow = () => active;
+globalThis.isPinned = () => false;
 globalThis.state = { current: null, inboxCount: 0 };
 updateHeader();
 check("no-session-stop", els.stop.disabled, true);
