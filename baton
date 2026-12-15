@@ -2077,6 +2077,43 @@ def _write_json_file(path, data):
         return False
 
 
+# 停止中 pod の索引も、DB モードでは DB に置く（pod 間で共有する）。
+SESSION_CACHE_DOC = "session-cache"
+SESSION_INDEX_DOC = "session-backends"
+
+
+def _cache_read(doc, path):
+    """索引/cache を読む。DB モードでは DB が正（初回はファイルから取り込む）。"""
+    if db_enabled():
+        try:
+            return doc_read(doc, path, dict)
+        except RelayError as error:
+            print(f"baton: {doc} を読めません: {error}", file=sys.stderr)
+            return None
+    return _read_json_file(path)
+
+
+def _cache_write(doc, path, data, merge=None):
+    if db_enabled():
+        try:
+            with StoreLock(doc):
+                current = doc_read(doc, path, dict)
+                if merge is not None and isinstance(current, dict):
+                    data = merge(current, data)
+                doc_write(doc, path, data)
+            return True
+        except RelayError as error:
+            print(f"baton: {doc} を書けません: {error}", file=sys.stderr)
+            return False
+    return _write_json_file(path, data)
+
+
+def _merge_index(current, new):
+    merged = dict(current)
+    merged.update(new)
+    return merged
+
+
 def _cache_scope():
     """この設定で使うキャッシュのファイル。既定以外の backends.json（テスト等）では
     ディスクを使わず、メモリだけにする（実運用の状態を汚さない）。"""
@@ -2094,7 +2131,7 @@ def session_backend_load():
         key = str(BACKENDS_FILE)
         if _INDEX["key"] != key:
             _, index_file = _cache_scope()
-            data = _read_json_file(index_file) if index_file else None
+            data = _cache_read(SESSION_INDEX_DOC, index_file) if index_file else None
             mapping = {}
             if isinstance(data, dict):
                 mapping = {str(k): str(v) for k, v in data.items()
@@ -2118,7 +2155,7 @@ def session_backend_note(session_id, backend):
         _INDEX["dirty"] = True
         _, index_file = _cache_scope()
         if index_file and _INDEX["dirty"] and time.time() - _INDEX["saved"] >= 30:
-            if _write_json_file(index_file, mapping):
+            if _cache_write(SESSION_INDEX_DOC, index_file, mapping, merge=_merge_index):
                 _INDEX["saved"] = time.time()
                 _INDEX["dirty"] = False
 
@@ -2128,7 +2165,7 @@ def session_cache_known():
         key = str(BACKENDS_FILE)
         if _CACHE["key"] != key:
             cache_file, _ = _cache_scope()
-            data = _read_json_file(cache_file) if cache_file else None
+            data = _cache_read(SESSION_CACHE_DOC, cache_file) if cache_file else None
             sessions, projects = {}, {}
             if isinstance(data, dict):
                 if isinstance(data.get("sessions"), dict):
@@ -2234,8 +2271,8 @@ def _session_cache_save_locked():
         return
     if time.time() - cache["saved"] < 60:
         return
-    if _write_json_file(cache_file,
-                        {"sessions": cache["sessions"], "projects": cache["projects"]}):
+    if _cache_write(SESSION_CACHE_DOC, cache_file,
+                    {"sessions": cache["sessions"], "projects": cache["projects"]}):
         cache["saved"] = time.time()
         cache["dirty"] = False
 

@@ -627,7 +627,8 @@ JSON ファイル（ファイルモード。ホストの単体運用・テスト
 | `BATON_DB_NAME` | データベース（既定 `baton`） |
 
 - DB モードでは `baton_state` テーブル（`name` -> JSON）に保存する。backends /
-  schedules / shortcuts / models / projects-order / history / usage / routing が対象。
+  schedules / shortcuts / models / projects-order / history / usage / routing /
+  停止中 pod の索引（session-cache / session-backends）が対象。
   DB モードには **PyMySQL** が必要（イメージには入っている）
 - DB にまだ行が無いときは、既存の JSON ファイルを1回だけ取り込む。空でも保存するので、
   次回以降は取り込まない（`doc_read`）
