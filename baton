@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.269"
+VERSION = "0.10.270"
 HOME = Path.home()
 
 
@@ -7473,7 +7473,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
     </header>
 
-    <div id="err-banner" style="display:none"></div>
+    <div id="err-banner" role="alert" style="display:none"></div>
     <div id="findbar" style="display:none">
       <input id="find-input" placeholder="会話内を検索" title="Enterで次へ・Shift+Enterで前へ・Escで閉じる" autocomplete="off">
       <span id="find-count" class="muted" aria-live="polite"></span>
@@ -7485,7 +7485,7 @@ INDEX_HTML = r"""<!doctype html>
     <div id="log" class="log" role="region" aria-label="会話" tabindex="0"><div class="empty chat-empty"><div>セッションを選んでください</div><button type="button" class="primary empty-create">＋ セッションを作成</button></div></div>
     <div id="termbox" style="display:none">
       <div class="termbar">
-        <span id="term-status" class="muted">未接続</span>
+        <span id="term-status" class="muted" role="status" aria-live="polite">未接続</span>
         <span id="term-cwd" class="muted"></span>
         <button id="term-conn" class="secondary">接続</button>
         <button id="term-clear" class="secondary" title="表示を消す（シェルは続行します）">クリア</button>
@@ -7511,7 +7511,7 @@ INDEX_HTML = r"""<!doctype html>
       <div id="filelist"></div>
       <div id="filepreview" style="display:none"></div>
       <textarea id="filetext" placeholder="ファイルを選ぶと内容が表示されます"></textarea>
-      <div id="file-status" class="muted"></div>
+      <div id="file-status" class="muted" role="status" aria-live="polite"></div>
     </div>
 
     <div id="update-banner" style="display:none">
@@ -7736,7 +7736,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="attach" class="secondary" title="ファイルを選択して添付（チャット側へのドラッグ＆ドロップでも添付できます）">📎 添付</button>
       </div>
       <div class="sendrow">
-        <span id="status" class="muted"></span>
+        <span id="status" class="muted" role="status" aria-live="polite"></span>
         <button id="send" class="primary">送信 ↵</button>
       </div>
       <div id="reservebox" style="display:none">
@@ -7896,7 +7896,12 @@ const $ = (id) => document.getElementById(id) || __nullEl;
 const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
-function setStatus(text) { $("status").textContent = text || ""; }
+function setStatus(text) {
+  const el = $("status");
+  const next = text || "";
+  // 同じ文言を入れ直すと読み上げが繰り返されるため、変わったときだけ書く。
+  if (el.textContent !== next) el.textContent = next;
+}
 // 一覧側の操作（並び替え・既読・修復）の結果。スマホではチャット（送信欄）が
 // 隠れているため、サイドバーの一覧の下にも出す。しばらくすると自動で消す。
 // danger=true は接続エラー等（消えるまで残す）。
@@ -8992,6 +8997,8 @@ function renderSessions() {
   if (markBtn) {
     const unreadTotal = countUnread(state.allSessions.length ? state.allSessions : state.sessions, readState, currentId);
     markBtn.disabled = !unreadTotal;
+    // 押す前に件数が分かるように、ボタン自体にも出す。
+    markBtn.textContent = unreadTotal ? "すべて既読 (" + unreadTotal + ")" : "すべて既読";
     markBtn.title = unreadTotal
       ? "未読 " + unreadTotal + "件をすべて既読にする（回答待ちは除く）"
       : "未読はありません";
@@ -9378,6 +9385,12 @@ function syncNotifyButton() {
 }
 async function toggleNotify() {
   if (!("Notification" in window)) { setStatus("このブラウザは通知に未対応です"); return; }
+  // すでにブロックされている場合、ブラウザは確認を出さずに denied を返す。
+  // どこを直せばよいか分かるように案内する。
+  if (Notification.permission === "denied") {
+    setStatus("通知がブロックされています（ブラウザの設定でこのサイトの通知を許可してください）");
+    return;
+  }
   if (notifyEnabled()) {
     try { localStorage.removeItem("baton-notify"); } catch (error) {}
     syncNotifyButton();
