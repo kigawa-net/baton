@@ -11,6 +11,7 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - 発言ごとのコピーと会話全体のコピー。コードブロックにはホバーで「コピー」ボタンが出る（v0.10.90）。30行を超えるコードは既定で折りたたみ、「全体を表示（N行）」で広げられる（v0.10.275）
 - 実行中の操作の停止（ヘッダーの「停止」ボタン。セッション選択中は常に押せる。実行中と判定できないときは確認してから送る。v0.10.111）。実行中の表示バーにも「停止」ボタンを出す
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
+- プロジェクトごとの pod は、使っていないときに自動で止まり（`replicas=0`）、アクセスすると自動で起動する（v0.10.285。下記「コールドスタート」）
 
 OpenCode の共有サービス（`$XDG_STATE_HOME/opencode/service.json`、未設定時は
 `~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
@@ -712,6 +713,23 @@ Service の NodePort は自動採番し、読み戻した URL と
 - 環境変数で変更可: `BATON_POD_NAMESPACE`（既定 `kigawa-net-opencode`）、`BATON_KUBECTL`（既定 `kubectl`）、`BATON_KUBECTL_CONTEXT`（既定 `prod`）、`BATON_NODE_HOST`（既定 `192.168.1.242`）、`BATON_POD_PASSWORD_BASE`、`BATON_POD_REF`（既定の複製元 `baton`）。
 - kubectl が無い環境では Pod 欄だけ取得失敗になります（接続先の管理は使えます）。
 - API: `GET /pods`、`POST /pods`（`name`, `from?`, `image?`, `start?=true`, `nodePort?`, `waitReadyS?`, `waitPasswordS?`）、`POST /pods/{name}/start|/stop`、`DELETE /pods/{name}?keepPvc=1&keepBackend=0`。
+
+### コールドスタート（未使用の pod を自動で止める、v0.10.285）
+
+`backends.json` で `url` を持つ接続先（= `opencode-backend-<名前>` の pod）は、
+使っていないあいだ `replicas=0` にし、アクセスしたときに自動で起こします。
+
+- 止める条件は「最後の利用から `idleMinutes`（既定 30 分）経過」「実行中のセッションが無い（`/api/session/active` が空）」「回答待ち（❓）の質問が残っていない」「処理中のリクエストが無い」がすべて揃ったときだけ。60秒ごとに判定します
+- 注意: セッションが終わったあともコンテナ内で動き続ける裏プロセス（`&` で起動したビルド等）は、停止した時点で終了します。長い処理を回すときは `idleMinutes` を延ばすか、その接続先を `exclude` にしてください
+- 「利用」は、セッションの作成・送信・停止・名前変更などの操作と、セッションを開いて読むこと、定期送信です。一覧・`/health`・認証情報の同期などの定期的な取得では起こしません
+- 停止中の pod のセッションは、最後に取得した一覧のローカルキャッシュから返します（一覧・クイック切替に `💤 停止中` と出ます）。開くと pod を起こしてから中身を読みます
+- 起動待ちが1回のリクエストの上限（45秒）を超えると `503` と `{"waking": true}` を返し、UI は起きるまで自動で再試行します（エラー帯に「pod を起動しています」と出ます）
+- `url` の無い接続先（ホスト上の opencode）は対象外です。`opencode.kigawa.net` のように baton を通らず pod へ直接つなぐ経路は、停止中は 502 になります。その pod を止めたくないときは `exclude` に入れてください
+- 設定は `baton.json` の `coldStart`（再起動不要）: `{"coldStart": {"enabled": true, "idleMinutes": 30, "exclude": ["main"]}}`。環境変数 `BATON_COLDSTART`（`0` で無効）、`BATON_COLDSTART_IDLE_MIN` でも変えられます
+- セッション ID と接続先の対応は `~/.local/state/baton/session-backends.json`、停止中に出す一覧は `session-cache.json` に残します（baton の再起動後も、起こす相手と一覧を引き継ぎます）
+- 停止は `kubectl --context prod scale` で行います。ArgoCD 管理の3つの pod（`opencode-backend` / `-baton` / `-infra`）は、同期時に git の `replicas: 1` が適用されると一度起きます（放置すればまた止まります）
+- スクリプトから API を直接叩く場合、停止中の pod 宛ては `503` と `{"waking": true}` が返ります。`POST /pods/{name}/start` で起こすか、少し待って再試行してください（UI は自動で再試行します）
+- API: `GET /backends` の各項目に `coldStart`（対象か）/ `asleep`（停止中か）/ `waking`（起動中か）が付きます
 
 ### アカウント(認証情報)のまとめてログイン
 
