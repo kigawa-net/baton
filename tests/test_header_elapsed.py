@@ -14,7 +14,7 @@ class HeaderElapsedTest(unittest.TestCase):
 
     def test_full_text_in_tooltips(self):
         # 省略表示でもタイトル・ID・パス全体をツールチップで読める。
-        self.assertIn('$("title").title = titleText;', SOURCE)
+        self.assertIn('$("title").title = titleText + "（ダブルクリックで名前変更）";', SOURCE)
         self.assertIn('+ session.id + "\\n" + (session.directory || "");', SOURCE)
 
 

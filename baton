@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.251"
+VERSION = "0.10.252"
 HOME = Path.home()
 
 
@@ -6703,6 +6703,9 @@ INDEX_HTML = r"""<!doctype html>
   .usagebadge.limited { color:var(--danger); border-color:var(--danger); }
   .brand .online { color:var(--accent); }
   .brand .offline { color:var(--danger); }
+  #health { cursor:pointer; }
+  #health:hover { text-decoration:underline; }
+  #health:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:3px; }
   .newbox { padding:0 14px 12px; display:grid; gap:8px; }
   dialog#create-dialog:not([open]) { display:none; }
   dialog#exec-dialog:not([open]) { display:none; }
@@ -7187,7 +7190,7 @@ INDEX_HTML = r"""<!doctype html>
 <body>
 <div class="app">
   <aside>
-    <div class="brand"><span>Baton</span><span class="brand-right"><span id="health" class="muted">…</span><button id="usage-badge" class="usagebadge" title="利用上限" style="display:none"></button></span></div>
+    <div class="brand"><span>Baton</span><span class="brand-right"><span id="health" class="muted" role="button" tabindex="0" aria-label="接続状態（クリックで再確認）">…</span><button id="usage-badge" class="usagebadge" title="利用上限" style="display:none"></button></span></div>
 
     <div class="newbox">
       <button id="open-create" class="primary">＋ セッションを作成</button>
@@ -7873,6 +7876,7 @@ async function loadHealth() {
     const ok = data.opencode && data.opencode.ok;
     $("health").textContent = healthLabel(ok, data.version, CLIENT_VERSION);
     $("health").className = ok ? "online" : "offline";
+    $("health").title = "既定ディレクトリ: " + (data.directory || "?") + "（クリックで再確認）";
     const upd = data.update || {};
     $("upd-ver").textContent = "v" + (data.version || "?") + (upd.auto ? " · 自動更新ON" : "");
     if (upd.lastSummary) updStatus(upd.lastSummary, upd.lastResult || "");
@@ -7880,6 +7884,7 @@ async function loadHealth() {
   } catch (error) {
     $("health").textContent = "offline";
     $("health").className = "offline";
+    $("health").title = "サーバーに接続できません（クリックで再確認）";
   }
 }
 
@@ -9084,7 +9089,7 @@ function updateHeader() {
   const titleText = session.title || session.id;
   $("title").textContent = titleText;
   // 省略表示でも全体が読めるようにツールチップへ入れる。
-  $("title").title = titleText;
+  $("title").title = titleText + "（ダブルクリックで名前変更）";
   // 実行中は経過時間も出す（ポーリングごとに更新される。一覧の行と同じ書式）。
   const elapsed = active && session.busy ? " " + fmtElapsed(Date.now() - session.busy) : "";
   $("meta").textContent = session.id + " · " + (session.directory || "?")
@@ -14334,6 +14339,11 @@ function closeFiles() {
 $("settings").onclick = openConfig;
 // 利用上限バッジは、その詳細（利用状況タブ）を開く。
 $("usage-badge").onclick = () => openConfig("usage");
+// 接続状態をクリック（または Enter/Space）したら再確認する。
+$("health").onclick = () => { loadHealth(); loadUsageBadge(); };
+$("health").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === " ") { event.preventDefault(); $("health").click(); }
+});
 $("notify").onclick = toggleNotify;
 document.getElementById("moremenu").addEventListener("click", (event) => {
   if (event.target && event.target.closest && event.target.closest("button")) {
@@ -15436,6 +15446,8 @@ window.addEventListener("resize", updateLogBottomBtn);
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
+// タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
+$("title").ondblclick = () => { if (state.current) renameSession(); };
 $("copyid").onclick = () => {
   if (!state.current) return;
   usageRecord(localStorage, "ui:copy-id");
@@ -15662,6 +15674,8 @@ async function openMoveDialog(source) {
   $("move-session").textContent = session.title || session.id || "";
   syncMoveTarget();
   document.getElementById("move-dialog").showModal();
+  // キーボードですぐ選べるよう先頭の選択肢にフォーカスする。
+  try { select.focus(); } catch (error) {}
 }
 async function moveSession() {
   const session = moveSource || state.current;
@@ -15780,6 +15794,7 @@ async function openModelDialog() {
     $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
     setStatus("");
     document.getElementById("model-dialog").showModal();
+    try { $("model-select").focus(); } catch (error) {}
   } catch (error) {
     fail(error);
   }
