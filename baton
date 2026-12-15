@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.275"
+VERSION = "0.10.276"
 HOME = Path.home()
 
 
@@ -9054,7 +9054,7 @@ function renderSessions() {
       clear.className = "secondary";
       clear.textContent = "条件をクリア";
       clear.style.marginTop = "8px";
-      clear.onclick = () => clearListFilters();
+      clear.onclick = () => clearListFilters(true);
       box.appendChild(clear);
     }
     document.title = "Baton";
@@ -16775,7 +16775,8 @@ function clearListFilters(focusSearch) {
     try { $("search").focus({ preventScroll: true }); } catch (error) {}
   }
 }
-$("search-clear").onclick = () => clearListFilters(false);
+// 消したあとすぐ打ち直せるよう、検索欄へフォーカスを戻す。
+$("search-clear").onclick = () => clearListFilters(true);
 $("search").addEventListener("keydown", (event) => {
   if (event.key === "Escape" && $("search").value) {
     event.preventDefault();
