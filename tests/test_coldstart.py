@@ -45,9 +45,11 @@ class ColdBase(unittest.TestCase):
         baton.COLDSTART["waking"].clear()
         baton._COLDSTART_CONF.update(at=0.0, value=None)
         baton.wake_context(False)
-        baton._CACHE.update(key=None, loaded=False, sessions={}, projects={},
-                            dirty=False, saved=0.0)
-        baton._INDEX.update(key=None, loaded=False, map={}, dirty=False, saved=0.0)
+        baton._CACHE.update(key=None, sessions={}, projects={})
+        baton._INDEX.update(key=None, loaded=False, map={})
+        baton._MSG_DISK["seen"].clear()
+        baton._MSG_DISK["pruned"] = 0.0
+        baton._close_cache_db()
 
 
 class ConfigTest(ColdBase):
@@ -330,28 +332,32 @@ class SessionCacheTest(ColdBase):
         baton.session_cache_put_projects("b", [{"id": "prj_1", "name": "P"}])
         self.assertEqual(baton.session_cache_projects("b"), [{"id": "prj_1", "name": "P"}])
 
-    def test_cache_does_not_touch_disk_outside_config_dir(self):
-        with mock.patch.object(baton, "_write_json_file") as write:
-            baton.session_cache_put_sessions("b", [{"id": "ses_a", "time": {"updated": 1}}])
-            baton.session_backend_note("ses_a", "b")
-        write.assert_not_called()
+    def test_cache_does_not_use_db_outside_config_dir(self):
+        baton.session_cache_put_sessions("b", [{"id": "ses_a", "time": {"updated": 1}}])
+        baton.session_backend_note("ses_a", "b")
+        self.assertIsNone(baton.cache_db())
+        self.assertEqual(baton.session_backend_load(), {"ses_a": "b"})
 
-    def test_index_saved_next_to_backends_file(self):
-        cfgdir = pathlib.Path(self.d.name) / "cfg"
+    def test_index_and_sessions_persist_in_db(self):
+        cfgdir = pathlib.Path(self.d.name) / "cfg2"
         cfgdir.mkdir()
         backends = cfgdir / "backends.json"
         backends.write_text(json.dumps(CFG), encoding="utf-8")
-        index = cfgdir / "session-backends.json"
+        db = cfgdir / "cache.db"
         with mock.patch.object(baton, "BACKENDS_FILE", backends), \
                 mock.patch.object(baton, "CONFIG_DIR", cfgdir), \
-                mock.patch.object(baton, "SESSION_INDEX_FILE", index), \
-                mock.patch.object(baton, "SESSION_CACHE_FILE", cfgdir / "cache.json"):
+                mock.patch.object(baton, "CACHE_DB_FILE", db):
+            baton._close_cache_db()
+            baton._INDEX.update(key=None, loaded=False, map={})
             baton.session_backend_note("ses_x", "c")
-            self.assertTrue(index.is_file())
-            self.assertEqual(json.loads(index.read_text(encoding="utf-8")),
-                             {"ses_x": "c"})
+            baton.session_cache_put_sessions(
+                "c", [{"id": "ses_x", "title": "T", "time": {"updated": 5}}])
+            self.assertTrue(db.is_file())
             baton._INDEX.update(key=None, loaded=False, map={})
             self.assertEqual(baton.session_backend_load(), {"ses_x": "c"})
+            items = baton.session_cache_sessions("c")
+            self.assertEqual([item["id"] for item in items], ["ses_x"])
+            self.assertEqual(items[0]["title"], "T")
 
 
 class HealthTest(ColdBase):

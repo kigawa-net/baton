@@ -38,11 +38,11 @@ class OfflineBase(unittest.TestCase):
         self.cfgdir.mkdir()
         self.backends = self.cfgdir / "backends.json"
         self.backends.write_text(json.dumps(CFG), encoding="utf-8")
-        self.msgdir = self.cfgdir / "messages"
+        self.db = self.cfgdir / "cache.db"
         patches = [
             mock.patch.object(baton, "BACKENDS_FILE", self.backends),
             mock.patch.object(baton, "CONFIG_DIR", self.cfgdir),
-            mock.patch.object(baton, "MESSAGE_DISK_DIR", self.msgdir),
+            mock.patch.object(baton, "CACHE_DB_FILE", self.db),
             mock.patch.object(baton, "load_config", return_value={}),
         ]
         for p in patches:
@@ -54,7 +54,9 @@ class OfflineBase(unittest.TestCase):
         baton._COLDSTART_CONF.update(at=0.0, value=None)
         baton.SESSION_BACKEND.clear()
         baton.SESSION_BACKEND["ses_a"] = "b"
-        baton._INDEX.update(key=None, loaded=False, map={}, dirty=False, saved=0.0)
+        baton._INDEX.update(key=None, loaded=False, map={})
+        baton._CACHE.update(key=None, sessions={}, projects={})
+        baton._close_cache_db()
 
 
 class DiskCacheTest(OfflineBase):
@@ -63,7 +65,7 @@ class DiskCacheTest(OfflineBase):
         got = baton.message_cache_disk_get("ses_a")
         self.assertEqual([m["id"] for m in got["messages"]], ["m2", "m1"])
         self.assertTrue(got["at"] > 0)
-        self.assertTrue((self.msgdir / "ses_a.json").is_file())
+        self.assertTrue(self.db.is_file())
 
     def test_missing_is_none(self):
         self.assertIsNone(baton.message_cache_disk_get("ses_zzz"))
@@ -86,14 +88,38 @@ class DiskCacheTest(OfflineBase):
         with mock.patch.object(baton, "BACKENDS_FILE", other):
             baton.message_cache_disk_put("ses_a", MESSAGES)
             self.assertIsNone(baton.message_cache_disk_get("ses_a"))
-        self.assertFalse((self.msgdir / "ses_a.json").exists())
+        self.assertIsNone(baton.message_cache_disk_get("ses_a"))
 
     def test_throttled_writes(self):
         baton.message_cache_disk_put("ses_a", MESSAGES)
-        first = (self.msgdir / "ses_a.json").read_text(encoding="utf-8")
         updated = [dict(MESSAGES[0], content=[{"type": "text", "text": "追記"}])] + MESSAGES[1:]
-        baton.message_cache_disk_put("ses_a", updated)
-        self.assertEqual((self.msgdir / "ses_a.json").read_text(encoding="utf-8"), first)
+        baton.message_cache_disk_put("ses_a", updated)   # 60秒以内なので書かない
+        got = baton.message_cache_disk_get("ses_a")
+        self.assertEqual(got["messages"][0]["content"][0]["text"], "最新の返事")
+
+
+class MigrationTest(OfflineBase):
+    def test_legacy_json_is_migrated(self):
+        (self.cfgdir / "session-cache.json").write_text(json.dumps({
+            "sessions": {"b": [{"id": "ses_a", "title": "旧", "time": {"updated": 3}}]},
+            "projects": {"b": [{"id": "prj_1", "name": "P"}]},
+        }), encoding="utf-8")
+        (self.cfgdir / "session-backends.json").write_text(
+            json.dumps({"ses_a": "b"}), encoding="utf-8")
+        messages = self.cfgdir / "messages"
+        messages.mkdir()
+        (messages / "ses_a.json").write_text(json.dumps(
+            {"sessionID": "ses_a", "at": 123, "messages": MESSAGES}), encoding="utf-8")
+        baton._close_cache_db()
+        baton._INDEX.update(key=None, loaded=False, map={})
+        self.assertEqual(baton.session_backend_load(), {"ses_a": "b"})
+        got = baton.session_cache_sessions("b")
+        self.assertEqual([item["title"] for item in got], ["旧"])
+        self.assertEqual([p["id"] for p in baton.session_cache_projects("b")], ["prj_1"])
+        entry = baton.message_cache_disk_get("ses_a")
+        self.assertEqual([m["id"] for m in entry["messages"]], ["m2", "m1"])
+        self.assertFalse((self.cfgdir / "session-cache.json").exists())
+        self.assertFalse(messages.exists())
 
 
 class ListMessagesOfflineTest(OfflineBase):
@@ -134,13 +160,10 @@ class ListMessagesOfflineTest(OfflineBase):
         self.assertTrue(caught.exception.extra.get("waking"))
 
     def test_cold_backend_without_cache_is_empty_but_offline(self):
-        baton._MSG_DISK["seen"].clear()
-        path = self.msgdir / "ses_a.json"
-        if path.exists():
-            path.unlink()
+        baton.SESSION_BACKEND["ses_none"] = "b"
         with mock.patch.object(baton, "oc_request",
                                side_effect=baton.RelayError("接続できません", 503)):
-            out = self.handler.list_messages({"sessionID": ["ses_a"], "limit": ["100"]})
+            out = self.handler.list_messages({"sessionID": ["ses_none"], "limit": ["100"]})
         self.assertTrue(out["offline"])
         self.assertEqual(out["messages"], [])
         self.assertEqual(out["cachedAt"], 0)

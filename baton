@@ -30,6 +30,7 @@ import secrets
 import select
 import shlex
 import shutil
+import sqlite3
 import signal
 import struct
 import subprocess
@@ -46,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.293"
+VERSION = "0.10.294"
 HOME = Path.home()
 
 
@@ -1700,16 +1701,71 @@ def coldstart_loop():
         time.sleep(COLDSTART_TICK)
 
 
-# ------------------------------------------- 停止中 pod のセッション索引
+# ------------------------------------------- 停止中 pod のキャッシュ（SQLite）
 # 履歴(SQLite)は pod の中にあるため、停止すると /api/session は何も返さない。
-# 最後に取得した一覧をディスクに残し、停止中の backend はそれを返す（offline 付き）。
-# セッション ID -> backend も残す（再起動後の最初のアクセスで、起こす相手を選ぶため）。
-SESSION_CACHE_FILE = STATE_DIR / "session-cache.json"
-SESSION_INDEX_FILE = STATE_DIR / "session-backends.json"
+# 最後に取得した一覧・セッションの持ち主・表示した会話を、baton の SQLite
+# （既定 ~/.local/state/baton/cache.db）に残し、停止中の backend はそれを返す。
+CACHE_DB_FILE = STATE_DIR / "cache.db"
 _CACHE_LOCK = threading.RLock()
-_CACHE = {"key": None, "loaded": False, "sessions": {}, "projects": {},
-          "dirty": False, "saved": 0.0}
-_INDEX = {"key": None, "loaded": False, "map": {}, "dirty": False, "saved": 0.0}
+# DB を使えないとき（テストなど既定以外の backends.json）のメモリ内キャッシュ。
+_CACHE = {"key": None, "sessions": {}, "projects": {}}
+_INDEX = {"key": None, "loaded": False, "map": {}}
+_CACHE_DB = {"conn": None, "path": None, "migrated": False}
+CACHE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+  backend TEXT NOT NULL, id TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL, PRIMARY KEY (backend, id));
+CREATE INDEX IF NOT EXISTS sessions_backend_updated ON sessions(backend, updated DESC);
+CREATE TABLE IF NOT EXISTS projects (
+  backend TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (backend, id));
+CREATE TABLE IF NOT EXISTS session_backend (
+  session_id TEXT PRIMARY KEY, backend TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS messages (
+  session_id TEXT NOT NULL, id TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL, PRIMARY KEY (session_id, id));
+CREATE INDEX IF NOT EXISTS messages_session_created ON messages(session_id, created DESC);
+CREATE TABLE IF NOT EXISTS message_at (
+  session_id TEXT PRIMARY KEY, at INTEGER NOT NULL DEFAULT 0);
+"""
+
+
+def _cache_db_enabled():
+    """既定の backends.json のときだけ DB を使う（テスト等で実ファイルを汚さない）。"""
+    try:
+        return BACKENDS_FILE.parent == CONFIG_DIR
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def cache_db():
+    """永続キャッシュの SQLite 接続。使えない環境では None（メモリだけで動く）。"""
+    if not _cache_db_enabled():
+        return None
+    with _CACHE_LOCK:
+        path = str(CACHE_DB_FILE)
+        if _CACHE_DB["conn"] is not None and _CACHE_DB["path"] != path:
+            try:
+                _CACHE_DB["conn"].close()
+            except sqlite3.Error:
+                pass
+            _CACHE_DB.update(conn=None, path=None)
+        if _CACHE_DB["conn"] is None:
+            try:
+                CACHE_DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(CACHE_DB_FILE, timeout=5, check_same_thread=False)
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.executescript(CACHE_SCHEMA)
+                conn.commit()
+                _CACHE_DB.update(conn=conn, path=path)
+                _cache_db_migrate(conn)
+            except (sqlite3.Error, OSError) as error:
+                print(f"baton: cache.db を開けません: {error}", file=sys.stderr)
+                _CACHE_DB.update(conn=None, path=None)
+                return None
+        return _CACHE_DB["conn"]
 
 
 def _read_json_file(path):
@@ -1719,46 +1775,89 @@ def _read_json_file(path):
         return None
 
 
-def _write_json_file(path, data):
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, path)
-        return True
-    except OSError as error:
-        print(f"baton: {path.name} を書けません: {error}", file=sys.stderr)
-        return False
+def _close_cache_db():
+    """接続を閉じる（保存先の切り替え・テスト用）。"""
+    with _CACHE_LOCK:
+        if _CACHE_DB["conn"] is not None:
+            try:
+                _CACHE_DB["conn"].close()
+            except sqlite3.Error:
+                pass
+        _CACHE_DB.update(conn=None, path=None, migrated=False)
 
 
-def _cache_scope():
-    """この設定で使うキャッシュのファイル。既定以外の backends.json（テスト等）では
-    ディスクを使わず、メモリだけにする（実運用の状態を汚さない）。"""
-    try:
-        if BACKENDS_FILE.parent != CONFIG_DIR:
-            return None, None
-    except Exception:  # noqa: BLE001
-        return None, None
-    return SESSION_CACHE_FILE, SESSION_INDEX_FILE
+def _cache_db_migrate(conn):
+    """旧 JSON キャッシュ（session-cache.json 等）を一度だけ DB へ移す。"""
+    if _CACHE_DB["migrated"]:
+        return
+    _CACHE_DB["migrated"] = True
+    base = CACHE_DB_FILE.parent
+    legacy_sessions = base / "session-cache.json"
+    data = _read_json_file(legacy_sessions)
+    if isinstance(data, dict):
+        for backend, items in (data.get("sessions") or {}).items():
+            if isinstance(items, list):
+                _db_put_sessions(conn, str(backend), items)
+        for backend, items in (data.get("projects") or {}).items():
+            if isinstance(items, list):
+                _db_put_projects(conn, str(backend), items)
+    legacy_index = base / "session-backends.json"
+    mapping = _read_json_file(legacy_index)
+    if isinstance(mapping, dict):
+        rows = [(str(key), str(value), int(time.time())) for key, value in mapping.items()
+                if isinstance(value, str)]
+        try:
+            with conn:
+                conn.executemany(
+                    "INSERT INTO session_backend(session_id, backend, seen) VALUES(?,?,?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET backend=excluded.backend, seen=excluded.seen",
+                    rows)
+        except sqlite3.Error as error:
+            _cache_db_log(error)
+    legacy_messages = base / "messages"
+    if legacy_messages.is_dir():
+        for path in legacy_messages.glob("*.json"):
+            entry = _read_json_file(path)
+            if isinstance(entry, dict) and isinstance(entry.get("messages"), list):
+                _db_put_messages(conn, path.stem, entry["messages"], entry.get("at") or 0)
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        try:
+            legacy_messages.rmdir()
+        except OSError:
+            pass
+    for path in (legacy_sessions, legacy_index):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _cache_db_log(error):
+    print(f"baton: cache.db: {error}", file=sys.stderr)
 
 
 def session_backend_load():
-    """セッション ID -> backend の対応を返す（ディスクからは初回だけ読む）。"""
+    """セッション ID -> backend の対応を返す（DB からは初回だけ読む）。"""
     with _CACHE_LOCK:
         key = str(BACKENDS_FILE)
-        if _INDEX["key"] != key:
-            _, index_file = _cache_scope()
-            data = _read_json_file(index_file) if index_file else None
+        if _INDEX["key"] != key or not _INDEX["loaded"]:
             mapping = {}
-            if isinstance(data, dict):
-                mapping = {str(k): str(v) for k, v in data.items()
-                           if isinstance(v, str) and SESSION_RE.match(str(k))}
-            _INDEX.update(key=key, loaded=True, map=mapping, dirty=False, saved=0.0)
+            conn = cache_db()
+            if conn is not None:
+                try:
+                    mapping = {str(sid): str(backend) for sid, backend in
+                               conn.execute("SELECT session_id, backend FROM session_backend")}
+                except sqlite3.Error as error:
+                    _cache_db_log(error)
+            _INDEX.update(key=key, loaded=True, map=mapping)
         return _INDEX["map"]
 
 
 def session_backend_note(session_id, backend):
-    """セッション ID の持ち主を覚える（メモリとディスクの両方）。"""
+    """セッション ID の持ち主を覚える（メモリと DB の両方）。"""
     if not session_id or not backend:
         return
     SESSION_BACKEND[session_id] = backend
@@ -1767,32 +1866,31 @@ def session_backend_note(session_id, backend):
         if mapping.get(session_id) == backend:
             return
         mapping[session_id] = backend
+        conn = cache_db()
+        if conn is not None:
+            try:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO session_backend(session_id, backend, seen) VALUES(?,?,?) "
+                        "ON CONFLICT(session_id) DO UPDATE SET backend=excluded.backend, seen=excluded.seen",
+                        (session_id, backend, int(time.time())))
+                    if len(mapping) > COLDSTART_INDEX_MAX:
+                        conn.execute(
+                            "DELETE FROM session_backend WHERE session_id NOT IN "
+                            "(SELECT session_id FROM session_backend ORDER BY seen DESC LIMIT ?)",
+                            (COLDSTART_INDEX_MAX,))
+            except sqlite3.Error as error:
+                _cache_db_log(error)
         while len(mapping) > COLDSTART_INDEX_MAX:
             mapping.pop(next(iter(mapping)))
-        _INDEX["dirty"] = True
-        _, index_file = _cache_scope()
-        if index_file and _INDEX["dirty"] and time.time() - _INDEX["saved"] >= 30:
-            if _write_json_file(index_file, mapping):
-                _INDEX["saved"] = time.time()
-                _INDEX["dirty"] = False
 
 
 def session_cache_known():
+    """DB を使えないとき（テスト等）のメモリ内キャッシュ。"""
     with _CACHE_LOCK:
         key = str(BACKENDS_FILE)
         if _CACHE["key"] != key:
-            cache_file, _ = _cache_scope()
-            data = _read_json_file(cache_file) if cache_file else None
-            sessions, projects = {}, {}
-            if isinstance(data, dict):
-                if isinstance(data.get("sessions"), dict):
-                    sessions = {str(k): v for k, v in data["sessions"].items()
-                                if isinstance(v, list)}
-                if isinstance(data.get("projects"), dict):
-                    projects = {str(k): v for k, v in data["projects"].items()
-                                if isinstance(v, list)}
-            _CACHE.update(key=key, loaded=True, sessions=sessions, projects=projects,
-                          dirty=False, saved=0.0)
+            _CACHE.update(key=key, sessions={}, projects={})
         return _CACHE
 
 
@@ -1831,14 +1929,34 @@ def _cache_filter_sessions(items, params):
 
 def session_cache_sessions(name, params=None):
     """停止中の backend のセッション（最後に取得したもの）。"""
+    name = str(name or "")
+    conn = cache_db()
+    if conn is not None:
+        with _CACHE_LOCK:
+            try:
+                rows = conn.execute(
+                    "SELECT payload FROM sessions WHERE backend=? ORDER BY updated DESC LIMIT ?",
+                    (name, COLDSTART_SESSION_CACHE_MAX)).fetchall()
+            except sqlite3.Error as error:
+                _cache_db_log(error)
+                rows = []
+        items = []
+        for (payload,) in rows:
+            try:
+                item = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                items.append(item)
+        return _cache_filter_sessions(items, params)
     cache = session_cache_known()
     with _CACHE_LOCK:
-        items = cache["sessions"].get(str(name or "")) or []
+        items = cache["sessions"].get(name) or []
     return _cache_filter_sessions(items, params)
 
 
 def _cache_session_item(item):
-    """一覧の表示に使う項目だけ残す（ディスクへの書き出しを軽くする）。"""
+    """一覧の表示に使う項目だけ残す（DB の行を軽くする）。"""
     location = item.get("location") or {}
     times = item.get("time") or {}
     kept_times = {}
@@ -1858,46 +1976,89 @@ def _cache_session_item(item):
     }
 
 
+def _db_put_sessions(conn, name, items):
+    rows = [(name, item["id"], (item.get("time") or {}).get("updated") or 0,
+             json.dumps(item, ensure_ascii=False))
+            for item in items if isinstance(item, dict) and item.get("id")]
+    if not rows:
+        return
+    try:
+        with conn:
+            conn.executemany(
+                "INSERT INTO sessions(backend, id, updated, payload) VALUES(?,?,?,?) "
+                "ON CONFLICT(backend, id) DO UPDATE SET updated=excluded.updated, payload=excluded.payload",
+                rows)
+            conn.execute(
+                "DELETE FROM sessions WHERE backend=? AND id NOT IN "
+                "(SELECT id FROM sessions WHERE backend=? ORDER BY updated DESC LIMIT ?)",
+                (name, name, COLDSTART_SESSION_CACHE_MAX))
+    except sqlite3.Error as error:
+        _cache_db_log(error)
+
+
 def session_cache_put_sessions(name, items):
     """取得できた一覧でキャッシュを更新する（updated の新しい順に上限まで）。"""
     name = str(name or "")
     if not name or not isinstance(items, list):
         return
+    slim = [_cache_session_item(item) for item in items
+            if isinstance(item, dict) and item.get("id")]
+    if not slim:
+        return
+    conn = cache_db()
+    if conn is not None:
+        with _CACHE_LOCK:
+            _db_put_sessions(conn, name, slim)
+        return
     cache = session_cache_known()
     with _CACHE_LOCK:
         by_id = {item["id"]: item for item in cache["sessions"].get(name) or []
                  if isinstance(item, dict) and item.get("id")}
-        for item in items:
-            if isinstance(item, dict) and item.get("id"):
-                by_id[item["id"]] = _cache_session_item(item)
-        merged = sorted(by_id.values(),
-                        key=lambda x: (x.get("time") or {}).get("updated") or 0,
-                        reverse=True)[:COLDSTART_SESSION_CACHE_MAX]
-        if merged != cache["sessions"].get(name):
-            cache["sessions"][name] = merged
-            cache["dirty"] = True
-        if cache["dirty"]:
-            _session_cache_save_locked()
+        for item in slim:
+            by_id[item["id"]] = item
+        cache["sessions"][name] = sorted(
+            by_id.values(),
+            key=lambda x: (x.get("time") or {}).get("updated") or 0,
+            reverse=True)[:COLDSTART_SESSION_CACHE_MAX]
 
 
-def _session_cache_save_locked():
-    cache = _CACHE
-    cache_file, _ = _cache_scope()
-    if not cache_file:
-        cache["dirty"] = False
+def _db_put_projects(conn, name, items):
+    rows = [(name, item["id"], json.dumps(item, ensure_ascii=False))
+            for item in items if isinstance(item, dict) and item.get("id")]
+    if not rows:
         return
-    if time.time() - cache["saved"] < 60:
-        return
-    if _write_json_file(cache_file,
-                        {"sessions": cache["sessions"], "projects": cache["projects"]}):
-        cache["saved"] = time.time()
-        cache["dirty"] = False
+    try:
+        with conn:
+            conn.execute("DELETE FROM projects WHERE backend=?", (name,))
+            conn.executemany(
+                "INSERT INTO projects(backend, id, payload) VALUES(?,?,?)", rows)
+    except sqlite3.Error as error:
+        _cache_db_log(error)
 
 
 def session_cache_projects(name):
+    name = str(name or "")
+    conn = cache_db()
+    if conn is not None:
+        with _CACHE_LOCK:
+            try:
+                rows = conn.execute(
+                    "SELECT payload FROM projects WHERE backend=? ORDER BY id", (name,)).fetchall()
+            except sqlite3.Error as error:
+                _cache_db_log(error)
+                rows = []
+        out = []
+        for (payload,) in rows:
+            try:
+                item = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                out.append(item)
+        return out
     cache = session_cache_known()
     with _CACHE_LOCK:
-        return list(cache["projects"].get(str(name or "")) or [])
+        return list(cache["projects"].get(name) or [])
 
 
 def session_cache_put_projects(name, items):
@@ -1907,13 +2068,14 @@ def session_cache_put_projects(name, items):
     wanted = [item for item in items if isinstance(item, dict) and item.get("id")]
     if not wanted:
         return
+    conn = cache_db()
+    if conn is not None:
+        with _CACHE_LOCK:
+            _db_put_projects(conn, name, wanted)
+        return
     cache = session_cache_known()
     with _CACHE_LOCK:
-        if wanted != cache["projects"].get(name):
-            cache["projects"][name] = wanted
-            cache["dirty"] = True
-        if cache["dirty"]:
-            _session_cache_save_locked()
+        cache["projects"][name] = wanted
 
 
 def _pod_template_spec(short, node_port=None):
@@ -3735,26 +3897,16 @@ def message_cache_drop(session_id):
         MESSAGE_CACHE.pop(session_id, None)
 
 
-# --- 停止中の pod でも会話を読めるように、表示用の会話をディスクに残す ---
+# --- 停止中の pod でも会話を読めるように、表示用の会話を DB に残す ---
 # 履歴(SQLite)は pod の PVC の中なので、止めると API から読めない。表示に使った
 # メッセージの新しい分だけを、文字列を切り詰めて保存する（大きすぎるツール出力を避ける）。
-MESSAGE_DISK_DIR = STATE_DIR / "messages"
 MESSAGE_DISK_MAX = 80            # 1セッションで残すメッセージ数
 MESSAGE_DISK_TEXT = 8000         # 1つの文字列の上限（文字）
-MESSAGE_DISK_BYTES = 1200000     # 1セッションあたりの上限（おおよそ）
+MESSAGE_DISK_ITEM_BYTES = 200000  # 1メッセージの上限（おおよそ）
+MESSAGE_DISK_BYTES = 500000      # 1セッションあたりの上限（おおよそ）
 MESSAGE_DISK_INTERVAL = 60       # 秒。同じセッションの書き込み間隔
-MESSAGE_DISK_FILES = 300         # 残すファイル数
+MESSAGE_DISK_SESSIONS = 100      # 残すセッション数（最近見た順）
 _MSG_DISK = {"seen": {}, "pruned": 0.0}
-
-
-def _message_disk_dir():
-    """会話キャッシュの保存先。既定以外の backends.json（テスト等）では使わない。"""
-    try:
-        if BACKENDS_FILE.parent != CONFIG_DIR:
-            return None
-    except Exception:  # noqa: BLE001
-        return None
-    return MESSAGE_DISK_DIR
 
 
 def _trim_message_text(value):
@@ -3787,14 +3939,72 @@ def _message_size_hint(message):
     return total
 
 
+def _message_created(message):
+    times = (message or {}).get("time")
+    value = times.get("created") if isinstance(times, dict) else None
+    return int(value) if isinstance(value, (int, float)) else 0
+
+
+def _message_payload(message):
+    """DB に入れる JSON。大きすぎるときは本文だけに削る。"""
+    payload = json.dumps(_trim_message_text(message), ensure_ascii=False)
+    if len(payload) <= MESSAGE_DISK_ITEM_BYTES:
+        return payload
+    slim = {"id": message.get("id"), "type": message.get("type"),
+            "time": message.get("time") or {}}
+    if message.get("type") == "user":
+        text = str(message.get("text")
+                   or (message.get("payload") or {}).get("text") or "")[:2000]
+        slim["text"] = text
+        slim["payload"] = {"text": text, "files": []}
+    else:
+        slim["content"] = [
+            {"type": "text", "text": str(part.get("text") or "")[:2000]}
+            for part in message.get("content") or []
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+    return json.dumps(slim, ensure_ascii=False)
+
+
+def _db_put_messages(conn, session_id, messages, at=0):
+    rows, total = [], 0
+    for message in messages:
+        if not isinstance(message, dict) or not message.get("id"):
+            continue
+        payload = _message_payload(message)
+        if rows and total + len(payload) > MESSAGE_DISK_BYTES:
+            break
+        rows.append((str(session_id), message["id"], _message_created(message), payload))
+        total += len(payload)
+        if len(rows) >= MESSAGE_DISK_MAX:
+            break
+    if not rows:
+        return
+    try:
+        with conn:
+            conn.executemany(
+                "INSERT INTO messages(session_id, id, created, payload) VALUES(?,?,?,?) "
+                "ON CONFLICT(session_id, id) DO UPDATE SET created=excluded.created, payload=excluded.payload",
+                rows)
+            conn.execute(
+                "DELETE FROM messages WHERE session_id=? AND id NOT IN "
+                "(SELECT id FROM messages WHERE session_id=? ORDER BY created DESC, id DESC LIMIT ?)",
+                (str(session_id), str(session_id), MESSAGE_DISK_MAX))
+            conn.execute(
+                "INSERT INTO message_at(session_id, at) VALUES(?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET at=excluded.at",
+                (str(session_id), int(at or time.time())))
+    except sqlite3.Error as error:
+        _cache_db_log(error)
+
+
 def message_cache_disk_put(session_id, messages):
-    """表示に使った会話をディスクへ残す（新しい順の先頭から上限まで）。"""
-    directory = _message_disk_dir()
-    if not directory or not session_id or not messages:
+    """表示に使った会話を DB へ残す（新しい順の先頭から上限まで）。"""
+    conn = cache_db()
+    if conn is None or not session_id or not messages:
         return
     newest = messages[0] if isinstance(messages[0], dict) else {}
-    signature = (len(messages), newest.get("id"),
-                 (newest.get("time") or {}).get("created") if isinstance(newest.get("time"), dict) else None,
+    signature = (len(messages), newest.get("id"), _message_created(newest),
                  _message_size_hint(newest))
     now = time.time()
     with _CACHE_LOCK:
@@ -3803,55 +4013,56 @@ def message_cache_disk_put(session_id, messages):
             return
         if seen.get("sig") == signature and now - (seen.get("at") or 0) < 600:
             return
-        kept, total = [], 0
-        for message in messages:
-            if not isinstance(message, dict) or not message.get("id"):
-                continue
-            trimmed = _trim_message_text(message)
-            size = len(json.dumps(trimmed, ensure_ascii=False))
-            if kept and total + size > MESSAGE_DISK_BYTES:
-                break
-            kept.append(trimmed)
-            total += size
-            if len(kept) >= MESSAGE_DISK_MAX:
-                break
-        if not kept:
-            return
-        ok = _write_json_file(directory / (str(session_id) + ".json"),
-                              {"sessionID": session_id, "at": now, "messages": kept})
-        _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature if ok else None}
-        _message_disk_prune(directory, now)
+        _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature}
+    with _CACHE_LOCK:
+        _db_put_messages(conn, session_id, messages, now)
+        _cache_db_prune(conn, now)
 
 
-def _message_disk_prune(directory, now):
+def _cache_db_prune(conn, now):
+    """最近見ていないセッションの会話を消す（10分に1回まで）。"""
     if now - _MSG_DISK["pruned"] < 600:
         return
     _MSG_DISK["pruned"] = now
     try:
-        files = sorted(directory.glob("*.json"),
-                       key=lambda path: path.stat().st_mtime, reverse=True)
-    except OSError:
-        return
-    for path in files[MESSAGE_DISK_FILES:]:
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        with conn:
+            conn.execute(
+                "DELETE FROM messages WHERE session_id NOT IN "
+                "(SELECT session_id FROM message_at ORDER BY at DESC LIMIT ?)",
+                (MESSAGE_DISK_SESSIONS,))
+            conn.execute(
+                "DELETE FROM message_at WHERE session_id NOT IN "
+                "(SELECT session_id FROM messages)")
+    except sqlite3.Error as error:
+        _cache_db_log(error)
 
 
 def message_cache_disk_get(session_id):
-    """ディスクに残した会話（無ければ None）。"""
-    directory = _message_disk_dir()
-    if not directory:
+    """DB に残した会話（無ければ None）。"""
+    conn = cache_db()
+    if conn is None:
         return None
-    data = _read_json_file(directory / (str(session_id) + ".json"))
-    if not isinstance(data, dict):
-        return None
-    messages = [item for item in data.get("messages") or []
-                if isinstance(item, dict) and item.get("id")]
+    with _CACHE_LOCK:
+        try:
+            rows = conn.execute(
+                "SELECT payload FROM messages WHERE session_id=? ORDER BY created DESC, id DESC LIMIT ?",
+                (str(session_id), MESSAGE_DISK_MAX)).fetchall()
+            row = conn.execute(
+                "SELECT at FROM message_at WHERE session_id=?", (str(session_id),)).fetchone()
+        except sqlite3.Error as error:
+            _cache_db_log(error)
+            return None
+    messages = []
+    for (payload,) in rows:
+        try:
+            item = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and item.get("id"):
+            messages.append(item)
     if not messages:
         return None
-    return {"messages": messages, "at": data.get("at") or 0}
+    return {"messages": messages, "at": (row[0] if row else 0)}
 
 
 def fetch_session_messages(session_id, limit):
