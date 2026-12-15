@@ -4137,7 +4137,7 @@ def list_models(all_models=False):
     all_models=True なら絞らず、代わりに allowed / disabled を各項目に付ける
     （設定画面で許可リストを編集するための全件一覧）。
     """
-    data = oc_request("GET", "/api/model", timeout=30)
+    data = oc_request("GET", "/api/model", timeout=MODELS_REQUEST_TIMEOUT)
     disabled = set(disabled_model_keys())
     disabled |= {(key.partition("/")[0], key.partition("/")[2])
                  for key in load_model_disabled()}
@@ -4172,6 +4172,29 @@ def list_models(all_models=False):
         allow_rank.get(f"{item['providerID']}/{item['id']}", len(allow_rank)),
     ))
     return {"models": out}
+
+
+_MODELS_LAST_GOOD = {}
+MODELS_REQUEST_TIMEOUT = 10
+
+
+def list_models_resilient(all_models=False):
+    """/models 用。接続先が落ちていても 503 にせず、直近の成功結果を返す。
+
+    OpenCode（接続先 pod）が再作成中などで届かないと、モデル一覧だけで画面が
+    エラーになり、待ち時間も長い。成功した一覧を覚えておき、接続できないとき
+    （503）は stale=true を付けてそれを返す。一度も成功していなければ従来どおり
+    エラーにする。認証・設定のエラー（4xx）は隠さない。
+    """
+    try:
+        out = list_models(all_models=all_models)
+    except RelayError as error:
+        last = _MODELS_LAST_GOOD.get(bool(all_models))
+        if error.status != 503 or last is None:
+            raise
+        return {**last, "stale": True, "staleReason": str(error)}
+    _MODELS_LAST_GOOD[bool(all_models)] = out
+    return out
 
 
 def session_model(session_id):
@@ -17777,7 +17800,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/models":
                 all_models = (query.get("all") or [""])[0] in ("1", "true", "yes")
-                self.send_payload(200, list_models(all_models=all_models))
+                self.send_payload(200, list_models_resilient(all_models=all_models))
                 return
             if path == "/models/config":
                 self.send_payload(200, {"config": load_models_file()})
