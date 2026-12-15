@@ -17,6 +17,16 @@ class QuestionJumpTest(unittest.TestCase):
         self.assertIn("#qjump.show", SOURCE)
         self.assertIn('"ui:qjump": "回答待ちへ移動"', SOURCE)
 
+    def test_unrendered_question_still_jumps(self):
+        # 描画範囲より古い質問でも、ボタンを出して表示を広げてから移動する。
+        idx = SOURCE.index("function updateQuestionJump()")
+        block = SOURCE[idx:idx + 900]
+        self.assertIn("if (!el) { btn.classList.add(\"show\"); return; }", block)
+        idx = SOURCE.index('$("qjump").onclick')
+        block = SOURCE[idx:idx + 500]
+        self.assertIn("ensureMessageRendered(at);", block)
+        self.assertIn("flashMessage(message);", block)
+
 
 if __name__ == "__main__":
     unittest.main()

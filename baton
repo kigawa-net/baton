@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.300"
+VERSION = "0.10.301"
 HOME = Path.home()
 
 
@@ -17729,7 +17729,8 @@ function updateQuestionJump() {
   const message = pendingQuestionMessage();
   if (!message || !logVisible()) { btn.classList.remove("show"); return; }
   const el = document.querySelector('#log [data-mk="' + msgDivKey(message) + '"]');
-  if (!el) { btn.classList.remove("show"); return; }
+  // まだ描画されていない古い質問も「画面外にある」と同じ扱いでボタンを出す。
+  if (!el) { btn.classList.add("show"); return; }
   const rect = el.getBoundingClientRect();
   const box = log.getBoundingClientRect();
   const visible = rect.bottom > box.top + 4 && rect.top < box.bottom - 4;
@@ -17770,6 +17771,9 @@ $("qjump").onclick = () => {
   if (!message) return;
   usageRecord(localStorage, "ui:qjump");
   usageRecordServer("ui:qjump");
+  // 質問が描画範囲より古い場合は、そこまで表示を広げてから移動する。
+  const at = (state.lastMessages || []).indexOf(message);
+  if (at >= 0) ensureMessageRendered(at);
   flashMessage(message);
 };
 // スクロールのたびに記憶する。パネルを開く直前だけでなく、どの経路で隠れても位置が残る。
