@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.258"
+VERSION = "0.10.259"
 HOME = Path.home()
 
 
@@ -7843,6 +7843,8 @@ INDEX_HTML = r"""<!doctype html>
   <div class="krow"><kbd>/</kbd><span>検索に移動（Enter で先頭を開く）</span></div>
   <div class="krow"><kbd>Ctrl/⌘ + K</kbd><span>セッション切替</span></div>
   <div class="krow"><kbd>Ctrl/⌘ + F</kbd><span>会話内を検索</span></div>
+  <div class="krow"><kbd>Enter / Shift + Enter</kbd><span>検索欄で次 / 前の一致へ</span></div>
+  <div class="krow"><kbd>Ctrl/⌘ + S</kbd><span>ファイルパネルの編集を保存</span></div>
   <div class="krow"><kbd>Alt + ↑ / ↓</kbd><span>プロジェクトの並び替え（見出し選択中）</span></div>
   <div class="krow"><kbd>Enter / Space</kbd><span>プロジェクトの折りたたみ（見出し選択中）</span></div>
   <div class="krow"><kbd>Esc</kbd><span>メニュー・ダイアログ・ファイル/ターミナルを閉じる</span></div>
@@ -11283,6 +11285,11 @@ function updateFindCount(hits, hasQuery) {
   el.textContent = findCountText(hits.length, findState.pos, hasQuery);
   // 0件は「見つからない」ことが一目で分かるように警告色にする。
   el.classList.toggle("warn", !!hasQuery && !hits.length);
+  // 移動先が無いとき（0件・1件）は ↑↓ を押せなくして、無反応に見えないようにする。
+  for (const id of ["find-prev", "find-next"]) {
+    const btn = $(id);
+    if (btn) btn.disabled = hits.length < 2;
+  }
 }
 function refreshFind(reset) {
   const hits = findMessageHits(state.lastMessages, $("find-input").value);
