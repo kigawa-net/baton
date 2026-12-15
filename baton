@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.273"
+VERSION = "0.10.274"
 HOME = Path.home()
 
 
@@ -7282,6 +7282,7 @@ INDEX_HTML = r"""<!doctype html>
   .attachtags .attachtag-label { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .attachtags .attachtag-x { flex:none; width:auto; min-width:18px; padding:0 2px; border:0; background:transparent; color:var(--muted); font-size:14px; line-height:1; cursor:pointer; }
   .attachtags .attachtag-x:hover { color:var(--danger); background:transparent; }
+  .attachtags .attachtag-clear { width:auto; min-width:0; padding:0 6px; font-size:11px; color:var(--muted); }
   .composer details { font-size:12px; color:var(--muted); }
   .composer details textarea { min-height:44px; width:100%; margin:3px 0 6px; }
   .sendrow { display:flex; justify-content:flex-end; align-items:center; gap:8px; flex-wrap:wrap; }
@@ -8014,6 +8015,22 @@ function renderAttachTags() {
     span.appendChild(label);
     span.appendChild(cancel);
     box.appendChild(span);
+  }
+  // 添付が多いときは1件ずつ消すのが手間なので、まとめて外せるようにする。
+  if (items.length > 1) {
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "attachtag-x attachtag-clear";
+    clear.textContent = "すべて外す";
+    clear.title = "添付をすべて取り消す";
+    clear.onclick = () => {
+      $("files").value = "";
+      $("urls").value = "";
+      $("clip").checked = false;
+      renderAttachTags();
+      setStatus("添付をすべて外しました");
+    };
+    box.appendChild(clear);
   }
 }
 

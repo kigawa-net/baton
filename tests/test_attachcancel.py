@@ -40,6 +40,7 @@ function makeEl() {
 const document = { createElement: () => makeEl() };
 const els = { files: makeEl(), urls: makeEl(), clip: { checked: true }, attachtags: makeEl() };
 function $(id) { return els[id]; }
+function setStatus() {}
 function check(name, actual, expected) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     console.error(name + " failed: got " + JSON.stringify(actual) + " want " + JSON.stringify(expected));
@@ -48,23 +49,38 @@ function check(name, actual, expected) {
 }
 els.files.value = "/a.png\n/tmp/b c.png";
 els.urls.value = "https://example.com/x";
+const tags = () => els.attachtags.children.filter((c) => c.className === "attachtag");
 renderAttachTags();
-check("tags", els.attachtags.children.length, 4);
-const first = els.attachtags.children[0];
+check("tags", tags().length, 4);
+check("clear-button", els.attachtags.children.filter((c) => c.className.indexOf("attachtag-clear") >= 0).length, 1);
+const first = tags()[0];
 check("cancel-button", first.children[1].textContent, "×");
 first.children[1].onclick();
 check("files-left", els.files.value, "/tmp/b c.png");
 check("urls-kept", els.urls.value, "https://example.com/x");
 check("clip-kept", els.clip.checked, true);
-check("tags-after-file", els.attachtags.children.length, 3);
+check("tags-after-file", tags().length, 3);
 // 3件目はクリップボード。× でチェックを外す。
-els.attachtags.children[2].children[1].onclick();
+tags()[2].children[1].onclick();
 check("clip-off", els.clip.checked, false);
-check("tags-after-clip", els.attachtags.children.length, 2);
+check("tags-after-clip", tags().length, 2);
 // URL の × で URL 欄から消える。
-els.attachtags.children[1].children[1].onclick();
+tags()[1].children[1].onclick();
 check("urls-left", els.urls.value, "");
 check("files-untouched", els.files.value, "/tmp/b c.png");
+// 2件以上のときは「すべて外す」でまとめて取り消せる。
+els.files.value = "/x.png";
+els.urls.value = "https://e.com/y";
+els.clip.checked = true;
+renderAttachTags();
+const clearBtn = els.attachtags.children.filter((c) => c.className.indexOf("attachtag-clear") >= 0)[0];
+check("clear-label", clearBtn.textContent, "すべて外す");
+clearBtn.onclick();
+check("cleared-files", els.files.value, "");
+check("cleared-urls", els.urls.value, "");
+check("cleared-clip", els.clip.checked, false);
+check("cleared-tags", tags().length, 0);
+check("cleared-button-gone", els.attachtags.children.length, 0);
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
