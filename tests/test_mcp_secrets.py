@@ -194,6 +194,63 @@ class RequestTest(unittest.TestCase):
                 self.assertIn("ありません", mcp.do_list_requests({})["content"][0]["text"])
 
 
+class FromFileTest(unittest.TestCase):
+    def test_put_from_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td, "docs"), clear=False):
+                src = Path(td) / "token.txt"
+                src.write_text("abc\n", encoding="utf-8")
+                out = mcp.do_put_from_file({"name": "TOKEN", "path": str(src)})
+                self.assertFalse(out["isError"])
+                text = out["content"][0]["text"]
+                self.assertIn("登録しました", text)
+                self.assertIn("sha256", text)
+                self.assertNotIn("abc", text)  # 値は応答に出さない
+                path = Path(td) / "pods" / "docs" / "secrets" / "TOKEN"
+                self.assertEqual(path.read_text(encoding="utf-8"), "abc\n")
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertTrue(src.is_file())  # 既定では元ファイルを残す
+
+    def test_remove_source(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                src = Path(td) / "token.txt"
+                src.write_text("v", encoding="utf-8")
+                out = mcp.do_put_from_file(
+                    {"name": "TOKEN", "path": str(src), "removeSource": True})
+                self.assertFalse(out["isError"])
+                self.assertFalse(src.exists())
+
+    def test_updates_and_clears_request(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                mcp.do_request({"name": "TOKEN"})
+                src = Path(td) / "a.txt"
+                src.write_text("v1", encoding="utf-8")
+                self.assertFalse(mcp.do_put_from_file({"name": "TOKEN", "path": str(src)})["isError"])
+                src.write_text("v2", encoding="utf-8")
+                out = mcp.do_put_from_file({"name": "TOKEN", "path": str(src)})
+                self.assertIn("更新しました", out["content"][0]["text"])
+                got = mcp.do_get({"name": "TOKEN"})["content"][0]["text"]
+                self.assertTrue(got.endswith("\nv2"))
+                self.assertIn("ありません", mcp.do_list_requests({})["content"][0]["text"])
+
+    def test_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td), clear=False):
+                src = Path(td) / "x.txt"
+                self.assertTrue(mcp.do_put_from_file({"name": "A", "path": str(src)})["isError"])
+                src.write_text("", encoding="utf-8")
+                self.assertTrue(mcp.do_put_from_file({"name": "A", "path": str(src)})["isError"])
+                src.write_bytes(b"\xff\xfe")
+                self.assertTrue(mcp.do_put_from_file({"name": "A", "path": str(src)})["isError"])
+                src.write_text("x" * (64 * 1024 + 1), encoding="utf-8")
+                self.assertTrue(mcp.do_put_from_file({"name": "A", "path": str(src)})["isError"])
+                self.assertTrue(mcp.do_put_from_file({"name": "A"})["isError"])
+                self.assertTrue(mcp.do_put_from_file({"name": "../x", "path": str(src)})["isError"])
+                self.assertTrue(mcp.do_put_from_file({"name": "A", "path": td})["isError"])
+
+
 class ProtocolTest(unittest.TestCase):
     def test_initialize_and_list(self):
         init = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -201,7 +258,8 @@ class ProtocolTest(unittest.TestCase):
         lst = mcp.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = [t["name"] for t in lst["result"]["tools"]]
         self.assertEqual(names, ["list_secrets", "get_secret", "put_secret",
-                                 "request_secret", "list_secret_requests", "delete_secret"])
+                                 "put_secret_from_file", "request_secret",
+                                 "list_secret_requests", "delete_secret"])
         self.assertIsNone(mcp.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         unknown = mcp.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                       "params": {"name": "nope", "arguments": {}}})

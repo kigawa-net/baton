@@ -674,6 +674,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 - ツール: `list_secrets`（一覧。値は返さない）、`get_secret`（値の取得）、`put_secret`（作成・上書き。`0600` で保存）、`delete_secret`
 - 値を知らないときは `request_secret`（`name`, `reason?`）で登録を依頼できます。依頼は GUI の「シークレット」に承認待ちとして出て、利用者が値を入れて承認すると保存されます。`list_secret_requests` で承認待ちを確認できます（v0.10.227）。依頼したプロジェクトのディレクトリも記録し、会話のカードは同じプロジェクトのセッションにだけ出ます（v0.10.237）
 - `list_secrets` は承認待ちの依頼も「(承認待ち: 理由)」付きで返し、`get_secret` は承認待ちならその旨を返します。既に登録済みの名前を `request_secret` しても依頼は作らず「既に登録済み」と返します（v0.10.231）
+- `put_secret_from_file`（`name`, `path`, `removeSource?`）はファイルの中身をそのままシークレットとして登録します。値は MCP の応答にも会話にも出さず、GUI の承認も不要です。UTF-8 のテキストのみ・64KB まで。`removeSource: true` なら成功後に元ファイルを削除します（既定は残す。mcp-secrets 0.2.3）
 - `backend` を省略すると実行環境から接続先を自動判定します（pod 内は `XDG_STATE_HOME` が `/nfs/state/pods/<接続先>` なのでその pod。ホストは `main`）
 - このリポジトリの `opencode.json` に登録済みです。他のプロジェクトからも使うときは、設定画面の「MCPサーバー」で `local` / `python3 /home/kigawa/dev/kigawa-net/baton/mcp-secrets` を追加します（グローバルの `~/.config/opencode/opencode.json` に保存され、pod にも共有されます）
 - GUI で入れた値をエージェントに渡さず、名前だけ伝えて `get_secret` で読ませる使い方ができます。pod 内のファイルは `/nfs/state/pods/<接続先>/secrets/<名前>` です
