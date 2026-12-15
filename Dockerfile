@@ -24,7 +24,9 @@ RUN curl -fsSLo /usr/local/bin/kubectl \
 
 WORKDIR /app
 COPY baton /usr/local/bin/baton
-RUN chmod +x /usr/local/bin/baton
+# DB モード（設定・状態を MariaDB に置く）で使う。無くてもファイルモードで動く。
+RUN chmod +x /usr/local/bin/baton \
+    && pip install --no-cache-dir "PyMySQL==1.1.1"
 
 USER baton
 EXPOSE 8788
