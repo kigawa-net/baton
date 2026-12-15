@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.289"
+VERSION = "0.10.290"
 HOME = Path.home()
 
 
@@ -3181,10 +3181,17 @@ def session_peek(session_id):
     """最新メッセージ1件だけを取ってプレビューを返す（全件は読まない）。"""
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
         raise RelayError("sessionID が不正です。", 400)
-    data = oc_request(
-        "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
-            {"limit": "1", "order": "desc"}), timeout=15)
-    items = list((data or {}).get("data") or [])
+    try:
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
+                {"limit": "1", "order": "desc"}), timeout=15)
+        items = list((data or {}).get("data") or [])
+    except RelayError:
+        # 停止中の pod は、ディスクに残した最新の1件を返す。
+        entry = message_cache_disk_get(session_id)
+        if entry is None:
+            raise
+        items = list(entry["messages"])[:1]
     if not items:
         return {"text": "", "role": "", "at": None}
     message = items[0]
@@ -3718,12 +3725,133 @@ def message_cache_put(session_id, messages, full=False):
             order = sorted(MESSAGE_CACHE.items(), key=lambda kv: kv[1]["at"])
             for key, _ in order[:len(MESSAGE_CACHE) - MESSAGE_CACHE_MAX]:
                 MESSAGE_CACHE.pop(key, None)
+    # 停止中でも読めるようにディスクにも残す（表示に使った分だけ）。
+    message_cache_disk_put(session_id, unique)
     return unique
 
 
 def message_cache_drop(session_id):
     with MESSAGE_CACHE_LOCK:
         MESSAGE_CACHE.pop(session_id, None)
+
+
+# --- 停止中の pod でも会話を読めるように、表示用の会話をディスクに残す ---
+# 履歴(SQLite)は pod の PVC の中なので、止めると API から読めない。表示に使った
+# メッセージの新しい分だけを、文字列を切り詰めて保存する（大きすぎるツール出力を避ける）。
+MESSAGE_DISK_DIR = STATE_DIR / "messages"
+MESSAGE_DISK_MAX = 80            # 1セッションで残すメッセージ数
+MESSAGE_DISK_TEXT = 8000         # 1つの文字列の上限（文字）
+MESSAGE_DISK_BYTES = 1200000     # 1セッションあたりの上限（おおよそ）
+MESSAGE_DISK_INTERVAL = 60       # 秒。同じセッションの書き込み間隔
+MESSAGE_DISK_FILES = 300         # 残すファイル数
+_MSG_DISK = {"seen": {}, "pruned": 0.0}
+
+
+def _message_disk_dir():
+    """会話キャッシュの保存先。既定以外の backends.json（テスト等）では使わない。"""
+    try:
+        if BACKENDS_FILE.parent != CONFIG_DIR:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    return MESSAGE_DISK_DIR
+
+
+def _trim_message_text(value):
+    """文字列だけを切り詰める（入れ子の dict/list をそのまま辿る）。"""
+    if isinstance(value, str):
+        if len(value) <= MESSAGE_DISK_TEXT:
+            return value
+        return value[:MESSAGE_DISK_TEXT] + "…（省略）"
+    if isinstance(value, list):
+        return [_trim_message_text(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _trim_message_text(item) for key, item in value.items()}
+    return value
+
+
+def _message_size_hint(message):
+    """本文・ツール出力の長さ（ストリーミング中の更新を見分けるため）。"""
+    total = 0
+    for part in (message or {}).get("content") or []:
+        if not isinstance(part, dict):
+            continue
+        text = part.get("text")
+        if isinstance(text, str):
+            total += len(text)
+        state = part.get("state")
+        if isinstance(state, dict):
+            output = state.get("output")
+            if isinstance(output, str):
+                total += len(output)
+    return total
+
+
+def message_cache_disk_put(session_id, messages):
+    """表示に使った会話をディスクへ残す（新しい順の先頭から上限まで）。"""
+    directory = _message_disk_dir()
+    if not directory or not session_id or not messages:
+        return
+    newest = messages[0] if isinstance(messages[0], dict) else {}
+    signature = (len(messages), newest.get("id"),
+                 (newest.get("time") or {}).get("created") if isinstance(newest.get("time"), dict) else None,
+                 _message_size_hint(newest))
+    now = time.time()
+    with _CACHE_LOCK:
+        seen = _MSG_DISK["seen"].get(session_id) or {}
+        if now - (seen.get("at") or 0) < MESSAGE_DISK_INTERVAL:
+            return
+        if seen.get("sig") == signature and now - (seen.get("at") or 0) < 600:
+            return
+        kept, total = [], 0
+        for message in messages:
+            if not isinstance(message, dict) or not message.get("id"):
+                continue
+            trimmed = _trim_message_text(message)
+            size = len(json.dumps(trimmed, ensure_ascii=False))
+            if kept and total + size > MESSAGE_DISK_BYTES:
+                break
+            kept.append(trimmed)
+            total += size
+            if len(kept) >= MESSAGE_DISK_MAX:
+                break
+        if not kept:
+            return
+        ok = _write_json_file(directory / (str(session_id) + ".json"),
+                              {"sessionID": session_id, "at": now, "messages": kept})
+        _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature if ok else None}
+        _message_disk_prune(directory, now)
+
+
+def _message_disk_prune(directory, now):
+    if now - _MSG_DISK["pruned"] < 600:
+        return
+    _MSG_DISK["pruned"] = now
+    try:
+        files = sorted(directory.glob("*.json"),
+                       key=lambda path: path.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    for path in files[MESSAGE_DISK_FILES:]:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def message_cache_disk_get(session_id):
+    """ディスクに残した会話（無ければ None）。"""
+    directory = _message_disk_dir()
+    if not directory:
+        return None
+    data = _read_json_file(directory / (str(session_id) + ".json"))
+    if not isinstance(data, dict):
+        return None
+    messages = [item for item in data.get("messages") or []
+                if isinstance(item, dict) and item.get("id")]
+    if not messages:
+        return None
+    return {"messages": messages, "at": data.get("at") or 0}
 
 
 def fetch_session_messages(session_id, limit):
@@ -8158,6 +8286,11 @@ INDEX_HTML = r"""<!doctype html>
     display:flex; gap:8px; align-items:center; justify-content:space-between; }
   #err-banner span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
   #err-banner button { flex:none; font-size:11px; padding:2px 8px; }
+  /* 停止中の pod の会話を、保存した内容で見ている間の案内。 */
+  #offline-bar { padding:6px 14px; border-bottom:1px solid var(--line); color:var(--muted); font-size:12px;
+    display:flex; gap:8px; align-items:center; justify-content:space-between; }
+  #offline-bar span { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  #offline-bar button { flex:none; font-size:11px; padding:2px 8px; }
   .muted { color:var(--muted); }
   #backlist { display:none; }
   @media (max-width:760px) {
@@ -8313,6 +8446,7 @@ INDEX_HTML = r"""<!doctype html>
     </header>
 
     <div id="err-banner" role="alert" style="display:none"><span id="err-banner-text"></span><button id="err-banner-close" class="secondary" title="この表示を閉じる（次のエラーでまた出ます）">閉じる</button></div>
+    <div id="offline-bar" role="status" style="display:none"><span id="offline-text"></span><button id="offline-wake" class="secondary" title="pod を起動して、続き（最新の会話）を読み込みます">起動して読み込む</button></div>
     <div id="findbar" style="display:none">
       <input id="find-input" placeholder="会話内を検索" title="Enterで次へ・Shift+Enterで前へ・Escで閉じる" autocomplete="off">
       <span id="find-count" class="muted" aria-live="polite"></span>
@@ -8907,6 +9041,28 @@ function hideErrBanner() {
   $("err-banner").style.display = "none";
   const el = $("list-status");
   if (el && el.classList && el.classList.contains("danger")) setListStatus("", 0);
+}
+function showOfflineBar(data) {
+  // 停止中の pod の会話を、ディスクに残した内容で表示している間の案内。
+  const bar = $("offline-bar");
+  if (!bar) return;
+  if (!(data && data.offline)) {
+    bar.style.display = "none";
+    return;
+  }
+  const label = $("offline-text");
+  if (label) {
+    // cachedAt は epoch 秒（サーバー側）。JS の Date はミリ秒なので直す。
+    const at = data.cachedAt ? new Date(data.cachedAt * 1000).toLocaleString("ja-JP") : "";
+    label.textContent = "💤 停止中: " + (at ? at + " 時点の" : "") + "保存した会話を表示しています（送信すると起動します）";
+  }
+  bar.style.display = "";
+}
+function setOfflineWaking(on) {
+  const button = $("offline-wake");
+  if (!button) return;
+  button.disabled = !!on;
+  button.textContent = on ? "起動中…" : "起動して読み込む";
 }
 
 // --- api timeout (shared, testable) ---
@@ -10741,6 +10897,7 @@ function clearSelection(opts) {
   state.inboxCount = 0;
   state.lastMessages = [];
   state.messagesFor = null;
+  showOfflineBar(null);
   state.hist = [];
   state.histIdx = 0;
   state.histDraft = "";
@@ -10799,9 +10956,10 @@ async function loadMessagesInner(opts) {
   const seq = ++state.loadSeq;
   // 初めて開くセッションは全履歴（数百件）の取得に時間がかかる。
   // 先に最新100件だけ取って表示し、重い全件は後から差し替える。
+  const wakeParam = (opts && opts.wake) ? "&wake=1" : "";
   if (opts && opts.fast) {
     try {
-      const tail = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=100&tail=1&wake=1");
+      const tail = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=100&tail=1" + wakeParam);
       if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;
       if (tail.sessionID === sid) {
         // 先に出せたので「読込中…」のタイマーは止める。
@@ -10809,12 +10967,16 @@ async function loadMessagesInner(opts) {
         state.messageRunning = !!tail.running;
         state.run = tail.run || null;
         if (state.current && state.current.id === sid) setPendingQ(sid, hasPendingQuestion(tail.messages), state.current.updated);
+        showOfflineBar(tail);
         renderMessages(tail.messages || []);
+        // 停止中は保存した内容を出して終わり（続きは「起動して読み込む」で取り直す）。
+        if (tail.offline) return;
       }
     } catch (error) { /* 全件取得で挽回する */ }
   }
-  const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000&wake=1");
+  const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000" + wakeParam);
   if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
+  showOfflineBar(data);
   let wasRunning = state.messageRunning;
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
@@ -15995,6 +16157,14 @@ $("settings").onclick = openConfig;
 $("usage-badge").onclick = () => openConfig("usage");
 // 接続状態をクリック（または Enter/Space）したら再確認する。
 // エラー帯は読んだら閉じられる（次のエラーでまた出る）。
+$("offline-wake").onclick = () => {
+  if (!state.current) return;
+  usageRecord(localStorage, "ui:session-wake");
+  setOfflineWaking(true);
+  loadMessages({wake: true, loading: true})
+    .catch((error) => fail(error))
+    .finally(() => setOfflineWaking(false));
+};
 $("err-banner-close").onclick = () => {
   state.errDismissed = true;
   hideErrBanner();
@@ -19783,16 +19953,31 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("sessionID が不正です。", 400)
         limit = int_param(query, "limit", 20, 1, 100)
         tail = bool((query.get("tail") or [""])[0])
-        if tail:
-            # 回答待ち検知用。最新 limit 件だけを1ページで取る。
-            params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
-            data = oc_request(
-                "GET", f"/api/session/{session_id}/message?" + params, timeout=30
-            )
-            messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
-        else:
-            # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
-            messages = fetch_session_messages(session_id, limit)
+        offline = False
+        cached_at = None
+        try:
+            if tail:
+                # 回答待ち検知用。最新 limit 件だけを1ページで取る。
+                params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
+                data = oc_request(
+                    "GET", f"/api/session/{session_id}/message?" + params, timeout=30
+                )
+                messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
+                message_cache_disk_put(session_id, messages)
+            else:
+                # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
+                messages = fetch_session_messages(session_id, limit)
+        except RelayError as error:
+            # 停止中の pod は、保存してある会話を返す（起動しない）。
+            # 起動待ち（waking）はそのまま返して、UI に再試行させる。
+            backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
+            entry = message_cache_disk_get(session_id)
+            if (getattr(error, "status", 0) != 503 or error.extra.get("waking")
+                    or entry is None or not coldstart_is_target(backend)):
+                raise
+            messages = entry["messages"]
+            cached_at = entry["at"]
+            offline = True
         seen = set()
         unique = []
         for m in messages:
@@ -19871,8 +20056,12 @@ class Handler(BaseHTTPRequestHandler):
             inbox_count = len(inbox)
         except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
             inbox_count = None
-        return {"sessionID": session_id, "messages": result, "running": running,
-                "run": run, "inbox": inbox_count}
+        payload = {"sessionID": session_id, "messages": result, "running": running,
+                   "run": run, "inbox": inbox_count}
+        if offline:
+            # pod が止まっているので、保存してある内容を返している。
+            payload.update({"offline": True, "cachedAt": cached_at})
+        return payload
 
     def prompt(self, body):
         directory = validate_directory(body.get("directory") or self.server.directory)

@@ -283,7 +283,9 @@ class RelativeTimeRefreshTest(unittest.TestCase):
 class FastFirstPaintTest(unittest.TestCase):
     def test_first_load_renders_tail_before_full_history(self):
         # 初めて開くセッションは、全履歴より先に最新100件を出して待ち時間を減らす。
-        self.assertIn('"&limit=100&tail=1&wake=1"', SOURCE)
+        self.assertIn('"&limit=100&tail=1" + wakeParam', SOURCE)
+        # 停止中の pod を読むだけでは起こさない（起動は「起動して読み込む」で wake=1）。
+        self.assertIn('const wakeParam = (opts && opts.wake) ? "&wake=1" : "";', SOURCE)
         self.assertIn("loadMessages({fast: !cached && !state.restoreScrollFor, loading: true})", SOURCE)
         self.assertIn("loadSeq", SOURCE)
         self.assertIn("seq !== state.loadSeq", SOURCE)
