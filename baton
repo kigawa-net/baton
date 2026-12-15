@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.261"
+VERSION = "0.10.262"
 HOME = Path.home()
 
 
@@ -7228,6 +7228,7 @@ INDEX_HTML = r"""<!doctype html>
   .msg .tag { font-size:10px; color:var(--muted); display:block; margin-bottom:5px; }  .msg .tagrow { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:5px; }
   .msg .tagrow .tag { margin-bottom:0; }
   .msg .tagrow .msgtime { margin-right:auto; font-size:11px; color:var(--muted); white-space:nowrap; }
+  .msg mark.findhit { background:var(--accent); color:var(--bg); border-radius:2px; padding:0 1px; }
   .msg .copybtn { background:transparent; border:1px solid var(--line); border-radius:4px; color:var(--muted); font-size:10px; padding:1px 6px; width:auto; flex:none; }
   .msg .copybtn:hover { color:var(--fg); }
   .md .filepath, .md code.filepath { color:var(--blue); cursor:pointer; text-decoration:underline dotted; text-underline-offset:2px; }
@@ -11280,6 +11281,7 @@ function closeFind() {
   findState.open = false;
   syncFindbar();
   findState.pos = 0;
+  clearFindHighlight();
 }
 function findCountText(total, pos, hasQuery) {
   if (!total) return hasQuery ? "0件" : "";
@@ -11317,11 +11319,56 @@ function ensureMessageRendered(idx) {
 }
 function flashMessage(message) {
   const el = document.querySelector('#log [data-mk="' + msgDivKey(message) + '"]');
-  if (!el) return false;
+  if (!el) return null;
   try { el.scrollIntoView({block: "center"}); } catch (error) {}
   el.classList.add("flash");
   setTimeout(() => el.classList.remove("flash"), 1800);
-  return true;
+  return el;
+}
+// 検索で飛んだ発言の中で、一致した語をその場で強調する（見つけた語を探させない）。
+function clearFindHighlight() {
+  const box = $("log");
+  if (!box || !box.querySelectorAll) return;
+  for (const mark of Array.from(box.querySelectorAll("mark.findhit"))) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
+    parent.normalize();
+  }
+}
+function highlightFindInElement(el, query) {
+  if (!el || !String(query || "").trim()) return 0;
+  if (typeof document.createTreeWalker !== "function") return 0;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      const tag = node.parentNode && node.parentNode.nodeName;
+      if (tag === "SCRIPT" || tag === "STYLE") return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  let count = 0;
+  for (const node of nodes) {
+    const ranges = highlightRanges(node.nodeValue, query);
+    if (!ranges.length || !node.parentNode) continue;
+    const text = node.nodeValue;
+    const frag = document.createDocumentFragment();
+    let at = 0;
+    for (const range of ranges) {
+      if (range[0] > at) frag.appendChild(document.createTextNode(text.slice(at, range[0])));
+      const mark = document.createElement("mark");
+      mark.className = "findhit";
+      mark.textContent = text.slice(range[0], range[1]);
+      frag.appendChild(mark);
+      at = range[1];
+      count += 1;
+    }
+    if (at < text.length) frag.appendChild(document.createTextNode(text.slice(at)));
+    node.parentNode.replaceChild(frag, node);
+  }
+  return count;
 }
 function moveFind(delta) {
   const hits = refreshFind(false);
@@ -11329,7 +11376,10 @@ function moveFind(delta) {
   findState.pos = (((findState.pos + delta) % hits.length) + hits.length) % hits.length;
   updateFindCount(hits, true);
   const message = ensureMessageRendered(hits[findState.pos]);
-  if (message) flashMessage(message);
+  clearFindHighlight();
+  if (!message) return;
+  const el = flashMessage(message);
+  if (el) highlightFindInElement(el, $("find-input").value);
 }
 function maybeRefreshFind() {
   // ポーリングで会話が増えたら件数だけ直す（スクロールは動かさない）。
@@ -16335,7 +16385,7 @@ $("find-open").onclick = openFind;
 $("find-close").onclick = closeFind;
 $("find-prev").onclick = () => moveFind(-1);
 $("find-next").onclick = () => moveFind(1);
-$("find-input").addEventListener("input", () => refreshFind(true));
+$("find-input").addEventListener("input", () => { clearFindHighlight(); refreshFind(true); });
 $("find-input").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
