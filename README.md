@@ -11,7 +11,7 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - 発言ごとのコピーと会話全体のコピー。コードブロックにはホバーで「コピー」ボタンが出る（v0.10.90）。30行を超えるコードは既定で折りたたみ、「全体を表示（N行）」で広げられる（v0.10.275）
 - 実行中の操作の停止（ヘッダーの「停止」ボタン。セッション選択中は常に押せる。実行中と判定できないときは確認してから送る。v0.10.111）。実行中の表示バーにも「停止」ボタンを出す
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
-- プロジェクトごとの pod は、使っていないときに自動で止まり（`replicas=0`）、アクセスすると自動で起動する（v0.10.284。下記「コールドスタート」）
+- プロジェクトごとの pod は、使っていないときに自動で止まり（`replicas=0`）、アクセスすると自動で起動する（v0.10.285。下記「コールドスタート」）
 
 OpenCode の共有サービス（`$XDG_STATE_HOME/opencode/service.json`、未設定時は
 `~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
@@ -657,7 +657,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 - kubectl が無い環境では Pod 欄だけ取得失敗になります（接続先の管理は使えます）。
 - API: `GET /pods`、`POST /pods`（`name`, `from?`, `image?`, `start?=true`, `nodePort?`, `waitReadyS?`, `waitPasswordS?`）、`POST /pods/{name}/start|/stop`、`DELETE /pods/{name}?keepPvc=1&keepBackend=0`。
 
-### コールドスタート（未使用の pod を自動で止める、v0.10.284）
+### コールドスタート（未使用の pod を自動で止める、v0.10.285）
 
 `backends.json` で `url` を持つ接続先（= `opencode-backend-<名前>` の pod）は、
 使っていないあいだ `replicas=0` にし、アクセスしたときに自動で起こします。

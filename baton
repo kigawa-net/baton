@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.284"
+VERSION = "0.10.285"
 HOME = Path.home()
 
 
@@ -1292,7 +1292,7 @@ COLDSTART_TICK = 60             # 秒。アイドル判定の間隔
 COLDSTART_WAKE_WAIT = 45        # 秒。1回のリクエストで起動を待つ上限
 COLDSTART_WAKE_WAIT_LONG = 110  # 秒。定期送信など、待てる呼び出しの上限
 COLDSTART_HTTP_POLL = 2         # 秒。起動待ちの問い合わせ間隔
-COLDSTART_SESSION_CACHE_MAX = 300   # backend ごとに残すセッション数
+COLDSTART_SESSION_CACHE_MAX = 200   # backend ごとに残すセッション数
 COLDSTART_INDEX_MAX = 20000         # 覚えておくセッション ID の数
 
 COLDSTART = {
@@ -1837,6 +1837,27 @@ def session_cache_sessions(name, params=None):
     return _cache_filter_sessions(items, params)
 
 
+def _cache_session_item(item):
+    """一覧の表示に使う項目だけ残す（ディスクへの書き出しを軽くする）。"""
+    location = item.get("location") or {}
+    times = item.get("time") or {}
+    kept_times = {}
+    for key in ("created", "updated", "viewed", "archived", "busy", "idle"):
+        value = times.get(key)
+        if value is not None:
+            kept_times[key] = value
+    return {
+        "id": item.get("id"),
+        "title": item.get("title") or "",
+        "projectID": item.get("projectID"),
+        "location": {"directory": location.get("directory")},
+        "time": kept_times,
+        "cost": item.get("cost") or 0,
+        "tokens": item.get("tokens") or {},
+        "model": item.get("model") or {},
+    }
+
+
 def session_cache_put_sessions(name, items):
     """取得できた一覧でキャッシュを更新する（updated の新しい順に上限まで）。"""
     name = str(name or "")
@@ -1848,7 +1869,7 @@ def session_cache_put_sessions(name, items):
                  if isinstance(item, dict) and item.get("id")}
         for item in items:
             if isinstance(item, dict) and item.get("id"):
-                by_id[item["id"]] = {k: v for k, v in item.items() if k != "offline"}
+                by_id[item["id"]] = _cache_session_item(item)
         merged = sorted(by_id.values(),
                         key=lambda x: (x.get("time") or {}).get("updated") or 0,
                         reverse=True)[:COLDSTART_SESSION_CACHE_MAX]
@@ -1865,7 +1886,7 @@ def _session_cache_save_locked():
     if not cache_file:
         cache["dirty"] = False
         return
-    if time.time() - cache["saved"] < 30:
+    if time.time() - cache["saved"] < 60:
         return
     if _write_json_file(cache_file,
                         {"sessions": cache["sessions"], "projects": cache["projects"]}):
