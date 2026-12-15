@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.286"
+VERSION = "0.10.287"
 HOME = Path.home()
 
 
@@ -8238,6 +8238,7 @@ INDEX_HTML = r"""<!doctype html>
         <span id="file-cwd" class="muted">.</span>
         <input id="file-jump" placeholder="/path/to/dir" title="パスを直接指定して移動（Enterで移動）">
         <button id="file-up" class="secondary" title="親ディレクトリへ">上へ</button>
+        <button id="file-new-session" class="secondary" title="いまのディレクトリで新しいセッションを作成">＋ セッション</button>
         <button id="file-new" class="secondary">新規</button>
         <button id="file-rename" class="secondary">改名</button>
         <button id="file-del" class="secondary danger">削除</button>
@@ -17335,6 +17336,14 @@ $("file-jump").addEventListener("keydown", (event) => {
   }
 });
 $("file-up").onclick = goUpDir;
+// いま見ているディレクトリを引き継いでセッションを作る。
+$("file-new-session").onclick = () => {
+  const dir = moveNormalize($("file-jump").value) || fileUI.root || "";
+  usageRecord(localStorage, "ui:session-create");
+  usageRecordServer("ui:session-create");
+  closeFiles();
+  openCreateModal(dir);
+};
 $("model").onclick = openModelDialog;
 $("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
