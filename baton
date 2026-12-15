@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime
 import fcntl
 import gzip
@@ -31,6 +32,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -46,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.282"
+VERSION = "0.10.283"
 HOME = Path.home()
 
 
@@ -88,6 +90,82 @@ ROUTING_FILE = STATE_DIR / "routing.json"
 ROUTING_PERSIST = True
 ORDER_FILE = CONFIG_DIR / "projects-order.json"
 MODELS_FILE = CONFIG_DIR / "models.json"
+
+# 複数インスタンス（k8s の 2 replicas など）で動かすとき、定期送信・自動更新などの
+# 裏方の処理は 1 つだけが担当する。共有 state 上の flock でリーダーを決める。
+# ロックはプロセスが死ぬと OS が外すので、残った側が次の周期（数秒〜30秒）で引き継ぐ。
+INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}"
+LEADER_LOCK_FILE = Path(os.environ.get("BATON_LEADER_LOCK")
+                        or str(STATE_DIR / "leader.lock"))
+_LEADER = {"handle": None, "local": False, "since": 0.0}
+
+
+def become_leader():
+    """裏方の処理を担当するインスタンスか。担当なら True。
+
+    共有 state 上のロックを取る。既に取っていれば True。他のインスタンスが
+    持っていれば False（次の周期で再挑戦する）。ロックを置けない環境
+    （単体運用・読み取り専用の state）では、従来どおり自分が担当する。
+    """
+    if _LEADER["handle"] is not None or _LEADER["local"]:
+        return True
+    try:
+        LEADER_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(LEADER_LOCK_FILE, "a+", encoding="utf-8")
+    except OSError as error:
+        print(f"baton: leader lock を作れないため単独運転します: {error}",
+              file=sys.stderr)
+        _LEADER.update(local=True, since=time.time())
+        return True
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return False
+    try:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(f"{INSTANCE_ID}\n")
+        handle.flush()
+    except OSError:
+        pass
+    _LEADER.update(handle=handle, since=time.time())
+    print(f"baton: leader = {INSTANCE_ID}", file=sys.stderr)
+    return True
+
+
+def is_leader():
+    return _LEADER["handle"] is not None or _LEADER["local"]
+
+
+@contextlib.contextmanager
+def schedule_lock():
+    """定期送信の読み書きを、プロセス間でも直列化する。
+
+    リーダー選出が外れた（NFS のロックが失われた等）ときでも、同じ
+    schedules.json を 2 つの pod が同時に読んで送るのを防ぐ。ロックを
+    置けないときはプロセス内のロックだけで続行する。
+    """
+    with SCHED_LOCK:
+        path = SCHEDULES_FILE.with_suffix(".lock")
+        handle = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(path, "a+", encoding="utf-8")
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            if handle is not None:
+                handle.close()
+            handle = None
+        try:
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    handle.close()
+
 
 DEFAULT_SHORTCUTS = {
     "review": {
@@ -1624,7 +1702,9 @@ def credential_sync_loop():
     time.sleep(10)
     while True:
         try:
-            sync_credentials()
+            # 全バックエンドへの反映は1インスタンスだけが行う。
+            if become_leader():
+                sync_credentials()
         except Exception as error:  # noqa: BLE001 - 同期の失敗で baton を落とさない
             print(f"baton: credential sync error: {error}", file=sys.stderr)
         time.sleep(CREDENTIAL_SYNC_INTERVAL)
@@ -1666,7 +1746,9 @@ def backend_warm_loop():
     time.sleep(3)
     while True:
         try:
-            warm_backends()
+            # 温めは全 pod でやっても害はないが、通信を増やさないようリーダーだけにする。
+            if become_leader():
+                warm_backends()
         except Exception as error:  # noqa: BLE001
             print(f"baton: warm error: {error}", file=sys.stderr)
         time.sleep(WARM_INTERVAL)
@@ -5981,7 +6063,9 @@ def scheduler_loop(default_directory):
             time.sleep(30)
         first = False
         try:
-            scheduler_tick(default_directory)
+            # 複数インスタンスのうちリーダーだけが送る（二重発火を防ぐ）。
+            if become_leader():
+                scheduler_tick(default_directory)
         except Exception as error:  # noqa: BLE001
             print(f"baton scheduler: {error}", file=sys.stderr)
 
@@ -5990,8 +6074,8 @@ def scheduler_tick(default_directory, now=None):
     """定期送信を1回照合する。発火件数を返す（テスト用に now を注入可）。"""
     now = now or datetime.datetime.now().astimezone().replace(second=0, microsecond=0)
     stamp = now.strftime("%Y-%m-%dT%H:%M")
-    fired = 0
-    with SCHED_LOCK:
+    due = []
+    with schedule_lock():
         items = load_schedules()
         changed = False
         for item in items:
@@ -6029,40 +6113,66 @@ def scheduler_tick(default_directory, now=None):
             else:
                 is_active = False
             action, delivery = resolve_delivery(item.get("onBusy", "queue"), is_active)
-            if action == "skip":
-                item["lastStatus"] = {
-                    "ok": True, "skipped": True, "at": stamp,
-                    "sessionID": session_id,
-                    "reason": "実行中のためスキップ",
-                }
-            else:
-                try:
-                    result = execute_prompt({
-                        "text": item.get("text") or "",
-                        "directory": item.get("directory") or default_directory,
-                        "sessionID": session_id,
-                        "newSession": bool(item.get("newSession")),
-                        "title": item.get("title"),
-                        "delivery": delivery or item.get("delivery"),
-                    }, default_directory)
-                    sent_id = result.get("sessionID") or session_id
-                    item["lastStatus"] = {
-                        "ok": True,
-                        "at": stamp,
-                        "sessionID": sent_id,
-                        "inbox": inbox_count(sent_id) if sent_id else None,
-                    }
-                except Exception as error:  # noqa: BLE001
-                    item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
+            # 送信より先に lastRun を確定して保存する。送信中にリーダーが落ちて
+            # 交代しても、同じ分・同じ予約を二重に送らない。
             item["lastRun"] = fired_stamp
-            fired += 1
             item["updatedAt"] = stamp
             if one_shot:
-                # 1回きりは実行後に無効化する（再発火しない）
+                # 1回きりは実行前に無効化する（再発火しない）
                 item["enabled"] = False
+            due.append({"id": item.get("id"), "item": item, "stamp": stamp,
+                        "action": action, "delivery": delivery,
+                        "session_id": session_id})
             changed = True
         if changed:
             save_schedules(items)
+    if not due:
+        return 0
+    fired = 0
+    for entry in due:
+        item = entry["item"]
+        stamp = entry["stamp"]
+        session_id = entry["session_id"]
+        if entry["action"] == "skip":
+            item["lastStatus"] = {
+                "ok": True, "skipped": True, "at": stamp,
+                "sessionID": session_id,
+                "reason": "実行中のためスキップ",
+            }
+        else:
+            try:
+                result = execute_prompt({
+                    "text": item.get("text") or "",
+                    "directory": item.get("directory") or default_directory,
+                    "sessionID": session_id,
+                    "newSession": bool(item.get("newSession")),
+                    "title": item.get("title"),
+                    "delivery": entry["delivery"] or item.get("delivery"),
+                }, default_directory)
+                sent_id = result.get("sessionID") or session_id
+                item["lastStatus"] = {
+                    "ok": True,
+                    "at": stamp,
+                    "sessionID": sent_id,
+                    "inbox": inbox_count(sent_id) if sent_id else None,
+                }
+            except Exception as error:  # noqa: BLE001
+                item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
+        fired += 1
+    with schedule_lock():
+        # 送信中に GUI が編集した内容を消さないよう、id で照合して結果だけ書く。
+        current = load_schedules()
+        by_id = {entry.get("id"): entry for entry in current
+                 if isinstance(entry, dict) and entry.get("id")}
+        touched = False
+        for entry in due:
+            target = by_id.get(entry["id"]) if entry["id"] else None
+            if target is None:
+                continue
+            target["lastStatus"] = entry["item"].get("lastStatus")
+            touched = True
+        if touched:
+            save_schedules(current)
     return fired
 
 
@@ -6125,6 +6235,17 @@ def should_check_update(last_check, interval_min, now=None):
     if last_check.tzinfo is None:
         last_check = last_check.replace(tzinfo=moment.tzinfo)
     return (moment - last_check).total_seconds() >= interval_min * 60
+
+
+def auto_update_enabled(config):
+    """自動更新を行うか。BATON_AUTO_UPDATE が設定ファイルより優先。
+
+    k8s の pod ではイメージ更新で動かすため、Deployment で 0 を渡して止める。
+    """
+    raw = os.environ.get("BATON_AUTO_UPDATE")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    return bool(config.get("auto_update", True))
 
 
 def update_status():
@@ -6297,7 +6418,8 @@ def update_summary(updated, running_version, repo_version):
 def update_loop():
     while True:
         try:
-            if UPDATE_STATE["auto"]:
+            # 自動更新は共有チェックアウトを書き換えるので、リーダーだけが行う。
+            if UPDATE_STATE["auto"] and become_leader():
                 repo = Path(UPDATE_STATE["repo"]).expanduser()
                 # リポジトリに新しい版が置かれていれば、間隔を待たずに反映する
                 # （NFS 共有のチェックアウトを直接更新する運用向け。1分間隔）。
@@ -17599,6 +17721,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, {
                     "ok": True,
                     "version": VERSION,
+                    "instance": INSTANCE_ID,
+                    "leader": is_leader(),
                     "directory": self.server.directory,
                     "opencode": opencode_health(),
                     "update": update_status(),
@@ -18161,7 +18285,7 @@ class Handler(BaseHTTPRequestHandler):
             cursor = (data.get("cursor") or {}).get("next")
         active = active_session_ids()
         now_ms = int(time.time() * 1000)
-        with SCHED_LOCK:
+        with schedule_lock():
             scheduled = load_schedules()
         sched_by_session = {}
         for item in scheduled:
@@ -18566,7 +18690,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def list_schedules_route(self):
-        with SCHED_LOCK:
+        with schedule_lock():
             items = load_schedules()
         return {"schedules": [describe_schedule(item) for item in items]}
 
@@ -18582,7 +18706,7 @@ class Handler(BaseHTTPRequestHandler):
             "updatedAt": now,
             **data,
         }
-        with SCHED_LOCK:
+        with schedule_lock():
             items = load_schedules()
             items.append(item)
             save_schedules(items)
@@ -18594,7 +18718,7 @@ class Handler(BaseHTTPRequestHandler):
         data = validate_schedule(body or {}, partial=True)
         if not data:
             raise RelayError("更新内容を指定してください。", 400)
-        with SCHED_LOCK:
+        with schedule_lock():
             items = load_schedules()
             for item in items:
                 if item.get("id") == sched_id:
@@ -18613,7 +18737,7 @@ class Handler(BaseHTTPRequestHandler):
     def delete_schedule(self, sched_id):
         if not SCHED_ID_RE.match(sched_id):
             raise RelayError("schedule id の形式が不正です。", 400)
-        with SCHED_LOCK:
+        with schedule_lock():
             items = load_schedules()
             rest = [item for item in items if item.get("id") != sched_id]
             if len(rest) == len(items):
@@ -18673,7 +18797,7 @@ class Handler(BaseHTTPRequestHandler):
     def run_schedule(self, sched_id):
         if not SCHED_ID_RE.match(sched_id):
             raise RelayError("schedule id の形式が不正です。", 400)
-        with SCHED_LOCK:
+        with schedule_lock():
             items = load_schedules()
             item = next((entry for entry in items if entry.get("id") == sched_id), None)
             if item is None:
@@ -18693,7 +18817,7 @@ class Handler(BaseHTTPRequestHandler):
             status = {"ok": False, "at": datetime.datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M"), "error": str(error)[:300]}
             raise RelayError(f"実行に失敗しました: {error}", 502)
         finally:
-            with SCHED_LOCK:
+            with schedule_lock():
                 current = load_schedules()
                 for entry in current:
                     if entry.get("id") == sched_id:
@@ -19031,7 +19155,7 @@ def main(argv):
     except (TypeError, ValueError):
         update_interval = 60
     UPDATE_STATE.update({
-        "auto": bool(config.get("auto_update", True)),
+        "auto": auto_update_enabled(config),
         "interval": update_interval,
         "repo": str(config.get("repo") or (HOME / "dev/kigawa-net/baton")),
     })

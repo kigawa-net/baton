@@ -84,6 +84,10 @@ NFS 共有の HOME で同居しても `service.json` 等を奪い合わない。
   残っていても、共有サービスのパスワードを優先する）
 - 旧 `opencode-promptd` の `~/.config/opencode/promptd.json` と
   `prompt-shortcuts.json` も、新パスが無いときだけ読む
+- `BATON_AUTO_UPDATE=0` で自動更新を止める（設定ファイルの `auto_update` より優先。
+  k8s ではイメージ更新で動かすため）
+- `BATON_LEADER_LOCK` でリーダー選出のロックファイルを変える（既定
+  `~/.local/state/baton/leader.lock`。複数インスタンスで共有する）
 
 ## API
 
@@ -602,6 +606,57 @@ oauth2-proxy を使う構成も残せるが、その場合は `--set-xauthreques
 
 - ufw で 8788 に届けるのはリバースプロキシの送信元だけにする
 - 直接公開する場合も `token` か OIDC を必ず設定する
+
+## 冗長化（k8s の Deployment 2 replicas）
+
+2026-12 から、baton 本体は k8s（`kigawa-net-opencode` の Deployment `baton`、2 replicas）で
+動かしている。`baton.kigawa.net` は HAProxy Ingress → Service `baton` に直接向け、
+main ホストの systemd 版（`baton.service`）は止める。manifest は `kigawa-net-k8s` の
+`opencode/baton/`。
+
+```
+ブラウザ → Cloudflare → ionos → HAProxy Ingress → Service baton
+  → pod (baton) ×2 → http://192.168.1.242:4096 (OpenCode main) / pod の OpenCode
+```
+
+- 設定と状態は main ホストの NFS export を**同じパス**にマウントして共有する:
+  `~/.config/baton`、`~/.local/state/baton`、`~/.local/state/opencode`（`service.json`・
+  pod のパスワード・secrets）、`~/.config/opencode`（gh の認証）、`~/dev`。
+  NFS export は `infra` の `hardware/main` で定義する。
+- OIDC のセッション Cookie は `cookie_secret` で署名するだけなので、共有設定なら
+  どの pod でも検証できる。ログイン途中の state クッキーも pod をまたげる。
+- 定期送信・自動更新・credential 同期・warm は、共有 state 上の `leader.lock` を
+  flock で取った 1 pod だけが行う（`/health` の `leader`）。定期送信は**送信より先に**
+  `lastRun` を確定して保存するので、送信中にリーダーが落ちても二重に送らない。
+- アップロードは `XDG_CACHE_HOME` を共有 state 配下（`~/.local/state/baton/cache`）に
+  向けるので、アップロードした pod と送信した pod が違っても添付できる。
+- ブラウザは HAProxy の Cookie 永続化で同じ pod に寄せる（ターミナルの WebSocket と、
+  pod ごとのメモリ上の学習の一貫性のため）。
+- `/health` は `instance`（hostname:pid）と `leader` を返す。readiness は `/health`、
+  liveness は TCP で見る。
+- `/exec`・`/terminal` は **pod の中で**動く（NFS の `~/dev` と gh は使えるが、
+  main ホストの `systemctl --user` などは使えない）。クリップボード添付は pod では使えない。
+- 自動更新は `BATON_AUTO_UPDATE=0` で止め、イメージのタグ更新（CI）で反映する。
+
+### 切り替えと戻し方
+
+```bash
+# 1. NFS export（infra）とマニフェスト（kigawa-net-k8s）を適用する
+# 2. イメージをビルドして harbor に push する（初回は workflow_dispatch）。
+#    以後は baton の main への push で CI がビルドし、kigawa-net-k8s の
+#    opencode/baton/deployment.yaml のタグを更新する
+# 3. pod が 2 つ Ready になったことを確認する
+kubectl --context prod -n kigawa-net-opencode get deploy,pod -l app=baton
+# 4. Ingress を Service baton に切り替えたコミットをマージする
+# 5. main ホストの systemd 版を止める（定期送信の二重実行を防ぐ）
+systemctl --user disable --now baton
+systemctl --user disable --now baton-health.timer
+```
+
+戻すときは、Ingress を `baton-proxy`（socat → main:8788）に戻し、
+`systemctl --user enable --now baton baton-health.timer` する。新しい版どうしなら
+`leader.lock` を共有するので定期送信は二重にならないが、移行直後はホスト版が古いことがある。
+**同時に動かさず、どちらか一方だけ**にするのが安全。
 
 ## 開発
 

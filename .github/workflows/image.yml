@@ -1,0 +1,30 @@
+# baton のイメージをビルドして harbor に push する。
+# k8s の Deployment(kigawa-net-k8s の opencode/baton/) はこのイメージで動く。
+# release.yml(kigawa-net-k8s)を再利用し、タグは latest / main / main-<sha>。
+# マニフェストのタグ更新も release.yml が行う（main-<sha> に固定する）。
+name: image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'baton'
+      - 'Dockerfile'
+      - '.github/workflows/image.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: kigawa-net/kigawa-net-k8s/.github/workflows/release.yml@main
+    with:
+      name: baton
+      harborProject: private
+      manifestFile: opencode/baton/deployment.yaml
+      repository: kigawa-net/kigawa-net-k8s
+      dockerFile: ./Dockerfile
+      # Deployment が複数になっても全コンテナのタグを更新する。
+      yamlPath: '(select(.kind == "Deployment") | .spec.template.spec.containers[0].image)'
+    secrets:
+      HARBOR_PASS: ${{ secrets.HARBOR_PASS }}
+      GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
