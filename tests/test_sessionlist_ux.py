@@ -30,6 +30,8 @@ check("text-search", listEmptyText("search"), "条件に合うセッションが
 check("has-filter", hasListFilter(true, false, false), true);
 check("has-nofilter", hasListFilter(false, false, false), false);
 check("header", projectHeaderLabel("P", 3, 1, 2), "P (3件)、未読 1件、実行中 2件");
+check("header-pending", projectHeaderLabel("P", 3, 1, 2, 1, 2), "P (3件)、未読 1件、実行中 2件、回答待ち 2件、下書き 1件");
+check("header-pending-only", projectHeaderLabel("P", 1, 0, 0, 0, 1), "P (1件)、回答待ち 1件");
 console.log("sessionlist-ux OK");
 '''
         # sessionAriaLabel / filterCountText は fmtTime / shortDir に依存するため
@@ -48,6 +50,8 @@ class SessionListWiringTest(unittest.TestCase):
         self.assertIn("function clearListFilters", SOURCE)
         self.assertIn("条件をクリア", SOURCE)
         self.assertIn('role", "button"', SOURCE)
+        # プロジェクト見出しの aria-label に回答待ちも含める。
+        self.assertIn("projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount, pendingCount)", SOURCE)
         self.assertIn('aria-expanded', SOURCE)
         self.assertIn('aria-label", sessionAriaLabel', SOURCE)
         self.assertIn('aria-current', SOURCE)

@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.298"
+VERSION = "0.10.299"
 HOME = Path.home()
 
 
@@ -10407,10 +10407,11 @@ function sessionAriaLabel(session, flags) {
   if (dir) bits.push(dir);
   return bits.length ? title + "（" + bits.join("・") + "）" : title;
 }
-function projectHeaderLabel(name, count, unread, running, drafts) {
+function projectHeaderLabel(name, count, unread, running, drafts, pending) {
   let label = (name || "") + " (" + (count || 0) + "件)";
   if (unread > 0) label += "、未読 " + unread + "件";
   if (running > 0) label += "、実行中 " + running + "件";
+  if (pending > 0) label += "、回答待ち " + pending + "件";
   if (drafts > 0) label += "、下書き " + drafts + "件";
   return label;
 }
@@ -10540,7 +10541,7 @@ function renderSessions() {
     header.setAttribute("role", "button");
     header.setAttribute("tabindex", "0");
     header.setAttribute("aria-expanded", String(!collapsed));
-    header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount));
+    header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount, pendingCount));
     if (movable) {
       header.draggable = true;
       header.addEventListener("dragstart", (event) => {
@@ -18218,10 +18219,19 @@ $("reserve-toggle").onclick = () => {
 };
 $("reserve-save").onclick = reserveFromComposer;
 // 予約せずに閉じる（入力内容は次に開いたときも残る）。
-$("reserve-close").onclick = () => {
+function closeReserveForm() {
   $("reservebox").style.display = "none";
   reserveStatus("");
-};
+  focusComposer();
+}
+$("reserve-close").onclick = closeReserveForm;
+// フォーム内で Esc を押しても閉じられる（送信欄へフォーカスを戻す）。
+$("reservebox").addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !event.isComposing) {
+    event.preventDefault();
+    closeReserveForm();
+  }
+});
 $("terminal").onclick = toggleTerminal;
 $("backlist").onclick = backToList;
 $("term-conn").onclick = () => {
