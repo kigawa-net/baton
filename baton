@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.272"
+VERSION = "0.10.273"
 HOME = Path.home()
 
 
@@ -11292,6 +11292,23 @@ function findSelectionText() {
     return text;
   } catch (error) { return ""; }
 }
+// いま見ている位置に近い一致から探し始める（長い会話で先頭へ飛ばされない）。
+function findPosNearView(hits, box) {
+  if (!hits || !hits.length) return 0;
+  const log = box || $("log");
+  if (!log || typeof log.getBoundingClientRect !== "function") return 0;
+  const messages = state.lastMessages || [];
+  const viewTop = log.getBoundingClientRect().top;
+  for (let i = 0; i < hits.length; i += 1) {
+    const message = messages[hits[i]];
+    if (!message) continue;
+    const el = document.querySelector('#log [data-mk="' + msgDivKey(message) + '"]');
+    if (!el) continue;
+    // 画面内（下端が会話欄の上端より下）にある最初の一致から始める。
+    if (el.getBoundingClientRect().bottom >= viewTop) return i;
+  }
+  return 0;
+}
 function openFind() {
   findState.open = true;
   syncFindbar();
@@ -11306,7 +11323,11 @@ function openFind() {
     input.focus();
     try { input.select(); } catch (error) {}
   }
-  refreshFind(true);
+  const hits = refreshFind(true);
+  if (hits.length && $("find-input").value.trim()) {
+    findState.pos = findPosNearView(hits);
+    moveFind(0);
+  }
 }
 function closeFind() {
   findState.open = false;
