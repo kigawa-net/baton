@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.297"
+VERSION = "0.10.298"
 HOME = Path.home()
 
 
@@ -8219,6 +8219,11 @@ INDEX_HTML = r"""<!doctype html>
 <style>
   :root { color-scheme: dark; --bg:#1d211e; --panel:#242924; --fg:#e2ded1; --muted:#a2aba0; --line:#3c433c; --accent:#a7c080; --blue:#8ab4c7; --danger:#e67e80; --input:#272d27; }
   * { box-sizing: border-box; }
+  /* 動きを減らす設定の利用者にはアニメーション・滑らかなスクロールを止める。 */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration:.001ms !important; animation-iteration-count:1 !important;
+      transition-duration:.001ms !important; scroll-behavior:auto !important; }
+  }
   html, body { height: 100%; }
   body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.65 system-ui, "Noto Sans JP", sans-serif; }
   .app { display:grid; grid-template-columns:320px minmax(0,1fr); height:100vh; }
@@ -17715,7 +17720,8 @@ function jumpToLatestLog() {
   if (!log) return;
   cancelPendingScroll();
   state.expectTop = log.scrollHeight;
-  try { log.scrollTo({top: log.scrollHeight, behavior: "smooth"}); }
+  const smooth = !(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  try { log.scrollTo({top: log.scrollHeight, behavior: smooth ? "smooth" : "auto"}); }
   catch (error) { log.scrollTop = log.scrollHeight; }
   state.jumpToBottom = true;
 }
