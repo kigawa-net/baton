@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.277"
+VERSION = "0.10.278"
 HOME = Path.home()
 
 
@@ -7680,7 +7680,7 @@ INDEX_HTML = r"""<!doctype html>
     </dialog>
 
     <div id="sched-detail" style="display:none">
-      <h3><span>定期送信の詳細</span><button id="sched-close" class="secondary">閉じる</button></h3>
+      <h3><span>定期送信の詳細 <span id="sched-edit-name" class="muted"></span><span id="sched-dirty" class="muted" style="display:none">・未保存</span></span><button id="sched-close" class="secondary">閉じる</button></h3>
       <input id="sched-name" placeholder="名前（例: 朝会要約）">
       <div class="schedrow">
         <select id="sched-mode" title="種別">
@@ -12301,7 +12301,7 @@ async function copyLink() {
 }
 
 // --- schedules (GUI) ---
-const schedState = { items: [], editing: null };
+const schedState = { items: [], editing: null, saved: null };
 function schedStatus(text) { $("sched-status").textContent = text || ""; }
 function fmtSchedTime(value) {
   if (!value) return "";
@@ -12438,6 +12438,13 @@ function schedFormValue() {
   delete body.title;
   return body;
 }
+function syncSchedDirty() {
+  const el = $("sched-dirty");
+  if (!el) return;
+  const dirty = !!schedState.editing && schedState.saved !== null
+    && JSON.stringify(schedFormValue()) !== schedState.saved;
+  el.style.display = dirty ? "" : "none";
+}
 function editSchedule(id) {
   const item = schedState.items.find((s) => s.id === id);
   if (!item) return;
@@ -12472,6 +12479,10 @@ function editSchedule(id) {
   $("sched-run").disabled = false;
   $("sched-del").disabled = false;
   $("sched-detail").style.display = "";
+  // どれを編集しているか・保存済みから変わったかをヘッダーに出す。
+  $("sched-edit-name").textContent = item.name ? "· " + item.name : "";
+  schedState.saved = JSON.stringify(schedFormValue());
+  syncSchedDirty();
   renderSchedules();
 }
 async function gotoScheduleTarget(sessionID) {
@@ -12531,6 +12542,9 @@ async function repairOrphans() {
 }
 function clearSchedForm() {
   schedState.editing = null;
+  schedState.saved = null;
+  if ($("sched-edit-name")) $("sched-edit-name").textContent = "";
+  if ($("sched-dirty")) $("sched-dirty").style.display = "none";
   $("sched-name").value = "";
   $("sched-mode").value = "repeat";
   $("sched-cron").value = "";
@@ -12563,6 +12577,8 @@ async function saveSchedule() {
     if (schedState.editing) {
       await api("/schedules/" + schedState.editing, {method: "PATCH", body: JSON.stringify(body)});
       schedStatus("保存しました");
+      schedState.saved = JSON.stringify(schedFormValue());
+      syncSchedDirty();
     } else {
       schedStatus("送信欄の「🕐 予約」から登録してください（送信先が必要なため）");
       return;
@@ -12597,6 +12613,9 @@ async function runScheduleNow() {
     schedStatus("失敗: " + error.message);
   }
 }
+// 詳細フォームの入力で「未保存」表示を更新する。
+$("sched-detail").addEventListener("input", () => syncSchedDirty());
+$("sched-detail").addEventListener("change", () => syncSchedDirty());
 $("token").value = token();
 $("new-dir").value = localStorage.getItem("baton-dir") || "";
 $("token").addEventListener("input", () => {
