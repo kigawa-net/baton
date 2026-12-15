@@ -583,20 +583,23 @@ oauth2-proxy を挟まずに Baton 自身で認証できます。
 
 ## リバースプロキシ配下で公開する
 
-`baton.kigawa.net` では、prod クラスタの oauth2-proxy（Keycloak）を経由して
-main ホストの Baton に届けている。OIDC を Baton 自身で行う場合は oauth2-proxy を
-外せる（上記「OIDC でログインする」）。
+`baton.kigawa.net` は Baton 自身の OIDC ログイン（上記）で公開している。
+Cloudflare → ionos → HAProxy Ingress → k8s の透過プロキシ（socat）→ main ホストの
+Baton(:8788) という経路で、認証は Baton が Keycloak と直接行う（2026-12 に
+oauth2-proxy から切り替え。経路の manifest は `kigawa-net-k8s` の `opencode/`）。
 
 ```
-ブラウザ → Cloudflare → HAProxy Ingress → oauth2-proxy
-  → http://192.168.1.242:8788 (Baton)
+ブラウザ → Cloudflare → ionos → HAProxy Ingress → k8s の透過プロキシ
+  → http://192.168.1.242:8788 (Baton) → Keycloak (/auth/callback)
 ```
 
-- oauth2-proxy は `--set-xauthrequest`（`X-Auth-Request-Email`）と
-  `--pass-user-headers`（既定で `X-Forwarded-Email`）を有効にし、Baton 側は `require_email` で
-  どちらかのヘッダーを検査する
+oauth2-proxy を使う構成も残せるが、その場合は `--set-xauthrequest` の
+`X-Auth-Request-Email` を Baton の `require_email` で検査する。**このヘッダーは
+プロキシを経由しない LAN 内のリクエストでも偽装できる**ため、`require_email` だけで
+外部公開しないこと（OIDC か `token` を併用する）。
+
 - ufw で 8788 に届けるのはリバースプロキシの送信元だけにする
-- 直接公開する場合も `token` を必ず設定する
+- 直接公開する場合も `token` か OIDC を必ず設定する
 
 ## 開発
 
