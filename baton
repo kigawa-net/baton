@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.255"
+VERSION = "0.10.256"
 HOME = Path.home()
 
 
@@ -7014,6 +7014,7 @@ INDEX_HTML = r"""<!doctype html>
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
 .sessionrow.kb-active > .session { outline:2px solid var(--accent); outline-offset:-2px; }
   .session .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .session mark.hit { background:var(--accent); color:var(--bg); border-radius:2px; padding:0 1px; }
   .schedbadge { font-size:10px; color:var(--accent); border:1px solid var(--line); border-radius:4px; padding:0 4px; margin-left:5px; }
   .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .session.archived { opacity:.55; }
@@ -8791,6 +8792,63 @@ function filterSessionsByQuery(sessions, query) {
   if (!String(query || "").trim()) return list.slice();
   return list.filter((s) => sessionMatchesQuery(s, query));
 }
+// 検索語の一致位置を求める（大文字小文字は無視し、重なりはまとめる）。
+function highlightRanges(text, query) {
+  const src = String(text || "");
+  const low = src.toLowerCase();
+  const parts = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const ranges = [];
+  for (const part of parts) {
+    let at = low.indexOf(part);
+    while (at >= 0) {
+      ranges.push([at, at + part.length]);
+      at = low.indexOf(part, at + part.length);
+    }
+  }
+  if (!ranges.length) return [];
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged = [ranges[0].slice()];
+  for (const range of ranges.slice(1)) {
+    const last = merged[merged.length - 1];
+    if (range[0] <= last[1]) last[1] = Math.max(last[1], range[1]);
+    else merged.push(range.slice());
+  }
+  return merged;
+}
+function highlightSegments(text, query) {
+  const src = String(text || "");
+  const ranges = highlightRanges(src, query);
+  if (!ranges.length) return [{ text: src, hit: false }];
+  const out = [];
+  let at = 0;
+  for (const range of ranges) {
+    if (range[0] > at) out.push({ text: src.slice(at, range[0]), hit: false });
+    out.push({ text: src.slice(range[0], range[1]), hit: true });
+    at = range[1];
+  }
+  if (at < src.length) out.push({ text: src.slice(at), hit: false });
+  return out;
+}
+// 一致部分だけを <mark> で強調して要素へ入れる（一致が無ければ普通のテキスト）。
+function fillHighlight(el, text, query) {
+  const segments = highlightSegments(text, query);
+  if (!segments.some((seg) => seg.hit)) {
+    el.textContent = text;
+    return el;
+  }
+  el.textContent = "";
+  for (const seg of segments) {
+    if (!seg.hit) {
+      el.appendChild(document.createTextNode(seg.text));
+      continue;
+    }
+    const mark = document.createElement("mark");
+    mark.className = "hit";
+    mark.textContent = seg.text;
+    el.appendChild(mark);
+  }
+  return el;
+}
 function sessionAriaLabel(session, flags) {
   const title = (session && (session.title || session.id)) || "";
   const bits = [];
@@ -9129,7 +9187,8 @@ function renderSessions() {
       if (state.current && state.current.id === session.id) item.setAttribute("aria-current", "true");
       const title = document.createElement("div");
       title.className = "t";
-      title.textContent = (flags.pending ? "❓ " : "") + (unread ? "● " : "") + (flags.active ? "▶ " : "") + (session.title || session.id);
+      fillHighlight(title, (flags.pending ? "❓ " : "") + (unread ? "● " : "") + (flags.active ? "▶ " : "")
+        + (session.title || session.id), $("search").value);
       if (isScheduledNow(session)) {
         const badge = document.createElement("span");
         badge.className = "schedbadge";
@@ -9140,7 +9199,10 @@ function renderSessions() {
       const meta = document.createElement("div");
       meta.className = "d";
       const active = flags.active;
-      meta.appendChild(document.createTextNode(shortDir(session.directory) + " · "));
+      const dirText = document.createElement("span");
+      fillHighlight(dirText, shortDir(session.directory), $("search").value);
+      meta.appendChild(dirText);
+      meta.appendChild(document.createTextNode(" · "));
       const when = document.createElement("span");
       when.className = "reltime";
       when.dataset.at = String(session.updated || 0);
