@@ -590,13 +590,15 @@ oauth2-proxy を挟まずに Baton 自身で認証できます。
 ## リバースプロキシ配下で公開する
 
 `baton.kigawa.net` は Baton 自身の OIDC ログイン（上記）で公開している。
-Cloudflare → ionos → HAProxy Ingress → k8s の透過プロキシ（socat）→ main ホストの
-Baton(:8788) という経路で、認証は Baton が Keycloak と直接行う（2026-12 に
-oauth2-proxy から切り替え。経路の manifest は `kigawa-net-k8s` の `opencode/`）。
+認証は Baton が Keycloak と直接行う（2026-12 に oauth2-proxy から切り替え。
+経路の manifest は `kigawa-net-k8s` の `opencode/`）。現在は k8s の Service `baton`
+（Deployment 2 replicas）へ直接向けている。冗長化する前は、k8s の透過プロキシ
+（socat）から main ホストの Baton(:8788) へ中継していた（下記「冗長化」）。
 
 ```
-ブラウザ → Cloudflare → ionos → HAProxy Ingress → k8s の透過プロキシ
-  → http://192.168.1.242:8788 (Baton) → Keycloak (/auth/callback)
+ブラウザ → Cloudflare → ionos → HAProxy Ingress → Service baton（pod ×2）
+  → OpenCode main (http://192.168.1.242:4096) / pod の OpenCode
+  → Keycloak (/auth/callback)
 ```
 
 oauth2-proxy を使う構成も残せるが、その場合は `--set-xauthrequest` の
