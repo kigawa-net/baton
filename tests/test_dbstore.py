@@ -152,6 +152,20 @@ class DbTest(unittest.TestCase):
         self.assertFalse(baton.become_leader())
         self.assertFalse(baton.is_leader())
 
+    def test_export_state(self):
+        baton.db_put("schedules", [{"id": "sch_1"}])
+        baton.db_put("backends", {"backends": []})
+        target, written = baton.export_state(str(Path(self.tmp.name) / "out"))
+        self.assertIn("schedules.json", written)
+        self.assertIn("backends.json", written)
+        data = json.loads((Path(target) / "schedules.json").read_text(encoding="utf-8"))
+        self.assertEqual(data, [{"id": "sch_1"}])
+
+    def test_export_state_requires_db(self):
+        os.environ.pop("BATON_DB_HOST")
+        with self.assertRaises(baton.RelayError):
+            baton.export_state(self.tmp.name)
+
 
 if __name__ == "__main__":
     unittest.main()

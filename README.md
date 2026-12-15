@@ -634,6 +634,8 @@ JSON ファイル（ファイルモード。ホストの単体運用・テスト
   次回以降は取り込まない（`doc_read`）
 - 定期送信などの read-modify-write は MariaDB の名前付きロック（`GET_LOCK`）で
   pod をまたいで直列化する。リーダー選出も `GET_LOCK('baton-leader')` を使う
+- `baton --export-db DIR` で DB の内容を JSON ファイルに書き出せる（切り戻し・確認用。
+  `BATON_DB_*` を設定して実行する）
 - ファイルのまま残るもの: `baton.json`（OIDC の秘密・トークン・DB 接続の起点）、
   OpenCode の `service.json`、pod のパスワード、secrets（pod からファイルとして読む）、
   `~/dev`

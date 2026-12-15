@@ -431,6 +431,37 @@ def write_json_file(path, value):
     return value
 
 
+# DB の内容をファイルへ戻すときの名前（--export-db。切り戻し用）。
+DB_EXPORT_FILES = {
+    "backends": "backends.json",
+    "schedules": "schedules.json",
+    "shortcuts": "shortcuts.json",
+    "models": "models.json",
+    "order": "projects-order.json",
+    "history": "history.json",
+    "usage": "usage.json",
+    "routing": "routing.json",
+    "session-cache": "session-cache.json",
+    "session-backends": "session-backends.json",
+}
+
+
+def export_state(directory):
+    """DB モードの設定・状態を JSON ファイルに書き出す（切り戻し・確認用）。"""
+    if not db_enabled():
+        raise RelayError("BATON_DB_HOST が設定されていません（DB モードではありません）。", 400)
+    target = Path(directory).expanduser()
+    target.mkdir(parents=True, exist_ok=True)
+    written = []
+    for name, filename in DB_EXPORT_FILES.items():
+        value = db_get(name)
+        if value is _DB_MISSING:
+            continue
+        write_json_file(target / filename, value)
+        written.append(filename)
+    return target, written
+
+
 # ---------------------------------------------------------------- OpenCode API
 
 
@@ -20265,7 +20296,14 @@ def main(argv):
     parser.add_argument("--token", help="API トークン（外部公開時は必須）")
     parser.add_argument("--cors", action="append", default=[], metavar="ORIGIN", help="許可する CORS オリジン（複数可）")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--export-db", metavar="DIR",
+                        help="DB の設定・状態を JSON ファイルに書き出す（切り戻し用）")
     args = parser.parse_args(argv)
+
+    if args.export_db:
+        target, written = export_state(args.export_db)
+        print(f"{target} に書き出しました: {', '.join(written) or '（空）'}")
+        return 0
 
     config = load_config()
     host = args.host or config.get("host") or "127.0.0.1"
