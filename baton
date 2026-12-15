@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.263"
+VERSION = "0.10.265"
 HOME = Path.home()
 
 
@@ -7507,7 +7507,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="file-collapse" class="secondary">全て閉じる</button>
         <button id="file-reload" class="secondary">再読込</button>
         <button id="file-preview-toggle" class="secondary" title="HTML のプレビューとソースを切り替え">プレビュー</button>
-        <button id="file-save" class="secondary">保存</button>
+        <button id="file-save" class="secondary" disabled title="未保存の変更はありません">保存</button>
         <button id="file-close" class="secondary">閉じる</button>
       </div>
       <div id="filelist"></div>
@@ -14111,6 +14111,16 @@ function fmtSize(bytes) {
   return (bytes / 1024 / 1024).toFixed(1) + "MB";
 }
 function fileStatus(text) { $("file-status").textContent = text || ""; }
+// 保存ボタンは「保存するものがあるとき」だけ押せるようにする。
+function syncFileSave() {
+  const btn = $("file-save");
+  if (!btn) return;
+  const previewing = $("filepreview").style.display !== "none";
+  const can = !!fileUI.file && !!fileUI.dirty && !previewing;
+  btn.disabled = !can;
+  if (previewing) btn.title = "プレビュー中は保存できません（「編集」でソース表示に切り替え）";
+  else btn.title = can ? "保存（Ctrl/⌘+S）" : "未保存の変更はありません";
+}
 function fileJoin(base, name) { return base === "." ? name : base + "/" + name; }
 async function fetchFileEntries(rel) {
   const data = await api("/files?path=" + encodeURIComponent(rel || ".") + fileDirParam());
@@ -14586,6 +14596,7 @@ async function openFile(rel, rowEl) {
     if (data.root) fileUI.root = data.root;
     fileUI.file = data.path;
     fileUI.dirty = false;
+    syncFileSave();
     document.querySelectorAll("#filelist .fnode.selected").forEach((el) => el.classList.remove("selected"));
     if (rowEl) rowEl.classList.add("selected");
     // HTML は既定でプレビュー表示にする（ソースを見たいときは「編集」で切り替え）。
@@ -14628,10 +14639,16 @@ async function saveFile() {
     fileStatus("先にファイルを選んでください");
     return;
   }
+  if (!fileUI.dirty) {
+    fileStatus("未保存の変更はありません");
+    syncFileSave();
+    return;
+  }
   try {
     fileStatus("保存中…");
     const data = await api("/file", { method: "POST", body: JSON.stringify({ path: fileUI.file, text: $("filetext").value, dir: fileUI.root || undefined }) });
     fileUI.dirty = false;
+    syncFileSave();
     fileStatus(data.path + " を保存しました（" + fmtSize(data.size) + "）");
     await renderFileTree();
   } catch (error) {
@@ -14705,7 +14722,9 @@ async function toggleFiles() {
     fileUI.root = state.current && state.current.directory ? state.current.directory : "";
     fileUI.expanded = {};
     fileUI.file = null;
+    fileUI.dirty = false;
     $("file-jump").value = fileUI.root;
+    syncFileSave();
     renderFileTree();
   }
 }
@@ -16620,6 +16639,7 @@ $("file-save").onclick = saveFile;
 $("filetext").addEventListener("input", () => {
   if (!fileUI.file) return;
   fileUI.dirty = true;
+  syncFileSave();
   fileStatus("未保存の変更があります（Ctrl/⌘+S で保存）");
 });
 $("file-close").onclick = closeFiles;
