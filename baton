@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.276"
+VERSION = "0.10.277"
 HOME = Path.home()
 
 
@@ -7331,12 +7331,12 @@ INDEX_HTML = r"""<!doctype html>
   @media (max-width:760px) {
     /* minmax(0,1fr) にしないと、一覧の最小幅（長いタイトル等）で画面が押し広げられ、
        スマホで右端がはみ出す（横スクロールになる）。v0.10.168 */
-    .app { grid-template-columns:minmax(0,1fr); grid-template-rows:1fr; height:100vh; height:100dvh; }
-    aside { border-right:0; padding-bottom:env(safe-area-inset-bottom); min-width:0; }
+    .app { grid-template-columns:minmax(0,1fr); grid-template-rows:1fr; height:100vh; height:var(--app-height, 100dvh); }
+    aside { border-right:0; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); min-width:0; }
     body.chat-open aside { display:none; }
     body.chat-open main { display:flex; min-height:0; }
     body:not(.chat-open) main { display:none; }
-    body:not(.chat-open) aside { height:100vh; height:100dvh; }
+    body:not(.chat-open) aside { height:100vh; height:var(--app-height, 100dvh); }
     body.chat-open #backlist { display:inline-block; }
     /* タップ操作の応答性（ダブルタップズーム待ち・300ms遅延の抑止） */
     button, summary, select, input[type=checkbox], .session, .treenode, .fnode {
@@ -7356,15 +7356,15 @@ INDEX_HTML = r"""<!doctype html>
     main.term-open #log, main.term-open #composerbox { display:none; }
     main.term-open #termbox { border-top:0; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
-    button { min-height:36px; }
+    button { min-height:40px; }
     .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove,
     .treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
-    header { flex-wrap:wrap; row-gap:6px; }
+    header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
     header .titles { flex:1 1 auto; min-width:0; }
     .actions { flex:1 1 100%; justify-content:flex-end; }
     .actions button { padding:7px 9px; font-size:13px; }
-    .actions details.menu > summary { padding:7px 10px; font-size:14px; }
+    .actions details.menu > summary { padding:7px 10px; font-size:14px; min-height:40px; display:flex; align-items:center; }
     .actions .menuitems { min-width:min(220px, 80vw); }
     .filter { flex-wrap:wrap; }
     .filter input { flex:1 1 100%; }
@@ -7375,11 +7375,13 @@ INDEX_HTML = r"""<!doctype html>
     /* 長いコードや表はページごと横に広げず、ブロック内で横スクロールさせる */
     .md pre { overflow-x:auto; }
     body { overflow-x:hidden; }
+    /* ページ自体は動かさず、内側の一覧・会話だけをスクロールさせる（引っ張りリロードも抑止）。 */
+    html, body { overflow:hidden; overscroll-behavior-y:none; }
     .sendrow button, .sendrow select { min-height:38px; }
     .sendrow select { max-width:none; flex:1 1 120px; min-width:0; }
     /* 本文を画面幅いっぱいに使い、横長の表・コードは横スクロールで読む */
-    .log { padding:10px; }
-    .msg { padding:10px 12px; }
+    .log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }
+    .msg { padding:10px 12px; font-size:15px; }
     .md pre { padding:10px 12px; font-size:12px; }
     .md th, .md td { padding:5px 8px; }
     .md table { max-width:100%; }
@@ -7388,7 +7390,7 @@ INDEX_HTML = r"""<!doctype html>
     /* キーボード表示時もモーダルが画面内に収まるようにする */
     dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
     /* ホームインジケータの下に送信欄が隠れないようにする */
-    .composer { padding-bottom:calc(8px + env(safe-area-inset-bottom)); }
+    .composer { padding-bottom:calc(8px + env(safe-area-inset-bottom)); padding-left:calc(14px + env(safe-area-inset-left)); padding-right:calc(14px + env(safe-area-inset-right)); }
     /* ファイル編集も16pxにして入力時の自動ズームを防ぐ */
     #filetext { font-size:16px; }
     /* 12px指定が残っている入力欄もスマホでは16pxにする（iOSの自動ズーム対策） */
@@ -7898,7 +7900,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -9621,12 +9623,59 @@ function isNarrowScreen() {
   }
 }
 function setChatOpen(on) {
-  try { document.body.classList.toggle("chat-open", !!on); } catch (error) {}
+  const opening = !!on;
+  try {
+    const box = document.getElementById("sessions");
+    const body = document.body;
+    // 一覧は display:none で隠すため、位置を覚えておかないと戻ったときに先頭へ飛ぶ。
+    // すでにチャットを開いているときは非表示（scrollTop=0）なので上書きしない。
+    if (opening && box && body && body.classList && !body.classList.contains("chat-open")) {
+      state.listScroll = box.scrollTop || 0;
+    }
+    if (body && body.classList) body.classList.toggle("chat-open", opening);
+    if (!opening) restoreListScroll(box, state.listScroll);
+  } catch (error) {}
   if (on) applyPendingLogScroll();
+}
+function restoreListScroll(box, top) {
+  if (!box || !(top > 0)) return;
+  try { box.scrollTop = top; } catch (error) {}
+  // display:none から戻した直後はレイアウト前で 0 に戻るため、次フレームでもう一度置く。
+  try { requestAnimationFrame(() => { box.scrollTop = top; }); } catch (error) {}
 }
 function backToList() {
   clearSelection();
+  // スマホで検索欄にフォーカスするとキーボードが出て一覧が隠れるため、広い画面だけにする。
+  if (isNarrowScreen()) return;
   try { document.getElementById("search").focus({ preventScroll: true }); } catch (error) {}
+}
+// キーボード表示中は visualViewport の高さ（キーボードを除く）に合わせる。
+// ピンチズーム中（scale > 1）はアプリを縮めない。
+function appHeightPx(viewport, innerHeight) {
+  const visual = viewport && typeof viewport.height === "number" ? viewport.height : 0;
+  const scale = viewport && typeof viewport.scale === "number" ? viewport.scale : 1;
+  if (visual > 0 && scale <= 1.01) return Math.round(visual);
+  if (!visual && innerHeight > 0) return Math.round(innerHeight);
+  return 0;
+}
+function applyAppHeight(win) {
+  try {
+    const n = appHeightPx(win && win.visualViewport, win && win.innerHeight);
+    if (!n) return 0;
+    win.document.documentElement.style.setProperty("--app-height", n + "px");
+    return n;
+  } catch (error) {
+    return 0;
+  }
+}
+function watchAppHeight(win) {
+  if (!win) return;
+  const apply = () => applyAppHeight(win);
+  try {
+    if (win.visualViewport && win.visualViewport.addEventListener) win.visualViewport.addEventListener("resize", apply);
+    if (win.addEventListener) win.addEventListener("resize", apply);
+  } catch (error) {}
+  apply();
 }
 // ブラウザ/OS の戻る（Android の戻る・iOS のスワイプ）で一覧へ戻す。
 window.addEventListener("popstate", () => {
@@ -16829,7 +16878,8 @@ $("mark-read").onclick = () => {
 function autogrow() {
   const ta = $("text");
   ta.style.height = "auto";
-  ta.style.height = Math.min(ta.scrollHeight, Math.floor(window.innerHeight * 0.4)) + "px";
+  const vh = appHeightPx(window.visualViewport, window.innerHeight) || window.innerHeight;
+  ta.style.height = Math.min(ta.scrollHeight, Math.floor(vh * 0.4)) + "px";
 }
 $("text").addEventListener("input", () => {
   if (state.histIdx === state.hist.length) state.histDraft = $("text").value;
@@ -16865,6 +16915,7 @@ $("text").addEventListener("keydown", (event) => {
   const safe = async (fn) => { try { await fn(); } catch (error) { console.error(error); } };
   await safe(async () => { syncNotifyButton(); });
   await safe(registerServiceWorker);
+  await safe(async () => { watchAppHeight(window); });
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });

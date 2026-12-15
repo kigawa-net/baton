@@ -76,18 +76,21 @@ class WebUpdateTest(unittest.TestCase):
         head = html.split("<script>")[0]
         # 16px 未満だと iOS が入力時に自動ズームする。
         self.assertIn("input, textarea, select { font-size:16px; }", head)
-        self.assertIn("button { min-height:36px; }", head)
-        self.assertIn("header { flex-wrap:wrap; row-gap:6px; }", head)
+        self.assertIn("button { min-height:40px; }", head)
+        self.assertIn("header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top));", head)
         self.assertIn(".actions { flex:1 1 100%; justify-content:flex-end; }", head)
         self.assertIn(".sendrow select { max-width:none;", head)
         # 横長コンテンツとタッチ端末向けの調整
-        self.assertIn(".log { padding:10px; }", head)
+        self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", head)
         self.assertIn(".md pre { padding:10px 12px; font-size:12px; }", head)
         self.assertIn(".md pre .copybtn, .sessionrow .sessionmove { opacity:1; }", head)
         # キーボード・セーフエリア対応
         self.assertIn("interactive-widget=resizes-content", head)
-        self.assertIn("height:100vh; height:100dvh; }", head)
+        self.assertIn("height:var(--app-height, 100dvh); }", head)
         self.assertIn("env(safe-area-inset-bottom)", head)
+        self.assertIn("env(safe-area-inset-top)", head)
+        self.assertIn('visualViewport.addEventListener("resize", apply)', html)
+        self.assertIn("watchAppHeight(window);", html)
         self.assertIn("dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }", head)
         self.assertIn("#filetext { font-size:16px; }", head)
         self.assertIn(".qfree input, .termbar #file-jump { font-size:16px; }", head)

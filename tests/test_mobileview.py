@@ -20,13 +20,19 @@ const window = { matchMedia: (query) => {
   return { matches: narrow };
 }, addEventListener: () => {} };
 ''' + block + r'''
+const state = { listScroll: 0 };
 const classes = new Set();
 const searchFocused = { value: false };
+const listBox = { scrollTop: 0 };
 const fakeDocument = {
-  body: { classList: { toggle: (name, on) => { on ? classes.add(name) : classes.delete(name); } } },
+  body: { classList: {
+    toggle: (name, on) => { on ? classes.add(name) : classes.delete(name); },
+    contains: (name) => classes.has(name),
+  } },
   getElementById: (id) => {
-    if (id !== "search") throw new Error("unexpected id " + id);
-    return { focus: () => { searchFocused.value = true; } };
+    if (id === "search") return { focus: () => { searchFocused.value = true; } };
+    if (id === "sessions") return listBox;
+    throw new Error("unexpected id " + id);
   },
 };
 let cleared = 0;
@@ -34,18 +40,31 @@ function clearSelection() { cleared += 1; }
 // setChatOpen は本文の位置を再適用する。このテストの塊には含まれないためスタブを置く。
 function applyPendingLogScroll() {}
 const document = fakeDocument;
+// 位置の復元は次フレームでもう一度置く。テストでは溜めておいて明示的に流す。
+const rafQueue = [];
+function requestAnimationFrame(fn) { rafQueue.push(fn); }
+function runRaf() { while (rafQueue.length) rafQueue.shift()(); }
 function check(name, actual, expected) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     console.error(name + " failed: got " + JSON.stringify(actual));
     process.exit(1);
   }
 }
+listBox.scrollTop = 240;
 setChatOpen(true);
 check("add", [...classes], ["chat-open"]);
+check("save-list-scroll", state.listScroll, 240);
+// 非表示中は scrollTop が 0 になる。開き直しで上書きしない。
+listBox.scrollTop = 0;
 setChatOpen(true);
-check("idempotent", [...classes], ["chat-open"]);
+check("keep-list-scroll", state.listScroll, 240);
+listBox.scrollTop = 0;
 setChatOpen(false);
 check("remove", [...classes], []);
+check("restore-list-scroll", listBox.scrollTop, 240);
+listBox.scrollTop = 0;
+runRaf();
+check("restore-list-scroll-frame", listBox.scrollTop, 240);
 backToList();
 check("back-clears", cleared, 1);
 check("back-focus", searchFocused.value, true);
@@ -53,6 +72,9 @@ check("back-no-chat", [...classes], []);
 check("wide", isNarrowScreen(), false);
 narrow = true;
 check("narrow", isNarrowScreen(), true);
+searchFocused.value = false;
+backToList();
+check("back-narrow-no-keyboard", searchFocused.value, false);
 check("auto-wide-saved", shouldAutoOpenSession(null, false), true);
 check("auto-wide-explicit", shouldAutoOpenSession("ses_1", false), true);
 check("auto-narrow-saved", shouldAutoOpenSession(null, true), false);
@@ -64,6 +86,27 @@ check("push-list-to-chat", historyMode(true, false, true), "push");
 check("replace-chat-to-chat", historyMode(true, true, true), "replace");
 check("replace-desktop", historyMode(false, false, true), "replace");
 check("replace-first-load", historyMode(true, false, false), "replace");
+check("app-height-visual", appHeightPx({ height: 812, scale: 1 }, 900), 812);
+check("app-height-keyboard", appHeightPx({ height: 500, scale: 1 }, 812), 500);
+check("app-height-pinch", appHeightPx({ height: 400, scale: 2 }, 812), 0);
+check("app-height-no-visual", appHeightPx(null, 700), 700);
+check("app-height-empty", appHeightPx({ height: 0, scale: 1 }, 0), 0);
+const rootStyle = { value: null, setProperty: (key, value) => { rootStyle.value = key + "=" + value; } };
+const fakeWin = {
+  visualViewport: { height: 480, scale: 1, addEventListener: (type, fn) => { fakeWin.vvResize = fn; } },
+  innerHeight: 812,
+  addEventListener: (type, fn) => { fakeWin.resize = fn; },
+  document: { documentElement: { style: rootStyle } },
+};
+watchAppHeight(fakeWin);
+check("watch-app-height", rootStyle.value, "--app-height=480px");
+fakeWin.visualViewport.height = 812;
+fakeWin.vvResize();
+check("watch-keyboard-closed", rootStyle.value, "--app-height=812px");
+fakeWin.visualViewport.scale = 2;
+fakeWin.visualViewport.height = 300;
+fakeWin.vvResize();
+check("watch-pinch-ignored", rootStyle.value, "--app-height=812px");
 console.log("mobileview OK");
 '''
         # clearSelection はテスト側の定義を使うため、抽出ブロック内の
@@ -78,11 +121,17 @@ class MobileLayoutTest(unittest.TestCase):
         # スマホ幅では一覧の最小幅で横に広がらない（右端がはみ出す不具合の回帰）。
         source = (ROOT / "baton").read_text(encoding="utf-8")
         self.assertIn(".app { grid-template-columns:minmax(0,1fr); grid-template-rows:1fr;", source)
-        self.assertIn("aside { border-right:0; padding-bottom:env(safe-area-inset-bottom); min-width:0; }", source)
+        self.assertIn("height:var(--app-height, 100dvh); }", source)
+        self.assertIn("aside { border-right:0; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); min-width:0; }", source)
+        self.assertIn("header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top));", source)
+        self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", source)
+        self.assertIn("padding-bottom:calc(8px + env(safe-area-inset-bottom)); padding-left:calc(14px + env(safe-area-inset-left));", source)
+        self.assertIn(".msg { padding:10px 12px; font-size:15px; }", source)
         self.assertIn("body { overflow-x:hidden; }", source)
+        self.assertIn("html, body { overflow:hidden; overscroll-behavior-y:none; }", source)
         self.assertIn(".md pre { overflow-x:auto; }", source)
         self.assertIn(".sessionrow { min-width:0; }", source)
-        # 見出しの小ボタン（⚙・＋・バッジ）は36px化せず、行の高さを保つ。
+        # 見出しの小ボタン（⚙・＋・バッジ）は40px化せず、行の高さを保つ。
         self.assertIn(".treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }", source)
         self.assertIn(".composer { border-top:1px solid var(--line); padding:10px 14px 8px; display:grid; grid-template-columns:minmax(0,1fr);", source)
 
