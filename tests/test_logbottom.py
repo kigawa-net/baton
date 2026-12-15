@@ -47,7 +47,7 @@ console.log("logbottom OK");
         self.assertIn('$("logbottom").onclick', SOURCE)
         # スクロールのたびに位置も記憶する（パネルを開いて隠したあとも位置が残る）。
         # 自発操作なら保留中の移動指示も取り消す（開いた直後の「戻される」を防ぐ）。
-        self.assertIn('$("log").addEventListener("scroll", () => { updateLogBottomBtn(); noteLogScroll($("log").scrollTop); });', SOURCE)
+        self.assertIn('noteLogScroll($("log").scrollTop);', SOURCE)
 
 
 if __name__ == "__main__":

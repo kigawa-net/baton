@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.280"
+VERSION = "0.10.281"
 HOME = Path.home()
 
 
@@ -11394,6 +11394,37 @@ function showOlderMessages() {
   log.scrollTop = beforeTop + (log.scrollHeight - beforeHeight);
   state.expectTop = log.scrollTop;
 }
+// 上端まで戻したら、続き（以前の発言）を自動で読み込む。
+const AUTO_OLDER_PX = 32;
+let olderLoading = false;
+let olderTimer = null;
+function shouldAutoOlder(opts) {
+  if (!opts || opts.busy) return false;
+  if (!(Number(opts.total) > Number(opts.loaded))) return false;
+  if (!(Number(opts.top) <= AUTO_OLDER_PX)) return false;
+  // 画面に収まっている（スクロールできない）ときは何もしない。
+  return Number(opts.scrollHeight) > Number(opts.clientHeight) + 4;
+}
+function scheduleAutoOlder() {
+  if (olderTimer) clearTimeout(olderTimer);
+  olderTimer = setTimeout(() => {
+    olderTimer = null;
+    const log = $("log");
+    if (!log || !logVisible()) return;
+    const total = (state.lastMessages || []).length;
+    const opts = {
+      top: log.scrollTop,
+      scrollHeight: log.scrollHeight,
+      clientHeight: log.clientHeight,
+      loaded: state.messageLimit,
+      total,
+      busy: olderLoading,
+    };
+    if (!shouldAutoOlder(opts)) return;
+    olderLoading = true;
+    try { showOlderMessages(); } finally { olderLoading = false; }
+  }, 150);
+}
 // --- 会話内検索 ---
 const findState = {pos: 0, open: false};
 function syncFindbar() {
@@ -16039,7 +16070,11 @@ $("qjump").onclick = () => {
   flashMessage(message);
 };
 // スクロールのたびに記憶する。パネルを開く直前だけでなく、どの経路で隠れても位置が残る。
-$("log").addEventListener("scroll", () => { updateLogBottomBtn(); noteLogScroll($("log").scrollTop); });
+$("log").addEventListener("scroll", () => {
+  updateLogBottomBtn();
+  noteLogScroll($("log").scrollTop);
+  scheduleAutoOlder();
+});
 window.addEventListener("resize", updateLogBottomBtn);
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;

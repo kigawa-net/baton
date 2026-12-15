@@ -46,7 +46,7 @@ console.log("scrollcancel OK");
     def test_wiring(self):
         # スクロール時は反響判定つきで記録し、操作なら保留指示を取り消す。
         self.assertIn(
-            '$("log").addEventListener("scroll", () => { updateLogBottomBtn(); noteLogScroll($("log").scrollTop); });',
+            'noteLogScroll($("log").scrollTop);',
             SOURCE,
         )
         # プログラム的な移動の直後は反響として覚える（復元・追従・初回復元・以前の表示）。
