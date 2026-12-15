@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.270"
+VERSION = "0.10.271"
 HOME = Path.home()
 
 
@@ -10422,6 +10422,49 @@ async function copyText(text) {
   }
 }
 
+// --- reply quote (shared, testable) ---
+// 長い発言をそのまま引用すると送信欄が埋まるため、先頭の数行だけ引用する。
+function quoteForReply(text, maxLines, maxChars) {
+  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+  const keep = [];
+  const lineLimit = typeof maxLines === "number" && maxLines > 0 ? maxLines : 3;
+  const charLimit = typeof maxChars === "number" && maxChars > 0 ? maxChars : 300;
+  let used = 0;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line && keep.length === 0) continue;
+    if (keep.length >= lineLimit) break;
+    let piece = line;
+    const room = charLimit - used;
+    if (piece.length > room) {
+      piece = piece.slice(0, Math.max(0, room)).trimEnd() + "…";
+      keep.push("> " + piece);
+      used = charLimit;
+      break;
+    }
+    keep.push("> " + piece);
+    used += piece.length + 1;
+    if (used >= charLimit) break;
+  }
+  const quoted = keep.join("\n");
+  return quoted ? quoted + "\n> \n" : "";
+}
+function insertQuote(text) {
+  const quote = quoteForReply(text);
+  if (!quote) return false;
+  const ta = $("text");
+  const cur = ta.value || "";
+  const next = (cur.trim() ? cur.replace(/\s+$/, "") + "\n\n" : "") + quote;
+  ta.value = next;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.selectionStart = ta.selectionEnd = next.length;
+    ta.dispatchEvent(new Event("input"));
+  } catch (error) {}
+  setStatus("引用を入れました（続けて書けます）");
+  return true;
+}
+// --- /reply quote ---
 async function copyMessage(text, button) {
   const ok = await copyText(text || "");
   if (!button) {
@@ -10963,6 +11006,18 @@ function renderMessages(messages, opts) {
     copy.title = "この発言をコピー";
     copy.onclick = () => copyMessage(qgroup ? qgroup.map((q) => (q.header ? "【" + q.header + "】\n" : "") + (q.text || "")).join("\n\n") : message.text || "", copy);
     head.appendChild(copy);
+    if (message.text && !qgroup) {
+      const quote = document.createElement("button");
+      quote.className = "copybtn";
+      quote.textContent = "引用";
+      quote.title = "この発言の先頭を引用して返信する";
+      quote.onclick = () => {
+        usageRecord(localStorage, "ui:quote");
+        usageRecordServer("ui:quote");
+        insertQuote(message.text);
+      };
+      head.appendChild(quote);
+    }
     if ((message.role === "user" || message.role === "assistant") && message.id) {
       const fork = document.createElement("button");
       fork.className = "copybtn";
@@ -13324,7 +13379,7 @@ const USAGE_LABELS = {
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
-  "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
+  "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
   "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
