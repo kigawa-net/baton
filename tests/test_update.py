@@ -119,6 +119,66 @@ class UpdateTest(unittest.TestCase):
             ok, detail = baton.git_pull_ff_only(repo)
             self.assertTrue(ok, detail)
 
+    def test_git_upstream_follows_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"],
+                           check=True, capture_output=True)
+            (repo / "f").write_text("x", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "github", str(repo)],
+                           check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "fetch", "github"], check=True,
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "branch", "--set-upstream-to=github/main"],
+                           check=True, capture_output=True)
+            self.assertEqual(baton.git_upstream(repo), "github/main")
+            ok, detail = baton.git_pull_ff_only(repo)
+            self.assertTrue(ok, detail)
+
+    def test_newer_version(self):
+        self.assertTrue(baton.newer_version("0.10.238", "0.10.237"))
+        self.assertFalse(baton.newer_version("0.10.9", "0.10.10"))
+        self.assertFalse(baton.newer_version("0.10.237", "0.10.237"))
+        self.assertFalse(baton.newer_version("0.10.236", "0.10.237"))
+        self.assertFalse(baton.newer_version("", "0.10.237"))
+        self.assertFalse(baton.newer_version("x.y.z", "0.10.237"))
+
+    def test_repo_is_newer_and_deploys_without_pull(self):
+        original = dict(baton.UPDATE_STATE)
+        original_installed = baton.installed_path
+        original_pull = baton.git_pull_ff_only
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            (repo / ".git").mkdir()
+            src = repo / "baton"
+            src.write_text('VERSION = "999.0.0"\nprint("new")\n', encoding="utf-8")
+            dst = Path(directory) / "installed-baton"
+            dst.write_text('VERSION = "0.0.1"\n', encoding="utf-8")
+            try:
+                baton.installed_path = lambda: dst
+                baton.UPDATE_STATE["repo"] = str(repo)
+                self.assertTrue(baton.repo_is_newer(repo))
+                # git pull が失敗しても、リポジトリの版が新しければ配置する。
+                baton.git_pull_ff_only = lambda _repo: (False, "offline")
+                result = baton.run_update_check(reason="test")
+                self.assertTrue(result["updated"])
+                self.assertEqual(dst.read_text(encoding="utf-8"), src.read_text(encoding="utf-8"))
+            finally:
+                baton.installed_path = original_installed
+                baton.git_pull_ff_only = original_pull
+                baton.UPDATE_STATE.clear()
+                baton.UPDATE_STATE.update(original)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.257"
+VERSION = "0.10.258"
 HOME = Path.home()
 
 
@@ -6185,13 +6185,37 @@ def run_update_check(reason="auto"):
 GIT_TIMEOUT = 60
 
 
-def git_pull_ff_only(repo):
-    """git pull --ff-only origin main を実行する。対話プロンプトは出さない。"""
+def git_upstream(repo):
+    """現在のブランチの upstream（例: github/main）を返す。無ければ None。"""
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo), "pull", "--ff-only", "origin", "main"],
-            capture_output=True, text=True, timeout=GIT_TIMEOUT, env=env,
+            ["git", "-C", str(repo), "rev-parse", "--abbrev-ref",
+             "--symbolic-full-name", "@{u}"],
+            capture_output=True, text=True, timeout=10, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    upstream = proc.stdout.strip()
+    return upstream if "/" in upstream else None
+
+
+def git_pull_ff_only(repo):
+    """git pull --ff-only を実行する。対話プロンプトは出さない。
+
+    upstream（main が github/main を追っている等）があればそれを使う。
+    無ければ従来どおり origin main。
+    """
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    args = ["git", "-C", str(repo), "pull", "--ff-only"]
+    upstream = git_upstream(repo)
+    if not upstream:
+        args += ["origin", "main"]
+    try:
+        proc = subprocess.run(
+            args, capture_output=True, text=True, timeout=GIT_TIMEOUT, env=env,
         )
     except (OSError, subprocess.SubprocessError) as error:
         return False, f"git pull を実行できません: {error}"[:300]
@@ -6199,6 +6223,31 @@ def git_pull_ff_only(repo):
         tail = (proc.stdout + proc.stderr).strip().splitlines()
         return False, ("git pull 失敗: " + (" / ".join(tail[-2:]) if tail else f"exit {proc.returncode}"))[:300]
     return True, "更新を確認しました"
+
+
+def version_tuple(text):
+    try:
+        return tuple(int(part) for part in str(text or "").split("."))
+    except (TypeError, ValueError):
+        return None
+
+
+def newer_version(repo_version, running_version):
+    """リポジトリの版が実行中より新しいか（ダウングレード防止）。"""
+    repo = version_tuple(repo_version)
+    running = version_tuple(running_version)
+    return bool(repo and running and repo > running)
+
+
+def repo_is_newer(repo, running_version=None):
+    """リポジトリの baton が実行中より新しく、インストール済みと違うか。"""
+    repo = Path(repo).expanduser()
+    src = repo / "baton"
+    if not src.is_file():
+        return False
+    if not newer_version(read_version(src), running_version or VERSION):
+        return False
+    return files_differ(src, installed_path())
 
 
 def _do_update_check(reason="auto"):
@@ -6210,7 +6259,7 @@ def _do_update_check(reason="auto"):
         result = "skip: リポジトリが無いため確認しません"
         return {"updated": False, "result": set_update_result(result)}
     ok, detail = git_pull_ff_only(repo)
-    if not ok:
+    if not ok and not repo_is_newer(repo):
         return {"updated": False, "result": set_update_result(detail)}
     dst = installed_path()
     content_differs = files_differ(src, dst)
@@ -6248,11 +6297,16 @@ def update_summary(updated, running_version, repo_version):
 def update_loop():
     while True:
         try:
-            if UPDATE_STATE["auto"] and should_check_update(UPDATE_STATE["lastCheck"], UPDATE_STATE["interval"]):
-                res = run_update_check(reason="auto")
-                print(f"baton update: {res.get('result')}", file=sys.stderr)
-                if res.get("updated"):
-                    delayed_restart(5)
+            if UPDATE_STATE["auto"]:
+                repo = Path(UPDATE_STATE["repo"]).expanduser()
+                # リポジトリに新しい版が置かれていれば、間隔を待たずに反映する
+                # （NFS 共有のチェックアウトを直接更新する運用向け。1分間隔）。
+                if repo_is_newer(repo) or should_check_update(
+                        UPDATE_STATE["lastCheck"], UPDATE_STATE["interval"]):
+                    res = run_update_check(reason="auto")
+                    print(f"baton update: {res.get('result')}", file=sys.stderr)
+                    if res.get("updated"):
+                        delayed_restart(5)
         except Exception as error:  # noqa: BLE001
             print(f"baton update: {error}", file=sys.stderr)
         time.sleep(60)

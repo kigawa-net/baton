@@ -251,18 +251,22 @@ journalctl --user -u baton-health -n 20
 
 Baton は `main` ブランチの更新を定期的に取り込んで自分を更新します。
 
-- 既定で 60 分ごとに `git pull --ff-only origin main` し、変化があれば `~/.local/bin/baton` に配置して再起動する
+- 60 秒ごとにリポジトリの `baton` を見て、実行中より新しい版なら間隔を待たずに
+  `~/.local/bin/baton` に配置して再起動する（v0.10.258。NFS 共有のチェックアウトを直接更新する運用向け）
+- 既定で 60 分ごとに `git pull --ff-only` する。ブランチの upstream（例: `github/main`）が
+  あればそれを使い、無ければ `origin main` を引く
 - 設定（`~/.config/baton/baton.json`）:
 
 ```json
 {
   "auto_update": true,
   "update_interval_minutes": 60,
-  "repo": "/home/kigawa/dev/baton"
+  "repo": "/home/kigawa/dev/kigawa-net/baton"
 }
 ```
 
 - `auto_update: false` で無効化、`update_interval_minutes` で間隔を変更（分）
+- ダウングレードはしない（リポジトリの版が実行中より新しいときだけ即時反映する）
 - git は対話プロンプトを出さず 60 秒でタイムアウトする。チェック中の再実行は「確認中」と返す
 - 判定は「実行中のバージョンとリポジトリのバージョンの差」＋「ファイル内容の差」の両方。結果には内訳（実行中/リポジトリ/ファイル一致）を含める
 - チェック中の再実行は「確認中」と返して多重実行を避ける。再起動に失敗した場合はログに残る
