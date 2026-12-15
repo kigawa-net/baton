@@ -24,6 +24,13 @@ class LiveStatusTest(unittest.TestCase):
         block = SOURCE[idx:idx + 500]
         self.assertIn('markBtn.textContent = unreadTotal ? "すべて既読 (" + unreadTotal + ")" : "すべて既読";', block)
 
+    def test_usage_reset_confirms(self):
+        idx = SOURCE.index('$("usage-reset").onclick')
+        block = SOURCE[idx:idx + 600]
+        self.assertIn("if (!confirm(", block)
+        self.assertIn("元に戻せません", block)
+        self.assertIn('setStatus("利用状況をリセットしました");', block)
+
     def test_confirmed_permission_guidance(self):
         # ブロック済みのときは待たずに、直し方を伝える。
         idx = SOURCE.index("async function toggleNotify()")

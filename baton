@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.271"
+VERSION = "0.10.272"
 HOME = Path.home()
 
 
@@ -15777,10 +15777,13 @@ document.addEventListener("click", (event) => {
   }
 });
 $("usage-reset").onclick = async () => {
+  // 端末内とサーバーの記録をまとめて消すため、誤クリックで失わないよう確認する。
+  if (!confirm("利用状況の記録をリセットしますか？（端末内とサーバーの集計が消えます。元に戻せません）")) return;
   usageReset(localStorage);
   try { localStorage.removeItem("baton-usage-migrated"); } catch (error) {}
   try { await api("/usage", {method: "DELETE"}); } catch (error) {}
   renderUsage();
+  setStatus("利用状況をリセットしました");
 };
 $("send").onclick = send;
 
