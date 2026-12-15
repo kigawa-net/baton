@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.262"
+VERSION = "0.10.263"
 HOME = Path.home()
 
 
@@ -7727,9 +7727,9 @@ INDEX_HTML = r"""<!doctype html>
         <label class="check"><input id="clip" type="checkbox"> サーバーのクリップボードを本文末尾に足す</label>
       </details>
       <div class="sendrow tools">
-        <select id="model-sel" title="使うモデル"><option>モデル</option></select>
+        <select id="model-sel" title="使うモデル" aria-label="使うモデル"><option>モデル</option></select>
         <button id="model-pin" class="secondary" title="選んだモデルを新規セッションの既定にする">既定にする</button>
-        <select id="delivery" title="実行中のセッションへの送り方">
+        <select id="delivery" title="実行中のセッションへの送り方" aria-label="実行中のセッションへの送り方">
           <option value="">自動</option>
           <option value="queue">キュー</option>
           <option value="steer">割り込む</option>
@@ -7782,7 +7782,7 @@ INDEX_HTML = r"""<!doctype html>
 </div>
 <dialog id="create-dialog">
   <h3>新しいセッション</h3>
-  <input id="new-title" placeholder="名前（任意）">
+  <input id="new-title" placeholder="名前（任意）" title="Enter で作成">
   <label for="new-project">プロジェクトから選ぶ</label>
   <select id="new-project" title="プロジェクトから選ぶ"></select>
   <label for="new-dir">ディレクトリ</label>
@@ -9296,6 +9296,8 @@ function renderSessions() {
       when.className = "reltime";
       when.dataset.at = String(session.updated || 0);
       when.textContent = fmtTime(session.updated);
+      // 相対時刻だけでは正確な時刻が分からないので、絶対時刻をツールチップに入れる。
+      if (session.updated) when.title = new Date(session.updated).toLocaleString("ja-JP");
       meta.appendChild(when);
       const tail = [];
       if (session.archived) tail.push("アーカイブ");
@@ -16136,6 +16138,10 @@ function renderQuickList() {
       + (draft ? " · 下書き" : "");
     item.appendChild(title);
     item.appendChild(meta);
+    // 省略されたタイトル・パスと正確な更新時刻をツールチップで補う。
+    item.title = (session.title || session.id)
+      + (session.directory ? "\n" + session.directory : "")
+      + (session.updated ? "\n最終更新: " + new Date(session.updated).toLocaleString("ja-JP") : "");
     item.onclick = () => chooseQuick(session.id);
     list.appendChild(item);
   });
@@ -16320,6 +16326,13 @@ $("move-dir").addEventListener("keydown", (event) => {
 $("move-run").onclick = moveSession;
 document.getElementById("move-dialog").addEventListener("click", (event) => {
   if (event.target.id === "move-dialog") event.target.close();
+});
+// 名前を入れて Enter ですぐ作れるようにする（毎回ボタンまで移動しない）。
+$("new-title").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    createSession();
+  }
 });
 $("new-up").onclick = () => { loadNewDir(parentDir(newUI.dir || newDefaultDir() || "/")); };
 $("new-browse").onclick = () => {
