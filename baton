@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.287"
+VERSION = "0.10.288"
 HOME = Path.home()
 
 
@@ -8633,7 +8633,7 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -9525,7 +9525,10 @@ function cacheMessages(cache, sessionId, entry, max) {
   return store;
 }
 function cachedMessages(cache, sessionId) {
-  return (cache && cache[sessionId]) || null;
+  const entry = (cache && cache[sessionId]) || null;
+  // 念のため、保存したときのセッションと食い違う入口は使わない（別セッションの会話を出さない）。
+  if (entry && entry.sessionID && entry.sessionID !== sessionId) return null;
+  return entry;
 }
 function anchorAdjust(rowTop, containerTop, offset) {
   // 基準にした行が元の位置に戻るためのスクロール補正量。
@@ -10252,10 +10255,61 @@ function logVisible() {
   const log = $("log");
   return !!log && log.clientHeight > 0 && log.style.display !== "none";
 }
+// 会話欄に描画済みの内容が、いま選んでいるセッションのものかを返す。
+// 切替直後（読み込み中）は false にして、前のセッションの会話を描き直さない。
+function currentMessagesReady() {
+  return !!(state.current && state.messagesFor === state.current.id);
+}
+// 会話欄を空にする（どのセッションの内容も残さない）。読み込みが済むまで未描画扱いにする。
+function clearLogBody() {
+  const log = $("log");
+  if (log) log.textContent = "";
+  state.lastMessages = [];
+  state.messagesFor = null;
+  state.messagesSig = null;
+  state.messagesContentSig = null;
+  updateLogBottomBtn();
+}
+// 会話欄に案内だけを出す（読み込み中など。会話の内容は載せない）。
+function showLogPlaceholder(text, className) {
+  const log = $("log");
+  if (!log) return;
+  log.textContent = "";
+  const box = document.createElement("div");
+  box.className = className ? "empty " + className : "empty";
+  box.textContent = text;
+  log.appendChild(box);
+  updateLogBottomBtn();
+}
+// 読み込みに失敗したことをその場に出す（前のセッションの会話は残さない）。
+function showLogRetry(sessionId) {
+  clearLogBody();
+  const log = $("log");
+  if (!log) return;
+  const box = document.createElement("div");
+  box.className = "empty";
+  const text = document.createElement("div");
+  text.textContent = "会話を読み込めませんでした";
+  box.appendChild(text);
+  const again = document.createElement("button");
+  again.type = "button";
+  again.className = "secondary empty-create";
+  again.textContent = "再読み込み";
+  again.onclick = () => {
+    if (!state.current || state.current.id !== sessionId) return;
+    loadMessages({loading: true}).catch((error) => fail(error));
+    startPolling();
+  };
+  box.appendChild(again);
+  log.appendChild(box);
+  updateLogBottomBtn();
+}
 // 非表示中に描画で消費されずに残った位置（復元・追従・初回復元）を、表示したときに適用する。
 function applyPendingLogScroll() {
   if (!logVisible()) return;
   if (!(state.restoreScrollFor || state.jumpToBottom || !state.scrollRestored)) return;
+  // まだ読み込めていないセッションでは、別のセッションの会話を描き直さない（読み込み側で描く）。
+  if (!currentMessagesReady()) return;
   state.messagesSig = null;
   state.messagesContentSig = null;
   renderMessages(state.lastMessages);
@@ -10291,8 +10345,16 @@ function saveLogScroll() {
   else state.logScroll[state.current.id] = log.scrollTop;
 }
 async function selectSession(id, opts) {
-  const session = state.allSessions.find((s) => s.id === id) || state.sessions.find((s) => s.id === id);
-  if (!session) return;
+  const findSession = () => state.allSessions.find((s) => s.id === id) || state.sessions.find((s) => s.id === id);
+  let session = findSession();
+  if (!session) {
+    // フォーク直後などは一覧の取得が新しいセッションに追いついていないことがある。
+    // 1回だけ取り直し、それでも見つからなければ false を返して呼び出し側に知らせる。
+    // 黙って前の会話を残すと、選んだはずのセッションの内容に見えてしまう。
+    try { await loadSessions(true); } catch (error) {}
+    session = findSession();
+  }
+  if (!session) return false;
   const changed = !state.current || state.current.id !== id;
   if (opts && opts.reveal) state.revealOnRender = session.id;
   if (changed) saveLogScroll();
@@ -10351,42 +10413,36 @@ async function selectSession(id, opts) {
   syncComposerModel();
   // ターミナルを開いていれば、このセッション専用の PTY へ切り替える。
   syncTermSession();
-  const log = $("log");
-  // 切替直後は前の会話を残し、遅いときだけ読込中を出す（速い取得での点滅防止）。
+  // 切替直後は前のセッションの会話を残さない（残すと、選んだ会話の内容に見えてしまう）。
+  // 速い取得での点滅は、会話欄を空のまま待ち 250ms を超えたときだけ案内を出すことで防ぐ。
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   state.messagesSig = null;
   state.messagesContentSig = null;
-  // 会話内検索を開いたまま切り替えたら、前の会話の位置ではなく先頭から探し直す。
-  if (findState.open) refreshFind(true);
   // 前回開いたときの会話があれば、通信を待たずに即表示する（読み込み中バーは別途出す）。
   if (cached) renderMessages(cached.messages || []);
-  if (!cached) state.loadTimer = setTimeout(() => {
-    state.loadTimer = null;
-    if (!state.current || state.current.id !== id) return;
-    const cur = $("log");
-    cur.textContent = "";
-    const loading = document.createElement("div");
-    loading.className = "empty loading";
-    loading.textContent = "会話を読み込み中…";
-    cur.appendChild(loading);
-  }, 250);
+  else {
+    // 前のセッションの会話は残さず、空にしてから読み込む。
+    clearLogBody();
+    state.loadTimer = setTimeout(() => {
+      state.loadTimer = null;
+      if (!state.current || state.current.id !== id) return;
+      showLogPlaceholder("会話を読み込み中…", "loading");
+    }, 250);
+  }
+  // 会話内検索を開いたまま切り替えたら、前の会話の位置ではなく新しい会話の先頭から探し直す。
+  if (findState.open) refreshFind(true);
   // 記憶位置の復元があるときは、先出し表示で位置がずれるため全件を待つ。
   try { await loadMessages({fast: !cached && !state.restoreScrollFor, loading: true}); } catch (error) {
     fail(error);
-    if (state.current && state.current.id === id && log.querySelector(".empty") && !log.querySelector(".msg")) {
-      log.textContent = "";
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "読み込みに失敗しました";
-      log.appendChild(empty);
-      updateLogBottomBtn();
-    }
+    // 失敗したときも前の会話を残さない（読み込めなかったことをその場に出す）。
+    if (state.current && state.current.id === id) showLogRetry(id);
   } finally {
     if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   }
   startPolling();
   // 狭幅では選択直後の自動フォーカスでキーボードが出て履歴が読めないため抑止する。
   if (!isNarrowScreen()) focusComposer();
+  return true;
 }
 
 // --- mobile view (shared, testable) ---
@@ -10517,6 +10573,7 @@ function clearSelection(opts) {
   state.selectedWasUnread = null;
   state.inboxCount = 0;
   state.lastMessages = [];
+  state.messagesFor = null;
   state.hist = [];
   state.histIdx = 0;
   state.histDraft = "";
@@ -10596,6 +10653,7 @@ async function loadMessagesInner(opts) {
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
   }
   state.msgCache = cacheMessages(state.msgCache, sid, {
+    sessionID: sid,
     messages: (data.messages || []).slice(-MESSAGE_CACHE_MAX_MSGS),
     running: !!data.running,
     inbox: data.inbox,
@@ -10760,9 +10818,7 @@ async function forkFromHere() {
       { method: "POST", body: JSON.stringify({ before: rewindSelected }) });
     document.getElementById("rewind-dialog").close();
     rewindSelected = null;
-    setStatus(forkStatusText(data, wasActive));
-    await loadSessions(true);
-    await selectSession(data.sessionID);
+    await openFork(data, wasActive);
   } catch (error) {
     fail(error);
   } finally {
@@ -11559,15 +11615,21 @@ function forkStatusText(data, wasActive) {
   else if (data && data.trimmed) text = "実行中のため、完了済みの地点までをフォークしました";
   return text + (wasActive ? "（元のセッションは実行中です）" : "");
 }
+// フォークを開く。一覧が追いつかず開けなかったときは、元の会話を残したまま黙らずに知らせる。
+async function openFork(data, wasActive) {
+  await loadSessions(true);
+  const opened = await selectSession(data.sessionID);
+  const text = forkStatusText(data, wasActive);
+  setStatus(opened ? text : text + "が、開けませんでした（一覧を更新してください）");
+  return opened;
+}
 async function forkSession() {
   if (!state.current) return;
   const wasActive = isActiveNow(state.current);
   try {
     setStatus("フォーク中…");
     const data = await api("/sessions/" + state.current.id + "/fork", {method: "POST", body: "{}"});
-    setStatus(forkStatusText(data, wasActive));
-    await loadSessions(true);
-    await selectSession(data.sessionID);
+    await openFork(data, wasActive);
   } catch (error) {
     fail(error);
   }
@@ -11581,9 +11643,7 @@ async function forkMessage(messageID, button) {
     setStatus("フォーク中…");
     const data = await api("/sessions/" + state.current.id + "/fork",
       {method: "POST", body: JSON.stringify({before: messageID})});
-    setStatus(forkStatusText(data, wasActive));
-    await loadSessions(true);
-    await selectSession(data.sessionID);
+    await openFork(data, wasActive);
   } catch (error) {
     fail(error);
   } finally {
@@ -11602,7 +11662,7 @@ function markQuestionAnswered(callID, qindex) {
       changed = true;
     }
   }
-  if (changed) renderMessages(state.lastMessages);
+  if (changed && currentMessagesReady()) renderMessages(state.lastMessages);
 }
 async function answerQuestion(callID, label, button, qindex) {
   if (!state.current) return;
@@ -11837,6 +11897,8 @@ function logBottomAway(scrollHeight, scrollTop, clientHeight) {
 
 function renderMessages(messages, opts) {
   state.lastMessages = messages;
+  // どのセッションの会話を描いたかを覚える（切替中に別セッションの内容を描き直さないため）。
+  state.messagesFor = state.current ? state.current.id : null;
   const noAnchor = !!(opts && opts.anchor === false);
   // 回答待ちの質問がある間は実行中バナーを出さない（/active は質問待ちでも載るため）。
   const pendingNow = hasPendingQuestion(messages);
@@ -12154,6 +12216,8 @@ function renderAttachments(box, message) {
 }
 
 function showOlderMessages() {
+  // 読み込み前（別セッションの会話を表示していない状態）は何もしない。
+  if (!currentMessagesReady()) return;
   const log = $("log");
   const beforeHeight = log.scrollHeight;
   const beforeTop = log.scrollTop;
@@ -12285,7 +12349,7 @@ function refreshFind(reset) {
   return hits;
 }
 function ensureMessageRendered(idx) {
-  const messages = state.lastMessages || [];
+  const messages = currentMessagesReady() ? (state.lastMessages || []) : [];
   if (idx < 0 || idx >= messages.length) return null;
   const win = messageWindow(messages.length, state.messageLimit);
   if (idx < win.start) {
@@ -16112,7 +16176,7 @@ async function refreshSecretRequestBadge() {
     secretRequestsAll = items;
     secretRequestCount = items.length;
     renderSecretRequestBadge();
-    if (state.current && state.lastMessages) renderMessages(state.lastMessages);
+    if (currentMessagesReady()) renderMessages(state.lastMessages);
   } catch (error) {
     // 取得できないときは前回の表示を保つ（点滅させない）。
   } finally {
@@ -17111,6 +17175,10 @@ async function moveSession() {
     setStatus("移動しました" + (wasActive ? "（実行は継続中）" : ""));
     await loadSessions(true);
     await loadProjects();
+    // 移動先ではサーバー側が環境の案内を足すことがある。開いている会話は取り直して揃える。
+    if (state.current && state.current.id === session.id) {
+      try { await loadMessages(); } catch (error) {}
+    }
   } catch (error) {
     fail(error);
   }
