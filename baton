@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.301"
+VERSION = "0.10.302"
 HOME = Path.home()
 
 
@@ -9212,6 +9212,7 @@ INDEX_HTML = r"""<!doctype html>
 <dialog id="keys-dialog">
   <h3>キーボードショートカット</h3>
   <div class="krow"><kbd>j / k</kbd><span>セッションを移動</span></div>
+  <div class="krow"><kbd>Home / End</kbd><span>一覧の先頭 / 最後へ移動</span></div>
   <div class="krow"><kbd>Enter</kbd><span>選んだセッションを開く</span></div>
   <div class="krow"><kbd>/</kbd><span>検索に移動（Enter で先頭を開く）</span></div>
   <div class="krow"><kbd>Ctrl/⌘ + K</kbd><span>セッション切替</span></div>
@@ -18510,6 +18511,17 @@ document.addEventListener("keydown", (event) => {
   } else if (event.key === "k") {
     event.preventDefault();
     moveKbSelection(-1);
+  } else if (event.key === "Home" || event.key === "End") {
+    // 会話欄やファイル一覧など、自前でスクロールする要素の上では邪魔しない。
+    if (event.target && event.target.closest && event.target.closest("#log, #filebox, #termbox")) return;
+    const rows = Array.from(document.querySelectorAll('#sessions [data-key^="s:"]'));
+    const ids = rows.map((row) => row.dataset.key.slice(2));
+    if (!ids.length) return;
+    event.preventDefault();
+    state.kbId = event.key === "Home" ? ids[0] : ids[ids.length - 1];
+    paintKbActive();
+    const picked = document.querySelector('[data-key="s:' + state.kbId + '"]');
+    if (picked && picked.scrollIntoView) picked.scrollIntoView({block: "nearest"});
   } else if (event.key === "Enter" && state.kbId) {
     event.preventDefault();
     activateKbSelection();
