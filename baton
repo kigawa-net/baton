@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.259"
+VERSION = "0.10.260"
 HOME = Path.home()
 
 
@@ -12129,6 +12129,24 @@ function renderSchedules() {
     empty.className = "empty";
     empty.textContent = "定期送信はありません";
     box.appendChild(empty);
+    const hint = document.createElement("div");
+    hint.className = "muted";
+    hint.style.fontSize = "12px";
+    hint.style.marginTop = "6px";
+    hint.textContent = "送信欄の「🕐 予約」から作成できます（1回だけ／繰り返し）";
+    box.appendChild(hint);
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "primary";
+    open.style.marginTop = "8px";
+    open.textContent = "🕐 予約フォームを開く";
+    open.onclick = () => {
+      usageRecord(localStorage, "ui:reserve-open");
+      usageRecordServer("ui:reserve-open");
+      setChatOpen(true);
+      openReserveForm();
+    };
+    box.appendChild(open);
     return;
   }
   for (const item of schedState.items) {
@@ -16189,25 +16207,27 @@ async function uploadFiles(fileList) {
     fail(error);
   }
 }
-$("reserve-toggle").onclick = () => {
+function openReserveForm() {
   const box = $("reservebox");
-  const show = box.style.display === "none";
-  box.style.display = show ? "" : "none";
-  if (show && !$("reserve-when").value) {
+  box.style.display = "";
+  if (!$("reserve-when").value) {
     const soon = new Date(Date.now() + 60 * 60 * 1000);
     const pad = (n) => String(n).padStart(2, "0");
     $("reserve-when").value = soon.getFullYear() + "-" + pad(soon.getMonth() + 1) + "-" + pad(soon.getDate())
       + "T" + pad(soon.getHours()) + ":" + pad(soon.getMinutes());
   }
   // セッション未選択で「いまのセッション」を選ぶと保存時に失敗するため、新規を既定にする。
-  if (show && !state.current) $("reserve-target").value = "new";
-  if (show) {
-    reserveStatus("");
-    // スマホでは送信欄の下に隠れやすいので、開いたら見える位置へ寄せる。
-    if (box.scrollIntoView) {
-      try { box.scrollIntoView({block: "nearest"}); } catch (error) {}
-    }
+  if (!state.current) $("reserve-target").value = "new";
+  reserveStatus("");
+  // スマホでは送信欄の下に隠れやすいので、開いたら見える位置へ寄せる。
+  if (box.scrollIntoView) {
+    try { box.scrollIntoView({block: "nearest"}); } catch (error) {}
   }
+}
+$("reserve-toggle").onclick = () => {
+  const box = $("reservebox");
+  if (box.style.display === "none") openReserveForm();
+  else box.style.display = "none";
 };
 $("reserve-save").onclick = reserveFromComposer;
 $("terminal").onclick = toggleTerminal;

@@ -7,7 +7,7 @@ SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 
 class ReserveViewTest(unittest.TestCase):
     def test_scrolled_into_view(self):
-        idx = SOURCE.index('$("reserve-toggle").onclick')
+        idx = SOURCE.index("function openReserveForm()")
         block = SOURCE[idx:idx + 1200]
         self.assertIn('box.scrollIntoView({block: "nearest"})', block)
 
