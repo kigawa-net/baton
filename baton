@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.303"
+VERSION = "0.10.304"
 HOME = Path.home()
 
 
@@ -8808,7 +8808,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="actions">
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
-        <button id="files" class="secondary" title="既定ディレクトリのファイルを編集">ファイル</button>
+        <button id="files" class="secondary" title="このセッションのディレクトリのファイルを編集（未選択時は既定ディレクトリ）">ファイル</button>
         <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
         <button id="find-open" class="secondary" title="会話内を検索" aria-label="会話内を検索">🔍</button>
         <details id="moremenu" class="menu">
@@ -8824,7 +8824,7 @@ INDEX_HTML = r"""<!doctype html>
             <button id="copyid" class="secondary" disabled title="セッションID（ses_…）をコピー">IDをコピー</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
             <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
-            <button id="inbox" class="secondary" disabled title="送信待ちの一覧">待機</button>
+            <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
             <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
@@ -10979,7 +10979,7 @@ function updateHeader() {
   // 停止は実行中と判定できなくても押せるようにする（検出漏れで止められない事故を防ぐ）。
   // 実行中でないときは stopSession 側で確認を出す。
   for (const id of buttons) $(id).disabled = false;
-  $("inbox").textContent = "待機" + (state.inboxCount ? " (" + state.inboxCount + ")" : "");
+  $("inbox").textContent = "送信待ち" + (state.inboxCount ? " (" + state.inboxCount + ")" : "");
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
   $("pin").textContent = isPinned(session.id) ? "固定を解除" : "先頭に固定";
   $("pin").title = isPinned(session.id)
