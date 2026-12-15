@@ -84,6 +84,18 @@ class HealthTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("opencode に繋がりません", health.describe(result))
 
+    def test_sleeping_opencode_is_not_a_failure(self):
+        url, stop = stub_server({
+            "ok": True, "version": "1.2.3",
+            "opencode": {"ok": True, "sleeping": True},
+        })
+        try:
+            code, result = health.check(url, "1.2.3", timeout=3)
+        finally:
+            stop()
+        self.assertEqual(code, 0)
+        self.assertIn("休止中", health.describe(result))
+
     def test_strict_makes_opencode_failure_fatal(self):
         url, stop = stub_server({
             "ok": True, "version": "1.2.3",

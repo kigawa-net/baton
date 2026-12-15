@@ -151,7 +151,8 @@ def check(url: str, expected: str, timeout: float = 5.0,
         "version": running,
         "expected": expected,
         "opencode": {"ok": bool(opencode.get("ok")), "error": opencode.get("error") or "",
-                     "version": opencode.get("version") or ""},
+                     "version": opencode.get("version") or "",
+                     "sleeping": bool(opencode.get("sleeping"))},
         "update": data.get("update") if isinstance(data.get("update"), dict) else {},
     }
     if expected and running and running != expected:
@@ -179,6 +180,9 @@ def describe(result: dict[str, Any]) -> str:
     if not opencode.get("ok"):
         detail = opencode.get("error") or "接続できません"
         note = f"opencode に繋がりません（{detail}）"
+    elif opencode.get("sleeping"):
+        # コールドスタートで止めている pod。異常ではない。
+        note = "opencode 休止中（コールドスタート）"
     else:
         note = f"opencode {opencode.get('version') or '?'}"
     oidc = result.get("oidc")

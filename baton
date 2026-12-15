@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.283"
+VERSION = "0.10.284"
 HOME = Path.home()
 
 
@@ -124,9 +124,11 @@ DEFAULT_SHORTCUTS = {
 
 
 class RelayError(Exception):
-    def __init__(self, message: str, status: int = 502):
+    def __init__(self, message: str, status: int = 502, extra: dict | None = None):
         super().__init__(message)
         self.status = status
+        # 追加の機械可読な情報（UI が自動再試行に使う）。応答 JSON に混ぜる。
+        self.extra = dict(extra or {})
 
 
 # ---------------------------------------------------------------- OpenCode API
@@ -1041,6 +1043,7 @@ def pods_list(refresh=False):
         status = d.get("status") or {}
         desired = spec.get("replicas", 1)
         ready = status.get("readyReplicas") or 0
+        coldstart_note(short, 1 if desired is None else int(desired))
         svc = svc_by_name.get(full) or {}
         spec_ports = ((svc.get("spec") or {}).get("ports") or [])
         node_port = spec_ports[0].get("nodePort") if spec_ports else None
@@ -1268,7 +1271,628 @@ def pod_set_running(short, running):
         raise RelayError(f"pod がありません: {full}", 404)
     msg = kubectl_scale(full, 1 if running else 0)
     pods_invalidate()
+    coldstart_note(short, 1 if running else 0)
+    if running:
+        coldstart_mark(short)
     return {"name": full, "short": short, "running": bool(running), "message": msg}
+
+
+# ---------------------------------------------------------- コールドスタート
+# pod backend（backends.json の url 付きエントリ = opencode-backend-<名前>）を、
+# 使っていないとき replicas=0 にし、アクセスしたときに自動で 1 に戻す。
+#
+# - 「利用」は、セッションの作成・送信・閲覧（baton の UI/API から）と定期送信。
+#   一覧の取得や baton 自身のポーリング（10〜60秒ごとの health・同期）では起動しない。
+# - 停止中の pod のセッションは、最後に取得した一覧のローカルキャッシュから返す
+#   （`offline: true` 付き）。クリックすると起動してから中身を読む。
+# - 停止の判断は「直近の利用から idleMinutes 経過」かつ「実行中のセッションが無い」
+#   かつ「処理中のリクエストが無い」の3つが揃ったときだけ。
+# - baton の再起動直後は、観測した時点を起点に数える（一斉に止めない）。
+COLDSTART_TICK = 60             # 秒。アイドル判定の間隔
+COLDSTART_WAKE_WAIT = 45        # 秒。1回のリクエストで起動を待つ上限
+COLDSTART_WAKE_WAIT_LONG = 110  # 秒。定期送信など、待てる呼び出しの上限
+COLDSTART_HTTP_POLL = 2         # 秒。起動待ちの問い合わせ間隔
+COLDSTART_SESSION_CACHE_MAX = 300   # backend ごとに残すセッション数
+COLDSTART_INDEX_MAX = 20000         # 覚えておくセッション ID の数
+
+COLDSTART = {
+    "lock": threading.Lock(),
+    "locks": {},      # backend -> Lock（起動を直列化）
+    "replicas": {},   # backend -> 最後に観測した replicas
+    "last": {},       # backend -> 最後に利用した epoch 秒
+    "inflight": {},   # backend -> 処理中のリクエスト数
+    "waking": {},     # backend -> 起動を始めた epoch 秒
+}
+_COLDSTART_CONF = {"at": 0.0, "value": None}
+_WAKE_LOCAL = threading.local()
+
+
+def coldstart_config():
+    """baton.json の coldStart と環境変数から設定を読む（5秒だけ覚える）。
+
+    既定は有効。`{"coldStart": {"enabled": false}}` で止められる。
+    idleMinutes（既定 30）と exclude（対象外の backend 名）を指定できる。
+    """
+    now = time.time()
+    if _COLDSTART_CONF["value"] is not None and now - _COLDSTART_CONF["at"] < 5:
+        return _COLDSTART_CONF["value"]
+    conf = {"enabled": True, "idleMinutes": 30, "exclude": []}
+    try:
+        raw = load_config()
+    except Exception:  # noqa: BLE001 - 設定が壊れていても既定で動かす
+        raw = None
+    section = raw.get("coldStart") if isinstance(raw, dict) else None
+    if isinstance(section, dict):
+        if "enabled" in section:
+            conf["enabled"] = bool(section.get("enabled"))
+        try:
+            conf["idleMinutes"] = max(1, int(section.get("idleMinutes") or 30))
+        except (TypeError, ValueError):
+            pass
+        exclude = section.get("exclude")
+        if isinstance(exclude, list):
+            conf["exclude"] = [str(name) for name in exclude]
+    env = os.environ.get("BATON_COLDSTART")
+    if env is not None:
+        conf["enabled"] = env.strip().lower() not in ("0", "false", "no", "off")
+    env = os.environ.get("BATON_COLDSTART_IDLE_MIN")
+    if env:
+        try:
+            conf["idleMinutes"] = max(1, int(env))
+        except ValueError:
+            pass
+    _COLDSTART_CONF.update(at=now, value=conf)
+    return conf
+
+
+def coldstart_targets():
+    """コールドスタートの対象になる backend 名 -> Deployment 名。"""
+    cfg = load_backends()
+    if not cfg:
+        return {}
+    conf = coldstart_config()
+    if not conf["enabled"]:
+        return {}
+    out = {}
+    for name in cfg["order"]:
+        if name in conf["exclude"]:
+            continue
+        if not str(cfg["backends"][name].get("url") or ""):
+            continue  # url なし = ホスト上の opencode。pod ではない
+        out[name] = pod_full_of(name)
+    return out
+
+
+def coldstart_is_target(name):
+    try:
+        return str(name or "") in coldstart_targets()
+    except RelayError:
+        return False
+
+
+def coldstart_note(name, replicas):
+    """観測した replicas を覚える（None は不明）。"""
+    if not name:
+        return
+    with COLDSTART["lock"]:
+        COLDSTART["replicas"][str(name)] = replicas
+
+
+def coldstart_mark(name):
+    """「いま使った」ことを記録する。"""
+    if not name:
+        return
+    with COLDSTART["lock"]:
+        COLDSTART["last"][str(name)] = time.time()
+
+
+def coldstart_asleep(name):
+    """最後に観測した状態が replicas=0 か（未観測は False）。"""
+    with COLDSTART["lock"]:
+        return COLDSTART["replicas"].get(str(name or "")) == 0
+
+
+def coldstart_waking(name):
+    with COLDSTART["lock"]:
+        return str(name or "") in COLDSTART["waking"]
+
+
+def coldstart_begin_request(name):
+    if not name:
+        return
+    with COLDSTART["lock"]:
+        COLDSTART["inflight"][str(name)] = COLDSTART["inflight"].get(str(name), 0) + 1
+
+
+def coldstart_end_request(name):
+    if not name:
+        return
+    with COLDSTART["lock"]:
+        key = str(name)
+        COLDSTART["inflight"][key] = max(0, COLDSTART["inflight"].get(key, 0) - 1)
+
+
+def coldstart_inflight(name):
+    with COLDSTART["lock"]:
+        return COLDSTART["inflight"].get(str(name or ""), 0) > 0
+
+
+def wake_context(value):
+    """このスレッドのリクエストが利用者の操作か（GET でも起動してよいか）。"""
+    _WAKE_LOCAL.value = bool(value)
+    _WAKE_LOCAL.tried = {}
+
+
+def wake_wanted():
+    return bool(getattr(_WAKE_LOCAL, "value", False))
+
+
+def wake_tried(name):
+    return str(name or "") in getattr(_WAKE_LOCAL, "tried", {})
+
+
+def wake_mark_tried(name, ok=True):
+    tried = getattr(_WAKE_LOCAL, "tried", None)
+    if tried is None:
+        _WAKE_LOCAL.tried = tried = {}
+    tried[str(name or "")] = bool(ok)
+
+
+def _wake_for_post(path):
+    """利用者の操作として pod を起こす POST のパスか。"""
+    path = str(path or "")
+    if path in ("/prompt", "/question/answer", "/sessions", "/sessions/repair"):
+        return True
+    parts = path.strip("/").split("/")
+    return (len(parts) >= 3 and parts[0] == "sessions"
+            and bool(SESSION_RE.match(parts[1])))
+
+
+def _waking_error(name):
+    return RelayError(
+        f"{name} の pod を起動しています。少し待ってから再試行してください。",
+        503, {"waking": True, "backend": name})
+
+
+def coldstart_pod_up(name, timeout=3.0):
+    """pod の OpenCode が応答するか。接続できない(503)だけを「起きていない」とみなす。"""
+    cfg = load_backends()
+    if not cfg or name not in cfg["backends"]:
+        return False
+    try:
+        conn = backend_conn(cfg["backends"][name])
+    except RelayError:
+        return False
+    try:
+        _oc_request_to(conn, "GET", "/api/info", None, timeout)
+        return True
+    except RelayError as error:
+        return getattr(error, "status", 503) != 503
+
+
+def _coldstart_scale_up(name):
+    """Deployment を 1 に戻す。True=起動した, False=起動済み, None=対象外/不明。"""
+    full = pod_full_of(name)
+    try:
+        deploy = kubectl_get("deploy", full)
+    except RelayError as error:
+        # kubectl が無い・権限が無い環境では何もしない（pod が動いていれば繋がる）。
+        print(f"baton coldstart: {name} の状態を取れません: {error}", file=sys.stderr)
+        return None
+    if deploy is None:
+        coldstart_note(name, None)
+        return None
+    replicas = (deploy.get("spec") or {}).get("replicas", 1)
+    replicas = 1 if replicas is None else int(replicas)
+    coldstart_note(name, replicas)
+    if replicas > 0:
+        return False
+    try:
+        kubectl_scale(full, 1)
+    except RelayError as error:
+        print(f"baton coldstart: {name} を起動できません: {error}", file=sys.stderr)
+        raise _waking_error(name)
+    pods_invalidate()
+    coldstart_note(name, 1)
+    print(f"baton coldstart: {name} ({full}) を起動します", file=sys.stderr)
+    return True
+
+
+def coldstart_wake(name, wait=None):
+    """pod backend を必要なら起動し、応答するまで待つ。
+
+    対象外・起動済みならすぐ返る。起動待ちが wait 秒（既定 COLDSTART_WAKE_WAIT）
+    に間に合わなければ RelayError(503, waking) を投げる。呼び出し側（UI）は
+    再試行できる。戻り値は「待ったか」。
+    """
+    if not coldstart_is_target(name):
+        return False
+    timeout = COLDSTART_WAKE_WAIT if wait is None else max(1, int(wait))
+    with COLDSTART["lock"]:
+        lock = COLDSTART["locks"].setdefault(str(name), threading.Lock())
+    if not lock.acquire(timeout=timeout):
+        raise _waking_error(name)
+    try:
+        if coldstart_pod_up(name, timeout=2):
+            coldstart_mark(name)
+            return False
+        with COLDSTART["lock"]:
+            COLDSTART["waking"][str(name)] = time.time()
+        if _coldstart_scale_up(name) is None:
+            return False
+        if not _wait_for(lambda: coldstart_pod_up(name, timeout=2),
+                         timeout, COLDSTART_HTTP_POLL, "coldstart " + str(name)):
+            raise _waking_error(name)
+        coldstart_mark(name)
+        return True
+    finally:
+        with COLDSTART["lock"]:
+            COLDSTART["waking"].pop(str(name), None)
+        lock.release()
+
+
+def coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True):
+    """送信し、pod が止まっていれば起こして1回だけ再送する。
+
+    正常時は余計な通信をしない（起動の確認は失敗したときだけ）。停止中の pod は
+    即座に 503（接続できない）になるので、そこで起こして再試行する。
+    """
+    user = method != "GET" or wake_wanted()
+    coldstart_begin_request(name)
+    try:
+        if user:
+            coldstart_mark(name)
+        try:
+            return _oc_request_to(conn, method, path, body, timeout)
+        except RelayError as error:
+            if not wake or getattr(error, "status", 0) != 503 or not coldstart_is_target(name):
+                raise
+            # 同じリクエストの中で何度も待たない（GET の後に送信が続く場合など）。
+            if wake_tried(name):
+                raise _waking_error(name)
+            try:
+                coldstart_wake(name)
+            except RelayError:
+                wake_mark_tried(name, False)
+                raise
+            wake_mark_tried(name, True)
+            return _oc_request_to(conn, method, path, body, timeout)
+    finally:
+        coldstart_end_request(name)
+
+
+def coldstart_wake_directory(directory):
+    """directory の割り当て先（無ければ default）を起動する。定期送信の前に使う。"""
+    cfg = load_backends()
+    if not cfg:
+        return False
+    try:
+        name = backend_for_directory(cfg, directory)
+    except RelayError:
+        return False
+    if name not in cfg["backends"]:
+        return False
+    return coldstart_wake(name, wait=COLDSTART_WAKE_WAIT_LONG)
+
+
+def coldstart_busy(name):
+    """その pod で実行中のセッションがあるか。"""
+    cfg = load_backends()
+    if not cfg or name not in cfg["backends"]:
+        return False
+    try:
+        data = _oc_request_to(backend_conn(cfg["backends"][name]), "GET",
+                              "/api/session/active", None, 8)
+    except RelayError:
+        return False
+    active = (data or {}).get("data") if isinstance(data, dict) else None
+    return bool(active)
+
+
+def coldstart_pending_question(name, sessions=5, per_session=4):
+    """未回答の質問（利用者の回答待ち）が残っているか。
+
+    回答待ちは /active に出ないので、止める直前にだけ、新しいセッションの
+    直近のメッセージを見て確かめる（回答が消えると困るため）。"""
+    cfg = load_backends()
+    if not cfg or name not in cfg["backends"]:
+        return False
+    try:
+        conn = backend_conn(cfg["backends"][name])
+        listing = (_oc_request_to(
+            conn, "GET",
+            "/api/session?limit=%d&order=desc&archived=false" % sessions,
+            None, 10) or {}).get("data") or []
+    except RelayError:
+        return False
+    for session in listing:
+        sid = session.get("id") if isinstance(session, dict) else None
+        if not sid:
+            continue
+        try:
+            data = _oc_request_to(
+                conn, "GET", "/api/session/%s/message?limit=%d&order=desc" % (sid, per_session),
+                None, 10) or {}
+        except RelayError:
+            continue
+        seen_user = False
+        for message in (data.get("data") or []):
+            if not isinstance(message, dict):
+                continue
+            if message.get("type") == "user":
+                seen_user = True  # これより古い質問は回答済み扱い
+                continue
+            for part in message.get("content") or []:
+                if any(entry.get("pending")
+                       for entry in question_entries(part, superseded=seen_user)):
+                    return True
+    return False
+
+
+def coldstart_idle_tick(now=None):
+    """アイドルの pod backend を replicas=0 にする。止めた backend 名を返す。"""
+    cfg = load_backends()
+    conf = coldstart_config()
+    if not cfg or not conf["enabled"]:
+        return []
+    targets = coldstart_targets()
+    if not targets:
+        return []
+    idle_s = conf["idleMinutes"] * 60
+    try:
+        items = json.loads(kubectl_run(["get", "deploy", "-o", "json"], timeout=30)).get("items") or []
+    except (RelayError, ValueError, AttributeError):
+        return []
+    by_name = {}
+    for item in items:
+        if isinstance(item, dict):
+            by_name[(item.get("metadata") or {}).get("name") or ""] = item
+    now = now or time.time()
+    stopped = []
+    for name, full in targets.items():
+        deploy = by_name.get(full)
+        if deploy is None:
+            coldstart_note(name, None)
+            continue
+        replicas = (deploy.get("spec") or {}).get("replicas", 1)
+        replicas = 1 if replicas is None else int(replicas)
+        coldstart_note(name, replicas)
+        if replicas == 0:
+            continue
+        if coldstart_inflight(name) or coldstart_waking(name):
+            continue
+        with COLDSTART["lock"]:
+            last = COLDSTART["last"].get(name)
+        if last is None:
+            # 起動直後・観測直後は今を起点にする（一斉停止を避ける）。
+            with COLDSTART["lock"]:
+                COLDSTART["last"][name] = now
+            continue
+        if now - last < idle_s:
+            continue
+        if coldstart_busy(name):
+            coldstart_mark(name)
+            continue
+        if coldstart_pending_question(name):
+            # 質問への回答待ちは、止めると回答できなくなる。もうしばらく起こしておく。
+            coldstart_mark(name)
+            continue
+        try:
+            kubectl_scale(full, 0)
+        except RelayError as error:
+            print(f"baton coldstart: {name} を停止できません: {error}", file=sys.stderr)
+            continue
+        pods_invalidate()
+        coldstart_note(name, 0)
+        print(f"baton coldstart: {name} ({full}) を停止しました"
+              f"（{conf['idleMinutes']}分アイドル）", file=sys.stderr)
+        stopped.append(name)
+    return stopped
+
+
+def coldstart_loop():
+    time.sleep(20)
+    while True:
+        try:
+            coldstart_idle_tick()
+        except Exception as error:  # noqa: BLE001 - 停止の失敗で baton を落とさない
+            print(f"baton coldstart: {error}", file=sys.stderr)
+        time.sleep(COLDSTART_TICK)
+
+
+# ------------------------------------------- 停止中 pod のセッション索引
+# 履歴(SQLite)は pod の中にあるため、停止すると /api/session は何も返さない。
+# 最後に取得した一覧をディスクに残し、停止中の backend はそれを返す（offline 付き）。
+# セッション ID -> backend も残す（再起動後の最初のアクセスで、起こす相手を選ぶため）。
+SESSION_CACHE_FILE = STATE_DIR / "session-cache.json"
+SESSION_INDEX_FILE = STATE_DIR / "session-backends.json"
+_CACHE_LOCK = threading.RLock()
+_CACHE = {"key": None, "loaded": False, "sessions": {}, "projects": {},
+          "dirty": False, "saved": 0.0}
+_INDEX = {"key": None, "loaded": False, "map": {}, "dirty": False, "saved": 0.0}
+
+
+def _read_json_file(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json_file(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+        return True
+    except OSError as error:
+        print(f"baton: {path.name} を書けません: {error}", file=sys.stderr)
+        return False
+
+
+def _cache_scope():
+    """この設定で使うキャッシュのファイル。既定以外の backends.json（テスト等）では
+    ディスクを使わず、メモリだけにする（実運用の状態を汚さない）。"""
+    try:
+        if BACKENDS_FILE.parent != CONFIG_DIR:
+            return None, None
+    except Exception:  # noqa: BLE001
+        return None, None
+    return SESSION_CACHE_FILE, SESSION_INDEX_FILE
+
+
+def session_backend_load():
+    """セッション ID -> backend の対応を返す（ディスクからは初回だけ読む）。"""
+    with _CACHE_LOCK:
+        key = str(BACKENDS_FILE)
+        if _INDEX["key"] != key:
+            _, index_file = _cache_scope()
+            data = _read_json_file(index_file) if index_file else None
+            mapping = {}
+            if isinstance(data, dict):
+                mapping = {str(k): str(v) for k, v in data.items()
+                           if isinstance(v, str) and SESSION_RE.match(str(k))}
+            _INDEX.update(key=key, loaded=True, map=mapping, dirty=False, saved=0.0)
+        return _INDEX["map"]
+
+
+def session_backend_note(session_id, backend):
+    """セッション ID の持ち主を覚える（メモリとディスクの両方）。"""
+    if not session_id or not backend:
+        return
+    SESSION_BACKEND[session_id] = backend
+    with _CACHE_LOCK:
+        mapping = session_backend_load()
+        if mapping.get(session_id) == backend:
+            return
+        mapping[session_id] = backend
+        while len(mapping) > COLDSTART_INDEX_MAX:
+            mapping.pop(next(iter(mapping)))
+        _INDEX["dirty"] = True
+        _, index_file = _cache_scope()
+        if index_file and _INDEX["dirty"] and time.time() - _INDEX["saved"] >= 30:
+            if _write_json_file(index_file, mapping):
+                _INDEX["saved"] = time.time()
+                _INDEX["dirty"] = False
+
+
+def session_cache_known():
+    with _CACHE_LOCK:
+        key = str(BACKENDS_FILE)
+        if _CACHE["key"] != key:
+            cache_file, _ = _cache_scope()
+            data = _read_json_file(cache_file) if cache_file else None
+            sessions, projects = {}, {}
+            if isinstance(data, dict):
+                if isinstance(data.get("sessions"), dict):
+                    sessions = {str(k): v for k, v in data["sessions"].items()
+                                if isinstance(v, list)}
+                if isinstance(data.get("projects"), dict):
+                    projects = {str(k): v for k, v in data["projects"].items()
+                                if isinstance(v, list)}
+            _CACHE.update(key=key, loaded=True, sessions=sessions, projects=projects,
+                          dirty=False, saved=0.0)
+        return _CACHE
+
+
+def _cache_filter_sessions(items, params):
+    """一覧 API の主な条件だけ、キャッシュにも適用する。"""
+    params = params or {}
+    directory = str(params.get("directory") or "").rstrip("/")
+    archived = params.get("archived")
+    search = str(params.get("search") or "").strip().lower()
+    order = params.get("order") or "desc"
+    try:
+        limit = max(1, min(500, int(params.get("limit") or 50)))
+    except (TypeError, ValueError):
+        limit = 50
+    out = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        location = str((item.get("location") or {}).get("directory") or "").rstrip("/")
+        if directory and not (location == directory
+                              or location.startswith(directory + "/")):
+            continue
+        if archived in ("true", "false"):
+            if bool((item.get("time") or {}).get("archived")) != (archived == "true"):
+                continue
+        if search:
+            hay = " ".join([str(item.get("title") or ""), location,
+                            str(item.get("id") or "")]).lower()
+            if any(token not in hay for token in search.split()):
+                continue
+        out.append(item)
+    out.sort(key=lambda x: (x.get("time") or {}).get("updated") or 0,
+             reverse=order != "asc")
+    return out[:limit]
+
+
+def session_cache_sessions(name, params=None):
+    """停止中の backend のセッション（最後に取得したもの）。"""
+    cache = session_cache_known()
+    with _CACHE_LOCK:
+        items = cache["sessions"].get(str(name or "")) or []
+    return _cache_filter_sessions(items, params)
+
+
+def session_cache_put_sessions(name, items):
+    """取得できた一覧でキャッシュを更新する（updated の新しい順に上限まで）。"""
+    name = str(name or "")
+    if not name or not isinstance(items, list):
+        return
+    cache = session_cache_known()
+    with _CACHE_LOCK:
+        by_id = {item["id"]: item for item in cache["sessions"].get(name) or []
+                 if isinstance(item, dict) and item.get("id")}
+        for item in items:
+            if isinstance(item, dict) and item.get("id"):
+                by_id[item["id"]] = {k: v for k, v in item.items() if k != "offline"}
+        merged = sorted(by_id.values(),
+                        key=lambda x: (x.get("time") or {}).get("updated") or 0,
+                        reverse=True)[:COLDSTART_SESSION_CACHE_MAX]
+        if merged != cache["sessions"].get(name):
+            cache["sessions"][name] = merged
+            cache["dirty"] = True
+        if cache["dirty"]:
+            _session_cache_save_locked()
+
+
+def _session_cache_save_locked():
+    cache = _CACHE
+    cache_file, _ = _cache_scope()
+    if not cache_file:
+        cache["dirty"] = False
+        return
+    if time.time() - cache["saved"] < 30:
+        return
+    if _write_json_file(cache_file,
+                        {"sessions": cache["sessions"], "projects": cache["projects"]}):
+        cache["saved"] = time.time()
+        cache["dirty"] = False
+
+
+def session_cache_projects(name):
+    cache = session_cache_known()
+    with _CACHE_LOCK:
+        return list(cache["projects"].get(str(name or "")) or [])
+
+
+def session_cache_put_projects(name, items):
+    name = str(name or "")
+    if not name or not isinstance(items, list):
+        return
+    wanted = [item for item in items if isinstance(item, dict) and item.get("id")]
+    if not wanted:
+        return
+    cache = session_cache_known()
+    with _CACHE_LOCK:
+        if wanted != cache["projects"].get(name):
+            cache["projects"][name] = wanted
+            cache["dirty"] = True
+        if cache["dirty"]:
+            _session_cache_save_locked()
 
 
 def _pod_template_spec(short, node_port=None):
@@ -1433,8 +2057,9 @@ def backend_for_directory(cfg, directory):
 
 def backend_for_session(cfg, session_id):
     """セッション ID の持ち主。未知なら各バックエンドに問い合わせて覚える。"""
-    name = SESSION_BACKEND.get(session_id)
+    name = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id)
     if name in cfg["backends"]:
+        SESSION_BACKEND[session_id] = name
         return name
     for cand in cfg["order"]:
         try:
@@ -1442,7 +2067,7 @@ def backend_for_session(cfg, session_id):
                            "/api/session/" + session_id, None, 5.0)
         except RelayError:
             continue
-        SESSION_BACKEND[session_id] = cand
+        session_backend_note(session_id, cand)
         return cand
     return cfg["default"]
 
@@ -1459,8 +2084,9 @@ def _merge_session_lists(cfg, method, path, body, timeout):
             cursors = {}
     merged, next_cursors, ok = [], {}, 0
     last_error = None
+    paging = bool(params.get("cursor"))
     for name in cfg["order"]:
-        if params.get("cursor") and name not in cursors:
+        if paging and name not in cursors:
             continue
         sub = dict(params)
         sub.pop("cursor", None)
@@ -1471,19 +2097,35 @@ def _merge_session_lists(cfg, method, path, body, timeout):
                                   base + "?" + urllib.parse.urlencode(sub), None, timeout)
         except RelayError as error:
             last_error = error
+            # 停止中の pod は、最後に取得した一覧を返す（クリックで起動する）。
+            if not paging and coldstart_is_target(name):
+                for item in session_cache_sessions(name, sub):
+                    cached = dict(item)
+                    cached["offline"] = True
+                    cached["backend"] = name
+                    session_backend_note(cached.get("id"), name)
+                    merged.append(cached)
             continue
         ok += 1
-        for item in (data or {}).get("data") or []:
-            if isinstance(item, dict) and item.get("id"):
-                SESSION_BACKEND[item["id"]] = name
-                # ターミナルを同じ pod で開くために、どの backend のセッションか返す。
-                item["backend"] = name
+        page_items = [item for item in (data or {}).get("data") or []
+                      if isinstance(item, dict) and item.get("id")]
+        session_cache_put_sessions(name, page_items)
+        for item in page_items:
+            session_backend_note(item["id"], name)
+            # ターミナルを同じ pod で開くために、どの backend のセッションか返す。
+            item["backend"] = name
             merged.append(item)
         nxt = ((data or {}).get("cursor") or {}).get("next") if isinstance((data or {}).get("cursor"), dict) else None
         if nxt:
             next_cursors[name] = nxt
-    if not ok and last_error:
-        raise last_error
+    if not ok and last_error and not merged:
+        # 全部止まっているだけなら、エラーにせず空で返す（UI は前の一覧を保つ）。
+        try:
+            only_cold = bool(coldstart_targets())
+        except RelayError:
+            only_cold = False
+        if not only_cold:
+            raise last_error
     merged.sort(key=lambda x: ((x.get("time") or {}).get("updated") or 0) if isinstance(x, dict) else 0,
                 reverse=params.get("order", "desc") != "asc")
     out = {"data": merged}
@@ -1503,7 +2145,7 @@ def _merge_active(cfg, timeout):
         ok += 1
         merged.update((data or {}).get("data") or {})
         for sid in ((data or {}).get("data") or {}):
-            SESSION_BACKEND[sid] = name
+            session_backend_note(sid, name)
     if not ok and last_error:
         raise last_error
     return {"data": merged}
@@ -1556,6 +2198,8 @@ def _credential_fanout(cfg, method, base, body, timeout):
     for name in cfg["order"]:
         if name == default:
             continue
+        if coldstart_asleep(name):
+            continue  # 停止中の pod は起こさない（定期同期が後で追いつく）
         try:
             conn = backend_conn(cfg["backends"][name])
             if not cred_id:  # 追加
@@ -1596,6 +2240,8 @@ def sync_credentials():
     for name in cfg["order"]:
         if name == default:
             continue
+        if coldstart_asleep(name):
+            continue  # 停止中の pod は起こさない（次に使うときに、この同期が追いつく）
         try:
             conn = backend_conn(cfg["backends"][name])
             have = (_oc_request_to(conn, "GET", "/api/credential", None, 15) or {}).get("data") or []
@@ -1696,14 +2342,19 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
         send_body = dict(body) if isinstance(body, dict) else body
         if isinstance(send_body, dict):
             send_body.pop("backend", None)
-        data = _oc_request_to(backend_conn(cfg["backends"][name]), method, path, send_body, timeout)
+        data = coldstart_request(name, backend_conn(cfg["backends"][name]),
+                                  method, path, send_body, timeout)
         sid = (((data or {}).get("data")) or {}).get("id")
         if sid:
-            SESSION_BACKEND[sid] = name
+            session_backend_note(sid, name)
         return data
     m = _SESSION_PATH_RE.match(base)
     name = backend_for_session(cfg, m.group(1)) if m else cfg["default"]
-    return _oc_request_to(backend_conn(cfg["backends"][name]), method, path, body, timeout)
+    # セッションを開く・操作するときに、止まっていれば起こす。
+    # GET はブラウザからの閲覧（wake_wanted）だけ。一覧の裏検査では起こさない。
+    wake = method != "GET" or wake_wanted()
+    return coldstart_request(name, backend_conn(cfg["backends"][name]), method, path,
+                              body, timeout, wake=wake)
 
 
 def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120.0):
@@ -1746,10 +2397,20 @@ def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120
 
 
 def opencode_health():
+    """既定の接続先の状態。コールドスタートで止めている間は「休止中」として正常扱い。"""
+    try:
+        cfg = load_backends()
+    except RelayError:
+        cfg = None
+    default = cfg["default"] if cfg else "main"
     try:
         data = oc_request("GET", "/api/info", timeout=5)
         return {"ok": True, "version": (data or {}).get("version")}
     except RelayError as error:
+        if coldstart_asleep(default) or coldstart_waking(default):
+            # 意図して止めている pod。health の --strict を失敗させない。
+            return {"ok": True, "sleeping": True,
+                    "note": "pod はコールドスタートで停止中（アクセスで起動します）"}
         return {"ok": False, "error": str(error)}
 
 
@@ -1759,6 +2420,10 @@ def backends_status():
     entries = ([(n, cfg["backends"][n]) for n in cfg["order"]] if cfg
                else [("main", {"name": "main"})])
     default = cfg["default"] if cfg else "main"
+    try:
+        targets = coldstart_targets()
+    except RelayError:
+        targets = {}
     out = []
     for name, backend in entries:
         item = {"name": name, "default": name == default,
@@ -1766,7 +2431,11 @@ def backends_status():
                 "configUrl": str(backend.get("url") or ""),
                 "passwordFile": str(backend.get("password_file") or ""),
                 "hasPassword": bool(backend.get("password")),
-                "managed": cfg is not None}
+                "managed": cfg is not None,
+                # コールドスタートの対象か。停止中はアクセス時に自動で起動する。
+                "coldStart": name in targets,
+                "asleep": coldstart_asleep(name),
+                "waking": coldstart_waking(name)}
         try:
             conn = backend_conn(backend)
             item["url"] = conn[0]
@@ -2677,11 +3346,11 @@ def create_session(directory, title=None, agent=None, model=None, backend=None):
         cfg = load_backends()
         if not cfg or backend not in cfg["backends"]:
             raise RelayError(f"backend がありません: {backend}", 404)
-        data = _oc_request_to(backend_conn(cfg["backends"][backend]),
-                              "POST", "/api/session", body, 120.0)
+        data = coldstart_request(backend, backend_conn(cfg["backends"][backend]),
+                                 "POST", "/api/session", body, 120.0)
         session = (data or {}).get("data") or {}
         if session.get("id"):
-            SESSION_BACKEND[session["id"]] = backend
+            session_backend_note(session["id"], backend)
     else:
         data = oc_request("POST", "/api/session", body)
         session = (data or {}).get("data") or {}
@@ -5408,12 +6077,18 @@ def fetch_all_projects(timeout=20):
             data = _oc_request_to(backend_conn(cfg["backends"][name]),
                                    "GET", "/api/project", None, timeout)
         except RelayError:
+            # 停止中の pod は、最後に取得したプロジェクト一覧を使う。
+            if coldstart_is_target(name):
+                for item in session_cache_projects(name):
+                    if isinstance(item, dict) and item.get("id") and item["id"] not in seen:
+                        seen.add(item["id"])
+                        out.append(item)
             continue
         if isinstance(data, dict):
             data = data.get("data", data)
-        for item in data or []:
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
+        items = [item for item in data or [] if isinstance(item, dict) and item.get("id")]
+        session_cache_put_projects(name, items)
+        for item in items:
             if item["id"] in seen:
                 continue
             seen.add(item["id"])
@@ -5961,6 +6636,16 @@ def execute_prompt(body, default_directory):
     merged = dict(body or {})
     if "directory" not in merged or not merged.get("directory"):
         merged["directory"] = default_directory
+    # 定期送信は待てるので、停止中の pod を長めに待って起こしてから送る。
+    try:
+        cfg = load_backends()
+        if cfg and merged.get("sessionID"):
+            coldstart_wake(backend_for_session(cfg, merged["sessionID"]),
+                           wait=COLDSTART_WAKE_WAIT_LONG)
+        elif cfg and not merged.get("newSession"):
+            coldstart_wake_directory(merged.get("directory") or default_directory)
+    except RelayError as error:
+        print(f"baton coldstart: 定期送信の起動待ち: {error}", file=sys.stderr)
     handler = object.__new__(Handler)
     handler.server = SimpleNamespace(directory=default_directory)
     return handler.prompt(merged)
@@ -8085,6 +8770,17 @@ function showErrBanner(error) {
   // スマホの一覧画面ではチャット側の帯が見えないため、一覧の下にも出す。
   setListStatus(text, 0, true);
 }
+function showWakingBanner(text) {
+  // 停止中の pod を起こしている間の案内。エラーではないので赤くしない。
+  if (state.errDismissed) return;
+  const el = $("err-banner");
+  if (!el) return;
+  const message = "💤 " + (text || "pod を起動しています…（起動したら自動で表示します）");
+  const label = $("err-banner-text");
+  if (label) label.textContent = message;
+  else el.textContent = message;
+  el.style.display = "";
+}
 function hideErrBanner() {
   $("err-banner").style.display = "none";
   const el = $("list-status");
@@ -8099,6 +8795,22 @@ function isTimeoutError(error) {
 // --- /api timeout ---
 
 async function api(path, options, timeoutMs) {
+  // 停止中の pod は、最初のアクセスで baton が起こす。その間は 503(waking) が
+  // 返るので、起きるまで自動で再試行する（利用者に操作をやり直させない）。
+  for (let tries = 0; ; tries++) {
+    try {
+      return await apiOnce(path, options, timeoutMs);
+    } catch (error) {
+      if (error && error.waking && tries < 60) {
+        showWakingBanner(error.message);
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+async function apiOnce(path, options, timeoutMs) {
   options = options || {};
   options.headers = Object.assign({}, options.headers || {});
   if (!(options.body instanceof FormData) && !options.headers["Content-Type"]) {
@@ -8117,14 +8829,21 @@ async function api(path, options, timeoutMs) {
       location.assign(data.login);
       throw new Error("ログインが必要です");
     }
-    if (!response.ok) throw new Error(data.error || response.statusText);
+    if (!response.ok) {
+      const failure = new Error(data.error || response.statusText);
+      failure.waking = !!data.waking;
+      failure.status = response.status;
+      throw failure;
+    }
     state.apiFails = 0;
     state.errDismissed = false;
     hideErrBanner();
     return data;
   } catch (error) {
-    state.apiFails = (state.apiFails || 0) + 1;
-    if (errBannerVisible(state.apiFails)) showErrBanner(error);
+    if (!(error && error.waking)) {
+      state.apiFails = (state.apiFails || 0) + 1;
+      if (errBannerVisible(state.apiFails)) showErrBanner(error);
+    }
     if (isTimeoutError(error)) throw new Error("タイムアウトしました（サーバー無応答）");
     throw error;
   } finally {
@@ -9324,6 +10043,8 @@ function renderSessions() {
       meta.appendChild(when);
       const tail = [];
       if (session.archived) tail.push("アーカイブ");
+      // 停止中の pod のセッション（開くと自動で起動する）。
+      if (session.offline) tail.push("💤 停止中");
       // 開いたまま送っていない下書きが残っている（入力欄の中身は見えないため）。
       if (!(state.current && state.current.id === session.id)
           && hasDraftText(loadDraftFor(session.id))) tail.push("下書き");
@@ -9829,7 +10550,7 @@ async function loadMessagesInner(opts) {
   // 先に最新100件だけ取って表示し、重い全件は後から差し替える。
   if (opts && opts.fast) {
     try {
-      const tail = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=100&tail=1");
+      const tail = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=100&tail=1&wake=1");
       if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;
       if (tail.sessionID === sid) {
         // 先に出せたので「読込中…」のタイマーは止める。
@@ -9840,7 +10561,7 @@ async function loadMessagesInner(opts) {
       }
     } catch (error) { /* 全件取得で挽回する */ }
   }
-  const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000");
+  const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000&wake=1");
   if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
   let wasRunning = state.messageRunning;
   if (data.sessionID === state.current.id) {
@@ -9937,7 +10658,7 @@ async function openRewind() {
     rewindStaged = null;
     rewindSelected = null;
     $("rewind-confirm").style.display = "none";
-    const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=3000");
+    const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=3000&wake=1");
     const box = $("rewind-list");
     box.textContent = "";
     const users = (data.messages || []).filter((m) => m.role === "user");
@@ -16411,6 +17132,7 @@ function renderQuickList() {
     const draft = !(currentId === session.id) && hasDraftText(loadDraftFor(session.id));
     meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
       + (draft ? " · 下書き" : "")
+      + (session.offline ? " · 💤 停止中" : "")
       + (isScheduledNow(session) ? " · 🕐 予約" : "");
     item.appendChild(title);
     item.appendChild(meta);
@@ -17323,7 +18045,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error_json(self, error):
         status = error.status if isinstance(error, RelayError) else 500
-        self.send_payload(status, {"error": str(error)})
+        payload = {"error": str(error)}
+        if isinstance(error, RelayError) and error.extra:
+            payload.update(error.extra)
+        self.send_payload(status, payload)
 
     def send_file_bytes(self, body, mime, name, total, content_range=None, download=False):
         """ファイル内容を配信する。content_range=(start, end) のとき 206 を返す。"""
@@ -17608,6 +18333,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
 
+        wake_context(False)
         try:
             if path in ("/auth/login", "/auth/callback", "/auth/logout", "/auth/status"):
                 self.handle_auth_route(path, query)
@@ -17706,6 +18432,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, {"stats": opencode_stats()})
                 return
             if path == "/messages":
+                # セッションを開いて読む（wake=1）のは利用者の操作。停止中の pod なら起こす。
+                # 回答待ちの裏検査などは wake を付けないので、勝手に起こさない。
+                wake_context((query.get("wake") or [""])[0] in ("1", "true", "yes"))
                 self.send_payload(200, self.list_messages(query))
                 return
             if path == "/peek":
@@ -17818,12 +18547,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not SESSION_RE.match(parts[1]):
                     self.send_payload(404, {"error": f"not found: {path}"})
                     return
+                wake_context(True)
                 self.send_payload(200, session_model(parts[1]))
                 return
             if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "inbox":
                 if not SESSION_RE.match(parts[1]):
                     self.send_payload(404, {"error": f"not found: {path}"})
                     return
+                wake_context(True)
                 self.send_payload(200, session_inbox(parts[1]))
                 return
             self.send_payload(404, {"error": f"not found: {path}"})
@@ -17833,6 +18564,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        wake_context(False)
         try:
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
@@ -17850,6 +18582,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, {"files": save_uploads(files)})
                 return
             body = self.read_body()
+            # 発言・セッション作成・停止・複製など、利用者の操作は停止中の pod を起こす。
+            wake_context(_wake_for_post(path))
             if path == "/prompt":
                 self.send_payload(200, self.prompt(body))
                 return
@@ -18025,6 +18759,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        wake_context(False)
         try:
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
@@ -18059,12 +18794,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001
             self.send_error_json(error)
             return
+        wake_context(True)
         self.mutate_session("PATCH")
 
     def do_DELETE(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
+        wake_context(False)
         try:
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
@@ -18123,6 +18860,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
             return
+        wake_context(True)
         self.mutate_session("DELETE")
 
     def mutate_session(self, method):
@@ -18206,7 +18944,8 @@ class Handler(BaseHTTPRequestHandler):
                 recent_msg = (isinstance(updated, (int, float))
                               and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000)
                 # 最近更新の停止中セッションだけ軽量検査する（sleep待機等の取りこぼし対策）。
-                if recent_msg and session_has_live_work(session.get("id")):
+                if recent_msg and not session.get("offline") \
+                        and session_has_live_work(session.get("id")):
                     running = True
                 if not running and recent_msg:
                     # そのセッションが起動した裏プロセス（学習等）が生きていれば実行中。
@@ -18241,6 +18980,8 @@ class Handler(BaseHTTPRequestHandler):
             "archived": bool(times.get("archived")),
             "busy": times.get("busy"),
             "active": running,
+            # 停止中の pod のセッション（最後に取得した一覧から返している）。
+            "offline": bool(session.get("offline")),
             "cost": session.get("cost") or 0,
             "tokens": session.get("tokens") or {},
             "model": session.get("model") or {},
@@ -18564,6 +19305,9 @@ class Handler(BaseHTTPRequestHandler):
             directory = validate_directory((qs.get("dir") or [""])[0]) or self.server.directory
             # セッションが pod 上なら、同じ pod の中でシェルを開く。
             backend = terminal_backend_name(qs)
+            if backend and backend != "main":
+                # 停止中の pod なら起こしてから exec する。
+                coldstart_wake(backend)
             argv = terminal_pty_argv(backend, directory)
             handshake = ws_handshake_response(self.headers)
         except RelayError as error:
@@ -19075,6 +19819,10 @@ def main(argv):
     threading.Thread(target=opencode_stats, daemon=True).start()
     threading.Thread(target=credential_sync_loop, daemon=True).start()
     threading.Thread(target=backend_warm_loop, daemon=True).start()
+    # 使っていない pod backend を 0 に戻す（アクセス時に自動で起こす）。
+    coldstart_config()
+    session_backend_load()
+    threading.Thread(target=coldstart_loop, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
     try:
         url, _, _ = read_service()
