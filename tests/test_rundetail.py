@@ -18,12 +18,17 @@ baton._limit_cache = {"at": 0.0, "limits": None}
 SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 
 
-def tool(name, status="running", executed=False, input=None, title=""):
+def tool(name, status="running", executed=False, input=None, title="",
+         start=0, end=0, error=None):
     state = {"status": status}
     if input is not None:
         state["input"] = input
     if title:
         state["title"] = title
+    if start or end:
+        state["time"] = {"start": start, "end": end}
+    if error is not None:
+        state["error"] = error
     return {"type": "tool", "id": "call_" + name, "name": name,
             "executed": executed, "state": state}
 
@@ -87,6 +92,52 @@ class RunningToolInfoTest(unittest.TestCase):
         info = baton.tool_run_info(tool("task", title="サブエージェントを実行中"), 0)
         self.assertEqual(info["detail"], "サブエージェントを実行中")
 
+    def test_end_time_and_error_note(self):
+        info = baton.tool_run_info(
+            tool("bash", status="error", executed=True, input={"command": "make"},
+                 start=1000, end=3500, error="exit status 2"), 0)
+        self.assertEqual(info["start"], 1000)
+        self.assertEqual(info["end"], 3500)
+        self.assertEqual(info["note"], "exit status 2")
+        ok = baton.tool_run_info(tool("bash", status="completed", executed=True,
+                                      start=1, end=2), 0)
+        self.assertEqual(ok["note"], "")
+
+
+class RecentStepsTest(unittest.TestCase):
+    def test_only_current_turn_and_oldest_first(self):
+        messages = [
+            {"type": "assistant", "content": [tool("read", input={"filePath": "old.py"})]},
+            {"type": "user", "text": "直して"},
+            {"type": "assistant", "content": [tool("edit", input={"filePath": "a.py"})]},
+            {"type": "assistant", "content": [tool("bash", input={"command": "pytest"})]},
+        ]
+        steps = baton.recent_tool_steps(messages)
+        self.assertEqual([s["name"] for s in steps], ["edit", "bash"])
+        self.assertEqual(steps[0]["detail"], "a.py")
+        self.assertEqual(steps[1]["detail"], "pytest")
+
+    def test_question_is_skipped(self):
+        messages = [
+            {"type": "user", "text": "q"},
+            {"type": "assistant", "content": [tool("bash", input={"command": "ls"})]},
+            {"type": "assistant", "content": [tool("question", input={"questions": []})]},
+        ]
+        steps = baton.recent_tool_steps(messages)
+        self.assertEqual([s["name"] for s in steps], ["bash"])
+
+    def test_caps_to_limit(self):
+        content = [tool("bash", input={"command": "cmd%d" % i}) for i in range(20)]
+        steps = baton.recent_tool_steps([{"type": "user", "text": "go"},
+                                         {"type": "assistant", "content": content}])
+        self.assertEqual(len(steps), baton.RUN_STEPS_LIMIT)
+        self.assertEqual(steps[0]["detail"], "cmd8")
+        self.assertEqual(steps[-1]["detail"], "cmd19")
+
+    def test_empty(self):
+        self.assertEqual(baton.recent_tool_steps([]), [])
+        self.assertEqual(baton.recent_tool_steps(None), [])
+
 
 class ListMessagesRunTest(unittest.TestCase):
     def handler(self):
@@ -111,12 +162,15 @@ class ListMessagesRunTest(unittest.TestCase):
             baton.oc_request = orig
 
     def test_run_is_included_while_running(self):
+        # OpenCode の /message は新しい順に返す（baton 側で反転する）。
         messages = [{"type": "assistant", "id": "m1",
-                     "content": [tool("bash", input={"command": "npm test"})]}]
+                     "content": [tool("bash", input={"command": "npm test"})]},
+                    {"type": "user", "id": "u1", "text": "go"}]
         data = self.run_list({"ses_1"}, messages)
         self.assertTrue(data["running"])
         self.assertEqual(data["run"]["name"], "bash")
         self.assertEqual(data["run"]["detail"], "npm test")
+        self.assertEqual([s["name"] for s in data["steps"]], ["bash"])
 
     def test_run_is_null_when_idle(self):
         # 終了済みでツールが running のまま残っていても詳細は出さない。
@@ -125,6 +179,7 @@ class ListMessagesRunTest(unittest.TestCase):
         data = self.run_list(set(), messages)
         self.assertFalse(data["running"])
         self.assertIsNone(data["run"])
+        self.assertEqual(data["steps"], [])
 
 
 class RunningDetailSourceTest(unittest.TestCase):
@@ -138,9 +193,20 @@ class RunningDetailSourceTest(unittest.TestCase):
         self.assertIn("paintRunningDetail();", SOURCE)
         self.assertIn("function runningDetailRows(", SOURCE)
 
+    def test_steps_are_carried_and_painted(self):
+        self.assertIn("state.steps = Array.isArray(data.steps) ? data.steps : [];", SOURCE)
+        self.assertIn("steps: Array.isArray(data.steps) ? data.steps : [],", SOURCE)
+        self.assertIn("function appendRunningSteps(", SOURCE)
+        self.assertIn('head.textContent = "最近の動作"', SOURCE)
+
+    def test_limits_match_server(self):
+        self.assertEqual(baton.RUN_STEPS_LIMIT, 12)
+        self.assertIn("const RUN_STEPS_DISPLAY = 12;", SOURCE)
+
     def test_no_plugin_escapes(self):
         # 中身は textContent で入れる（ツール名・コマンドを HTML として解釈しない）。
         self.assertIn("v.textContent = value;", SOURCE)
+        self.assertIn("body.textContent = runStepLine(step, now);", SOURCE)
 
 
 if __name__ == "__main__":

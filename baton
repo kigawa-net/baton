@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.291"
+VERSION = "0.10.292"
 HOME = Path.home()
 
 
@@ -3917,6 +3917,7 @@ def message_has_live_tool(message):
 
 
 RUN_DETAIL_LIMIT = 160
+RUN_STEPS_LIMIT = 12
 RUN_INPUT_KEYS = ("command", "filePath", "file_path", "path", "pattern",
                   "url", "query", "description")
 
@@ -3952,6 +3953,23 @@ def tool_input_head(raw):
     return ""
 
 
+def tool_error_note(state):
+    """失敗したツールの短い理由。成功・実行中は空。"""
+    if not isinstance(state, dict) or (state.get("status") or "") != "error":
+        return ""
+    err = state.get("error")
+    if isinstance(err, dict):
+        err = err.get("message") or err.get("name") or ""
+    if not err:
+        # 出力にだけ理由が入るツールもある。先頭1行だけ拾う。
+        out = state.get("output")
+        if isinstance(out, dict):
+            out = out.get("output") or out.get("message") or ""
+        if isinstance(out, str):
+            err = out.strip().splitlines()[0] if out.strip() else ""
+    return clip_run_text(err)
+
+
 def tool_run_info(part, message_at=0):
     """実行中バーに出すツール1件の要約。対象外なら None。"""
     if not isinstance(part, dict) or part.get("type") != "tool":
@@ -3961,10 +3979,16 @@ def tool_run_info(part, message_at=0):
         return None
     state = part.get("state") if isinstance(part.get("state"), dict) else {}
     times = state.get("time") if isinstance(state.get("time"), dict) else {}
+    start = 0
+    end = 0
     try:
         start = int(times.get("start") or 0)
     except (TypeError, ValueError):
         start = 0
+    try:
+        end = int(times.get("end") or 0)
+    except (TypeError, ValueError):
+        end = 0
     status = str(state.get("status") or "")
     detail = tool_input_head(state.get("input"))
     if not detail:
@@ -3975,8 +3999,41 @@ def tool_run_info(part, message_at=0):
         "status": status,
         "running": tool_is_live(part),
         "start": start,
+        "end": end,
+        "note": tool_error_note(state),
         "at": message_at,
     }
+
+
+def recent_tool_steps(messages, limit=RUN_STEPS_LIMIT):
+    """今のターン（最後のユーザー発言以降）のツール実行を古い順に返す。
+
+    messages は古い順（list_messages で反転した後）を渡す。
+    実行中バーの「裏で動いている動作」用。長いターンでは直近 limit 件に絞る。"""
+    items = list(messages or [])
+    first = 0
+    for index in range(len(items) - 1, -1, -1):
+        message = items[index]
+        if isinstance(message, dict) and message.get("type") == "user":
+            first = index
+            break
+    steps = []
+    for message in items[first:]:
+        if not isinstance(message, dict):
+            continue
+        at = message_time(message)
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "tool":
+                continue
+            if part.get("name") == "question":
+                continue
+            info = tool_run_info(part, at)
+            if info is not None:
+                steps.append(info)
+    return steps[-max(1, int(limit or 1)):]
 
 
 def running_tool_info(messages):
@@ -8215,6 +8272,12 @@ INDEX_HTML = r"""<!doctype html>
   .running .rundetailbox .drow { display:flex; gap:8px; }
   .running .rundetailbox .dk { flex:none; min-width:6.5em; color:var(--muted); }
   .running .rundetailbox .dv { flex:1 1 auto; min-width:0; }
+  .running .rundetailbox .dhead { margin-top:5px; padding-top:4px; border-top:1px solid var(--line); color:var(--muted); }
+  .running .rundetailbox .dstep { display:flex; gap:6px; align-items:baseline; }
+  .running .rundetailbox .dmark { flex:none; width:1.1em; color:var(--muted); }
+  .running .rundetailbox .dstep.on .dmark { color:var(--accent); }
+  .running .rundetailbox .dstep.err .dmark { color:var(--danger); }
+  .running .rundetailbox .dbody { flex:1 1 auto; min-width:0; }
   .running .stoprunning { width:auto; margin-left:8px; padding:2px 10px; font-size:11px; vertical-align:middle; }
   .running .runtext::before { content:"●"; color:var(--accent); margin-right:6px; animation:pulse 1.2s ease-in-out infinite; }
   @keyframes pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
@@ -8867,7 +8930,9 @@ const __nullEl = new Proxy(function () {}, {
   set: () => true,
 });
 const $ = (id) => document.getElementById(id) || __nullEl;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
+// サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
+const RUN_STEPS_DISPLAY = 12;
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -10421,7 +10486,7 @@ function runToolLine(info, now) {
   return text;
 }
 // 実行中バーの「詳細」に出す行。値が無いものは出さない。
-function runningDetailRows(session, info, now) {
+function runningDetailRows(session, info, now, hasSteps) {
   const rows = [];
   const busy = session && session.busy;
   if (busy) {
@@ -10432,7 +10497,8 @@ function runningDetailRows(session, info, now) {
   if (model.id) {
     rows.push(["モデル", (model.providerID ? model.providerID + "/" : "") + model.id]);
   }
-  rows.push(["直近のツール", runToolLine(info, now)]);
+  // 動作の一覧があるときは、最後の1件と重複するので出さない。
+  if (!hasSteps) rows.push(["直近のツール", runToolLine(info, now)]);
   const tokens = (session && session.tokens) || {};
   const cache = tokens.cache || {};
   const parts = [];
@@ -10446,12 +10512,56 @@ function runningDetailRows(session, info, now) {
   if (session && session.directory) rows.push(["ディレクトリ", session.directory]);
   return rows;
 }
+// ツール1件の状態。実行中は経過、終了後は所要時間を出す。
+function runStepTiming(step, now) {
+  if (step.running) return step.start ? "実行中 " + fmtElapsed(now - step.start) : "実行中";
+  if (step.start && step.end) return fmtElapsed(step.end - step.start);
+  if (step.status === "error") return "失敗";
+  if (step.status === "completed") return "完了";
+  return step.status || "";
+}
+function runStepMark(step) {
+  if (step.running) return "▶";
+  if (step.status === "error") return "✗";
+  if (step.status === "completed") return "✓";
+  return "·";
+}
+function runStepLine(step, now) {
+  let text = (step.name || "?") + (step.detail ? " · " + step.detail : "");
+  if (step.status === "error" && step.note) return text + "（失敗: " + step.note + "）";
+  const timing = runStepTiming(step, now);
+  return timing ? text + "（" + timing + "）" : text;
+}
+function appendRunningSteps(box, steps, now) {
+  if (!steps.length) return;
+  const head = document.createElement("div");
+  head.className = "dhead";
+  head.textContent = "最近の動作"
+    + (steps.length >= RUN_STEPS_DISPLAY ? "（直近" + RUN_STEPS_DISPLAY + "件）" : "");
+  box.appendChild(head);
+  for (const step of steps) {
+    const row = document.createElement("div");
+    row.className = "dstep" + (step.status === "error" ? " err" : "")
+      + (step.running ? " on" : "");
+    const mark = document.createElement("span");
+    mark.className = "dmark";
+    mark.textContent = runStepMark(step);
+    const body = document.createElement("span");
+    body.className = "dbody";
+    body.textContent = runStepLine(step, now);
+    row.appendChild(mark);
+    row.appendChild(body);
+    box.appendChild(row);
+  }
+}
 // バーは描画のたびに作り直さない（オブジェクトは使い回す）ため、
 // 詳細の中身は開いているときにここで更新する。
 function fillRunningDetail(box) {
   if (!box || !state.current) return;
+  const now = Date.now();
+  const steps = Array.isArray(state.steps) ? state.steps : [];
   box.textContent = "";
-  for (const [key, value] of runningDetailRows(state.current, state.run, Date.now())) {
+  for (const [key, value] of runningDetailRows(state.current, state.run, now, steps.length > 0)) {
     const row = document.createElement("div");
     row.className = "drow";
     const k = document.createElement("span");
@@ -10464,6 +10574,7 @@ function fillRunningDetail(box) {
     row.appendChild(v);
     box.appendChild(row);
   }
+  appendRunningSteps(box, steps, now);
 }
 function paintRunningDetail() {
   if (!state.runDetailOpen) return;
@@ -10687,6 +10798,7 @@ async function selectSession(id, opts) {
   state.current = session;
   state.messageRunning = cached ? !!cached.running : false;
   state.run = cached ? (cached.run || null) : null;
+  state.steps = cached && Array.isArray(cached.steps) ? cached.steps : [];
   state.restoreScrollFor = null;
   state.jumpToBottom = false;
   // 一覧で選んだ瞬間に未読→既読へ移動して並びが変わらないよう、選択時点の未読位置を保つ。
@@ -10968,6 +11080,7 @@ async function loadMessagesInner(opts) {
         if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
         state.messageRunning = !!tail.running;
         state.run = tail.run || null;
+        state.steps = Array.isArray(tail.steps) ? tail.steps : [];
         if (state.current && state.current.id === sid) setPendingQ(sid, hasPendingQuestion(tail.messages), state.current.updated);
         showOfflineBar(tail);
         renderMessages(tail.messages || []);
@@ -10983,6 +11096,7 @@ async function loadMessagesInner(opts) {
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
     state.run = data.run || null;
+    state.steps = Array.isArray(data.steps) ? data.steps : [];
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
   }
   state.msgCache = cacheMessages(state.msgCache, sid, {
@@ -10990,6 +11104,7 @@ async function loadMessagesInner(opts) {
     messages: (data.messages || []).slice(-MESSAGE_CACHE_MAX_MSGS),
     running: !!data.running,
     run: data.run || null,
+    steps: Array.isArray(data.steps) ? data.steps : [],
     inbox: data.inbox,
     at: Date.now(),
   }, MESSAGE_CACHE_MAX);
@@ -19997,6 +20112,8 @@ class Handler(BaseHTTPRequestHandler):
         running = session_id in active_session_ids()
         # 実行中バーの「詳細」に出す、今動いている（無ければ直近の）ツール。
         run = running_tool_info(messages) if running else None
+        # 「裏で動いている動作」。今のターンのツール実行を古い順に並べる。
+        steps = recent_tool_steps(messages) if running else []
         # 質問より後にユーザーの発言があれば、その質問はもう有効でない
         # （回答・割込・別件送信のいずれかで会話が進んでいる）。
         later_user = [False] * len(messages)
@@ -20060,7 +20177,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
             inbox_count = None
         payload = {"sessionID": session_id, "messages": result, "running": running,
-                   "run": run, "inbox": inbox_count}
+                   "run": run, "steps": steps, "inbox": inbox_count}
         if offline:
             # pod が止まっているので、保存してある内容を返している。
             payload.update({"offline": True, "cachedAt": cached_at})
