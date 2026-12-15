@@ -11,7 +11,10 @@ class LiveStatusTest(unittest.TestCase):
         self.assertIn('<span id="status" class="muted" role="status" aria-live="polite"></span>', SOURCE)
         self.assertIn('<div id="file-status" class="muted" role="status" aria-live="polite"></div>', SOURCE)
         # リクエストエラーは即時通知。
-        self.assertIn('<div id="err-banner" role="alert" style="display:none"></div>', SOURCE)
+        self.assertIn('<div id="err-banner" role="alert" style="display:none">', SOURCE)
+        # 読んだら閉じられる（次のエラーでまた出る）。
+        self.assertIn('id="err-banner-close"', SOURCE)
+        self.assertIn('$("err-banner-close").onclick = () => {', SOURCE)
         self.assertIn('<span id="term-status" class="muted" role="status" aria-live="polite">未接続</span>', SOURCE)
 
     def test_set_status_skips_same_text(self):
@@ -23,6 +26,15 @@ class LiveStatusTest(unittest.TestCase):
         idx = SOURCE.index('markBtn.disabled = !unreadTotal;')
         block = SOURCE[idx:idx + 500]
         self.assertIn('markBtn.textContent = unreadTotal ? "すべて既読 (" + unreadTotal + ")" : "すべて既読";', block)
+
+    def test_err_banner_dismiss_sticks_until_recovery(self):
+        idx = SOURCE.index("function showErrBanner(error)")
+        block = SOURCE[idx:idx + 500]
+        self.assertIn("if (state.errDismissed) return;", block)
+        self.assertIn('const label = $("err-banner-text");', SOURCE)
+        # 接続が戻ったら閉じた状態を解除する。
+        idx = SOURCE.index("state.apiFails = 0;")
+        self.assertIn("state.errDismissed = false;", SOURCE[idx:idx + 200])
 
     def test_usage_reset_confirms(self):
         idx = SOURCE.index('$("usage-reset").onclick')
