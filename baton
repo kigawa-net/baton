@@ -46,7 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.281"
+VERSION = "0.10.282"
 HOME = Path.home()
 
 
@@ -16380,14 +16380,15 @@ function renderQuickList() {
     const unread = isUnread(session, readState[session.id], currentId);
     const title = document.createElement("div");
     title.className = "t";
-    // 一覧と同じく、実行中 ▶・未読 ● を先頭に出す。
-    title.textContent = (isActiveNow(session) ? "▶ " : "") + (unread ? "● " : "")
-      + (session.title || session.id);
+    // 一覧と同じく、回答待ち ❓・実行中 ▶・未読 ● を先頭に出す。
+    title.textContent = (isPendingQ(session.id) ? "❓ " : "") + (isActiveNow(session) ? "▶ " : "")
+      + (unread ? "● " : "") + (session.title || session.id);
     const meta = document.createElement("div");
     meta.className = "d";
     const draft = !(currentId === session.id) && hasDraftText(loadDraftFor(session.id));
     meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
-      + (draft ? " · 下書き" : "");
+      + (draft ? " · 下書き" : "")
+      + (isScheduledNow(session) ? " · 🕐 予約" : "");
     item.appendChild(title);
     item.appendChild(meta);
     // 省略されたタイトル・パスと正確な更新時刻をツールチップで補う。
