@@ -4,5 +4,5 @@ After=default.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env python3 @REPO@/scripts/health.py
+ExecStart=/usr/bin/env python3 @REPO@/scripts/health.py --strict
 # 失敗すると systemctl --user --failed に出る。ログは journal に残る。
