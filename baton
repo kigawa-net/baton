@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.352"
+VERSION = "0.10.353"
 HOME = Path.home()
 
 
@@ -18858,6 +18858,10 @@ $("usage-badge").onclick = () => openConfig("usage");
 $("offline-wake").onclick = () => {
   if (!state.current) return;
   usageRecord(localStorage, "ui:session-wake");
+  usageRecordServer("ui:session-wake");
+  // 起動は数十秒かかることがある（本番ログで50秒級の読み込みを確認）。
+  // 待っている間、何が起きているかをステータスに出す。
+  setStatus("pod を起動しています…（数十秒かかることがあります）");
   setOfflineWaking(true);
   loadMessages({wake: true, loading: true})
     .catch((error) => fail(error))
