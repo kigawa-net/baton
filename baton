@@ -2170,20 +2170,29 @@ def _sqlite_to_mariadb(db):
 
 
 def mariadb():
-    """MariaDB のキャッシュ。使えない（未設定・pymysql が無い等）ときは None。"""
+    """MariaDB のキャッシュ。使えない（未設定・pymysql が無い等）ときは None。
+
+    pymysql は自動更新が後から配置することがあるので、無いときは少し待って
+    確かめ直す（一度失敗しただけで諦めない）。
+    """
     with _CACHE_LOCK:
-        if _MARIADB_STORE["enabled"] is None:
-            dsn = cache_dsn()
-            store = None
-            if dsn:
-                try:
-                    import pymysql  # noqa: F401 - 有無の確認だけ
-                    store = MariaDBCache(dsn)
-                except ImportError:
-                    pass
-            _MARIADB_STORE["enabled"] = store is not None
-            _MARIADB_STORE["store"] = store
-        return _MARIADB_STORE["store"]
+        if _MARIADB_STORE["store"] is not None:
+            return _MARIADB_STORE["store"]
+        now = time.time()
+        if now < _MARIADB_STORE["at"]:
+            return None
+        dsn = cache_dsn()
+        if not dsn:
+            _MARIADB_STORE["at"] = now + 60
+            return None
+        try:
+            import pymysql  # noqa: F401 - 有無の確認だけ
+        except ImportError:
+            _MARIADB_STORE["at"] = now + 300
+            return None
+        store = MariaDBCache(dsn)
+        _MARIADB_STORE.update(store=store, at=0.0)
+        return store
 
 
 def _close_cache_db():

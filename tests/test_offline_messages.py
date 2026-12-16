@@ -3,12 +3,15 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
+import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))  # 同梱の pymysql を import できるように
 loader = importlib.machinery.SourceFileLoader("baton_offline", str(ROOT / "baton"))
 spec = importlib.util.spec_from_loader("baton_offline", loader)
 baton = importlib.util.module_from_spec(spec)
@@ -57,6 +60,8 @@ class OfflineBase(unittest.TestCase):
         baton.SESSION_BACKEND["ses_a"] = "b"
         baton._INDEX.update(key=None, loaded=False, map={})
         baton._CACHE.update(key=None, sessions={}, projects={})
+        baton._MARIADB_STORE.update(at=0.0, store=None, enabled=None)
+        baton._MARIADB_CONF.update(at=0.0, dsn=None)
         baton._close_cache_db()
 
 
@@ -137,6 +142,24 @@ class DiskCacheTest(OfflineBase):
             self.assertEqual(baton.coldstart_flush_messages("b"), 1)
         got = baton.message_cache_disk_get("ses_a")
         self.assertEqual(got["messages"][0]["content"][0]["text"], "眠る直前の返事")
+
+
+class MariaDBStoreTest(OfflineBase):
+    def test_no_dsn_is_retried_later(self):
+        baton._MARIADB_STORE.update(at=0.0, store=None, enabled=None)
+        with mock.patch.object(baton, "cache_dsn", return_value=None):
+            self.assertIsNone(baton.mariadb())
+        # 接続先が無い間は kubectl を叩き直さない（後で探し直す）。
+        self.assertGreater(baton._MARIADB_STORE["at"], time.time())
+        self.assertIsNone(baton.mariadb())
+
+    def test_store_is_created_once_when_dsn_exists(self):
+        baton._MARIADB_STORE.update(at=0.0, store=None, enabled=None)
+        dsn = {"host": "h", "port": 3306, "database": "d", "user": "u", "password": "p"}
+        with mock.patch.object(baton, "cache_dsn", return_value=dsn):
+            store = baton.mariadb()
+        self.assertIsInstance(store, baton.MariaDBCache)
+        self.assertIs(store, baton.mariadb())
 
 
 class SqliteMigrationTest(OfflineBase):
