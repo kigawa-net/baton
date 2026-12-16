@@ -499,3 +499,23 @@ main()
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TerminalHeaderButtonTest(unittest.TestCase):
+    """利用統計から: ︙メニュー最多はターミナル（4日で17回）→ ヘッダーへ出す。"""
+
+    def test_terminal_is_in_header_actions(self):
+        html = baton.index_html()
+        actions = html[html.index('<div class="actions">'):]
+        actions = actions[:actions.index("</header>")]
+        self.assertIn('id="terminal"', actions)
+        # ︙メニュー（重複 id にならないように）とモデルの隣に置いたことの確認。
+        self.assertIn('id="moremenu"', actions)
+        self.assertLess(actions.index('id="terminal"'),
+                        actions.index('id="moremenu"'))
+
+    def test_terminal_not_in_menuitems(self):
+        html = baton.index_html()
+        menu = html[html.index('class="menuitems"'):]
+        menu = menu[:menu.index("</details>")]
+        self.assertNotIn('id="terminal"', menu)
