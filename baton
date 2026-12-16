@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.342"
+VERSION = "0.10.343"
 HOME = Path.home()
 
 
@@ -12300,6 +12300,11 @@ function renderSessions() {
       item.onclick = () => {
         usageRecord(localStorage, "ui:session-select");
         usageRecordServer("ui:session-select");
+        if (group.id === "__recent") {
+          // 「最新」セクション経由の選択（フラット切替の代替として使われているかの検証用）。
+          usageRecord(localStorage, "ui:recent-select");
+          usageRecordServer("ui:recent-select");
+        }
         state.kbId = session.id;
         selectSession(session.id);
       };
@@ -13760,6 +13765,25 @@ function quoteForReply(text, maxLines, maxChars) {
   const quoted = keep.join("\n");
   return quoted ? quoted + "\n> \n" : "";
 }
+// 発言の全文を入力欄へ入れる（コピー→切替→貼り付けの代わり）。
+function insertIntoComposer(text, button) {
+  const body = String(text || "").trim();
+  if (!body) {
+    setStatus("入れる内容がありません");
+    return false;
+  }
+  const ta = $("text");
+  const cur = ta.value || "";
+  const next = (cur.trim() ? cur.replace(/\s+$/, "") + "\n\n" : "") + body;
+  ta.value = next;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.selectionStart = ta.selectionEnd = next.length;
+    ta.dispatchEvent(new Event("input"));
+  } catch (error) {}
+  setStatus("全文を入力欄に入れました（編集して送れます）");
+  return true;
+}
 function insertQuote(text) {
   const quote = quoteForReply(text);
   if (!quote) return false;
@@ -13776,6 +13800,15 @@ function insertQuote(text) {
   return true;
 }
 // --- /reply quote ---
+// --- message text (shared, testable) ---
+// 発言（質問グループなら全設問を結合）の全文。コピーと入力欄への挿入で共通。
+function messageTextOf(qgroup, message) {
+  return qgroup
+    ? qgroup.map((q) => (q.header ? "【" + q.header + "】\n" : "") + (q.text || "")).join("\n\n")
+    : message.text || "";
+}
+// --- /message text ---
+
 async function copyMessage(text, button) {
   const ok = await copyText(text || "");
   if (!button) {
@@ -14344,12 +14377,25 @@ function renderMessages(messages, opts) {
       when.title = new Date(message.time).toLocaleString("ja-JP");
       head.appendChild(when);
     }
+    const fullText = messageTextOf(qgroup, message);
     const copy = document.createElement("button");
     copy.className = "copybtn";
     copy.textContent = "コピー";
     copy.title = "この発言をコピー";
-    copy.onclick = () => copyMessage(qgroup ? qgroup.map((q) => (q.header ? "【" + q.header + "】\n" : "") + (q.text || "")).join("\n\n") : message.text || "", copy);
+    copy.onclick = () => copyMessage(fullText, copy);
     head.appendChild(copy);
+    // コピー→入力欄への貼り付けが最多ワークフロー（msg-copy の75%が60秒以内に送信）なので、
+    // 全文をそのまま入力欄へ入れる導線を隣に置く。
+    const insert = document.createElement("button");
+    insert.className = "copybtn";
+    insert.textContent = "入力へ";
+    insert.title = "この発言の全文を入力欄に入れる（コピー→貼り付けの代わり）";
+    insert.onclick = () => {
+      usageRecord(localStorage, "ui:msg-insert");
+      usageRecordServer("ui:msg-insert");
+      insertIntoComposer(fullText, insert);
+    };
+    head.appendChild(insert);
     if (message.text && !qgroup) {
       const quote = document.createElement("button");
       quote.className = "copybtn";
@@ -16870,7 +16916,8 @@ const USAGE_LABELS = {
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
-  "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
+  "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
+  "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
   "ui:advance": "「進めて」送信",
   "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:pin": "先頭に固定", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
