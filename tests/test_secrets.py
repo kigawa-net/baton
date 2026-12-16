@@ -53,7 +53,7 @@ class SecretsBackendTest(unittest.TestCase):
     def test_create_get_update_delete(self):
         out = baton.create_secret({"backend": "main", "name": "GITHUB_TOKEN", "value": "abc"})
         self.assertTrue(out["ok"])
-        self.assertEqual(out["podPath"], "/nfs/state/pods/main/secrets/GITHUB_TOKEN")
+        self.assertEqual(out["podPath"], "/data/opencode/state/pods/main/secrets/GITHUB_TOKEN")
         path = self.base / "main" / "secrets" / "GITHUB_TOKEN"
         self.assertTrue(path.is_file())
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
@@ -153,7 +153,7 @@ class SecretRequestTest(unittest.TestCase):
         self.assertEqual(listed["requests"][0]["reason"], "gh 用")
         # 承認するとファイルができ、依頼は消える
         out = baton.approve_secret_request("GITHUB_TOKEN", {"backend": "main", "value": "abc"})
-        self.assertEqual(out["podPath"], "/nfs/state/pods/main/secrets/GITHUB_TOKEN")
+        self.assertEqual(out["podPath"], "/data/opencode/state/pods/main/secrets/GITHUB_TOKEN")
         secret = self.base / "main" / "secrets" / "GITHUB_TOKEN"
         self.assertEqual(secret.read_text(encoding="utf-8"), "abc")
         self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o600)
@@ -283,8 +283,8 @@ class SecretsJsTest(unittest.TestCase):
 function check(name, actual, expected) {
   if (actual !== expected) { console.error(name + " failed: got " + actual); process.exit(1); }
 }
-check("pod-path", secretPodPath("docs", "GITHUB_TOKEN"), "/nfs/state/pods/docs/secrets/GITHUB_TOKEN");
-check("pod-path-main", secretPodPath("main", "A"), "/nfs/state/pods/main/secrets/A");
+check("pod-path", secretPodPath("docs", "GITHUB_TOKEN"), "/data/opencode/state/pods/docs/secrets/GITHUB_TOKEN");
+check("pod-path-main", secretPodPath("main", "A"), "/data/opencode/state/pods/main/secrets/A");
 check("tab-text", secretRequestTabText(0), "シークレット");
 check("tab-text-2", secretRequestTabText(2), "シークレット（2）");
 check("sreq-key", secretRequestKey({backend: "docs", name: "A"}), "docs/A");

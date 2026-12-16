@@ -17,7 +17,7 @@ loader.exec_module(mcp)
 
 
 def pod_env(tmp, short="docs"):
-    """pod 内相当の環境。XDG_STATE_HOME=/nfs/state/pods/<short> を模す。"""
+    """pod 内相当の環境。XDG_STATE_HOME=/data/opencode/state/pods/<short> を模す。"""
     xdg = str(Path(tmp) / "pods" / short)
     return {"HOME": tmp, "XDG_STATE_HOME": xdg, "BATON_POD_PASSWORD_BASE": ""}
 

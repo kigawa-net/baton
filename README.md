@@ -654,6 +654,13 @@ Service の NodePort は自動採番し、読み戻した URL と
 `~/.local/state/opencode/pods/<名前>/opencode/pod.password` で
 `backends.json` へ自動登録します。
 
+- **pod は NFS を使いません（v0.10.321）**。config/state/share は baton が pod の data PVC（`/data/opencode`）へ seed します（源は MariaDB。`BATON_DB_*` 未設定なら main のローカルファイル。ファイルが見えれば DB にも取り込む）。dev は pod ごとの空の RBD（`opencode-backend-<名前>-workspace`、既定 50Gi）で、リポジトリは手動で clone します（CephFS は書込が約1.6MB/s と遅いため使わない）
+- seed は一時 pod（data PVC をマウント）に tar を流し込んで行い、作成時と起動直前（停止中から起動するとき）に実行します。config のうち `bin`（kubectl・gh 等のバイナリ）は opencode-backend イメージへ焼き込み、`node_modules`・`backups` は渡しません。state は `pty`・`step` 等の実行中ファイルを除きます
+- pod のパスワードは baton が生成し、main 側のファイルと pod の state（`/data/opencode/state/pods/<名前>/opencode/pod.password`）の両方に置きます（pod が NFS を見ないため）。既存のファイルがあれば再利用します
+- 起動コマンドは `~/.config/opencode` と `~/.local/state/opencode` を data PVC 内のディレクトリへ symlink してから opencode を起動します（マウントされたディレクトリは触りません）
+- seed 元を DB に取り込むには `baton --import-opencode-assets` を実行します（pod から baton を動かす DB 運用の搬送先）
+- 環境変数で変更可（追加）: `BATON_POD_WORKSPACE_SIZE`（既定 `50Gi`）、`BATON_POD_STORAGE_CLASS`（既定 `rook-ceph-rbd`）
+
 - 設定の「接続先」→「Pod」で一覧（起動状態・replicas・NodePort・登録状況）と起動/停止・削除ができます。削除は既定で PVC を残し、`backends.json` から外します。
 - 環境変数で変更可: `BATON_POD_NAMESPACE`（既定 `kigawa-net-opencode`）、`BATON_KUBECTL`（既定 `kubectl`）、`BATON_KUBECTL_CONTEXT`（既定 `prod`）、`BATON_NODE_HOST`（既定 `192.168.1.242`）、`BATON_POD_PASSWORD_BASE`、`BATON_POD_REF`（既定の複製元 `baton`）。
 - kubectl が無い環境では Pod 欄だけ取得失敗になります（接続先の管理は使えます）。
@@ -689,7 +696,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 
 設定画面の「シークレット」で、接続先（pod）ごとのシークレットをファイルとして記録・管理できます。エージェント用の API キーやトークン等を GUI から入力し、pod 内からファイルとして読みます。
 
-- 保存先は `~/.local/state/opencode/pods/<接続先>/secrets/<名前>`（`BATON_POD_PASSWORD_BASE` で変更可）。pod 内からは `/nfs/state/pods/<接続先>/secrets/<名前>` で読めます（pod は `/nfs/state` を共有マウント）。`main` はこのホスト上の同等パスです
+- 保存先は `~/.local/state/opencode/pods/<接続先>/secrets/<名前>`（`BATON_POD_PASSWORD_BASE` で変更可）。pod 内からは `/data/opencode/state/pods/<接続先>/secrets/<名前>` で読めます（pod 作成・起動時に seed。実行中の pod への追加・変更・削除は baton が kubectl で反映し、停止中の pod は次回起動時に反映）。`main` はこのホスト上の同等パスです
 - ファイルはパーミッション `0600` で保存します。一覧には名前・サイズ・更新時刻だけを出し、値は返しません（一覧取得）。値の表示・コピーは行ごとの操作で取得します
 - 名前は英数・`_.-`（128文字まで）。値は64KBまで。同名の新規作成は拒否し、上書き・リネーム・削除は確認のうえ行います（リネームは GUI の編集欄）
 - エージェントからの登録依頼（MCP の `request_secret`）は「登録リクエスト」として上に出ます。値を入力して「承認して保存」で確定、不要なら「却下」で消せます（v0.10.227）。依頼には名前・理由・依頼時刻だけを保存し、値は含めません。同じ名前を GUI から直接追加したときは、承認待ちの依頼も自動で消えます
@@ -706,7 +713,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 - 値を知らないときは `request_secret`（`name`, `reason?`）で登録を依頼できます。依頼は GUI の「シークレット」に承認待ちとして出て、利用者が値を入れて承認すると保存されます。`list_secret_requests` で承認待ちを確認できます（v0.10.227）。依頼したプロジェクトのディレクトリも記録し、会話のカードは同じプロジェクトのセッションにだけ出ます（v0.10.237）
 - `list_secrets` は承認待ちの依頼も「(承認待ち: 理由)」付きで返し、`get_secret` は承認待ちならその旨を返します。既に登録済みの名前を `request_secret` しても依頼は作らず「既に登録済み」と返します（v0.10.231）
 - `put_secret_from_file`（`name`, `path`, `removeSource?`）はファイルの中身をそのままシークレットとして登録します。値は MCP の応答にも会話にも出さず、GUI の承認も不要です。UTF-8 のテキストのみ・64KB まで。`removeSource: true` なら成功後に元ファイルを削除します（既定は残す。mcp-secrets 0.2.3）
-- `backend` を省略すると実行環境から接続先を自動判定します（pod 内は `XDG_STATE_HOME` が `/nfs/state/pods/<接続先>` なのでその pod。ホストは `main`）
-- このリポジトリの `opencode.json` に登録済みです。他のプロジェクトからも使うときは、設定画面の「MCPサーバー」で `local` / `python3 /home/kigawa/dev/kigawa-net/baton/mcp-secrets` を追加します（グローバルの `~/.config/opencode/opencode.json` に保存され、pod にも共有されます）
-- GUI で入れた値をエージェントに渡さず、名前だけ伝えて `get_secret` で読ませる使い方ができます。pod 内のファイルは `/nfs/state/pods/<接続先>/secrets/<名前>` です
+- `backend` を省略すると実行環境から接続先を自動判定します（pod 内は `XDG_STATE_HOME` が `/data/opencode/state/pods/<接続先>` なのでその pod。ホストは `main`）
+- このリポジトリの `opencode.json` に登録済みです。他のプロジェクトからも使うときは、設定画面の「MCPサーバー」で `local` / `python3 /home/kigawa/dev/kigawa-net/baton/mcp-secrets` を追加します（グローバルの `~/.config/opencode/opencode.json` に保存され、pod にも seed されます。pod 側は workspace に baton リポジトリを clone してから使ってください）
+- GUI で入れた値をエージェントに渡さず、名前だけ伝えて `get_secret` で読ませる使い方ができます。pod 内のファイルは `/data/opencode/state/pods/<接続先>/secrets/<名前>` です
 - 確認: `python3 mcp-secrets --selftest`、テスト: `python3 -m unittest tests.test_mcp_secrets -v`
