@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.317"
+VERSION = "0.10.318"
 HOME = Path.home()
 
 
@@ -11212,6 +11212,13 @@ async function selectSession(id, opts) {
   setChatOpen(true);
   const cached = cachedMessages(state.msgCache, session.id);
   state.current = session;
+  // ファイルパネルはセッションのディレクトリ基準なので、切り替え時に閉じる。
+  // （開いたままにすると、前のセッションのファイルを新しい会話のものに見せてしまう）
+  if (changed && $("filebox").style.display !== "none") {
+    const discard = !fileUI.dirty
+      || confirm("「" + (fileUI.file || "") + "」の未保存の変更を破棄してセッションを切り替えますか？");
+    if (discard) closeFiles({focus: false});
+  }
   state.messageRunning = cached ? !!cached.running : false;
   state.run = cached ? (cached.run || null) : null;
   state.steps = cached && Array.isArray(cached.steps) ? cached.steps : [];
@@ -16723,13 +16730,14 @@ async function toggleFiles() {
     renderFileTree();
   }
 }
-function closeFiles() {
+function closeFiles(opts) {
   $("filebox").style.display = "none";
   $("log").style.display = "";
   $("composerbox").style.display = "";
   fileStatus("");
   applyPendingLogScroll();
-  focusComposer();
+  // セッション切替の途中など、フォーカスを動かしたくない場合は focus:false。
+  if (!opts || opts.focus !== false) focusComposer();
 }
 $("settings").onclick = openConfig;
 // 利用上限バッジは、その詳細（利用状況タブ）を開く。
