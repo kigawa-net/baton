@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.320"
+VERSION = "0.10.321"
 HOME = Path.home()
 
 
@@ -13664,8 +13664,25 @@ async function createSession() {
     document.getElementById("create-dialog").close();
     await loadSessions(true);
     await refreshBackends();
-    await selectSession(data.session.id);
+    // 作成直後は一覧が新しいセッションを返さないことがある（停止中 pod のキャッシュ一覧など）。
+    // そのままだと selectSession が見つけられずに黙って切り替わらないので、
+    // 作成直後のオブジェクトを一覧に入れてから開く。
+    ensureSessionListed(data.session);
+    const opened = await selectSession(data.session.id);
+    if (!opened) {
+      setStatus("作成しましたが開けませんでした（一覧を更新してください）: "
+        + (data.session.title || data.session.id));
+    }
   } catch (error) { fail(error); } finally { unlock(); }
+}
+// 作成直後のセッションを一覧に入れる。selectSession は一覧に無いと黙って false を返すため、
+// 一覧の取得が追いついていないときでも切り替えが失敗しないようにする。
+function ensureSessionListed(item) {
+  if (!item || !item.id) return;
+  if (!(state.allSessions || []).some((s) => s && s.id === item.id)) {
+    state.allSessions = [item].concat(state.allSessions || []);
+  }
+  state.sessions = filterSessionsByQuery(state.allSessions, $("search").value.trim());
 }
 function isMissingDirectoryError(error) {
   return !!(error && /directory が存在しません/.test(error.message || ""));
