@@ -127,6 +127,9 @@ class SeedFilesTest(unittest.TestCase):
             mock.patch.object(baton, "HOME", self.home),
             mock.patch.object(baton, "POD_PASSWORD_BASE",
                               self.home / ".local/state/opencode/pods"),
+            # pod 内では XDG_DATA_HOME=/data/opencode。テストでは一時ディレクトリに向ける。
+            mock.patch.dict("os.environ",
+                            {"XDG_DATA_HOME": str(self.home / "data")}),
             mock.patch.object(baton, "db_enabled", return_value=False),
         ]
         for p in self.patches:
@@ -198,6 +201,11 @@ class SeedFilesTest(unittest.TestCase):
     def test_missing_everywhere_is_empty(self):
         self.assertEqual(baton.seed_config_files(), [])
         self.assertIsNone(baton.seed_auth_file())
+
+    def test_auth_file_from_xdg_data_home(self):
+        # pod 内のように XDG_DATA_HOME が /data/opencode のときはそこから読む。
+        self._write("data/opencode/auth.json", b"authdata")
+        self.assertEqual(baton.seed_auth_file(), b"authdata")
 
 
 class SeedTarTest(unittest.TestCase):

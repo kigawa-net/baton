@@ -1039,7 +1039,8 @@ def _safe_asset_local(path):
     """DB の path に対応する main ホスト上のファイル。対象外なら None。"""
     path = str(path or "")
     if path == ASSET_SHARE_PATH:
-        return HOME / ".local/share/opencode/auth.json"
+        # pod 内では XDG_DATA_HOME（/data/opencode）が正、ホストでは既定値。
+        return _xdg_base("XDG_DATA_HOME", ".local/share") / "opencode/auth.json"
     if path.startswith(ASSET_CONFIG_PREFIX):
         rel = path[len(ASSET_CONFIG_PREFIX):]
         parts = [p for p in rel.split("/") if p not in ("", ".", "..")]
