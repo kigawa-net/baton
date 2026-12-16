@@ -47,6 +47,9 @@ class OfflineBase(unittest.TestCase):
             mock.patch.object(baton, "CONFIG_DIR", self.cfgdir),
             mock.patch.object(baton, "CACHE_DB_FILE", self.db),
             mock.patch.object(baton, "load_config", return_value={}),
+            # kubectl が使える環境では Secret から本物の接続先が取れてしまうので、
+            # テストは必ず SQLite/メモリに落とす。
+            mock.patch.object(baton, "cache_dsn", return_value=None),
         ]
         for p in patches:
             p.start()

@@ -33,6 +33,7 @@ class ColdBase(unittest.TestCase):
         self.patches = [
             mock.patch.object(baton, "BACKENDS_FILE", self.backends),
             mock.patch.object(baton, "load_config", return_value={}),
+            mock.patch.object(baton, "cache_dsn", return_value=None),
         ]
         for p in self.patches:
             p.start()
@@ -43,10 +44,13 @@ class ColdBase(unittest.TestCase):
         baton.COLDSTART["last"].clear()
         baton.COLDSTART["inflight"].clear()
         baton.COLDSTART["waking"].clear()
+        baton.TERMINALS_OPEN["count"].clear()
         baton._COLDSTART_CONF.update(at=0.0, value=None)
         baton.wake_context(False)
         baton._CACHE.update(key=None, sessions={}, projects={})
         baton._INDEX.update(key=None, loaded=False, map={})
+        baton._MARIADB_STORE.update(at=0.0, store=None, enabled=None)
+        baton._MARIADB_CONF.update(at=0.0, dsn=None)
         baton._MSG_DISK["seen"].clear()
         baton._MSG_DISK["pending"].clear()
         baton._MSG_DISK["pruned"] = 0.0
@@ -268,6 +272,68 @@ class IdleTest(ColdBase):
             self.assertEqual(baton.coldstart_idle_tick(now=60 * 60 * 24), [])
         scale.assert_not_called()
         self.assertTrue(baton.coldstart_asleep("b"))
+
+    def test_keeps_terminal_sessions(self):
+        # ターミナルを開いている間は、シェルごと消えるので止めない。
+        baton.COLDSTART["last"]["b"] = 100
+        baton.terminal_session_note("b", 1)
+        self.addCleanup(baton.terminal_session_note, "b", -1)
+        with mock.patch.object(baton, "kubectl_run",
+                               return_value=json.dumps({"items": [self.DEPLOY]})), \
+                mock.patch.object(baton, "coldstart_busy", return_value=False), \
+                mock.patch.object(baton, "coldstart_pending_question", return_value=False), \
+                mock.patch.object(baton, "kubectl_scale") as scale:
+            self.assertEqual(baton.coldstart_idle_tick(now=100 + 60 * 60), [])
+        scale.assert_not_called()
+
+
+class BusyGuardTest(ColdBase):
+    """実行中か分からないときは止めない（止め損ねる方が安い）。"""
+
+    DEPLOY = {"metadata": {"name": "opencode-backend-b"},
+              "spec": {"replicas": 1}}
+
+    def _tick(self, fake, now):
+        baton.COLDSTART["last"]["b"] = 100
+        with mock.patch.object(baton, "kubectl_run",
+                               return_value=json.dumps({"items": [self.DEPLOY]})), \
+                mock.patch.object(baton, "_oc_request_to", side_effect=fake), \
+                mock.patch.object(baton, "kubectl_scale") as scale:
+            stopped = baton.coldstart_idle_tick(now=now)
+        scale.assert_not_called()
+        return stopped
+
+    def test_busy_check_failure_does_not_stop(self):
+        def fake(conn, method, path, body=None, timeout=1):
+            raise baton.RelayError("timeout", 504)
+        with mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertTrue(baton.coldstart_busy("b"))
+        self.assertEqual(self._tick(fake, 100 + 60 * 60), [])
+
+    def test_unexpected_active_shape_does_not_stop(self):
+        def fake(conn, method, path, body=None, timeout=1):
+            return {"data": ["not-a-dict"]}
+        with mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertTrue(baton.coldstart_busy("b"))
+        self.assertEqual(self._tick(fake, 100 + 60 * 60), [])
+
+    def test_pending_question_check_failure_keeps_alive(self):
+        def fake(conn, method, path, body=None, timeout=1):
+            raise baton.RelayError("down", 503)
+        with mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertTrue(baton.coldstart_pending_question("b"))
+        self.assertEqual(self._tick(fake, 100 + 60 * 60), [])
+
+    def test_terminal_note_counts(self):
+        self.assertEqual(baton.terminal_sessions_open("x"), 0)
+        baton.terminal_session_note("x", 1)
+        baton.terminal_session_note("x", 1)
+        self.assertEqual(baton.terminal_sessions_open("x"), 2)
+        baton.terminal_session_note("x", -2)
+        self.assertEqual(baton.terminal_sessions_open("x"), 0)
+        baton.terminal_session_note("x", -1)  # マイナスにはしない
+        self.assertEqual(baton.terminal_sessions_open("x"), 0)
+        self.assertEqual(baton.terminal_sessions_open(""), 0)  # main は常に 0
 
 
 class PendingQuestionTest(ColdBase):

@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.332"
+VERSION = "0.10.334"
 HOME = Path.home()
 
 
@@ -2050,16 +2050,28 @@ def coldstart_wake_directory(directory):
 
 
 def coldstart_busy(name):
-    """その pod で実行中のセッションがあるか。"""
+    """その pod で実行中のセッションがあるか。
+
+    確認に失敗したとき（タイムアウト・接続エラー・応答の異常）は安全側で
+    True（止めない）。誤って止めると実行中の処理ごと消えるため、止め損ねる
+    （次の tick でもう一度確認する）方が安い。
+    """
     cfg = load_backends()
     if not cfg or name not in cfg["backends"]:
         return False
     try:
         data = _oc_request_to(backend_conn(cfg["backends"][name]), "GET",
                               "/api/session/active", None, 8)
-    except RelayError:
-        return False
+    except (RelayError, OSError) as error:
+        print(f"baton coldstart: {name} の実行中確認に失敗したので止めません: {error}",
+              file=sys.stderr)
+        return True
     active = (data or {}).get("data") if isinstance(data, dict) else None
+    if not isinstance(active, dict):
+        # 応答の形が想定外のときも、実行中か分からないので止めない。
+        print(f"baton coldstart: {name} の実行中の応答が読めないので止めません",
+              file=sys.stderr)
+        return True
     return bool(active)
 
 
@@ -2077,8 +2089,11 @@ def coldstart_pending_question(name, sessions=5, per_session=4):
             conn, "GET",
             "/api/session?limit=%d&order=desc&archived=false" % sessions,
             None, 10) or {}).get("data") or []
-    except RelayError:
-        return False
+    except RelayError as error:
+        # 一覧が取れないと質問の有無も分からない。安全側で止めない。
+        print(f"baton coldstart: {name} の質問の確認に失敗したので止めません: {error}",
+              file=sys.stderr)
+        return True
     for session in listing:
         sid = session.get("id") if isinstance(session, dict) else None
         if not sid:
@@ -2184,8 +2199,17 @@ def coldstart_idle_tick(now=None):
         if coldstart_busy(name):
             coldstart_mark(name)
             continue
+        if terminal_sessions_open(name):
+            # ターミナルを開いている間は止めない（シェルも一緒に消える）。
+            coldstart_mark(name)
+            continue
         if coldstart_pending_question(name):
             # 質問への回答待ちは、止めると回答できなくなる。もうしばらく起こしておく。
+            coldstart_mark(name)
+            continue
+        # 停止の直前にもう一度確かめる（確認と停止の間に処理が始まることがある）。
+        if (coldstart_inflight(name) or coldstart_waking(name) or coldstart_busy(name)
+                or terminal_sessions_open(name)):
             coldstart_mark(name)
             continue
         # 停止する直前に、その pod の会話を取り直して DB へ残す。
@@ -2304,11 +2328,22 @@ def cache_dsn():
 
     baton.json の `cache` → 環境変数 → k8s Secret `baton-cache`（kubectl で読む）の順。
     見つからないときは1分待ってから探す（kubectl は重い）。
+
+    backends.json に接続先が無い（pod を管理しない構成・テスト）ときは探さない。
+    キャッシュは pod を止めるためのものなので、そういう構成では意味がなく、
+    テストが本物の DB を読み書きしてしまうのを避けるためでもある。
     """
     now = time.time()
     if _MARIADB_CONF["dsn"] is not None:
         return _MARIADB_CONF["dsn"]
     if now < _MARIADB_CONF["at"]:
+        return None
+    try:
+        backends = load_backends()
+    except RelayError:
+        backends = None
+    if backends is None or not _cache_db_enabled():
+        _MARIADB_CONF["at"] = now + 60
         return None
     try:
         conf = load_config()
@@ -8222,6 +8257,28 @@ WS_MAX_FRAME = 1 << 20
 WS_MAX_OUT = 32768
 TERMINAL_MAX_SESSIONS = 4
 TERMINAL_SEM = threading.Semaphore(TERMINAL_MAX_SESSIONS)
+# 接続先（backend）ごとに開いているターミナルの数。開いている間はその pod を
+# 止めない（シェルもそこで動いている処理も一緒に消えるため）。
+TERMINALS_OPEN = {"count": {}}
+_TERMINAL_LOCK = threading.Lock()
+
+
+def terminal_sessions_open(name):
+    """その backend で開いているターミナルの数。"""
+    with _TERMINAL_LOCK:
+        return int(TERMINALS_OPEN["count"].get(str(name or ""), 0))
+
+
+def terminal_session_note(name, delta):
+    """ターミナルの開閉を覚える（閉じたら 0 に戻す）。"""
+    with _TERMINAL_LOCK:
+        key = str(name or "main")
+        value = TERMINALS_OPEN["count"].get(key, 0) + delta
+        if value <= 0:
+            TERMINALS_OPEN["count"].pop(key, None)
+        else:
+            TERMINALS_OPEN["count"][key] = value
+
 
 WS_CLOSE_NORMAL = 1000
 WS_CLOSE_PROTO = 1002
@@ -14078,7 +14135,9 @@ function renderMessages(messages, opts) {
   const sig = messagesSig(messages, active, state.messageLimit)
     + "|sreq:" + sreqs
       .map((r) => secretRequestKey(r) + "@" + (r.requestedAt || 0) + ":" + (r.reason || ""))
-      .join("|");
+      .join("|")
+    // 空の会話に作業ディレクトリを出しているため、移動で変わったら描き直す。
+    + "|dir:" + ((state.current && state.current.directory) || "");
   const contentSig = messagesContentSig(messages);
   const stateOnly = state.messagesContentSig === contentSig;
   state.messagesContentSig = contentSig;
@@ -14367,6 +14426,14 @@ function renderAttachments(box, message) {
         const text = document.createElement("div");
         text.textContent = "まだ発言がありません。下の入力欄から送信してください。";
         el.appendChild(text);
+        const dir = (state.current && state.current.directory) || "";
+        if (dir) {
+          const note = document.createElement("div");
+          note.className = "muted";
+          note.textContent = "作業ディレクトリ: " + dir;
+          note.title = "このセッションのディレクトリ（/run もここが基準になります）";
+          el.appendChild(note);
+        }
       } else if (item.key.startsWith("__sreq:")) {
         el = buildSecretRequestMessage(item.request);
       } else {
@@ -21830,6 +21897,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             self.close_connection = True
             return
+        terminal_session_note(backend, 1)
         try:
             self.request.sendall(handshake)
             cols = clamp_int((qs.get("cols") or ["80"])[0], 80, 10, 300)
@@ -21838,6 +21906,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001
             print(f"baton terminal: {error}", file=sys.stderr)
         finally:
+            terminal_session_note(backend, -1)
             TERMINAL_SEM.release()
             self.close_connection = True
 
