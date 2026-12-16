@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.316"
+VERSION = "0.10.317"
 HOME = Path.home()
 
 
@@ -11015,6 +11015,9 @@ function updateHeader() {
   for (const id of buttons) $(id).disabled = false;
   $("inbox").textContent = "送信待ち" + (state.inboxCount ? " (" + state.inboxCount + ")" : "");
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
+  $("archive").title = session.archived
+    ? "アーカイブを解除して一覧に戻す"
+    : "アーカイブして一覧から隠す（「アーカイブ含む」で表示できます）";
   $("pin").textContent = isPinned(session.id) ? "固定を解除" : "先頭に固定";
   $("pin").title = isPinned(session.id)
     ? "プロジェクト内の先頭に固定するのをやめる"
@@ -13814,8 +13817,11 @@ async function toggleArchive() {
   if (archived && active && !confirm("実行中です。アーカイブしますか？（実行は続きます）")) return;
   try {
     await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({archived})});
+    // 一覧から消える条件（「アーカイブ含む」がオフ）のときは、どこへ行ったかを伝える。
+    const hidden = archived && !$("archived").checked;
     const note = archived
-      ? (active ? "アーカイブしました（実行は継続中）" : "アーカイブしました")
+      ? "アーカイブしました" + (active ? "（実行は継続中）" : "")
+        + (hidden ? "。一覧から隠れます（「アーカイブ含む」で表示）" : "")
       : "復元しました";
     setStatus(note);
     setListStatus(note);
