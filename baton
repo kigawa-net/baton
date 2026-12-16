@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.343"
+VERSION = "0.10.344"
 HOME = Path.home()
 
 
@@ -15265,8 +15265,16 @@ function updateNewBackendNote() {
 function openCreateModal(dir) {
   // 第1引数のディレクトリ（プロジェクトの「＋」などから）を優先する。
   const preset = moveNormalize(dir || "");
-  if (preset) $("new-dir").value = preset;
-  else if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || "";
+  if (preset) {
+    $("new-dir").value = preset;
+  } else {
+    // 明示が無いときは「今開いているセッションのプロジェクト」を既定にする。
+    // 作成の75%は作業直後（send/選択の直後）なので、前回の入力値より今のプロジェクトが
+    // 既定として適切。ディレクトリ欄が modal 内に見えるので誤配置もしにくい。
+    const curDir = moveNormalize((state.current && state.current.directory) || "");
+    if (curDir) $("new-dir").value = curDir;
+    else if (!$("new-dir").value) $("new-dir").value = localStorage.getItem("baton-dir") || "";
+  }
   $("new-title").value = "";
   syncNewProjectOptions();
   const start = moveNormalize($("new-dir").value) || newDefaultDir();
@@ -16915,7 +16923,7 @@ const USAGE_LABELS = {
   "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
-  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
+  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
@@ -20464,6 +20472,8 @@ $("flat").addEventListener("change", () => {
 });
 $("running").addEventListener("change", () => {
   setRunningOnly($("running").checked);
+  usageRecord(localStorage, "ui:run-filter");
+  usageRecordServer("ui:run-filter");
   renderSessions();
 });
 $("unread").addEventListener("change", () => {

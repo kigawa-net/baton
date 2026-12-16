@@ -23,7 +23,7 @@ class ProjectAddButtonWiringTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
 class OpenCreateModalPresetTest(unittest.TestCase):
-    def _run(self, calls, stored=""):
+    def _run(self, calls, stored="", current=None):
         body = SOURCE[SOURCE.index(START):SOURCE.index(END)]
         script = r'''
 const els = {};
@@ -44,6 +44,7 @@ const loaded = [];
 function loadNewDir(dir) { loaded.push(dir); }
 const newUI = { dir: "", seq: 0 };
 const localStorage = { getItem(key) { return key === "baton-dir" ? STORED : null; } };
+const state = { current: CURRENT };
 const document = { getElementById(id) { return mk(id); } };
 function setTimeout(fn) { fn(); }
 const answer = [];
@@ -52,6 +53,9 @@ const answer = [];
 console.log(JSON.stringify(answer));
 '''
         script = script.replace('STORED', '"' + stored + '"')
+        cur = ("null" if current is None
+               else '{ directory: "' + current + '" }')
+        script = script.replace('CURRENT', cur)
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         import json
@@ -61,13 +65,25 @@ console.log(JSON.stringify(answer));
         out = self._run("openCreateModal('/repo/proj'); answer.push($('new-dir').value, newUI.dir, $('new-title').focused);", "/old")
         self.assertEqual(out, ["/repo/proj", "/repo/proj", True])
 
-    def test_no_argument_keeps_stored_dir(self):
+    def test_no_argument_uses_current_session_dir(self):
+        # 明示が無いときは「今開いているセッションのプロジェクト」を既定にする
+        # （作成の75%は send/選択の直後。前回の入力値より今のプロジェクトが適切）。
+        out = self._run("openCreateModal(); answer.push($('new-dir').value);", "/old", current="/cur")
+        self.assertEqual(out, ["/cur"])
+
+    def test_no_argument_falls_back_to_stored_dir(self):
+        # セッションを開いていないときは従来どおり保存値（既定ディレクトリ）。
         out = self._run("openCreateModal(); answer.push($('new-dir').value);", "/old")
         self.assertEqual(out, ["/old"])
 
-    def test_empty_argument_keeps_existing_value(self):
-        out = self._run("openCreateModal('/first'); openCreateModal(''); answer.push($('new-dir').value);", "/old")
-        self.assertEqual(out, ["/first"])
+    def test_empty_argument_follows_current_session(self):
+        # 引数なしと空文字は同じ（プロジェクトの「＋」だけが明示プリセット）。
+        out = self._run("openCreateModal('/first'); openCreateModal(''); answer.push($('new-dir').value);", "/old", current="/cur")
+        self.assertEqual(out, ["/cur"])
+
+    def test_explicit_preset_wins_over_current(self):
+        out = self._run("openCreateModal('/repo/proj'); answer.push($('new-dir').value);", "/old", current="/cur")
+        self.assertEqual(out, ["/repo/proj"])
 
 
 if __name__ == "__main__":
