@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.321"
+VERSION = "0.10.322"
 HOME = Path.home()
 
 
@@ -3931,6 +3931,26 @@ def make_dirs(root, rel):
 SESSION_MAX_PAGES = 10
 MESSAGE_MAX_PAGES = 30
 MESSAGE_ALL_MAX = 3000
+# OpenCode の 1 ページあたりの上限。これを超えると 400 になる
+# （opencode 2.3.0 で limit=200 は 200、201 以上は
+#  "Expected a value less than or equal to 200" で 400 を実測）。
+# 従来は 100 までしか叩かないので、全件取得のページ数が倍になっていた
+# （3000件なら 30 ページ → 15 ページ。1ページごとの往復が減る）。
+MESSAGE_PAGE_MAX = 200
+# limit の受け付けが狭い OpenCode（古い版）が 400 を返したときの引き下げ先。
+MESSAGE_PAGE_FLOOR = 100
+_MESSAGE_PAGE_LIMIT = {"value": MESSAGE_PAGE_MAX}
+
+
+def message_page_max():
+    """いま使ってよい 1 ページあたりの件数。"""
+    return _MESSAGE_PAGE_LIMIT["value"]
+
+
+def shrink_message_page_limit():
+    """limit を狭くしか受け付けない OpenCode を受けたら、以降は小さいページで取る。"""
+    if _MESSAGE_PAGE_LIMIT["value"] > MESSAGE_PAGE_FLOOR:
+        _MESSAGE_PAGE_LIMIT["value"] = MESSAGE_PAGE_FLOOR
 
 # --- message cache ---
 # /messages は開いている間ずっと呼ばれる。毎回全履歴（数百件×十数ページ）を
@@ -4186,10 +4206,23 @@ def fetch_session_messages(session_id, limit):
       新しい分を先頭に足して残りはキャッシュを使う。
     - 先頭ページが丸ごと未知（巻き戻し・再生成など）なら全件取り直す。
     """
-    params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
-    data = oc_request(
-        "GET", f"/api/session/{session_id}/message?" + params, timeout=30
-    )
+    limit = min(limit, message_page_max())
+    try:
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?"
+            + urllib.parse.urlencode({"limit": str(limit), "order": "desc"}), timeout=30
+        )
+    except RelayError as error:
+        # limit の上限が狭い OpenCode（古い版）は 400 で返してくる。
+        # 一度受けたら以降は引き下げた値で叩き、読み込み不能にはしない。
+        if getattr(error, "status", 0) != 400 or message_page_max() <= MESSAGE_PAGE_FLOOR:
+            raise
+        shrink_message_page_limit()
+        limit = message_page_max()
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?"
+            + urllib.parse.urlencode({"limit": str(limit), "order": "desc"}), timeout=30
+        )
     head = list((data or {}).get("data") or [])
     if not head:
         return message_cache_put(session_id, [])
@@ -20826,7 +20859,7 @@ class Handler(BaseHTTPRequestHandler):
         session_id = (query.get("sessionID") or [""])[0]
         if not SESSION_RE.match(session_id):
             raise RelayError("sessionID が不正です。", 400)
-        limit = int_param(query, "limit", 20, 1, 100)
+        limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
         offline = False
         cached_at = None
