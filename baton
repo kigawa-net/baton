@@ -892,8 +892,9 @@ ASSET_SHARE_PATH = "share/auth.json"
 # ASSET_MAX_FILE で除外され、opencode-backend イメージのものが使われる
 # （小さいスクリプト＝shellwrap 等は seed する）。
 ASSET_CONFIG_SKIP = {"node_modules", "backups", ".git", "opt"}
-# state のうち seed しないもの: 実行中の一時物（PTY・ステップ履歴など）。
-ASSET_STATE_SKIP = {"pty", "step", "tui", "locks"}
+# state のうち seed しないもの: 実行中の一時物（PTY・TUI・ロック）。
+# step（step-ca クライアントの CA 設定）は forgejo の SSH 証明書更新に必要なので渡す。
+ASSET_STATE_SKIP = {"pty", "tui", "locks"}
 ASSET_MAX_FILE = 15 * 1024 * 1024  # MariaDB MEDIUMBLOB(16MB) の安全側
 _DB = {"conn": None, "schema": False, "lock": threading.RLock()}
 
