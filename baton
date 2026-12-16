@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.322"
+VERSION = "0.10.323"
 HOME = Path.home()
 
 
@@ -9251,6 +9251,7 @@ INDEX_HTML = r"""<!doctype html>
   <input id="quick-input" placeholder="タイトル・パスで絞り込み" autocomplete="off">
   <div id="quick-list"></div>
   <div class="schedrow">
+    <span class="muted">↑↓ 移動 · Enter 開く · Esc 閉じる</span>
     <button id="quick-close" class="secondary">閉じる</button>
   </div>
 </dialog>
