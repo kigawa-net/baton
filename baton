@@ -938,7 +938,15 @@ def _db_conn():
         try:
             import pymysql
         except ImportError:
-            raise RelayError("PyMySQL がありません（DB モードに必要です）。", 503)
+            # install.sh / 自動更新が実行ディレクトリへ置くまでの間は、
+            # 自動更新が pull するリポジトリの中の同梱分を使う（mariadb() と同じ）。
+            repo = str(UPDATE_STATE.get("repo") or (HOME / "dev/kigawa-net/baton"))
+            if repo not in sys.path:
+                sys.path.insert(0, repo)
+            try:
+                import pymysql
+            except ImportError:
+                raise RelayError("PyMySQL がありません（DB モードに必要です）。", 503)
         try:
             conn = pymysql.connect(**settings)
             _db_schema(conn)

@@ -400,6 +400,122 @@ class ColdstartSeedTest(unittest.TestCase):
         self.assertEqual(res["notes"], ["warn"])
 
 
+class AssetDbTest(unittest.TestCase):
+    """opencode_assets の DB 層（実 DB は使わず接続を偽物にする）。"""
+
+    class FakeCursor:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            self.conn.calls.append((" ".join(sql.split()), params))
+            s = " ".join(sql.split())
+            if s.startswith("CREATE TABLE"):
+                self.conn.row = None
+            elif s.startswith("SELECT data"):
+                value = self.conn.rows.get(params[0])
+                self.conn.row = None if value is None else (value,)
+            elif s.startswith("SELECT path"):
+                prefix = params[0]
+                limit = params[1] if len(params) > 1 else None
+                paths = sorted(p for p in self.conn.rows if p.startswith(
+                    prefix[:-1] if prefix.endswith("%") else prefix))
+                if limit:
+                    paths = paths[:int(limit)]
+                self.conn.allrows = [(p,) for p in paths]
+            elif s.startswith("INSERT"):
+                self.conn.rows[params[0]] = params[1]
+                self.conn.row = None
+            elif s.startswith("DELETE"):
+                self.conn.rows.pop(params[0], None)
+                self.conn.row = None
+            else:
+                raise AssertionError(f"unexpected SQL: {sql}")
+
+        def executemany(self, sql, items):
+            self.conn.calls.append((" ".join(sql.split()), items))
+            for path, data in items:
+                self.conn.rows[path] = data
+
+        def fetchone(self):
+            return self.conn.row
+
+        def fetchall(self):
+            return self.conn.allrows
+
+    class FakeConn:
+        def __init__(self):
+            self.rows = {}
+            self.calls = []
+            self.row = None
+            self.allrows = []
+
+        def cursor(self):
+            return AssetDbTest.FakeCursor(self)
+
+        def ping(self, reconnect=True):
+            pass
+
+        def close(self):
+            pass
+
+    def setUp(self):
+        self.conn = self.FakeConn()
+        self.patch = mock.patch.object(baton, "_DB",
+                                       {"conn": self.conn, "schema": False,
+                                        "lock": __import__("threading").RLock()})
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+
+    def test_put_get_roundtrip(self):
+        baton.asset_put("config/a.json", b"{}")
+        self.assertEqual(baton.asset_get("config/a.json"), b"{}")
+        self.assertIsNone(baton.asset_get("config/none.json"))
+        sqls = [c[0] for c in self.conn.calls]
+        self.assertTrue(any(s.startswith("INSERT INTO opencode_assets")
+                            for s in sqls))
+        self.assertTrue(any(s.startswith("SELECT data FROM opencode_assets")
+                            for s in sqls))
+
+    def test_put_many_and_list(self):
+        baton.asset_put_many([("state/pods/docs/secrets/A", b"a"),
+                              ("state/pods/docs/secrets/B", b"b"),
+                              ("config/x.json", b"x")])
+        self.assertEqual(baton.asset_get("state/pods/docs/secrets/A"), b"a")
+        listed = baton.asset_list("state/pods/docs/")
+        self.assertEqual(listed, ["state/pods/docs/secrets/A",
+                                  "state/pods/docs/secrets/B"])
+        self.assertEqual(baton.asset_list("state/pods/docs/", limit=1),
+                         ["state/pods/docs/secrets/A"])
+
+    def test_schema_creates_asset_table(self):
+        baton._db_schema(self.conn)
+        created = [c[0] for c in self.conn.calls
+                   if c[0].startswith("CREATE TABLE")]
+        self.assertEqual(len(created), 1)
+        self.assertIn("opencode_assets", created[0])
+        self.assertIn("MEDIUMBLOB", created[0])
+        # 2回目は作らない。
+        baton._db_schema(self.conn)
+        self.assertEqual(len([c for c in self.conn.calls
+                              if c[0].startswith("CREATE TABLE")]), 1)
+
+    def test_no_settings_is_503(self):
+        with mock.patch.object(baton, "_DB",
+                               {"conn": None, "schema": False,
+                                "lock": __import__("threading").RLock()}), \
+                mock.patch.object(baton, "db_settings", return_value=None):
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton._db_conn()
+        self.assertEqual(ctx.exception.status, 503)
+
+
 class SourceWiringTest(unittest.TestCase):
     def test_no_nfs_in_pod_template(self):
         self.assertNotIn('"nfs"', json.dumps(baton._pod_template_spec("docs")))
