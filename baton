@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.313"
+VERSION = "0.10.314"
 HOME = Path.home()
 
 
@@ -16689,7 +16689,10 @@ async function deleteFile() {
     await api("/file?path=" + encodeURIComponent(fileUI.file) + fileDirParam(), { method: "DELETE" });
     fileStatus(fileUI.file + " を削除しました");
     fileUI.file = null;
+    fileUI.dirty = false;
     $("filetext").value = "";
+    syncFileSave();
+    syncFilePreviewButton();
     await renderFileTree();
   } catch (error) {
     fileStatus("失敗: " + error.message);

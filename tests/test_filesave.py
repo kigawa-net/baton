@@ -15,6 +15,13 @@ class FileSaveStateTest(unittest.TestCase):
         self.assertIn("btn.disabled = !can;", block)
         self.assertIn("const can = !!fileUI.file && !!fileUI.dirty && !previewing;", block)
 
+    def test_delete_resets_buttons(self):
+        idx = SOURCE.index("async function deleteFile()")
+        block = SOURCE[idx:idx + 900]
+        self.assertIn("fileUI.dirty = false;", block)
+        self.assertIn("syncFileSave();", block)
+        self.assertIn("syncFilePreviewButton();", block)
+
     def test_sync_called_on_edit_open_save(self):
         idx = SOURCE.index('$("filetext").addEventListener("input"')
         self.assertIn("syncFileSave();", SOURCE[idx:idx + 300])
