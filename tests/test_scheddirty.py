@@ -12,10 +12,22 @@ class SchedDirtyTest(unittest.TestCase):
 
     def test_dirty_tracks_form(self):
         self.assertIn("const schedState = { items: [], editing: null, saved: null };", SOURCE)
-        self.assertIn("function syncSchedDirty()", SOURCE)
-        idx = SOURCE.index("function syncSchedDirty()")
+        self.assertIn("function schedFormDirty()", SOURCE)
+        idx = SOURCE.index("function schedFormDirty()")
         block = SOURCE[idx:idx + 500]
         self.assertIn("JSON.stringify(schedFormValue()) !== schedState.saved", block)
+        self.assertIn("function syncSchedDirty()", SOURCE)
+
+    def test_discard_confirmation(self):
+        # 未保存のまま別の予約へ移る・閉じるときは確認する。
+        self.assertIn("function confirmDiscardSchedEdit(action)", SOURCE)
+        idx = SOURCE.index("function editSchedule(id)")
+        block = SOURCE[idx:idx + 500]
+        self.assertIn('if (!confirmDiscardSchedEdit("破棄して移動しますか？")) return;', block)
+        idx = SOURCE.index('$("sched-close").onclick')
+        block = SOURCE[idx:idx + 300]
+        self.assertIn('confirmDiscardSchedEdit("破棄して閉じますか？")', block)
+        self.assertIn("clearSchedForm();", block)
 
     def test_snapshot_on_edit_and_save(self):
         idx = SOURCE.index("function editSchedule(id)")

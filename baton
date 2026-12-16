@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.306"
+VERSION = "0.10.307"
 HOME = Path.home()
 
 
@@ -14195,16 +14195,27 @@ function schedFormValue() {
   delete body.title;
   return body;
 }
+function schedFormDirty() {
+  return !!schedState.editing && schedState.saved !== null
+    && JSON.stringify(schedFormValue()) !== schedState.saved;
+}
 function syncSchedDirty() {
   const el = $("sched-dirty");
   if (!el) return;
-  const dirty = !!schedState.editing && schedState.saved !== null
-    && JSON.stringify(schedFormValue()) !== schedState.saved;
-  el.style.display = dirty ? "" : "none";
+  el.style.display = schedFormDirty() ? "" : "none";
+}
+// 未保存の変更があるまま別の予約へ移ったり閉じたりするときの確認。
+function confirmDiscardSchedEdit(action) {
+  if (!schedFormDirty()) return true;
+  const prev = schedState.items.find((s) => s.id === schedState.editing);
+  const name = (prev && prev.name) || "編集中の予約";
+  return confirm("定期送信「" + name + "」に未保存の変更があります。" + (action || "破棄しますか？"));
 }
 function editSchedule(id) {
   const item = schedState.items.find((s) => s.id === id);
   if (!item) return;
+  if (schedState.editing === id) return;
+  if (!confirmDiscardSchedEdit("破棄して移動しますか？")) return;
   schedState.editing = id;
   $("sched-name").value = item.name || "";
   const mode = schedModeOf(item);
@@ -14252,6 +14263,7 @@ async function gotoScheduleTarget(sessionID) {
     schedStatus("一覧に無いため開けません（検索条件を確認してください）");
     return;
   }
+  if (!confirmDiscardSchedEdit("破棄して移動しますか？")) return;
   clearSchedForm();
   await selectSession(sessionID, {reveal: true});
   document.querySelector("main").scrollIntoView();
@@ -18245,7 +18257,10 @@ $("sched-save").onclick = saveSchedule;
 $("upd-check").onclick = checkUpdate;
 $("sched-del").onclick = deleteSchedule;
 $("sched-run").onclick = runScheduleNow;
-$("sched-close").onclick = clearSchedForm;
+$("sched-close").onclick = () => {
+  if (!confirmDiscardSchedEdit("破棄して閉じますか？")) return;
+  clearSchedForm();
+};
 $("sched-preset").addEventListener("change", () => {
   if ($("sched-preset").value) $("sched-cron").value = $("sched-preset").value;
 });
