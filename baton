@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.315"
+VERSION = "0.10.316"
 HOME = Path.home()
 
 
@@ -18781,12 +18781,23 @@ function clearListFilters(focusSearch) {
     try { $("search").focus({ preventScroll: true }); } catch (error) {}
   }
 }
+// 検索語だけを消す（未読・実行中などの絞り込みは残す）。
+function clearSearchText(focusSearch) {
+  try { $("search").value = ""; } catch (error) {}
+  const clearBtn = $("search-clear");
+  if (clearBtn && clearBtn.style) clearBtn.style.display = "none";
+  state.sessionsSig = null;
+  applySessionSearch();
+  if (focusSearch) {
+    try { $("search").focus({ preventScroll: true }); } catch (error) {}
+  }
+}
 // 消したあとすぐ打ち直せるよう、検索欄へフォーカスを戻す。
-$("search-clear").onclick = () => clearListFilters(true);
+$("search-clear").onclick = () => clearSearchText(true);
 $("search").addEventListener("keydown", (event) => {
   if (event.key === "Escape" && $("search").value) {
     event.preventDefault();
-    clearListFilters(false);
+    clearSearchText(false);
   } else if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
     // 検索したらすぐ開ける。表示中の先頭（未読・選択肢つきが上）を開く。
     const row = document.querySelector('#sessions [data-key^="s:"] > button.session');
