@@ -470,3 +470,51 @@ class GhShareTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PodSyncImageTest(unittest.TestCase):
+    """pod_sync_image: project deployment の image を base に追従する。"""
+
+    @staticmethod
+    def _deploy(name, image):
+        d = json.loads(json.dumps(DEPLOY_FIXTURE))
+        d["metadata"]["name"] = name
+        d["spec"]["template"]["spec"]["containers"][0]["image"] = image
+        return d
+
+    def test_noop_when_same_image(self):
+        base = self._deploy("opencode-backend", "img:1")
+        proj = self._deploy("opencode-backend-docs", "img:1")
+        with mock.patch.object(baton, "kubectl_get",
+                               side_effect=[proj, base]), \
+             mock.patch.object(baton, "kubectl_run") as run:
+            self.assertIsNone(baton.pod_sync_image("docs"))
+        run.assert_not_called()
+
+    def test_follows_base_image(self):
+        base = self._deploy("opencode-backend", "img:2")
+        proj = self._deploy("opencode-backend-docs", "img:1")
+        with mock.patch.object(baton, "kubectl_get",
+                               side_effect=[proj, base]), \
+             mock.patch.object(baton, "kubectl_run") as run:
+            note = baton.pod_sync_image("docs")
+        self.assertIn("img:1 -> img:2", note)
+        run.assert_called_once()
+        args = run.call_args.args[0]
+        self.assertEqual(args[:3], ["set", "image", "deploy/opencode-backend-docs"])
+        self.assertEqual(args[3], "opencode=img:2")
+
+    def test_noop_when_base_missing(self):
+        proj = self._deploy("opencode-backend-docs", "img:1")
+        with mock.patch.object(baton, "kubectl_get",
+                               side_effect=[proj, None]), \
+             mock.patch.object(baton, "kubectl_run") as run:
+            self.assertIsNone(baton.pod_sync_image("docs"))
+        run.assert_not_called()
+
+    def test_main_is_skipped(self):
+        with mock.patch.object(baton, "kubectl_get") as get, \
+             mock.patch.object(baton, "kubectl_run") as run:
+            self.assertIsNone(baton.pod_sync_image("main"))
+        get.assert_not_called()
+        run.assert_not_called()

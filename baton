@@ -1412,6 +1412,41 @@ def kubectl_scale(deploy, replicas):
                         f"--replicas={int(replicas)}"], timeout=60).strip()
 
 
+def pod_sync_image(short):
+    """project 別 deployment の image を、base（opencode-backend）に追従させる。
+
+    project の deployment は baton が cluster に直接作る（git 外・ArgoCD は
+    Prune=false）。そのため CI が base deployment.yaml のタグだけ更新しても、
+    project 側は古い image のまま残る（2026-12-16 に 14 deployment が
+    取り残された）。コールドスタートの起動時に呼んで、pod が止まっている
+    うちに新 image へ乗り換える。base が無い・同値なら何もしない。
+    戻り値は users への説明文（追従しなかった場合は None）。
+    """
+    full = pod_full_of(short)
+    if full == POD_MAIN_NAME:
+        return None
+    deploy = kubectl_get("deploy", full)
+    if deploy is None:
+        return None
+    spec = ((deploy.get("spec") or {}).get("template") or {}).get("spec") or {}
+    containers = spec.get("containers") or []
+    if not containers or not isinstance(containers[0], dict):
+        return None
+    cur = containers[0].get("image")
+    base = kubectl_get("deploy", POD_MAIN_NAME)
+    base_spec = (((base or {}).get("spec") or {}).get("template")
+                 or {}).get("spec") or {}
+    base_containers = base_spec.get("containers") or []
+    new = (base_containers[0].get("image")
+           if base_containers and isinstance(base_containers[0], dict) else None)
+    if not new or not cur or new == cur:
+        return None
+    name = containers[0].get("name") or "opencode"
+    kubectl_run(["set", "image", f"deploy/{full}", f"{name}={new}"],
+                timeout=60).strip()
+    return f"image を base に追従: {cur} -> {new}"
+
+
 def _strip_k8s_runtime(obj):
     """apply 用に実行時フィールドや管理元の痕跡を落とす。"""
     if isinstance(obj, dict):
@@ -1821,6 +1856,14 @@ def pod_set_running(short, running):
             notes.extend(pod_seed(short))
         except RelayError as error:
             notes.append(f"seed に失敗（そのまま起動します）: {error}")
+        # project の deployment は CI のタグ更新から取り残されるので、
+        # 起動（=pod が止まっている）のタイミングで base image に追従させる。
+        try:
+            note = pod_sync_image(short)
+            if note:
+                notes.append(note)
+        except RelayError as error:
+            notes.append(f"image の追従に失敗（そのまま起動します）: {error}")
     msg = kubectl_scale(full, 1 if running else 0)
     pods_invalidate()
     coldstart_note(short, 1 if running else 0)
