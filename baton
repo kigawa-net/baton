@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.319"
+VERSION = "0.10.320"
 HOME = Path.home()
 
 
@@ -8742,6 +8742,7 @@ INDEX_HTML = r"""<!doctype html>
     }
     /* 送信ボタンは親指で押しやすく */
     .sendrow #send { min-height:44px; flex:1 1 100%; }
+    .sendrow #advance { min-height:44px; }
     /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
     input, textarea, select { font-size:16px; }
     /* スマホ幅では分割せず、従来どおりターミナルを全画面で開く。 */
@@ -9145,6 +9146,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="sendrow">
         <span id="status" class="muted" role="status" aria-live="polite"></span>
+        <button id="advance" class="secondary" title="「進めて」と送信する（入力中の下書きは残ります）">進めて</button>
         <button id="send" class="primary">送信 ↵</button>
       </div>
       <div id="reservebox" style="display:none">
@@ -13922,12 +13924,15 @@ async function retryLastPrompt(errorMsg, button) {
   }
 }
 
-async function send() {
+async function send(quickText) {
+  // 引数を渡すと送信欄の入力を使わず、その文字列だけを送る（「進めて」ボタン）。
+  // 下書きを消さないよう、入力欄は触らない。
+  const quick = typeof quickText === "string";
   if (!state.current) {
     setStatus("セッションを選んでください");
     return;
   }
-  const text = $("text").value;
+  const text = quick ? quickText : $("text").value;
   const files = lines($("files").value);
   const urls = lines($("urls").value);
   const clipboard = $("clip").checked;
@@ -13944,6 +13949,8 @@ async function send() {
   usageRecordServer("ui:send");
   $("send").disabled = true;
   $("send").textContent = "送信中…";
+  const advance = $("advance");
+  if (advance) advance.disabled = true;
   setStatus("送信中…");
   try {
     if (/^\s*\/run(\s|$)/.test(text)) {
@@ -13958,9 +13965,11 @@ async function send() {
       method: "POST",
       body: JSON.stringify(payload),
     });
-    $("text").value = "";
-    $("text").style.height = "auto";
-    clearDraft();
+    if (!quick) {
+      $("text").value = "";
+      $("text").style.height = "auto";
+      clearDraft();
+    }
     $("files").value = "";
     $("urls").value = "";
     $("clip").checked = false;
@@ -13970,7 +13979,8 @@ async function send() {
       histSave(state.current.id, state.hist, localStorage);
       histRecord(state.current.id, text);
       state.histIdx = state.hist.length;
-      state.histDraft = "";
+      // 送信欄の下書きは「進めて」でも消さない（入力中の内容が履歴に戻る）。
+      state.histDraft = quick ? $("text").value : "";
       renderRecent(state.hist);
     }
     const switchedTo = switchedMessage(data.modelSwitched);
@@ -13993,6 +14003,7 @@ async function send() {
     state.sending = false;
     $("send").disabled = false;
     $("send").textContent = "送信 ↵";
+    if (advance) advance.disabled = false;
   }
 }
 
@@ -15359,6 +15370,7 @@ const USAGE_LABELS = {
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
+  "ui:advance": "「進めて」送信",
   "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:pin": "先頭に固定", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
   "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
@@ -17813,7 +17825,13 @@ $("usage-reset").onclick = async () => {
   renderUsage();
   setStatus("利用状況をリセットしました");
 };
-$("send").onclick = send;
+$("send").onclick = () => send();
+// 「進めて」: 下書きを上書きせず、その場で「進めて」だけを送る。
+$("advance").onclick = () => {
+  usageRecord(localStorage, "ui:advance");
+  usageRecordServer("ui:advance");
+  send("進めて");
+};
 
 // 「一番下へ」: 最下部から離れているときだけ送信欄の上に表示する。
 function updateLogBottomBtn() {
