@@ -52,6 +52,15 @@ function isNarrowScreen() { return false; }
 let focused = 0;
 function focusComposer() { focused += 1; }
 function runCommand() { throw new Error("should not run"); }
+let pendingSeq = 0;
+function newPendingId() { return "pid-" + (++pendingSeq); }
+function resetPendingId() { state.pendingId = newPendingId(); }
+function sendPendingId(quick) {
+  if (quick || !state.pendingId) resetPendingId();
+  return state.pendingId;
+}
+function syncComposerModel() {}
+async function refreshAfterSendError() {}
 let promptCalls = 0;
 let resolvers = [];
 function api(path, options) {

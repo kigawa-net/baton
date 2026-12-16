@@ -54,6 +54,15 @@ function startPolling() {}
 function isNarrowScreen() { return false; }
 function focusComposer() {}
 function runCommand() { throw new Error("should not run"); }
+let pendingSeq = 0;
+function newPendingId() { return "pid-" + (++pendingSeq); }
+function resetPendingId() { state.pendingId = newPendingId(); }
+function sendPendingId(quick) {
+  if (quick || !state.pendingId) resetPendingId();
+  return state.pendingId;
+}
+function syncComposerModel() {}
+async function refreshAfterSendError() {}
 let bodies = [];
 function api(path, options) {
   if (path === "/prompt") {

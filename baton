@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.345"
+VERSION = "0.10.346"
 HOME = Path.home()
 
 
@@ -4788,6 +4788,86 @@ def async_watch_loop():
             async_watch_tick()
         except Exception as error:  # noqa: BLE001 - 見張りの失敗で送信は止めない
             print(f"baton auto-resend watch: {error}", file=sys.stderr)
+
+
+# --- 送信の二重防止（pendingId） ---
+# クライアントは同じ下書きの送り直しに同じ pendingId を付ける。応答が届かず
+# 結果を確認できなかった送信（タイムアウトなど）のあとで送り直しても、受理済み
+# ならその結果を返して二重に送らない。失敗した送信は記録を残さない（時間を
+# おいて送り直すと通ることがあるため）。
+PROMPT_IDS = {}  # pendingId -> {"event": threading.Event, "result": dict | None, "at": float}
+PROMPT_IDS_LOCK = threading.Lock()
+PROMPT_IDS_MAX = 256
+PROMPT_IDS_TTL = 30 * 60   # 受理結果の保持期間（秒）。手動での送り直しに間に合う長さ
+PROMPT_IDS_WAIT = 110.0    # 実行中の同じ送信の完了待ち（クライアントのタイムアウトより長い）
+PROMPT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def prompt_ids_gc():
+    now = time.time()
+    with PROMPT_IDS_LOCK:
+        stale = [key for key, value in PROMPT_IDS.items()
+                 if now - value["at"] > PROMPT_IDS_TTL]
+        for key in stale:
+            PROMPT_IDS.pop(key, None)
+
+
+def prompt_claim(pending_id):
+    """同じ pendingId の送信を1本にまとめる。
+
+    戻り値は (entry, owned)。owned=True はこの呼び出しが送信を担う。
+    owned=False のときは同じ送信が実行中（完了を待つ）か受理済み
+    （結果を流用する）。
+    """
+    prompt_ids_gc()
+    with PROMPT_IDS_LOCK:
+        entry = PROMPT_IDS.get(pending_id)
+        if entry is not None:
+            entry["at"] = time.time()
+            return entry, False
+        entry = {"event": threading.Event(), "result": None, "at": time.time()}
+        PROMPT_IDS[pending_id] = entry
+        while len(PROMPT_IDS) > PROMPT_IDS_MAX:
+            PROMPT_IDS.pop(next(iter(PROMPT_IDS)))
+        return entry, True
+
+
+def prompt_wait(entry, pending_id):
+    """実行中の同じ送信の完了を待つ。受理済みならその結果を返す。
+
+    戻り値は (結果か None, 送り直してよいか)。結果が None で送り直し不可の
+    ときは、同じ送信がまだ処理中という意味なので待つように伝える。
+    """
+    entry["event"].wait(PROMPT_IDS_WAIT)
+    result = entry["result"]
+    if result is not None:
+        out = dict(result)
+        out["duplicate"] = True
+        return out, False
+    with PROMPT_IDS_LOCK:
+        gone = PROMPT_IDS.get(pending_id) is not entry
+    # 失敗した送信は記録ごと消えている。この呼び出しが送り直してよい。
+    return None, gone
+
+
+def prompt_store(pending_id, entry, result):
+    """送信の受理を記録し、同じ送信を待っている呼び出しを起こす。"""
+    if entry is None:
+        return
+    with PROMPT_IDS_LOCK:
+        entry["result"] = result
+        entry["at"] = time.time()
+    entry["event"].set()
+
+
+def prompt_drop(pending_id, entry):
+    """失敗した送信の記録を消す（同じ pendingId での送り直しを通す）。"""
+    if entry is None:
+        return
+    with PROMPT_IDS_LOCK:
+        if PROMPT_IDS.get(pending_id) is entry:
+            PROMPT_IDS.pop(pending_id, None)
+    entry["event"].set()
 
 
 def message_peek_text(message):
@@ -10256,6 +10336,8 @@ INDEX_HTML = r"""<!doctype html>
   .msg.sreqmsg .sreqrow button { flex:1; }
   .msg.error .erretry { margin-top:6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   .msg.error .erretry .muted { flex:1 1 240px; font-size:12px; }
+  /* 自動再送の注記。二重に見える本文が意図どおりであることを示す。 */
+  .autoresend-note { margin-top:6px; font-size:12px; }
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
   .qopts button { width:auto; font-size:12px; }
   .qopts button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); background:#2b352b; }
@@ -11218,6 +11300,24 @@ const API_TIMEOUT_MS = 120000;
 function isTimeoutError(error) {
   return !!error && (error.name === "AbortError" || /abort|timeout/i.test(error.message || ""));
 }
+// --- pendingId（送信の二重防止） ---
+// 同じ下書きの送り直しには同じ ID を付ける。サーバーは受理済みの送信に同じ
+// 応答を返すので、タイムアウトで結果が見えなかった送信の送り直しが二重に
+// ならない。入力を変えたら、送信に成功したら、新しい ID にする（意図した
+// 連続送信を同じ送信と誤ってまとめないため）。
+function newPendingId() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return "p-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+function resetPendingId() { state.pendingId = newPendingId(); }
+function sendPendingId(quick) {
+  // 「進めて」など本文を引数で送るときは毎回新しい ID（同じ本文の連続送信を
+  // まとめない）。通常送信は下書きに紐づく ID を使い、送り直しを同じ送信とする。
+  if (quick || !state.pendingId) {
+    resetPendingId();
+  }
+  return state.pendingId;
+}
 // --- /api timeout ---
 
 async function api(path, options, timeoutMs) {
@@ -11270,7 +11370,12 @@ async function apiOnce(path, options, timeoutMs) {
       state.apiFails = (state.apiFails || 0) + 1;
       if (errBannerVisible(state.apiFails)) showErrBanner(error);
     }
-    if (isTimeoutError(error)) throw new Error("タイムアウトしました（サーバー無応答）");
+    if (isTimeoutError(error)) {
+      // 結果が確認できない失敗（タイムアウト）。送信側で特別扱いするため印を付ける。
+      const timeout = new Error("タイムアウトしました（サーバー無応答）");
+      timeout.timeout = true;
+      throw timeout;
+    }
     throw error;
   } finally {
     if (timer) clearTimeout(timer);
@@ -13060,6 +13165,8 @@ async function selectSession(id, opts) {
     }
   } catch (error) {}
   renderSessions();
+  // セッションを替えたら下書きも替わる。送り直しの ID を引き継がない。
+  resetPendingId();
   syncComposerModel();
   // ターミナルを開いていれば、このセッション専用の PTY へ切り替える。
   syncTermSession();
@@ -14737,6 +14844,14 @@ function renderMessages(messages, opts) {
     }
     div.appendChild(body);
     renderAttachments(div, message);
+    if (message.role === "user" && message.autoResend) {
+      // 上限の自動再送で積まれた発言。同じ本文が続いて見えるので理由を出す。
+      const note = document.createElement("div");
+      note.className = "muted autoresend-note";
+      const to = (message.autoResend.to || "").trim();
+      note.textContent = "上限のため、この内容を " + (to || "別のモデル") + " で自動再送しました";
+      div.appendChild(note);
+    }
     if (message.role === "question") appendQuestionUI(div, message);
     if (message.role === "error" && (message.hint || message.retryable)) {
       const retry = document.createElement("div");
@@ -15745,7 +15860,14 @@ async function retryLastPrompt(errorMsg, button) {
     usageRecordServer("ui:retry");
     setStatus("再送しました");
     state.jumpToBottom = true;
-    await loadMessages();
+    // 送信は完了済み。表示の取り直しの失敗を「失敗」と出さない
+    // （失敗と出るともう一度送って二重になる）。
+    try {
+      await loadMessages();
+      syncComposerModel();
+    } catch (error) {
+      setStatus("再送しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+    }
     startPolling();
   } catch (error) {
     fail(error);
@@ -15782,19 +15904,26 @@ async function send(quickText) {
   const advance = $("advance");
   if (advance) advance.disabled = true;
   setStatus("送信中…");
+  // 二重送信防止用の ID。失敗して入力欄に残った本文の送り直しは同じ ID になり、
+  // サーバーは受理済みの送信に同じ応答を返す（二重にならない）。
+  const pendingId = sendPendingId(quick);
+  let delivered = false;
   try {
     if (/^\s*\/run(\s|$)/.test(text)) {
       await runCommand(text);
+      delivered = true;
       return;
     }
     const delivery = $("delivery").value;
     const payload = {text, sessionID: state.current.id, files, urls, clipboard};
     if (delivery) payload.delivery = delivery;
     else if (state.current.active) payload.delivery = "queue";
+    payload.pendingId = pendingId;
     const data = await api("/prompt", {
       method: "POST",
       body: JSON.stringify(payload),
     });
+    delivered = true;
     if (!quick) {
       $("text").value = "";
       $("text").style.height = "auto";
@@ -15825,16 +15954,46 @@ async function send(quickText) {
     // 連続送信しやすくするため、デスクトップでは入力欄に戻す。
     // スマホではキーボードが自動で出て履歴が読めなくなるため抑止する。
     if (!isNarrowScreen()) focusComposer();
-    await loadMessages();
+    // 送信は完了済み。表示の取り直しに失敗しても「失敗」と出さない
+    // （失敗と出ると送り直して二重になる）。
+    try {
+      await loadMessages();
+      syncComposerModel();
+    } catch (error) {
+      setStatus("送信は完了しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+    }
+    // 次の入力は新しい送信。ID を引き継がない。
+    resetPendingId();
     startPolling();
   } catch (error) {
-    fail(error);
+    if (delivered) {
+      // 送信は受理済み。表示まわりの失敗を「失敗」と誤らせない。
+      setStatus("送信は完了しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+      startPolling();
+    } else if (error && error.timeout) {
+      // 結果が確認できない。送られていることがあるので安易な送り直しを促さず、
+      // 会話の確認を先に勧める。送り直す場合は同じ ID で二重にならない。
+      setStatus("送信の結果が確認できません（タイムアウト）。送信済みのことがあります。会話を確認してから送り直してください");
+      refreshAfterSendError();
+    } else {
+      fail(error);
+      // 実行中の表示やモデル表示が送信前のまま残らないよう、表示を取り直す。
+      refreshAfterSendError();
+    }
   } finally {
     state.sending = false;
     $("send").disabled = false;
     $("send").textContent = "送信 ↵";
     if (advance) advance.disabled = false;
   }
+}
+
+// 送信エラーのあとの表示を取り直す（実行中バー・モデル表示・会話のずれを防ぐ）。
+async function refreshAfterSendError() {
+  try {
+    await loadMessages();
+  } catch (error) { /* 取れなくても次のポーリングで取り直す */ }
+  syncComposerModel();
 }
 
 // --- polling (shared, testable) ---
@@ -20782,6 +20941,8 @@ function autogrow() {
 }
 $("text").addEventListener("input", () => {
   if (state.histIdx === state.hist.length) state.histDraft = $("text").value;
+  // 本文が変わったら新しい送信として扱う（送り直しの ID を引き継がない）。
+  resetPendingId();
   saveDraft();
   autogrow();
 });
@@ -22736,6 +22897,14 @@ class Handler(BaseHTTPRequestHandler):
                 text = message.get("text")
                 if text is None:
                     text = payload.get("text") or ""
+                # 上限の自動再送で積まれた発言。見た目が二重に見えるので、
+                # UI が理由を出せるように注記の元を添える。
+                meta = message.get("metadata")
+                if not isinstance(meta, dict):
+                    meta = payload.get("metadata")
+                auto = None
+                if isinstance(meta, dict) and isinstance(meta.get("autoResend"), dict):
+                    auto = meta["autoResend"]
                 result.append({
                     "role": "user",
                     "id": message.get("id"),
@@ -22743,6 +22912,7 @@ class Handler(BaseHTTPRequestHandler):
                     "time": created,
                     "files": len(files),
                     "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
+                    "autoResend": auto,
                 })
             elif kind == "assistant":
                 text = "\n".join(
@@ -22810,83 +22980,115 @@ class Handler(BaseHTTPRequestHandler):
         if not text.strip() and files:
             text = "添付ファイルを確認してください。"
 
-        session_id, how = choose_session(
-            directory,
-            session_id=body.get("sessionID"),
-            new_session=bool(body.get("newSession")),
-            title=body.get("title"),
-            agent=body.get("agent"),
-            model=body.get("model"),
-        )
-
-        # フォーク直後に止めた fork-notice は、この送信に合わせて積み直す
-        # （未配信のまま残すと、場所の起動時に勝手に実行される）。
-        restore_fork_notice(session_id)
-
-        # サブスク上限に当たったモデルなら、送信前に許可リストの別モデルへ替える。
-        switched = None
+        # 同じ送信の二重を防ぐ。同じ pendingId が受理済みなら、その結果を
+        # 返して終わる（タイムアウトのあとの送り直しで二重にならない）。
+        pending_id = body.get("pendingId")
+        entry = None
+        if isinstance(pending_id, str) and PROMPT_ID_RE.match(pending_id):
+            entry, owned = prompt_claim(pending_id)
+            if not owned:
+                cached, retryable = prompt_wait(entry, pending_id)
+                if cached is not None:
+                    return cached
+                if not retryable:
+                    raise RelayError(
+                        "同じ内容の送信が処理中です。しばらく待って会話を確認してください。", 409)
+                # 先の送信は失敗した。この呼び出しが送り直す。
+                pending_id = None
         try:
-            switched = switch_if_limited(session_id)
-        except RelayError:
+            session_id, how = choose_session(
+                directory,
+                session_id=body.get("sessionID"),
+                new_session=bool(body.get("newSession")),
+                title=body.get("title"),
+                agent=body.get("agent"),
+                model=body.get("model"),
+            )
+
+            # フォーク直後に止めた fork-notice は、この送信に合わせて積み直す
+            # （未配信のまま残すと、場所の起動時に勝手に実行される）。
+            restore_fork_notice(session_id)
+
+            # サブスク上限に当たったモデルなら、送信前に許可リストの別モデルへ替える。
             switched = None
-        if switched is None:
-            # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
             try:
-                switched = switch_if_blocked(session_id)
+                switched = switch_if_limited(session_id)
             except RelayError:
                 switched = None
-        if switched is None:
-            # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
-            # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
-            try:
-                switched = maybe_return_model(session_id)
-            except RelayError:
-                switched = None
-        if switched is None:
-            # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
-            # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
-            try:
-                switched = switch_if_preferred(session_id)
-            except RelayError:
-                switched = None
+            if switched is None:
+                # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
+                try:
+                    switched = switch_if_blocked(session_id)
+                except RelayError:
+                    switched = None
+            if switched is None:
+                # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
+                # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
+                try:
+                    switched = maybe_return_model(session_id)
+                except RelayError:
+                    switched = None
+            if switched is None:
+                # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
+                # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
+                try:
+                    switched = switch_if_preferred(session_id)
+                except RelayError:
+                    switched = None
 
-        payload = {"text": text}
-        if files:
-            payload["files"] = files
-        if body.get("id"):
-            payload["id"] = body["id"]
-        steered = False
-        if body.get("delivery") == "steer" and how != "new" and session_id in active_sessions():
-            # 実行中への steer は inbox に溜まるだけで割り込まないため、
-            # 先に割り込んでから通常送信する（再送と同じ手順）。
-            try:
-                oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
-                steered = True
-            except RelayError:
-                pass
-        if body.get("delivery") in ("steer", "queue") and not steered:
-            payload["delivery"] = body["delivery"]
-        if body.get("resume") is not None:
-            payload["resume"] = bool(body["resume"])
-        if isinstance(body.get("metadata"), dict):
-            payload["metadata"] = body["metadata"]
-        if isinstance(body.get("skills"), list):
-            payload["skills"] = body["skills"]
+            payload = {"text": text}
+            if files:
+                payload["files"] = files
+            if body.get("id"):
+                payload["id"] = body["id"]
+            steered = False
+            if body.get("delivery") == "steer" and how != "new" and session_id in active_sessions():
+                # 実行中への steer は inbox に溜まるだけで割り込まないため、
+                # 先に割り込んでから通常送信する（再送と同じ手順）。
+                try:
+                    oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
+                    steered = True
+                except RelayError:
+                    pass
+            if body.get("delivery") in ("steer", "queue") and not steered:
+                payload["delivery"] = body["delivery"]
+            if body.get("resume") is not None:
+                payload["resume"] = bool(body["resume"])
+            if isinstance(body.get("metadata"), dict):
+                payload["metadata"] = body["metadata"]
+            if isinstance(body.get("skills"), list):
+                payload["skills"] = body["skills"]
 
-        data, switched = self.prompt_with_fallback(session_id, payload, switched)
-        self.note_model_ok(session_id)
-        watch_async_failure(session_id, payload)
-        item = (data or {}).get("data") or {}
-        return {
-            "sessionID": session_id,
-            "how": how,
-            "expanded": expanded,
-            "itemID": item.get("id"),
-            "files": len(files),
-            "textLength": len(text),
-            "steered": steered,
-            "modelSwitched": switched,
-        }
+            try:
+                data, switched = self.prompt_with_fallback(session_id, payload, switched)
+            except RelayError as error:
+                if steered:
+                    # 割り込みは済んでいる。状態を伝えないと「失敗したのに実行が
+                    # 止まっている」というずれが見えなくなる。
+                    raise RelayError(
+                        str(error)
+                        + "（割り込みは実行済みで、実行は止まっています。本文は届いていません）",
+                        getattr(error, "status", 502) or 502)
+                raise
+            self.note_model_ok(session_id)
+            watch_async_failure(session_id, payload)
+            item = (data or {}).get("data") or {}
+            result = {
+                "sessionID": session_id,
+                "how": how,
+                "expanded": expanded,
+                "itemID": item.get("id"),
+                "files": len(files),
+                "textLength": len(text),
+                "steered": steered,
+                "modelSwitched": switched,
+            }
+        except BaseException:
+            # 失敗した送信は記録を残さない（時間をおいての送り直しを通す）。
+            prompt_drop(pending_id, entry)
+            raise
+        prompt_store(pending_id, entry, result)
+        return result
 
     def note_model_ok(self, session_id):
         """送信が受け付けられたモデルの制限記録を消す（解除の証拠）。
@@ -22960,6 +23162,9 @@ class Handler(BaseHTTPRequestHandler):
             # 再送先の上限も記録しておくと、次の送信でさらに次の候補を選べる。
             if looks_like_limit(str(retry_error), for_routing=True) and routing_preferred():
                 note_limit_text(str(retry_error), alt["providerID"], alt["id"])
+            # 使ってよいモデルが替わったままにしない（勝手に替わって見える）。
+            self.restore_session_model(session_id, current_key,
+                                       f"{alt['providerID']}/{alt['id']}")
             raise
 
     def prompt_retry_blocked(self, session_id, payload, error):
@@ -22987,7 +23192,32 @@ class Handler(BaseHTTPRequestHandler):
             raise error
         switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
                     "reason": "blocked", "retryAt": 0, "retryAfterMs": 0}
-        return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+        try:
+            return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+        except RelayError:
+            # 逃がし先でも失敗した。モデルを替えたままにしない（勝手に替わって見える）。
+            # ブロックの記録（avoid）は残す（次の送信の事前切り替えに使う）。
+            self.restore_session_model(session_id, current_key, switched["to"])
+            raise
+
+    def restore_session_model(self, session_id, from_key, switched_to):
+        """失敗した送信で替えたモデルを元に戻す（自動復帰の記録も消す）。
+
+        元のモデルが上限中でも戻す（次の送信がまた切り替えればよい）。
+        戻しに失敗しても送信の失敗はそのまま伝える（表示のための最善努力）。
+        """
+        with AUTO_RETURN_LOCK:
+            entry = AUTO_RETURN.get(session_id)
+            if entry and entry.get("to") == switched_to:
+                AUTO_RETURN.pop(session_id, None)
+                save_routing_state()
+        provider_id, _, model_id = (from_key or "").partition("/")
+        if not provider_id or not model_id:
+            return
+        try:
+            switch_session_model(session_id, provider_id, model_id)
+        except RelayError:
+            pass
 
 
 def main(argv):
