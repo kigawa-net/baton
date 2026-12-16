@@ -41,6 +41,29 @@ if [ ! -f "$config_dir/shortcuts.json" ]; then
   fi
 fi
 
+# 待ち受けソケットを systemd に保持させる（socket activation）。
+# 再起動・更新の間も接続が拒否されなくなる。baton.json の host / port を焼き込む。
+listen=$(python3 - "$config_dir/baton.json" <<'PY'
+import json, sys
+host, port = "127.0.0.1", 8788
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+    host = str(data.get("host") or host)
+    port = int(data.get("port") or port)
+except Exception:
+    pass
+if host in ("", "*", "0.0.0.0", "::"):
+    print(port)
+elif ":" in host:
+    print("[%s]:%d" % (host, port))
+else:
+    print("%s:%d" % (host, port))
+PY
+)
+sed "s#@LISTEN@#$listen#g" "$repo/systemd/baton.socket" > "$unit_dir/baton.socket"
+chmod 0644 "$unit_dir/baton.socket"
+
 cat <<EOF
 installed:
   $bin_dir/baton
@@ -48,11 +71,13 @@ installed:
   $config_dir/baton.json
   $config_dir/shortcuts.json
   $unit_dir/baton.service
+  $unit_dir/baton.socket
   $unit_dir/baton-health.service
   $unit_dir/baton-health.timer
 
 next:
   systemctl --user daemon-reload
+  systemctl --user enable --now baton.socket
   systemctl --user enable --now baton
   systemctl --user enable --now baton-health.timer
   journalctl --user -u baton -f

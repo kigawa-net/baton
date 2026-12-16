@@ -1,0 +1,13 @@
+[Unit]
+Description=Baton - OpenCode prompt relay (listen socket)
+
+[Socket]
+# baton.service がこの待ち受けソケットを採用する（socket activation）。
+# systemd が待ち受けを保持するので、baton の再起動・更新・クラッシュ後の
+# 再起動の間も接続が拒否されず、キューに保留される。
+# ListenStream は install.sh が baton.json の host / port から焼き込む。
+# 設定を変えたら install.sh を再実行するか、ここを直して daemon-reload する。
+ListenStream=@LISTEN@
+
+[Install]
+WantedBy=sockets.target
