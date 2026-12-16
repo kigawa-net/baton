@@ -21,9 +21,14 @@ class RepairTest(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.original = baton.oc_request
+        self.original_load_backends = baton.load_backends
+        # fetch_all_projects はバックエンド設定があれば実サーバーへ問い合わせるため、
+        # このクラスのテストは設定なし（oc_request へフォールバック）にして偽の応答を当てる。
+        baton.load_backends = lambda: None
 
     def tearDown(self):
         baton.oc_request = self.original
+        baton.load_backends = self.original_load_backends
 
     def handler(self):
         h = object.__new__(baton.Handler)

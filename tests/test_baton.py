@@ -176,13 +176,16 @@ class BatonTest(unittest.TestCase):
             "canonical": "/home/kigawa/dev/kigawa-net/infra",
             "time": {"created": 1, "updated": 2},
         }]
-        self.fake([("/api/project", projects)])
-        result = self.handler("/tmp").list_projects_route()
-        self.assertEqual(result["projects"][0]["directory"], "/home/kigawa/dev/kigawa-net/infra")
-        self.assertEqual(result["projects"][0]["name"], "infra")
-        self.fake([("/api/project", {"data": projects})])
-        result = self.handler("/tmp").list_projects_route()
-        self.assertEqual(len(result["projects"]), 1)
+        # fetch_all_projects はバックエンド設定があれば実サーバーへ問い合わせるため、
+        # 設定なし（oc_request へフォールバック）にして偽の応答を当てる。
+        with mock.patch.object(baton, "load_backends", lambda: None):
+            self.fake([("/api/project", projects)])
+            result = self.handler("/tmp").list_projects_route()
+            self.assertEqual(result["projects"][0]["directory"], "/home/kigawa/dev/kigawa-net/infra")
+            self.assertEqual(result["projects"][0]["name"], "infra")
+            self.fake([("/api/project", {"data": projects})])
+            result = self.handler("/tmp").list_projects_route()
+            self.assertEqual(len(result["projects"]), 1)
 
     def test_list_sessions_project_filter(self):
         self.fake([
