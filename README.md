@@ -669,7 +669,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 `backends.json` へ自動登録します。
 
 - **pod は NFS を使いません（v0.10.331）**。config/state/share は baton が pod の data PVC（`/data/opencode`）へ seed します（源は MariaDB。`BATON_DB_*` 未設定なら main のローカルファイル。ファイルが見えれば DB にも取り込む）。dev は pod ごとの空の RBD（`opencode-backend-<名前>-workspace`、既定 50Gi）で、リポジトリは手動で clone します（CephFS は書込が約1.6MB/s と遅いため使わない）
-- seed は一時 pod（data PVC をマウント）に tar を流し込んで行い、作成時と起動直前（停止中から起動するとき）に実行します。config のうち `bin`（kubectl・gh 等のバイナリ）は opencode-backend イメージへ焼き込み、`node_modules`・`backups` は渡しません。state は `pty`・`step` 等の実行中ファイルを除きます
+- seed は一時 pod（data PVC をマウント）に tar を流し込んで行い、作成時と起動直前（停止中から起動するとき）に実行します。config のうち `bin`（kubectl・gh 等のバイナリ）は opencode-backend イメージへ焼き込み、`node_modules`・`backups` は渡しません。state は `pty`・`step` 等の実行中ファイルを除きます。ファイルの実行ビット（`shellwrap`・`bin/scp` など）も保存して渡します（v0.10.341。以前は 0644 に落とすため pod 再起動後に shell ツールが動かなくなることがあった）
 - pod のパスワードは baton が生成し、main 側のファイルと pod の state（`/data/opencode/state/pods/<名前>/opencode/pod.password`）の両方に置きます（pod が NFS を見ないため）。既存のファイルがあれば再利用します
 - 起動コマンドは `~/.config/opencode` と `~/.local/state/opencode` を data PVC 内のディレクトリへ symlink してから opencode を起動します（マウントされたディレクトリは触りません）
 - seed 元を DB に取り込むには `baton --import-opencode-assets` を実行します（pod から baton を動かす DB 運用の搬送先）

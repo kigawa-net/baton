@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.340"
+VERSION = "0.10.341"
 HOME = Path.home()
 
 
@@ -971,36 +971,49 @@ def _db_schema(conn):
             " ON UPDATE CURRENT_TIMESTAMP(3)"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
         )
+        try:
+            # 実行ビット保存用（v0.10.341）。既にある環境では失敗するだけで構わない。
+            cur.execute("ALTER TABLE " + ASSET_TABLE
+                        + " ADD COLUMN mode SMALLINT NOT NULL DEFAULT 0")
+        except Exception:  # noqa: BLE001 - 重複カラムなどは無視
+            pass
     _DB["schema"] = True
 
 
-def asset_put(path, data):
-    """1ファイルを DB に保存する（上書き）。"""
+def asset_put(path, data, mode=0):
+    """1ファイルを DB に保存する（上書き）。mode は 0 で「不明」（0644 扱い）。"""
     if not isinstance(data, (bytes, bytearray)):
         data = str(data).encode("utf-8")
     conn = _db_conn()
     with _DB["lock"]:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO " + ASSET_TABLE + " (path, data) VALUES (%s, %s)"
-                " ON DUPLICATE KEY UPDATE data=VALUES(data)",
-                (str(path), bytes(data)),
+                "INSERT INTO " + ASSET_TABLE + " (path, data, mode)"
+                " VALUES (%s, %s, %s)"
+                " ON DUPLICATE KEY UPDATE data=VALUES(data), mode=VALUES(mode)",
+                (str(path), bytes(data), int(mode or 0)),
             )
     return path
 
 
 def asset_put_many(pairs):
-    """(path, data) をまとめて保存する（seed の取り込み用）。"""
-    items = [(str(p), bytes(d) if isinstance(d, (bytes, bytearray))
-              else str(d).encode("utf-8")) for p, d in pairs]
+    """(path, data) と (path, data, mode) をまとめて保存する（seed の取り込み用）。"""
+    items = []
+    for item in pairs:
+        data = item[1]
+        if not isinstance(data, (bytes, bytearray)):
+            data = str(data).encode("utf-8")
+        items.append((str(item[0]), bytes(data),
+                      int(item[2]) if len(item) > 2 else 0))
     if not items:
         return 0
     conn = _db_conn()
     with _DB["lock"]:
         with conn.cursor() as cur:
             cur.executemany(
-                "INSERT INTO " + ASSET_TABLE + " (path, data) VALUES (%s, %s)"
-                " ON DUPLICATE KEY UPDATE data=VALUES(data)",
+                "INSERT INTO " + ASSET_TABLE + " (path, data, mode)"
+                " VALUES (%s, %s, %s)"
+                " ON DUPLICATE KEY UPDATE data=VALUES(data), mode=VALUES(mode)",
                 items,
             )
     return len(items)
@@ -1036,6 +1049,27 @@ def asset_list(prefix, limit=0):
     return [row[0] for row in rows]
 
 
+def asset_get_many(prefix, limit=0):
+    """prefix 配下の (path, data, mode) 一覧。"""
+    conn = _db_conn()
+    sql = ("SELECT path, data, mode FROM " + ASSET_TABLE
+           + " WHERE path LIKE %s ORDER BY path")
+    params = [str(prefix) + "%"]
+    if limit:
+        sql += " LIMIT %s"
+        params.append(int(limit))
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+    out = []
+    for path, data, mode in rows:
+        data = bytes(data) if isinstance(data, (bytes, bytearray)) \
+            else str(data).encode("utf-8")
+        out.append((str(path), data, int(mode or 0)))
+    return out
+
+
 def _safe_asset_local(path):
     """DB の path に対応する main ホスト上のファイル。対象外なら None。"""
     path = str(path or "")
@@ -1065,14 +1099,18 @@ def _walk_asset_files(root, skip_dirs, prefix):
             rel = name if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/" + name
             local = Path(dirpath) / name
             try:
-                if local.stat().st_size > ASSET_MAX_FILE:
+                st = local.stat()
+                if st.st_size > ASSET_MAX_FILE:
                     print(f"baton: seed 対象外（大きすぎます）: {local}",
                           file=sys.stderr)
                     continue
                 data = local.read_bytes()
+                # 実行ビットを保存する。seed で 0644 に落とすと pod 内の
+                # shellwrap などが動かなくなる（v0.10.340 までの不具合）。
+                mode = st.st_mode & 0o777
             except OSError:
                 continue
-            out.append((prefix + rel, data))
+            out.append((prefix + rel, data, mode))
     return out
 
 
@@ -1087,20 +1125,16 @@ def _seed_tree(prefix, local_root, skip_dirs):
         if db_enabled() and files:
             try:
                 asset_put_many(files)
-            except RelayError as error:
+            except Exception as error:  # noqa: BLE001 - seed は失敗しても処理を続ける
                 print(f"baton: seed 元の DB 取り込みに失敗: {error}",
                       file=sys.stderr)
         return files
     if db_enabled():
-        out = []
         try:
-            for path in asset_list(prefix):
-                data = asset_get(path)
-                if data is not None:
-                    out.append((path, data))
-        except RelayError as error:
+            return asset_get_many(prefix)
+        except Exception as error:  # noqa: BLE001 - seed は失敗しても処理を続ける
             print(f"baton: seed 元の DB 読み込みに失敗: {error}", file=sys.stderr)
-        return out
+        return []
     return []
 
 
@@ -1158,18 +1192,25 @@ def import_opencode_assets():
 
 
 def build_seed_tar(files):
-    """(path, data) から PVC へ展開する tar を作る（純粋関数）。"""
+    """(path, data) と (path, data, mode) から PVC へ展開する tar を作る（純粋関数）。"""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
-        for arcname, data in files:
-            name = str(arcname or "")
+        for item in files:
+            name = str(item[0] or "")
             if not name or name.startswith("/") or ".." in name.split("/"):
                 continue
+            data = item[1]
+            if "/secrets/" in name or name.endswith("pod.password"):
+                # シークレットとパスワードは 0600 で渡す。
+                mode = 0o600
+            else:
+                # 実行ビットを保存する。不明（0・2つ組・旧 DB）は 0644。
+                mode = int(item[2] or 0) & 0o777 if len(item) > 2 else 0o644
+                if not mode:
+                    mode = 0o644
             info = tarfile.TarInfo(name=name)
             info.size = len(data)
-            # シークレットとパスワードは 0600 で渡す。
-            info.mode = 0o600 if ("/secrets/" in name
-                                  or name.endswith("pod.password")) else 0o644
+            info.mode = mode
             info.mtime = int(time.time())
             info.uid = info.gid = 1000
             info.uname = info.gname = "kigawa"

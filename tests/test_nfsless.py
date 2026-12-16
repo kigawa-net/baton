@@ -153,7 +153,7 @@ class SeedFilesTest(unittest.TestCase):
         self._write(".config/opencode/opt/usr/bin/jq", b"js")
         self._write(".config/opencode/node_modules/x/index.js", b"js")
         self._write(".config/opencode/backups/old.json", b"old")
-        files = dict(baton.seed_config_files())
+        files = {p: d for p, d, _m in baton.seed_config_files()}
         self.assertIn("config/opencode.json", files)
         self.assertIn("config/skills/a.md", files)
         self.assertIn("config/bin/shellwrap", files)
@@ -167,7 +167,7 @@ class SeedFilesTest(unittest.TestCase):
         self._write(".local/state/opencode/pods/docs/opencode/pod.password", b"pw")
         self._write(".local/state/opencode/pods/docs/opencode/pty/1.sock", b"x")
         self._write(".local/state/opencode/pods/other/secrets/B", b"other")
-        files = dict(baton.seed_state_files("docs"))
+        files = {p: d for p, d, _m in baton.seed_state_files("docs")}
         self.assertIn("state/pods/docs/secrets/A", files)
         self.assertIn("state/pods/docs/opencode/pod.password", files)
         self.assertNotIn("state/pods/docs/opencode/pty/1.sock", files)
@@ -180,13 +180,24 @@ class SeedFilesTest(unittest.TestCase):
     def test_db_used_when_local_absent(self):
         # main のファイルが無い（pod から baton が動く）ときは DB から読む。
         with mock.patch.object(baton, "db_enabled", return_value=True), \
-                mock.patch.object(baton, "asset_list",
-                                  return_value=["config/a.json"]), \
-                mock.patch.object(baton, "asset_get",
-                                  return_value=b"{}") as get:
-            files = dict(baton.seed_config_files())
+                mock.patch.object(baton, "asset_get_many",
+                                  return_value=[("config/a.json", b"{}",
+                                                 0o644)]) as get:
+            files = {p: d for p, d, _m in baton.seed_config_files()}
         self.assertEqual(files, {"config/a.json": b"{}"})
-        get.assert_called_once_with("config/a.json")
+        get.assert_called_once_with("config/")
+
+    def test_exec_bit_is_kept(self):
+        # seed で実行ビットが落ちない（shellwrap が動かなくなる事故の再発防止）。
+        path = self._write(".config/opencode/bin/shellwrap", b"#!/bin/sh")
+        path.chmod(0o755)
+        files = baton.seed_config_files()
+        entry = next(f for f in files if f[0] == "config/bin/shellwrap")
+        self.assertEqual(entry[2], 0o755)
+        data = baton.build_seed_tar([entry])
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            mode = tar.getmember("config/bin/shellwrap").mode
+            self.assertEqual(stat.S_IMODE(mode), 0o755)
 
     def test_local_wins_and_imports_to_db(self):
         self._write(".config/opencode/opencode.json", b"{}")
@@ -197,6 +208,8 @@ class SeedFilesTest(unittest.TestCase):
         self.assertEqual(len(files), 1)
         put.assert_called_once()
         self.assertEqual(put.call_args[0][0][0][0], "config/opencode.json")
+        # 実行ビットも一緒に DB へ入る（0644 のファイルはその値のまま）。
+        self.assertEqual(put.call_args[0][0][0][2], 0o644)
 
     def test_missing_everywhere_is_empty(self):
         self.assertEqual(baton.seed_config_files(), [])
@@ -224,6 +237,14 @@ class SeedTarTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(mode), 0o600)
             mode = tar.getmember("config/opencode.json").mode
             self.assertEqual(stat.S_IMODE(mode), 0o644)
+
+    def test_mode_zero_falls_back_to_644(self):
+        # mode 不明（旧 DB の 0・2つ組）は従来どおり 0644。
+        data = baton.build_seed_tar([("config/x", b"x", 0),
+                                     ("config/y", b"y")])
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            self.assertEqual(stat.S_IMODE(tar.getmember("config/x").mode), 0o644)
+            self.assertEqual(stat.S_IMODE(tar.getmember("config/y").mode), 0o644)
 
     def test_skips_unsafe_names(self):
         data = baton.build_seed_tar([("../evil", b"x"), ("/abs", b"y"),
@@ -426,9 +447,20 @@ class AssetDbTest(unittest.TestCase):
             s = " ".join(sql.split())
             if s.startswith("CREATE TABLE"):
                 self.conn.row = None
+            elif s.startswith("ALTER TABLE"):
+                self.conn.alters.append(s)
             elif s.startswith("SELECT data"):
                 value = self.conn.rows.get(params[0])
                 self.conn.row = None if value is None else (value,)
+            elif s.startswith("SELECT path, data, mode"):
+                prefix = params[0]
+                limit = params[1] if len(params) > 1 else None
+                paths = sorted(p for p in self.conn.rows if p.startswith(
+                    prefix[:-1] if prefix.endswith("%") else prefix))
+                if limit:
+                    paths = paths[:int(limit)]
+                self.conn.allrows = [(p, self.conn.rows[p],
+                                      self.conn.modes.get(p, 0)) for p in paths]
             elif s.startswith("SELECT path"):
                 prefix = params[0]
                 limit = params[1] if len(params) > 1 else None
@@ -439,6 +471,7 @@ class AssetDbTest(unittest.TestCase):
                 self.conn.allrows = [(p,) for p in paths]
             elif s.startswith("INSERT"):
                 self.conn.rows[params[0]] = params[1]
+                self.conn.modes[params[0]] = params[2]
                 self.conn.row = None
             elif s.startswith("DELETE"):
                 self.conn.rows.pop(params[0], None)
@@ -448,8 +481,11 @@ class AssetDbTest(unittest.TestCase):
 
         def executemany(self, sql, items):
             self.conn.calls.append((" ".join(sql.split()), items))
-            for path, data in items:
+            for item in items:
+                path, data = item[0], item[1]
+                mode = item[2] if len(item) > 2 else 0
                 self.conn.rows[path] = data
+                self.conn.modes[path] = mode
 
         def fetchone(self):
             return self.conn.row
@@ -460,6 +496,8 @@ class AssetDbTest(unittest.TestCase):
     class FakeConn:
         def __init__(self):
             self.rows = {}
+            self.modes = {}
+            self.alters = []
             self.calls = []
             self.row = None
             self.allrows = []
@@ -513,6 +551,26 @@ class AssetDbTest(unittest.TestCase):
         baton._db_schema(self.conn)
         self.assertEqual(len([c for c in self.conn.calls
                               if c[0].startswith("CREATE TABLE")]), 1)
+
+    def test_mode_roundtrip(self):
+        # 実行ビットは DB を経由しても落ちない（pod から pod を作る経路のため）。
+        baton.asset_put_many([("config/bin/shellwrap", b"#!/bin/sh", 0o755),
+                              ("config/a.json", b"{}")])
+        by_path = {p: (d, m) for p, d, m in baton.asset_get_many("config/")}
+        self.assertEqual(by_path["config/bin/shellwrap"],
+                         (b"#!/bin/sh", 0o755))
+        self.assertEqual(by_path["config/a.json"][1], 0)
+        # 2つ組（旧形式）も保存できる。
+        baton.asset_put("state/x", b"v")
+        self.assertEqual(baton.asset_get("state/x"), b"v")
+        self.assertTrue(any("mode=VALUES(mode)" in c[0] for c in self.conn.calls))
+
+    def test_schema_adds_mode_column_once(self):
+        baton._db_schema(self.conn)
+        baton._db_schema(self.conn)
+        alters = [c[0] for c in self.conn.calls if c[0].startswith("ALTER TABLE")]
+        self.assertEqual(len(alters), 1)
+        self.assertIn("mode", alters[0])
 
     def test_no_settings_is_503(self):
         with mock.patch.object(baton, "_DB",
