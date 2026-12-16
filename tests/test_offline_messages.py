@@ -162,6 +162,77 @@ class MariaDBStoreTest(OfflineBase):
         self.assertIs(store, baton.mariadb())
 
 
+class FakeCursor:
+    """execute に複数行を渡すと失敗する実際の pymysql の動きを写す擬似カーソル。"""
+
+    def __init__(self, log):
+        self.log = log
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, params=None):
+        if isinstance(params, list):
+            raise AssertionError("複数行は executemany で渡すこと: " + sql[:60])
+        self.log.append(("one", sql, params))
+        return 1
+
+    def executemany(self, sql, params):
+        self.log.append(("many", sql, params))
+        return len(params or [])
+
+    def fetchall(self):
+        return []
+
+
+class FakeConn:
+    def __init__(self):
+        self.log = []
+        self.commits = 0
+
+    def cursor(self):
+        return FakeCursor(self.log)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        pass
+
+
+class MariaDBWriteTest(OfflineBase):
+    """一覧・会話の保存が MariaDB で失敗していないこと（実機は無いため擬似接続）。"""
+
+    def _store(self):
+        store = baton.MariaDBCache(
+            {"host": "h", "port": 3306, "database": "d", "user": "u", "password": "p"})
+        store.schema_done = True
+        store.conn = FakeConn()
+        return store
+
+    def test_put_sessions_uses_executemany(self):
+        store = self._store()
+        store.put_sessions("b", [{"id": "ses_a", "time": {"updated": 1}},
+                                 {"id": "ses_b", "time": {"updated": 2}}])
+        self.assertEqual([kind for kind, _, _ in store.conn.log][0], "many")
+        self.assertEqual(store.conn.commits, 1)
+
+    def test_messages_put_uses_executemany(self):
+        store = self._store()
+        store.messages_put("ses_a", MESSAGES, 10)
+        kinds = [kind for kind, _, _ in store.conn.log]
+        self.assertEqual(kinds[0], "many")
+        self.assertEqual(store.conn.commits, 1)
+
+    def test_single_row_and_reads_use_execute(self):
+        store = self._store()
+        store.session_backend_note("ses_a", "b")
+        self.assertEqual([kind for kind, _, _ in store.conn.log], ["one", "one"])
+
+
 class SqliteMigrationTest(OfflineBase):
     def test_sqlite_rows_move_to_mariadb(self):
         conn = baton._cache_db()
