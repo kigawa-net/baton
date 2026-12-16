@@ -1,0 +1,62 @@
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+START = "// --- poll tail signature (shared, testable) ---"
+END = "// --- /poll tail signature ---"
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class TailSigTest(unittest.TestCase):
+    def test_tail_sig(self):
+        block = SOURCE[SOURCE.index(START) + len(START):SOURCE.index(END)]
+        script = block + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+const tail = (lastText, running) => ({
+  messages: [{ role: "assistant", id: "m2", text: lastText }],
+  running,
+});
+check("same-content-same-state", tailSigOf(tail("a", true)) === tailSigOf(tail("a", true)), true);
+check("text-changed", tailSigOf(tail("a", true)) === tailSigOf(tail("b", true)), false);
+check("running-flipped", tailSigOf(tail("a", true)) === tailSigOf(tail("a", false)), false);
+check("empty-tail", tailSigOf(null) === tailSigOf({}), true);
+console.log("tailsig OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("tailsig OK", result.stdout)
+
+
+class PollTailWiringTest(unittest.TestCase):
+    def test_poll_uses_tail_check(self):
+        # ポーリングは末尾だけで差分確認し、変化が無ければフル取得しない
+        # （実行中の3秒ポーリングでフル履歴=数MBを取り続けないため）。
+        idx = SOURCE.index("async function loadMessagesInner(opts)")
+        block = SOURCE[idx:idx + 2200]
+        self.assertIn("if (opts && opts.poll) {", block)
+        self.assertIn('"&limit=15&tail=1"', block)
+        self.assertIn("if (sig === state.lastTailSig) return;", block)
+        # 実行状態が変わったときはフル取得に落ちる（未読化・完了通知を通す）。
+        self.assertIn("!!tail.running === state.messageRunning", block)
+        # シグネチャはフル取得後に更新する。
+        self.assertIn("state.lastTailSig = tailSigOf({ messages: data.messages || [], running: !!data.running });", SOURCE)
+
+    def test_start_polling_passes_poll_flag(self):
+        idx = SOURCE.index("function startPolling()")
+        block = SOURCE[idx:idx + 1200]
+        self.assertIn("await loadMessages({ poll: true });", block)
+        # 見守り終わりの最終取得はフルのままだが、通常 tick は poll 経由。
+
+    def test_state_fields(self):
+        self.assertIn("lastTailSig: null, lastTailMsgSig: null", SOURCE)
+
+
+if __name__ == "__main__":
+    unittest.main()

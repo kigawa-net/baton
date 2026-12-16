@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.348"
+VERSION = "0.10.349"
 HOME = Path.home()
 
 
@@ -11095,7 +11095,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pinned: [] };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pinned: [] };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -13359,6 +13359,14 @@ function clearSelection(opts) {
   updateLogBottomBtn();
 }
 
+// --- poll tail signature (shared, testable) ---
+// ポーリングの差分確認用。末尾3件と実行状態が同じなら会話は変わっていない。
+function tailSigOf(tail) {
+  const messages = Array.isArray(tail && tail.messages) ? tail.messages : [];
+  return JSON.stringify({ m: messages.slice(-3), r: !!(tail && tail.running) });
+}
+// --- /poll tail signature ---
+
 async function loadMessages(opts) {
   // 会話の取得中は上部に細いバーを出す（ポーリングでは出さない）。
   // 速い取得でちらつかないよう、200ms を超えたときだけ表示する。
@@ -13391,6 +13399,28 @@ async function loadMessagesInner(opts) {
   // 初めて開くセッションは全履歴（数百件）の取得に時間がかかる。
   // 先に最新100件だけ取って表示し、重い全件は後から差し替える。
   const wakeParam = (opts && opts.wake) ? "&wake=1" : "";
+  if (opts && opts.poll) {
+    // ポーリングは末尾15件だけで変化を判定する。フル取得（最大3000件・数MB）
+    // を3秒おきに繰り返すと応答が重くなるため、変化が無ければここで終わる。
+    try {
+      const tail = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=15&tail=1");
+      if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;
+      const sig = tailSigOf(tail);
+      if (sig === state.lastTailSig) return;
+      const msgSig = JSON.stringify((tail.messages || []).slice(-3));
+      if (msgSig === state.lastTailMsgSig && !!tail.running === state.messageRunning) {
+        // 発言はそのままでツールの進捗だけが動いた。実行中バーだけ更新する。
+        state.lastTailSig = sig;
+        state.messageRunning = !!tail.running;
+        state.run = tail.run || null;
+        state.steps = Array.isArray(tail.steps) ? tail.steps : [];
+        paintRunningDetail();
+        return;
+      }
+      // 発言が変わった／実行状態が変わった → 下のフル取得に落ちる
+      // （未読化・完了通知を必ず通すため、シグネチャはフル取得後だけ更新する）。
+    } catch (error) { /* フル取得で挽回する */ }
+  }
   if (opts && opts.fast) {
     try {
       const tail = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=100&tail=1" + wakeParam);
@@ -13440,6 +13470,8 @@ async function loadMessagesInner(opts) {
   // 既読が付いてしまい、あとで一覧に戻っても気づけないため（既読化より後で行う）。
   if (wasRunning && data.sessionID === state.current.id && !data.running) markSessionUnread(state.current, localStorage);
   notifyCheck(data);
+  state.lastTailSig = tailSigOf({ messages: data.messages || [], running: !!data.running });
+  state.lastTailMsgSig = JSON.stringify((data.messages || []).slice(-3));
   renderSessions();
   updateHeader();
   paintRunningDetail();
@@ -16039,7 +16071,7 @@ function startPolling() {
     ticks += 1;
     if (!shouldPollFetch(ticks, state.messageRunning)) return;
     try {
-      await loadMessages();
+      await loadMessages({ poll: true });
       if (ticks % 5 === 0) await loadSessions(true);
     } catch (error) {}
   }, POLL_INTERVAL_MS);
