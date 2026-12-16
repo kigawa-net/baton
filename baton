@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.334"
+VERSION = "0.10.335"
 HOME = Path.home()
 
 
@@ -9584,6 +9584,9 @@ INDEX_HTML = r"""<!doctype html>
   .usagebadge:hover { color:var(--fg); }
   .usagebadge.limited { color:var(--danger); border-color:var(--danger); }
   .brand .online { color:var(--accent); }
+  .metaid { cursor:pointer; }
+  .metaid:hover { color:var(--fg); text-decoration:underline; }
+  .metaid:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:3px; }
   .brand .offline { color:var(--danger); }
   #health { cursor:pointer; }
   #health:hover { text-decoration:underline; }
@@ -12358,8 +12361,24 @@ function updateHeader() {
   $("title").title = titleText + "（ダブルクリックで名前変更）";
   // 実行中は経過時間も出す（ポーリングごとに更新される。一覧の行と同じ書式）。
   const elapsed = active && session.busy ? " " + fmtElapsed(Date.now() - session.busy) : "";
-  $("meta").textContent = session.id + " · " + (session.directory || "?")
-    + (active ? " · 実行中" + elapsed : "");
+  $("meta").textContent = "";
+  // セッションIDはヘッダーから直接コピーできる（メニューを開かなくてよい）。
+  const idSpan = document.createElement("span");
+  idSpan.className = "metaid";
+  idSpan.textContent = session.id;
+  idSpan.title = "クリックでセッションIDをコピー（Enter でもコピー）";
+  idSpan.setAttribute("role", "button");
+  idSpan.setAttribute("tabindex", "0");
+  idSpan.onclick = () => $("copyid").click();
+  idSpan.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      $("copyid").click();
+    }
+  });
+  $("meta").appendChild(idSpan);
+  $("meta").appendChild(document.createTextNode(
+    " · " + (session.directory || "?") + (active ? " · 実行中" + elapsed : "")));
   $("meta").title = (elapsed ? "開始: " + new Date(session.busy).toLocaleString("ja-JP") + "\n" : "")
     + session.id + "\n" + (session.directory || "");
   // 停止は実行中と判定できなくても押せるようにする（検出漏れで止められない事故を防ぐ）。

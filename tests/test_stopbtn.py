@@ -26,7 +26,17 @@ function check(name, actual, expected) {
   if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
 }
 const els = {};
-globalThis.$ = (id) => (els[id] = els[id] || { disabled: true, textContent: "", title: "" });
+globalThis.$ = (id) => (els[id] = els[id] || {
+  disabled: true, textContent: "", title: "",
+  appendChild() {}, setAttribute() {}, addEventListener() {},
+});
+globalThis.document = {
+  createElement: () => ({
+    className: "", textContent: "", title: "",
+    setAttribute() {}, addEventListener() {}, onclick: null,
+  }),
+  createTextNode: (t) => ({ text: t }),
+};
 globalThis.syncMenuBadge = () => {};
 let active = false;
 globalThis.isActiveNow = () => active;
