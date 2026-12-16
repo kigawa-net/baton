@@ -404,8 +404,21 @@ OpenCode のサブスクが週次上限に達すると 429 が出て送信が止
   プロバイダ全体を回避、60秒ごとに取り直す）と、失敗メッセージ
   （`usage limit` / `quota` → 週次上限はプラン単位なのでプロバイダ全体、
   `resets at` の時刻まで。モデル単位の上限はそのモデルだけ）
-- 「Rate limit exceeded」のような一時的なレート制限は2分だけそのモデルを避ける
-  （プロバイダごと長く避けると害になる）
+- 上限文面の判別は3段階（v0.10.344）。`usage limit` / `quota exceeded` /
+  `quota exhausted` / `insufficient credits` / `credit balance is too low` /
+  `resource_exhausted` などの明示マーカーは無条件に上限。「limit reached /
+  limit exceeded」は `rate limit` を含まない文面だけ上限。`rate limit` は
+  一時的なレート制限としてモデル単位で避ける
+- 解除時刻は文面から読める書式を広げた（v0.10.344）。ISO（`resets at
+  2026-12-17T01:23:45Z`）はタイムゾーン付きのまま、12時間表記
+  （`resets at 5:00 PM` / `resets on 2026-12-17 at 1:23 PM`。日付なしは観測
+  時刻から見た次の時刻。タイムゾーンなしはサーバ現地時刻）、相対表記
+  （`try again in 45 seconds` / `resets in 2 days`）も読む。`zai-coding-plan`
+  では表記なしの日付+24時間時刻も UTC+8 で読む
+- 「Rate limit exceeded」のような一時的なレート制限は既定で2分だけその
+  モデルを避ける（プロバイダごと長く避けると害になる）。文面に再試行の
+  目安（`try again in 12 seconds` など）があればその長さを優先する
+  （上限は既定の推測と同じ6時間。v0.10.344）
 - 送信前に切り替わると応答の `modelSwitched` に入り、UI は
   「利用上限のため … に切り替えました」と表示
 - 送信時点で 429 が返った場合も、失敗を記録してから1回だけ別モデルで再送する
