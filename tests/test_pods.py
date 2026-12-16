@@ -135,7 +135,18 @@ class CloneTransformTest(unittest.TestCase):
         env = {e["name"]: e["value"] for e in
                dep["spec"]["template"]["spec"]["containers"][0]["env"]}
         self.assertEqual(env["XDG_DATA_HOME"], "/data/opencode")
-        self.assertEqual(env["XDG_STATE_HOME"], "/nfs/state/pods/docs")
+        self.assertEqual(env["XDG_STATE_HOME"], "/data/opencode/state/pods/docs")
+        # NFS は使わず、pod ごとの data/workspace PVC をマウントする。
+        podspec = dep["spec"]["template"]["spec"]
+        self.assertNotIn("nfs", json.dumps(podspec))
+        volumes = {v["name"]: v for v in podspec["volumes"]}
+        self.assertEqual(volumes["workspace"]["persistentVolumeClaim"],
+                         {"claimName": "opencode-backend-docs-workspace"})
+        mounts = {m["name"]: m["mountPath"] for m in
+                  podspec["containers"][0]["volumeMounts"]}
+        self.assertEqual(mounts["workspace"], "/home/kigawa/dev")
+        self.assertEqual(spec["workspace_pvc"]["metadata"]["name"],
+                         "opencode-backend-docs-workspace")
 
 
 class PodServiceAccountTest(unittest.TestCase):
@@ -262,7 +273,9 @@ class PodCreateDeleteTest(unittest.TestCase):
             {"kind": "Service",
              "metadata": {"name": "opencode-backend-baton"},  #複製元 svc
              "spec": {"ports": [{"port": 80, "nodePort": 30081}]}},
-            None,  #PVC 無し
+            None,  #gh PVC（複製元には無い）
+            None,  #data PVC（新規）
+            None,  #workspace PVC（新規）
             svc_new,  #作成後の svc 読み直し
             {"status": {"readyReplicas": 1}},  #起動待ち
         ]
@@ -275,6 +288,9 @@ class PodCreateDeleteTest(unittest.TestCase):
                 mock.patch.object(baton, "kubectl_apply",
                                   side_effect=lambda o: applied.append(o["kind"]) or "ok"), \
                 mock.patch.object(baton, "kubectl_scale", return_value="scaled"), \
+                mock.patch.object(baton, "pod_seed", return_value=[]), \
+                mock.patch.object(baton, "POD_PASSWORD_BASE",
+                                  pathlib.Path(self.d.name) / "pods"), \
                 mock.patch.object(baton, "Path") as path_cls:
             path_cls.side_effect = lambda *a, **k: pathlib.Path(*a, **k)
             res = baton.pod_create("docs", from_short="baton",
@@ -283,11 +299,15 @@ class PodCreateDeleteTest(unittest.TestCase):
         self.assertEqual(res["nodePort"], 30082)
         self.assertTrue(res["started"])
         self.assertIn("Deployment", applied)
+        # NFS を使わず、pod ごとの data/workspace PVC を作る。
+        self.assertEqual(applied.count("PersistentVolumeClaim"), 3)  # gh/data/workspace
         raw = json.loads(self.f.read_text(encoding="utf-8"))
         entry = next(b for b in raw["backends"] if b["name"] == "docs")
         self.assertEqual(entry["url"], "http://192.168.1.242:30082")
         self.assertTrue(entry["password_file"].endswith(
             "/pods/docs/opencode/pod.password"))
+        # パスワードは baton が生成する（pod が NFS を見ないため）。
+        self.assertTrue(pathlib.Path(entry["password_file"]).is_file())
 
     def test_create_duplicate_rejected(self):
         with mock.patch.object(baton, "kubectl_get",
@@ -416,7 +436,9 @@ class GhShareTest(unittest.TestCase):
             {"kind": "Service",
              "metadata": {"name": "opencode-backend-baton"},  #複製元 svc
              "spec": {"ports": [{"port": 80, "nodePort": 30081}]}},
-            None,  #PVC 無し
+            None,  #gh PVC（複製元には無い）
+            None,  #data PVC（新規）
+            None,  #workspace PVC（新規）
             svc_new,  #作成後の svc 読み直し
             {"status": {"readyReplicas": 1}},  #起動待ち
         ]
@@ -430,7 +452,10 @@ class GhShareTest(unittest.TestCase):
                 mock.patch.object(baton, "kubectl_apply",
                                   side_effect=lambda o: applied.append(
                                       (o["kind"], o["metadata"]["name"])) or "ok"), \
-                mock.patch.object(baton, "kubectl_scale", return_value="scaled"):
+                mock.patch.object(baton, "kubectl_scale", return_value="scaled"), \
+                mock.patch.object(baton, "pod_seed", return_value=[]), \
+                mock.patch.object(baton, "POD_PASSWORD_BASE",
+                                  pathlib.Path(self.d.name) / "pods"):
             baton._BACKENDS_CACHE.update(key=None, value=None)
             res = baton.pod_create("docs2", from_short="baton",
                                    wait_ready_s=5, wait_password_s=0)

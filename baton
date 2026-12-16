@@ -22,6 +22,7 @@ import gzip
 import hashlib
 import hmac
 import html
+import io
 import json
 import mimetypes
 import os
@@ -36,6 +37,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import termios
 import threading
@@ -48,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.330"
+VERSION = "0.10.331"
 HOME = Path.home()
 
 
@@ -457,10 +459,11 @@ def assign_directory_backend(directory, backend):
 
 
 # ---- Secrets (pod ごとのファイル保存。GUI から入力) ----
-# pod は /nfs/state を main ホストの ~/.local/state/opencode にマウントしているため、
-# POD_PASSWORD_BASE/<short>/secrets/<name> に書いたファイルは pod 内から
-# /nfs/state/pods/<short>/secrets/<name> で読める。エージェント用の API キーや
-# トークン等を GUI から記録するための置き場所（値の表示・上書き・削除も GUI）。
+# pod は NFS を見ない。シークレットは baton が main ホストの
+# POD_PASSWORD_BASE/<short>/secrets/<name> に持ち、pod 作成・起動の直前に
+# pod の data PVC（/data/opencode/state/pods/<short>/secrets/）へ seed する。
+# エージェント用の API キーやトークン等を GUI から記録するための置き場所
+# （値の表示・上書き・削除も GUI）。
 SECRET_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 SECRET_VALUE_MAX = 64 * 1024  # bytes。鍵ファイル等を想定した上限
 
@@ -471,8 +474,8 @@ def secret_base_dir(short):
 
 
 def secret_pod_dir(short):
-    """pod 内から見えるシークレット置き場。"""
-    return f"/nfs/state/pods/{short}/secrets"
+    """pod 内から見えるシークレット置き場（NFS を使わない pod のパス）。"""
+    return f"/data/opencode/state/pods/{short}/secrets"
 
 
 def _check_secret_backend(short):
@@ -569,8 +572,11 @@ def create_secret(body):
     kept = [item for item in items if item["name"] != key]
     if len(kept) != len(items):
         _write_secret_requests(short, kept)
+        _push_secret_requests_pod(short)
+    warning = secret_sync_pod(short, key, body.get("value"))
     return {"ok": True, "backend": short, "name": key,
-            "podPath": secret_pod_dir(short) + "/" + key}
+            "podPath": secret_pod_dir(short) + "/" + key,
+            **({"warning": warning} if warning else {})}
 
 
 def update_secret(name, body):
@@ -583,6 +589,7 @@ def update_secret(name, body):
     if not path.is_file():
         raise RelayError(f"シークレットがありません: {key}", 404)
     new_name = body.get("newName", key)
+    warning = None
     if new_name != key:
         new_name = _check_secret_name(new_name)
         dest = secret_base_dir(short) / new_name
@@ -590,11 +597,13 @@ def update_secret(name, body):
             raise RelayError(f"同名のシークレットがあります: {new_name}", 409)
         if "value" in body:
             _write_secret_file(dest, body.get("value"))
+            renamed_value = body.get("value")
         else:
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, dest)
                 os.chmod(dest, 0o600)
+                renamed_value = dest.read_text(encoding="utf-8")
             except OSError as error:
                 raise RelayError(f"シークレットを変更できません: {error}", 500)
         try:
@@ -602,12 +611,18 @@ def update_secret(name, body):
         except OSError as error:
             raise RelayError(f"シークレットを変更できません: {error}", 500)
         key = new_name
+        # pod 側は名前を変えたので、新しい名前で書き足して古い名前を消す。
+        warning = secret_sync_pod(short, key, renamed_value)
+        old_warning = secret_sync_pod(short, name, delete=True)
+        warning = warning or old_warning
     elif "value" in body:
         _write_secret_file(path, body.get("value"))
+        warning = secret_sync_pod(short, key, body.get("value"))
     else:
         raise RelayError("value か newName を指定してください。", 400)
     return {"ok": True, "backend": short, "name": key,
-            "podPath": secret_pod_dir(short) + "/" + key}
+            "podPath": secret_pod_dir(short) + "/" + key,
+            **({"warning": warning} if warning else {})}
 
 
 def delete_secret(name, backend=None):
@@ -621,7 +636,9 @@ def delete_secret(name, backend=None):
         path.unlink()
     except OSError as error:
         raise RelayError(f"シークレットを削除できません: {error}", 500)
-    return {"ok": True, "backend": short, "name": key}
+    warning = secret_sync_pod(short, key, delete=True)
+    return {"ok": True, "backend": short, "name": key,
+            **({"warning": warning} if warning else {})}
 
 
 # ---- シークレット登録リクエスト（MCP から依頼し、GUI で値を入れて承認する） ----
@@ -633,7 +650,7 @@ SECRET_REQUEST_DIR_MAX = 500
 
 
 def secret_requests_path(short):
-    """main ホスト上の登録リクエスト置き場（pod からも NFS 経由で同じ）。"""
+    """main ホスト上の登録リクエスト置き場（pod 分は baton が取り込み・反映する）。"""
     return POD_PASSWORD_BASE / short / "secret-requests.json"
 
 
@@ -645,30 +662,7 @@ def _read_secret_requests(short):
         return []
     except OSError as error:
         raise RelayError(f"登録リクエストを読めません: {error}", 500)
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return []
-    out = []
-    for item in data if isinstance(data, list) else []:
-        if not isinstance(item, dict):
-            continue
-        try:
-            name = _check_secret_name(item.get("name"))
-        except RelayError:
-            continue
-        reason = item.get("reason")
-        by = item.get("requestedBy")
-        directory = item.get("directory")
-        out.append({
-            "name": name,
-            "reason": reason[:SECRET_REQUEST_REASON_MAX] if isinstance(reason, str) else "",
-            "requestedBy": by[:200] if isinstance(by, str) else "",
-            "directory": directory[:SECRET_REQUEST_DIR_MAX]
-            if isinstance(directory, str) and directory.startswith("/") else "",
-            "requestedAt": int(item.get("requestedAt") or 0),
-        })
-    return out
+    return _parse_secret_requests(raw)
 
 
 def _write_secret_requests(short, items):
@@ -689,7 +683,7 @@ def list_secret_requests(backend=None):
     short = _check_secret_backend(backend)
     cfg = load_backends()
     return {"backend": short, "backends": list(cfg["order"]) if cfg else ["main"],
-            "requests": _read_secret_requests(short)}
+            "requests": _all_secret_requests(short)}
 
 
 def create_secret_request(body):
@@ -721,12 +715,14 @@ def create_secret_request(body):
             if directory:
                 item["directory"] = directory
             _write_secret_requests(short, items)
+            _push_secret_requests_pod(short)
             return {"ok": True, "updated": True, "backend": short, "request": item}
     item = {"name": key, "reason": reason, "requestedBy": by,
             "directory": directory, "requestedAt": now}
     items.append(item)
     items.sort(key=lambda entry: entry["name"])
     _write_secret_requests(short, items)
+    _push_secret_requests_pod(short)
     return {"ok": True, "updated": False, "backend": short, "request": item}
 
 
@@ -736,26 +732,440 @@ def approve_secret_request(name, body):
         raise RelayError("JSON オブジェクトで指定してください。", 400)
     short = _check_secret_backend(body.get("backend"))
     key = _check_secret_name(name)
-    items = _read_secret_requests(short)
+    # pod が書いた依頼も対象（pod は NFS を見ないため両方合わせて見る）。
+    items = _all_secret_requests(short)
     if not any(item["name"] == key for item in items):
         raise RelayError(f"登録リクエストがありません: {key}", 404)
     path = secret_base_dir(short) / key
     _write_secret_file(path, body.get("value"))
     _write_secret_requests(short, [item for item in items if item["name"] != key])
+    _push_secret_requests_pod(short)
+    # 依頼元の pod が読めるよう、値も pod に反映する。
+    warning = secret_sync_pod(short, key, body.get("value"))
     return {"ok": True, "backend": short, "name": key,
-            "podPath": secret_pod_dir(short) + "/" + key}
+            "podPath": secret_pod_dir(short) + "/" + key,
+            **({"warning": warning} if warning else {})}
 
 
 def delete_secret_request(name, backend=None):
     """登録リクエストを却下（削除）する。"""
     short = _check_secret_backend(backend)
     key = _check_secret_name(name)
-    items = _read_secret_requests(short)
+    items = _all_secret_requests(short)
     kept = [item for item in items if item["name"] != key]
     if len(kept) == len(items):
         raise RelayError(f"登録リクエストがありません: {key}", 404)
     _write_secret_requests(short, kept)
+    _push_secret_requests_pod(short)
     return {"ok": True, "backend": short, "name": key}
+
+
+# ---- pod との同期（pod は NFS を見ないため baton がやり取りする） ----
+def _pod_is_running(short):
+    """pod backend の Deployment が動いているか（pods_list のキャッシュを使う）。"""
+    if short == "main" or not BACKEND_NAME_RE.match(short):
+        return False
+    try:
+        rows = pods_list().get("pods") or []
+    except (RelayError, OSError, ValueError):
+        return False
+    for row in rows:
+        if isinstance(row, dict) and row.get("short") == short:
+            try:
+                return int(row.get("running") or 0) > 0
+            except (TypeError, ValueError):
+                return False
+    return False
+
+
+def _parse_secret_requests(raw):
+    """登録リクエストの JSON テキストを正規化する（ファイル・pod 共通）。"""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    out = []
+    for item in data if isinstance(data, list) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            name = _check_secret_name(item.get("name"))
+        except RelayError:
+            continue
+        reason = item.get("reason")
+        by = item.get("requestedBy")
+        directory = item.get("directory")
+        out.append({
+            "name": name,
+            "reason": reason[:SECRET_REQUEST_REASON_MAX] if isinstance(reason, str) else "",
+            "requestedBy": by[:200] if isinstance(by, str) else "",
+            "directory": directory[:SECRET_REQUEST_DIR_MAX]
+            if isinstance(directory, str) and directory.startswith("/") else "",
+            "requestedAt": int(item.get("requestedAt") or 0),
+        })
+    return out
+
+
+def _all_secret_requests(short):
+    """host 側と実行中の pod 側を合わせた登録リクエスト一覧。"""
+    items = _read_secret_requests(short)
+    pod_items = secret_requests_from_pod(short)
+    if pod_items:
+        seen = {item.get("name") for item in items}
+        items = items + [item for item in pod_items
+                         if item.get("name") not in seen]
+    return items
+
+
+def secret_requests_from_pod(short):
+    """実行中の pod が書いた登録リクエストを取りに行く（pod は NFS を見ない）。"""
+    if not _pod_is_running(short):
+        return []
+    path = pod_state_dir(short) + "/secret-requests.json"
+    try:
+        raw = kubectl_run(["exec", "deploy/" + pod_full_of(short), "--",
+                           "cat", path], timeout=15)
+    except RelayError:
+        return []
+    return _parse_secret_requests(raw)
+
+
+def _push_secret_requests_pod(short):
+    """main 側の登録リクエストを実行中の pod へ書き戻す（best-effort）。"""
+    if not _pod_is_running(short):
+        return
+    path = pod_state_dir(short) + "/secret-requests.json"
+    try:
+        src = secret_requests_path(short)
+        raw = src.read_text(encoding="utf-8") if src.is_file() else "[]"
+    except OSError:
+        raw = "[]"
+    script = ("mkdir -p " + shlex.quote(os.path.dirname(path))
+              + " && cat > " + shlex.quote(path))
+    try:
+        kubectl_run(["exec", "-i", "deploy/" + pod_full_of(short), "--",
+                     "sh", "-c", script],
+                    input_data=raw.encode("utf-8"), timeout=15)
+    except RelayError as error:
+        print(f"baton: pod {short} への登録リクエストの反映に失敗: {error}",
+              file=sys.stderr)
+
+
+def secret_sync_pod(short, name, value=None, delete=False):
+    """シークレット1件を実行中の pod の state へ反映する（best-effort）。
+
+    停止中の pod は次回起動時の seed で反映される。成功は None、失敗は warning 文。
+    """
+    short = str(short or "")
+    if short == "main" or not BACKEND_NAME_RE.match(short):
+        return None  # main は当面 NFS 共有なのでホストのファイルだけで届く
+    if not _pod_is_running(short):
+        return None
+    path = secret_pod_dir(short) + "/" + name
+    deploy = "deploy/" + pod_full_of(short)
+    try:
+        if delete:
+            kubectl_run(["exec", deploy, "--", "sh", "-c",
+                         "rm -f " + shlex.quote(path)], timeout=15)
+        else:
+            script = ("mkdir -p " + shlex.quote(os.path.dirname(path))
+                      + " && cat > " + shlex.quote(path)
+                      + " && chmod 600 " + shlex.quote(path))
+            kubectl_run(["exec", "-i", deploy, "--", "sh", "-c", script],
+                        input_data=str(value or "").encode("utf-8"), timeout=15)
+        return None
+    except RelayError as error:
+        return f"pod への反映に失敗（次回起動時に反映されます）: {error}"
+
+
+# ---- opencode の config/state/share（pod への seed 元） ----
+# pod は NFS をマウントしない。baton が pod の data PVC に config/state/share を
+# seed する（作成時と起動直前）。源は MariaDB（BATON_DB_* があれば）。main ホストの
+# ファイルが見えればそれを正にして DB へ取り込むので、DB 無しのファイルモードでも
+# 動く（DB は pod から baton が動く運用＝wt/baton-ha のための搬送先）。
+ASSET_TABLE = "opencode_assets"
+ASSET_CONFIG_PREFIX = "config/"
+ASSET_STATE_PREFIX = "state/pods/"
+ASSET_SHARE_PATH = "share/auth.json"
+# config のうち seed しないもの: opt（apt 展開先の66MB）・node_modules・
+# バックアップ・VCS。bin のうち大きいバイナリ（kubectl/gh/step）は
+# ASSET_MAX_FILE で除外され、opencode-backend イメージのものが使われる
+# （小さいスクリプト＝shellwrap 等は seed する）。
+ASSET_CONFIG_SKIP = {"node_modules", "backups", ".git", "opt"}
+# state のうち seed しないもの: 実行中の一時物（PTY・ステップ履歴など）。
+ASSET_STATE_SKIP = {"pty", "step", "tui", "locks"}
+ASSET_MAX_FILE = 15 * 1024 * 1024  # MariaDB MEDIUMBLOB(16MB) の安全側
+_DB = {"conn": None, "schema": False, "lock": threading.RLock()}
+
+
+def db_settings():
+    host = os.environ.get("BATON_DB_HOST", "").strip()
+    if not host:
+        return None
+    return {
+        "host": host,
+        "port": int(os.environ.get("BATON_DB_PORT") or 3306),
+        "user": os.environ.get("BATON_DB_USER") or "baton",
+        "password": os.environ.get("BATON_DB_PASSWORD") or "",
+        "database": os.environ.get("BATON_DB_NAME") or "baton",
+        "charset": "utf8mb4",
+        "autocommit": True,
+        "connect_timeout": 5,
+    }
+
+
+def db_enabled():
+    return db_settings() is not None
+
+
+def _db_conn():
+    """使い回す1本の接続。切れていれば張り直す。"""
+    with _DB["lock"]:
+        conn = _DB["conn"]
+        if conn is not None:
+            try:
+                conn.ping(reconnect=True)
+                return conn
+            except Exception:  # noqa: BLE001 - 切れたら張り直す
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                _DB["conn"] = None
+        settings = db_settings()
+        if settings is None:
+            raise RelayError("MariaDB の設定がありません。", 503)
+        try:
+            import pymysql
+        except ImportError:
+            raise RelayError("PyMySQL がありません（DB モードに必要です）。", 503)
+        try:
+            conn = pymysql.connect(**settings)
+            _db_schema(conn)
+        except RelayError:
+            raise
+        except Exception as error:  # noqa: BLE001
+            raise RelayError(f"MariaDB に接続できません: {error}", 503)
+        _DB["conn"] = conn
+        return conn
+
+
+def _db_schema(conn):
+    if _DB["schema"]:
+        return
+    with conn.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE IF NOT EXISTS " + ASSET_TABLE + " ("
+            "path VARCHAR(512) NOT NULL PRIMARY KEY,"
+            "data MEDIUMBLOB NOT NULL,"
+            "updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"
+            " ON UPDATE CURRENT_TIMESTAMP(3)"
+            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        )
+    _DB["schema"] = True
+
+
+def asset_put(path, data):
+    """1ファイルを DB に保存する（上書き）。"""
+    if not isinstance(data, (bytes, bytearray)):
+        data = str(data).encode("utf-8")
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO " + ASSET_TABLE + " (path, data) VALUES (%s, %s)"
+                " ON DUPLICATE KEY UPDATE data=VALUES(data)",
+                (str(path), bytes(data)),
+            )
+    return path
+
+
+def asset_put_many(pairs):
+    """(path, data) をまとめて保存する（seed の取り込み用）。"""
+    items = [(str(p), bytes(d) if isinstance(d, (bytes, bytearray))
+              else str(d).encode("utf-8")) for p, d in pairs]
+    if not items:
+        return 0
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO " + ASSET_TABLE + " (path, data) VALUES (%s, %s)"
+                " ON DUPLICATE KEY UPDATE data=VALUES(data)",
+                items,
+            )
+    return len(items)
+
+
+def asset_get(path):
+    """1ファイルを DB から読む。無ければ None。"""
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute("SELECT data FROM " + ASSET_TABLE + " WHERE path=%s",
+                        (str(path),))
+            row = cur.fetchone()
+    if row is None:
+        return None
+    data = row[0]
+    return bytes(data) if isinstance(data, (bytes, bytearray)) \
+        else str(data).encode("utf-8")
+
+
+def asset_list(prefix, limit=0):
+    """prefix で始まる path の一覧。"""
+    conn = _db_conn()
+    sql = "SELECT path FROM " + ASSET_TABLE + " WHERE path LIKE %s ORDER BY path"
+    params = [str(prefix) + "%"]
+    if limit:
+        sql += " LIMIT %s"
+        params.append(int(limit))
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+    return [row[0] for row in rows]
+
+
+def _safe_asset_local(path):
+    """DB の path に対応する main ホスト上のファイル。対象外なら None。"""
+    path = str(path or "")
+    if path == ASSET_SHARE_PATH:
+        return HOME / ".local/share/opencode/auth.json"
+    if path.startswith(ASSET_CONFIG_PREFIX):
+        rel = path[len(ASSET_CONFIG_PREFIX):]
+        parts = [p for p in rel.split("/") if p not in ("", ".", "..")]
+        return (HOME / ".config/opencode").joinpath(*parts) if parts else None
+    if path.startswith(ASSET_STATE_PREFIX):
+        rel = path[len(ASSET_STATE_PREFIX):]
+        parts = [p for p in rel.split("/") if p not in ("", ".", "..")]
+        return POD_PASSWORD_BASE.joinpath(*parts) if parts else None
+    return None
+
+
+def _walk_asset_files(root, skip_dirs, prefix):
+    """(path, data) をローカルから集める。skip_dirs は全階層で除外。"""
+    out = []
+    if not root.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+        rel_dir = os.path.relpath(dirpath, root)
+        for name in sorted(filenames):
+            rel = name if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/" + name
+            local = Path(dirpath) / name
+            try:
+                if local.stat().st_size > ASSET_MAX_FILE:
+                    print(f"baton: seed 対象外（大きすぎます）: {local}",
+                          file=sys.stderr)
+                    continue
+                data = local.read_bytes()
+            except OSError:
+                continue
+            out.append((prefix + rel, data))
+    return out
+
+
+def _seed_tree(prefix, local_root, skip_dirs):
+    """seed 用の (path, data)。
+
+    ローカル（main ホストのファイル）が見えればそれを正にし、DB があれば
+    そちらにも取り込む（pod から baton が動くときの搬送先）。無ければ DB から。
+    """
+    if local_root.is_dir():
+        files = _walk_asset_files(local_root, skip_dirs, prefix)
+        if db_enabled() and files:
+            try:
+                asset_put_many(files)
+            except RelayError as error:
+                print(f"baton: seed 元の DB 取り込みに失敗: {error}",
+                      file=sys.stderr)
+        return files
+    if db_enabled():
+        out = []
+        try:
+            for path in asset_list(prefix):
+                data = asset_get(path)
+                if data is not None:
+                    out.append((path, data))
+        except RelayError as error:
+            print(f"baton: seed 元の DB 読み込みに失敗: {error}", file=sys.stderr)
+        return out
+    return []
+
+
+def seed_config_files():
+    """~/.config/opencode（bin・node_modules 除く）を seed 用に集める。"""
+    return _seed_tree(ASSET_CONFIG_PREFIX, HOME / ".config/opencode",
+                      ASSET_CONFIG_SKIP)
+
+
+def seed_state_files(short):
+    """pod ごとの state（secrets・パスワード・gh/ssh 等）を seed 用に集める。"""
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError(f"seed の対象外の pod です: {short}", 400)
+    return _seed_tree(ASSET_STATE_PREFIX + short + "/", POD_PASSWORD_BASE / short,
+                      ASSET_STATE_SKIP)
+
+
+def seed_auth_file():
+    """share/auth.json（pod 初回起動用）。無ければ None。"""
+    local = _safe_asset_local(ASSET_SHARE_PATH)
+    if local is not None and local.is_file():
+        try:
+            return local.read_bytes()
+        except OSError:
+            return None
+    if db_enabled():
+        try:
+            return asset_get(ASSET_SHARE_PATH)
+        except RelayError:
+            return None
+    return None
+
+
+def import_opencode_assets():
+    """main の config/state/share を DB に一括取り込む（--import-opencode-assets）。"""
+    if not db_enabled():
+        raise RelayError("BATON_DB_HOST が無いため取り込めません。", 400)
+    total = 0
+    trees = [
+        (ASSET_CONFIG_PREFIX, HOME / ".config/opencode", ASSET_CONFIG_SKIP),
+        (ASSET_STATE_PREFIX, POD_PASSWORD_BASE, ASSET_STATE_SKIP),
+    ]
+    for prefix, root, skip in trees:
+        files = _walk_asset_files(root, skip, prefix)
+        total += asset_put_many(files)
+    auth = _safe_asset_local(ASSET_SHARE_PATH)
+    if auth is not None and auth.is_file():
+        try:
+            asset_put(ASSET_SHARE_PATH, auth.read_bytes())
+            total += 1
+        except OSError:
+            pass
+    return total
+
+
+def build_seed_tar(files):
+    """(path, data) から PVC へ展開する tar を作る（純粋関数）。"""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for arcname, data in files:
+            name = str(arcname or "")
+            if not name or name.startswith("/") or ".." in name.split("/"):
+                continue
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            # シークレットとパスワードは 0600 で渡す。
+            info.mode = 0o600 if ("/secrets/" in name
+                                  or name.endswith("pod.password")) else 0o644
+            info.mtime = int(time.time())
+            info.uid = info.gid = 1000
+            info.uname = info.gname = "kigawa"
+            tar.addfile(info, io.BytesIO(bytes(data)))
+    return buf.getvalue()
+
 
 # baton は main ホスト上で動き、`kubectl --context prod` で k8s を操作できる。
 # pod 実体 (Deployment/Service/PVC) を作り、backends.json へ自動登録する。
@@ -768,9 +1178,15 @@ POD_REF_DEFAULT = os.environ.get("BATON_POD_REF") or "baton"
 KUBECTL_BIN = os.environ.get("BATON_KUBECTL") or "kubectl"
 KUBECTL_CONTEXT = os.environ.get("BATON_KUBECTL_CONTEXT") or "prod"
 POD_NODE_HOST = os.environ.get("BATON_NODE_HOST") or "192.168.1.242"
-# main ホスト上のパス。pod 内からは /nfs/state/... で同じ場所が見える。
+# main ホスト上のパス。pod には NFS で渡さず、seed で pod の data PVC に書き込む。
 POD_PASSWORD_BASE = Path(os.environ.get("BATON_POD_PASSWORD_BASE")
                          or str(HOME / ".local/state/opencode/pods"))
+# pod 内の置き場所（NFS 不使用）。config/state は data PVC のサブディレクトリを
+# ~/.config/opencode・~/.local/state/opencode へ symlink して渡す。
+POD_DATA_ROOT = "/data/opencode"
+POD_WORKSPACE_MOUNT = "/home/kigawa/dev"
+POD_WORKSPACE_SIZE = os.environ.get("BATON_POD_WORKSPACE_SIZE") or "50Gi"
+POD_STORAGE_CLASS = os.environ.get("BATON_POD_STORAGE_CLASS") or "rook-ceph-rbd"
 # gh CLI の認証 (hosts.yml) を pod 間で共有する CephFS ボリューム。
 # どれか1つの pod で `gh auth login` すれば全 pod の gh が使える。
 GH_PVC_NAME = "opencode-gh-config"
@@ -810,12 +1226,14 @@ def pod_exec_argv(short, directory):
     """pod 内の対話シェルを開く kubectl exec の argv。純粋関数（kubectl 不要）。
 
     PTY を渡すと kubectl が pod 側にも TTY を割り当て、SIGWINCH も転送する。
-    ディレクトリは NFS 共有で main ホストと同じパス。
+    ディレクトリは pod ごとの workspace（~/dev）。無ければ作ってから入る
+    （clone は手動のため、まず空のディレクトリで開く）。
     """
     target = str(directory or "")
     inner = "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi"
     if target:
-        inner = "cd " + shlex.quote(target) + " && " + inner
+        inner = ("mkdir -p " + shlex.quote(target) + " && cd "
+                 + shlex.quote(target) + " && " + inner)
     return [KUBECTL_BIN, "--context", KUBECTL_CONTEXT, "-n", PODS_NAMESPACE,
             "exec", "-it", "deploy/" + pod_full_of(short), "--", "/bin/sh", "-c", inner]
 
@@ -1130,6 +1548,8 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
                     c["image"] = image
     # gh 認証の共有マウントを保証する（複製元が古い定義でも付く）。
     ref_deploy = ensure_gh_mount(ref_deploy)
+    # NFS を外し、pod ごとの RBD（data/workspace）に寄せる。
+    ref_deploy = ensure_nfs_free(ref_deploy, short)
     # 作成は停止状態で作り、Service を付けてから起動する。
     try:
         ref_deploy["spec"]["replicas"] = 0
@@ -1178,6 +1598,18 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
             pvc_names.append(pvc["metadata"]["name"])
         except RelayError as error:
             warnings.append(f"PVC {claim} を作成できません: {error}")
+    # data/workspace PVC（複製元に無い・複製元の名前のまま残った分）を作成する。
+    for claim, tmpl in (
+        (full + "-data", _pod_template_spec(short)["pvc"]),
+        (full + "-workspace", _pod_template_workspace_pvc(short)),
+    ):
+        if claim in pvc_names:
+            continue
+        try:
+            kubectl_apply(mark_unmanaged(tmpl))
+            pvc_names.append(claim)
+        except RelayError as error:
+            warnings.append(f"PVC {claim} を作成できません: {error}")
     if pvc_names:
         pvc_name = ", ".join(pvc_names)
     # gh 認証の共有 PVC（全 pod で1つ。既存なら apply は無変更で通る）。
@@ -1194,6 +1626,11 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
     got_port = ports[0].get("nodePort") if ports else None
     url = pod_service_url(got_port)
     password_file = pod_password_file(short)
+    # pod は NFS を見ないので、パスワードは baton が生成する（seed で pod に渡す）。
+    try:
+        ensure_pod_password(short)
+    except RelayError as error:
+        warnings.append(str(error))
     # backends.json へ自動登録（既存エントリがあれば URL 等を更新）。
     try:
         raw = read_backends_raw()
@@ -1209,6 +1646,11 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
               "passwordFile": password_file, "pvc": pvc_name, "started": False,
               "warnings": warnings}
     if start:
+        # 起動直前に config/state/share を data PVC へ seed する（NFS を使わない）。
+        try:
+            warnings.extend(pod_seed(short))
+        except RelayError as error:
+            warnings.append(f"seed に失敗しました（起動は続行します）: {error}")
         kubectl_scale(full, 1)
         pods_invalidate()
         result["started"] = True
@@ -1250,7 +1692,12 @@ def pod_delete(short, keep_pvc=True, unregister=True):
         if keep_pvc:
             notes.append("pvc/" + ", ".join(claims) + " は残しました")
         else:
+            # 全 pod 共有の PVC（gh 認証など）は pod ごとでは消さない。
+            shared = {GH_PVC_NAME}
             for claim in dict.fromkeys(claims):
+                if claim in shared:
+                    notes.append(f"共有 pvc/{claim} は残しました")
+                    continue
                 notes.append(kubectl_delete("pvc", claim))
     else:
         notes.append("参照している PVC はありません")
@@ -1269,14 +1716,25 @@ def pod_delete(short, keep_pvc=True, unregister=True):
 def pod_set_running(short, running):
     short = str(short or "")
     full = pod_full_of(short)
-    if kubectl_get("deploy", full) is None:
+    deploy = kubectl_get("deploy", full)
+    if deploy is None:
         raise RelayError(f"pod がありません: {full}", 404)
+    notes = []
+    replicas = (deploy.get("spec") or {}).get("replicas", 1)
+    replicas = 1 if replicas is None else int(replicas)
+    if running and replicas <= 0:
+        # 停止中から起動する直前に seed する（設定・シークレットを最新にする）。
+        try:
+            notes.extend(pod_seed(short))
+        except RelayError as error:
+            notes.append(f"seed に失敗（そのまま起動します）: {error}")
     msg = kubectl_scale(full, 1 if running else 0)
     pods_invalidate()
     coldstart_note(short, 1 if running else 0)
     if running:
         coldstart_mark(short)
-    return {"name": full, "short": short, "running": bool(running), "message": msg}
+    return {"name": full, "short": short, "running": bool(running),
+            "message": msg, "notes": notes}
 
 
 # ---------------------------------------------------------- コールドスタート
@@ -1489,6 +1947,12 @@ def _coldstart_scale_up(name):
     coldstart_note(name, replicas)
     if replicas > 0:
         return False
+    # 起動直前に seed する（設定・シークレットを最新にする）。失敗しても起動は続ける。
+    try:
+        pod_seed(name, timeout=30)
+    except RelayError as error:
+        print(f"baton coldstart: {name} の seed に失敗（起動は続行します）: {error}",
+              file=sys.stderr)
     try:
         kubectl_scale(full, 1)
     except RelayError as error:
@@ -2577,10 +3041,204 @@ def _sqlite_session_cache_put_projects(name, items):
         cache["projects"][name] = wanted
 
 
+def pod_state_dir(short):
+    """pod 内の XDG_STATE_HOME（data PVC の中）。"""
+    return f"{POD_DATA_ROOT}/state/pods/{short}"
+
+
+def _link_step(src, dst):
+    """dst を src への symlink にするシェル断片（純粋関数）。
+
+    dst が別ボリュームのマウントポイントなら触らない（将来の別構成を壊さない）。
+    """
+    return (
+        f"grep -q ' {dst} ' /proc/mounts || {{ "
+        f"[ -L {dst} ] && [ \"$(readlink {dst})\" = {src} ] || "
+        f"{{ rm -rf {dst}; ln -s {src} {dst}; }}; }}"
+    )
+
+
+def _pod_bootstrap_command(short):
+    """config/state を PVC のサブディレクトリへ symlink してから起動する。
+
+    pod は NFS を見ないので、config と state は data PVC（/data/opencode）に
+    seed される。~/.config/opencode と ~/.local/state/opencode をそこへ向ける。
+    """
+    cfg = f"{POD_DATA_ROOT}/config"
+    state = f"{POD_DATA_ROOT}/state"
+    script = (
+        "set -e; "
+        "mkdir -p /home/kigawa/.config /home/kigawa/.local/state "
+        f"{cfg} {POD_DATA_ROOT}/opencode {pod_state_dir(short)}/opencode; "
+        + _link_step(cfg, "/home/kigawa/.config/opencode") + " "
+        + _link_step(state, "/home/kigawa/.local/state/opencode") + " "
+        # seed に失敗しても opencode の shell ツールが動くよう、イメージ内の
+        # ツール置き場（bin）を無ければつないでおく。
+        + f"if [ ! -e {cfg}/bin ] && [ -e /opt/oc/bin/shellwrap ]; then "
+        + f"ln -s /opt/oc/bin {cfg}/bin; fi; "
+        + "exec /usr/local/bin/entrypoint.sh"
+    )
+    return ["sh", "-c", script]
+
+
+def ensure_nfs_free(deploy, short):
+    """NFS マウントを外し、pod ごとの RBD（data/workspace）へ寄せる（純粋関数）。
+
+    複製元（現行 pod）の定義は NFS 4本（share/state/config/dev）を持っている。
+    新規 pod には付けない: share は auth.json を seed、state/config は data PVC
+    に seed、dev は空の workspace PVC（clone は手動）。
+    """
+    try:
+        podspec = deploy["spec"]["template"]["spec"]
+    except (KeyError, TypeError):
+        raise RelayError("pod 定義に template.spec がありません。", 500)
+    containers = podspec.get("containers") or []
+    if not containers or not isinstance(containers[0], dict):
+        raise RelayError("pod 定義に container がありません。", 500)
+    container = containers[0]
+    full = pod_full_of(short)
+    nfs_names = {v.get("name") for v in (podspec.get("volumes") or [])
+                 if isinstance(v, dict) and "nfs" in v}
+    volumes = [v for v in (podspec.get("volumes") or [])
+               if not (isinstance(v, dict) and v.get("name") in nfs_names)]
+    mounts = [m for m in (container.get("volumeMounts") or [])
+              if not (isinstance(m, dict) and m.get("name") in nfs_names)]
+    # data（履歴・auth・config・state を置く RBD）。無ければ足す。
+    if not any(isinstance(v, dict) and v.get("name") == "data" for v in volumes):
+        volumes.append({"name": "data", "persistentVolumeClaim": {
+            "claimName": full + "-data"}})
+    if not any(isinstance(m, dict) and m.get("name") == "data" for m in mounts):
+        mounts.append({"name": "data", "mountPath": POD_DATA_ROOT})
+    # workspace（~/dev。pod ごとの RBD。中身は手動で clone する）。
+    volumes = [v for v in volumes
+               if not (isinstance(v, dict) and v.get("name") == "workspace")]
+    volumes.append({"name": "workspace", "persistentVolumeClaim": {
+        "claimName": full + "-workspace"}})
+    mounts = [m for m in mounts
+              if not (isinstance(m, dict) and m.get("name") == "workspace")]
+    mounts.append({"name": "workspace", "mountPath": POD_WORKSPACE_MOUNT})
+    podspec["volumes"] = volumes
+    container["volumeMounts"] = mounts
+    # 環境変数と起動コマンドを pod 内パスに付け替える。
+    env = container.get("env") or []
+    by_name = {e.get("name"): e for e in env
+               if isinstance(e, dict) and e.get("name")}
+    for key, value in (
+        ("XDG_DATA_HOME", POD_DATA_ROOT),
+        ("XDG_STATE_HOME", pod_state_dir(short)),
+        ("OPENCODE_PASSWORD_FILE", pod_state_dir(short) + "/opencode/pod.password"),
+    ):
+        if key in by_name:
+            by_name[key]["value"] = value
+        else:
+            env.append({"name": key, "value": value})
+    container["env"] = env
+    container["command"] = _pod_bootstrap_command(short)
+    return deploy
+
+
+def ensure_pod_password(short):
+    """main 側の pod パスワードを用意する（pod が NFS を見ないため baton が生成）。
+
+    戻り値はパスワード。既存ならそれを再利用し（PVC を残して作り直したときも
+    両者がずれない）、無ければ作る。seed が state として pod に渡す。
+    """
+    path = Path(pod_password_file(short))
+    try:
+        if path.is_file() and path.stat().st_size > 0:
+            return path.read_text(encoding="utf-8").strip()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        value = secrets.token_urlsafe(32)
+        tmp = path.with_name(path.name + f".tmp-{secrets.token_hex(4)}")
+        tmp.write_text(value, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return value
+    except OSError as error:
+        raise RelayError(f"pod のパスワードを作れません: {error}", 500)
+
+
+def _seed_pod_spec(short, image):
+    """seed 用の一時 pod（data PVC をマウントして tar を受け取る）。"""
+    full = pod_full_of(short)
+    return {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": full + "-seed", "namespace": PODS_NAMESPACE,
+                     "labels": {"app": full + "-seed"}},
+        "spec": {
+            "restartPolicy": "Never",
+            "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
+                                "fsGroup": 1000},
+            "imagePullSecrets": [{"name": "harbor-registry"}],
+            "containers": [{
+                "name": "seed",
+                "image": image or "harbor.kigawa.net/private/opencode-backend:main",
+                "imagePullPolicy": "IfNotPresent",
+                "command": ["sleep", "3600"],
+                "volumeMounts": [{"name": "data", "mountPath": POD_DATA_ROOT}],
+            }],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {
+                "claimName": full + "-data"}}],
+        },
+    }
+
+
+def pod_seed(short, image=None, timeout=90):
+    """data PVC に config/state/share を seed する。戻り値は warnings のリスト。
+
+    NFS を使わない pod の作り込み。replicas=0 のときだけ呼べる（RWO のため）。
+    作成時と起動直前に呼ばれ、設定・シークレットを最新に保つ。
+    """
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError(f"seed の対象外の pod です: {short}", 400)
+    if image is None:
+        deploy = kubectl_get("deploy", pod_full_of(short)) or {}
+        containers = (((deploy.get("spec") or {}).get("template") or {})
+                      .get("spec", {}) or {}).get("containers") or []
+        if containers and isinstance(containers[0], dict):
+            image = containers[0].get("image")
+    files = seed_config_files() + seed_state_files(short)
+    tar_data = build_seed_tar(files)
+    auth = seed_auth_file()
+    warnings = []
+    name = pod_full_of(short) + "-seed"
+    applied = False
+    try:
+        kubectl_apply(_seed_pod_spec(short, image))
+        applied = True
+        if not _wait_for(lambda: ((kubectl_get("pod", name) or {}).get("status")
+                                  or {}).get("phase") == "Running",
+                         timeout, 2, "seed pod"):
+            raise RelayError(f"seed pod が {timeout} 秒で起動しませんでした", 503)
+        if tar_data:
+            kubectl_run(["exec", "-i", name, "--", "tar", "-x", "-C",
+                         POD_DATA_ROOT],
+                        input_data=tar_data, timeout=300)
+        if auth:
+            # auth.json は pod 内で入れ替わっている場合に備えて、無いときだけ書く。
+            guard = ("p=" + POD_DATA_ROOT + "/opencode/auth.json; "
+                     "if [ ! -s \"$p\" ]; then mkdir -p " + POD_DATA_ROOT
+                     + "/opencode; cat > \"$p\" && chmod 600 \"$p\"; fi")
+            kubectl_run(["exec", "-i", name, "--", "sh", "-c", guard],
+                        input_data=auth, timeout=60)
+    finally:
+        if applied:
+            try:
+                kubectl_delete("pod", name)
+            except RelayError as error:
+                warnings.append(f"seed pod の削除に失敗: {error}")
+    if not files:
+        warnings.append("seed する config/state が見つかりません"
+                        "（空の PVC で起動します）")
+    return warnings
+
+
 def _pod_template_spec(short, node_port=None):
-    """内蔵テンプレート。複製元が無いときの非常手段（現行 pod と同じ配置）。"""
+    """内蔵テンプレート。複製元が無いときの非常手段（NFS なし・pod ごとの RBD）。"""
     full = pod_full_of(short)
     data_pvc = full + "-data"
+    workspace_pvc = full + "-workspace"
     return {
         "deployment": {
             "apiVersion": "apps/v1", "kind": "Deployment",
@@ -2600,35 +3258,26 @@ def _pod_template_spec(short, node_port=None):
                             "name": "opencode",
                             "image": "harbor.kigawa.net/private/opencode-backend:main",
                             "imagePullPolicy": "IfNotPresent",
-                            # 履歴(SQLite)は専用 PVC(/data/opencode)、state は
-                            # NFS の pods/<名前>。auth.json は共有から初回だけ複製。
-                            "command": ["sh", "-c",
-                                        "set -e; mkdir -p /data/opencode/opencode "
-                                        f"/nfs/state/pods/{short}/opencode; "
-                                        "[ -f /data/opencode/opencode/auth.json ] || "
-                                        "cp /nfs/share/auth.json /data/opencode/opencode/auth.json; "
-                                        "exec /usr/local/bin/entrypoint.sh"],
+                            # NFS は使わない。履歴・auth・config・state は data PVC
+                            # （config/state は baton が seed）、dev は空の workspace
+                            # PVC（clone は手動）。
+                            "command": _pod_bootstrap_command(short),
                             "ports": [{"name": "http", "containerPort": 8080}],
                             "env": [
                                 {"name": "HOME", "value": "/home/kigawa"},
                                 {"name": "OPENCODE_PORT", "value": "8080"},
-                                {"name": "XDG_DATA_HOME", "value": "/data/opencode"},
+                                {"name": "XDG_DATA_HOME", "value": POD_DATA_ROOT},
                                 {"name": "XDG_STATE_HOME",
-                                 "value": f"/nfs/state/pods/{short}"},
+                                 "value": pod_state_dir(short)},
                                 {"name": "OPENCODE_PASSWORD_FILE",
-                                 "value": f"/nfs/state/pods/{short}/opencode/pod.password"},
+                                 "value": pod_state_dir(short) + "/opencode/pod.password"},
                                 {"name": "HF_HOME", "value": "/scratch/huggingface"},
                             ],
                             "volumeMounts": [
-                                {"name": "data", "mountPath": "/data/opencode"},
-                                {"name": "share-opencode", "mountPath": "/nfs/share",
-                                 "readOnly": True},
-                                {"name": "state-opencode", "mountPath": "/nfs/state"},
-                                {"name": "config-opencode",
-                                 "mountPath": "/home/kigawa/.config/opencode"},
+                                {"name": "data", "mountPath": POD_DATA_ROOT},
+                                {"name": "workspace", "mountPath": POD_WORKSPACE_MOUNT},
                                 {"name": "config-gh",
                                  "mountPath": "/home/kigawa/.config/gh"},
-                                {"name": "dev", "mountPath": "/home/kigawa/dev"},
                                 {"name": "scratch", "mountPath": "/scratch"},
                             ],
                             "resources": {"requests": {"cpu": "20m", "memory": "1Gi"},
@@ -2643,20 +3292,10 @@ def _pod_template_spec(short, node_port=None):
                         "volumes": [
                             {"name": "data", "persistentVolumeClaim": {
                                 "claimName": data_pvc}},
-                            {"name": "share-opencode", "nfs": {
-                                "server": POD_NODE_HOST,
-                                "path": "/home/kigawa/.local/share/opencode"}},
-                            {"name": "state-opencode", "nfs": {
-                                "server": POD_NODE_HOST,
-                                "path": "/home/kigawa/.local/state/opencode"}},
-                            {"name": "config-opencode", "nfs": {
-                                "server": POD_NODE_HOST,
-                                "path": "/home/kigawa/.config/opencode"}},
+                            {"name": "workspace", "persistentVolumeClaim": {
+                                "claimName": workspace_pvc}},
                             {"name": "config-gh", "persistentVolumeClaim": {
                                 "claimName": GH_PVC_NAME}},
-                            {"name": "dev", "nfs": {
-                                "server": POD_NODE_HOST,
-                                "path": "/home/kigawa/dev"}},
                             {"name": "scratch", "emptyDir": {}},
                         ],
                     },
@@ -2675,10 +3314,21 @@ def _pod_template_spec(short, node_port=None):
             "apiVersion": "v1", "kind": "PersistentVolumeClaim",
             "metadata": {"name": data_pvc, "namespace": PODS_NAMESPACE},
             "spec": {"accessModes": ["ReadWriteOnce"],
-                     "storageClassName": "rook-ceph-rbd",
+                     "storageClassName": POD_STORAGE_CLASS,
                      "resources": {"requests": {"storage": "20Gi"}}},
         },
+        "workspace_pvc": _pod_template_workspace_pvc(short),
     }
+
+
+def _pod_template_workspace_pvc(short):
+    """pod ごとの workspace（~/dev）用 RBD。空で始める（clone は手動）。"""
+    return {"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": pod_full_of(short) + "-workspace",
+                         "namespace": PODS_NAMESPACE},
+            "spec": {"accessModes": ["ReadWriteOnce"],
+                     "storageClassName": POD_STORAGE_CLASS,
+                     "resources": {"requests": {"storage": POD_WORKSPACE_SIZE}}}}
 
 
 def _pod_template_deploy(short, image=None):
@@ -17669,7 +18319,7 @@ function secretsStatus(text) {
 }
 // --- secret pod path (shared, testable) ---
 function secretPodPath(short, name) {
-  return "/nfs/state/pods/" + short + "/secrets/" + name;
+  return "/data/opencode/state/pods/" + short + "/secrets/" + name;
 }
 // 依頼をどの会話に出すか。別の接続先（pod）や別プロジェクトの会話には出さない。
 // 依頼にディレクトリが無い（古い依頼・GUI から作成）ときは、同じ接続先の会話にだけ出す。
@@ -21642,7 +22292,14 @@ def main(argv):
     parser.add_argument("--token", help="API トークン（外部公開時は必須）")
     parser.add_argument("--cors", action="append", default=[], metavar="ORIGIN", help="許可する CORS オリジン（複数可）")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--import-opencode-assets", action="store_true",
+                        help="main の config/state/share を MariaDB に取り込む")
     args = parser.parse_args(argv)
+
+    if args.import_opencode_assets:
+        count = import_opencode_assets()
+        print(f"opencode の seed 元を {count} 件 MariaDB に取り込みました")
+        return 0
 
     config = load_config()
     host = args.host or config.get("host") or "127.0.0.1"
