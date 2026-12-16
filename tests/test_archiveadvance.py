@@ -19,15 +19,19 @@ function check(name, actual, expected) {
   const e = JSON.stringify(expected);
   if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
 }
-const s = (id, dir, updated, archived) => ({ id, directory: dir, updated, archived: !!archived });
+const s = (id, dir, updated, archived, offline) => ({
+  id, directory: dir, updated, archived: !!archived, offline: !!offline,
+});
 const pool = [
   s("a", "/p1", 100),
   s("b", "/p1", 300),
-  s("c", "/p1", 200, true),   // アーカイブ済みは候補外
+  s("c", "/p1", 200, true),      // アーカイブ済みは候補外
   s("d", "/p2", 400),
+  s("e", "/p1", 350, false, true), // 停止中 pod のセッションは候補外（開くと pod が起きる）
 ];
 check("same-project-newest", pickNextAfterArchive(pool, "x", "/p1").id, "b");
 check("global-newest", pickNextAfterArchive(pool, "x", "/other").id, "d");
+check("offline-excluded", pickNextAfterArchive(pool, "b", "/p1").id, "a");
 // 自分を除外した後、同じプロジェクトが無ければ全体の最新（b）。
 check("excludes-self", pickNextAfterArchive(pool, "d", "/p2").id, "b");
 check("all-excluded", pickNextAfterArchive(pool.filter((x) => x.id !== "b"), "b", "/p2").id, "d");

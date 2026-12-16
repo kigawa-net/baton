@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.350"
+VERSION = "0.10.351"
 HOME = Path.home()
 
 
@@ -15839,7 +15839,9 @@ async function renameSession() {
 // アーカイブで今のセッションが一覧から消えたときに開く候補。
 // 同じプロジェクト（ディレクトリ）の最新を優先し、無ければ全体で最新。
 function pickNextAfterArchive(pool, excludeId, directory) {
-  const list = (pool || []).filter((s) => s && s.id && s.id !== excludeId && !s.archived);
+  // 停止中 pod のセッション（offline）は開くと pod が起きてしまうため候補外。
+  const list = (pool || []).filter((s) => s && s.id && s.id !== excludeId
+    && !s.archived && !s.offline);
   const byNew = (a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0);
   const same = list.filter((s) => (s.directory || "") === (directory || ""));
   if (same.length) return same.sort(byNew)[0];
