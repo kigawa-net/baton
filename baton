@@ -2188,8 +2188,16 @@ def mariadb():
         try:
             import pymysql  # noqa: F401 - 有無の確認だけ
         except ImportError:
-            _MARIADB_STORE["at"] = now + 300
-            return None
+            # install.sh / 自動更新が実行ディレクトリへ置くまでの間は、
+            # 自動更新が pull するリポジトリの中の同梱分を使う。
+            repo = str(UPDATE_STATE.get("repo") or (HOME / "dev/kigawa-net/baton"))
+            if repo not in sys.path:
+                sys.path.insert(0, repo)
+            try:
+                import pymysql  # noqa: F401
+            except ImportError:
+                _MARIADB_STORE["at"] = now + 300
+                return None
         store = MariaDBCache(dsn)
         _MARIADB_STORE.update(store=store, at=0.0)
         return store
