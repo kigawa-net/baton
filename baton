@@ -34,6 +34,7 @@ import shlex
 import shutil
 import sqlite3
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -50,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.343"
+VERSION = "0.10.344"
 HOME = Path.home()
 
 
@@ -8921,19 +8922,154 @@ def update_status():
     }
 
 
-def delayed_restart(delay=5):
-    target = str(installed_path())
-    args = [sys.executable, target] + list(sys.argv[1:])
+# ----------------------------------------------------------------- 再起動
 
+SERVER_STATE = {
+    "server": None,    # main() が起動した Server。再起動の合図に使う。
+    "restart": False,  # True なら serve_forever が戻ったあと exec で置き換える。
+}
+
+# 処理中のリクエスト数。再起動の前に完了を待つ（drain する）ために数える。
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT = 0
+
+# SERVER_STATE と Server.shutting_down の更新はここで直列化する。
+# systemctl stop（SIGTERM）と自動更新の再起動が重なったときに、
+# 「停止が先に進んで exit 0、再起動の合図は取りこぼし」という状態を防ぐ。
+_STATE_LOCK = threading.Lock()
+
+
+def inflight_enter():
+    global _INFLIGHT
+    with _INFLIGHT_LOCK:
+        _INFLIGHT += 1
+
+
+def inflight_leave():
+    global _INFLIGHT
+    with _INFLIGHT_LOCK:
+        _INFLIGHT -= 1
+
+
+def inflight_count():
+    with _INFLIGHT_LOCK:
+        return _INFLIGHT
+
+
+def drain_requests(timeout):
+    """処理中のリクエストが終わるのを待つ。時間内に終わらなければ False。
+
+    keep-alive で次の要求を待っているだけの接続は数えない。
+    その手の接続は切ってもクライアント側で自動的に張り直されるので、
+    応答を返し切っていないリクエストだけ待てばよい。
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    while inflight_count() > 0:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def graceful_restart(delay=2):
+    """更新を反映する再起動。処理中のリクエストの完了を待ってから置き換える。
+
+    実際の置き換え（exec）は serve_forever が戻ったあとの main スレッドが行う
+    （finish_server）。ここでは受付を止めて合図するだけ。待ち受けソケットは
+    exec 先へ引き継ぐので、再起動の間も新しい接続は待ち受けのキューに保留され、
+    接続拒否にならない。
+    """
     def _run():
         try:
             time.sleep(delay)
             print("baton: restarting for update", file=sys.stderr)
-            os.execv(sys.executable, args)
+            with _STATE_LOCK:
+                server = SERVER_STATE.get("server")
+                if server is not None and getattr(server, "shutting_down", False):
+                    # すでに停止中（systemctl stop 等）。再起動はしない。
+                    # 次の起動時に自動更新が取り込む。
+                    print("baton: restart skipped: shutting down", file=sys.stderr)
+                    return
+                SERVER_STATE["restart"] = True
+                if server is not None:
+                    server.shutting_down = True  # 応答で keep-alive を切らせる
+            if server is not None:
+                server.shutdown()  # 受付を止める。main スレッドが drain → exec する。
         except Exception as error:  # noqa: BLE001
+            SERVER_STATE["restart"] = False
             print(f"baton: restart failed: {error}", file=sys.stderr)
 
     threading.Thread(target=_run, daemon=True).start()
+
+
+def _sigterm_graceful(signum, frame):
+    """systemctl の停止・再起動（SIGTERM）でも処理中のリクエストを待つ。
+
+    shutdown() を serve_forever のスレッドから呼ぶと固まるため別スレッドで。
+    """
+    server = SERVER_STATE.get("server")
+    if server is None:
+        # 起動が済む前に止まった場合。既定動作（即終了）に戻してから送る。
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return
+    with _STATE_LOCK:
+        if getattr(server, "shutting_down", False):
+            return
+        server.shutting_down = True
+    threading.Thread(target=server.shutdown, daemon=True).start()
+
+
+def handover_socket(server):
+    """待ち受けソケットを exec 先に引き継げるようにする。
+
+    ソケットは PEP 446 で既定では exec 時に閉じられるため、継承可能に変えて
+    fd 番号を環境変数で渡す。exec は fd 番号を保存するので、exec 先では
+    同じ番号の待ち受け済みソケットとしてそのまま使える。
+    """
+    if server is None:
+        return
+    try:
+        sock = server.socket
+        if sock.fileno() < 0:
+            return
+        sock.set_inheritable(True)
+        os.environ["BATON_LISTEN_FD"] = str(sock.fileno())
+    except OSError as error:
+        print(f"baton: 待ち受けソケットの引き継ぎに失敗: {error}", file=sys.stderr)
+
+
+def finish_server(server, drain_timeout=15):
+    """serve_forever が戻ったあとの後始末。main スレッドから呼ぶ。
+
+    更新由来の再起動（SERVER_STATE["restart"]）では、処理中のリクエストの完了を
+    待ってから exec で自分を新しい版に置き換える（成功時は戻らない）。
+    通常の停止では、処理中のリクエストを短く待ってから閉じる。
+    """
+    with _STATE_LOCK:
+        restarting = SERVER_STATE.get("restart")
+        SERVER_STATE["restart"] = False  # 合図はここで消費する
+    if restarting:
+        drain_requests(drain_timeout)
+        handover_socket(server)
+        args = [sys.executable, str(installed_path())] + list(sys.argv[1:])
+        print("baton: restart (graceful exec)", file=sys.stderr)
+        try:
+            os.execv(sys.executable, args)  # 成功すると戻らない
+        except OSError as error:
+            os.environ.pop("BATON_LISTEN_FD", None)
+            print(f"baton: restart failed: {error}", file=sys.stderr)
+            if server is not None:
+                try:
+                    server.server_close()
+                except OSError:
+                    pass
+            return False
+        return True
+    drain_requests(5)
+    if server is not None:
+        server.server_close()
+    return True
 
 
 def needs_update(repo_version, running_version, content_differs):
@@ -9088,7 +9224,7 @@ def update_loop():
                     res = run_update_check(reason="auto")
                     print(f"baton update: {res.get('result')}", file=sys.stderr)
                     if res.get("updated"):
-                        delayed_restart(5)
+                        graceful_restart(5)
         except Exception as error:  # noqa: BLE001
             print(f"baton update: {error}", file=sys.stderr)
         time.sleep(60)
@@ -20763,6 +20899,31 @@ class Server(ThreadingHTTPServer):
     使い手の操作ではないので黙って捨て、それ以外は従来通り出す。
     """
 
+    def __init__(self, address, handler_class, sock=None):
+        """sock が渡されたら bind せず、その待ち受け済みソケットを引き継ぐ。
+
+        更新時の exec 引き継ぎと systemd の socket activation（baton.socket）用。
+        再起動の間も待ち受けを systemd や引き継ぎ元が保持するため、
+        新しい接続は拒否されず、キューに保留される。
+        """
+        self.shutting_down = False
+        if sock is None:
+            super().__init__(address, handler_class)
+            self.adopted = False
+            return
+        super().__init__(address, handler_class, bind_and_activate=False)
+        self.socket.close()
+        self.socket = sock
+        self.adopted = True
+        # bind_and_activate=False だと server_bind が走らず
+        # server_name / server_port が決まらないので、実ソケットから取る。
+        name = sock.getsockname()
+        self.server_address = name
+        host = name[0] if isinstance(name, tuple) and name else ""
+        port = name[1] if isinstance(name, tuple) and len(name) > 1 else 0
+        self.server_name = socket.getfqdn(host or "localhost")
+        self.server_port = port
+
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
@@ -20772,6 +20933,58 @@ class Server(ThreadingHTTPServer):
                 pass
             return
         super().handle_error(request, client_address)
+
+
+def adopt_listen_socket(fd):
+    """fd 番号の待ち受け済みソケットを Server 用に採用する。失敗したら None。
+
+    引き継ぎ元（旧プロセスや systemd）が待ち受けを保持している間は
+    改めて bind すると拒否されるため、渡されたソケットをそのまま使う。
+    """
+    try:
+        sock = socket.socket(fileno=fd)
+        sock.getsockname()  # 有効なソケットかの確認を兼ねる
+        return sock
+    except (OSError, ValueError) as error:
+        print(f"baton: 待ち受けソケット(fd={fd})を採用できず通常の bind に切替: {error}",
+              file=sys.stderr)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def listen_server(host, port):
+    """待ち受け Server を作る。
+
+    exec による引き継ぎ（BATON_LISTEN_FD）か、systemd の socket activation
+    （LISTEN_FDS / LISTEN_PID）で待ち受けソケットが渡されていれば bind せず
+    それを使う。無ければ従来どおり bind する。
+    """
+    fd = None
+    raw = os.environ.pop("BATON_LISTEN_FD", None)
+    if raw:
+        try:
+            fd = int(raw)
+        except ValueError:
+            fd = None
+    if fd is None:
+        # systemd の socket activation（sd_listen_fds 相当）。fd は 3 番から渡る。
+        try:
+            pid = int(os.environ.get("LISTEN_PID", ""))
+            count = int(os.environ.get("LISTEN_FDS", ""))
+        except ValueError:
+            count = 0
+        if count >= 1 and pid == os.getpid():
+            fd = 3
+            os.environ.pop("LISTEN_PID", None)
+            os.environ.pop("LISTEN_FDS", None)
+    if fd is not None:
+        sock = adopt_listen_socket(fd)
+        if sock is not None:
+            return Server((host, port), Handler, sock=sock)
+    return Server((host, port), Handler)
 
 
 # アクセスログに所要時間を付ける閾値（秒）。
@@ -20787,7 +21000,26 @@ class Handler(BaseHTTPRequestHandler):
         ok = super().parse_request()
         # 処理時間の起点。keep-alive の待ち時間を含めないよう、要求行を読んだ後に置く。
         self._request_started = time.monotonic()
+        if ok and getattr(self, "command", None):
+            # 処理中のリクエストとして数える（再起動の前に完了を待つため）。
+            # keep-alive で次の要求行を待っている間は数えない。
+            if not getattr(self, "_inflight", False):
+                self._inflight = True
+                inflight_enter()
+            if getattr(self.server, "shutting_down", False):
+                # 再起動の準備中。この応答で接続を切らせ、次の要求は
+                # 引き継ぎ後のプロセス（待ち受けのキュー）に届くようにする。
+                self.close_connection = True
         return ok
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        finally:
+            # 例外の有無にかかわらず、この呼び出しで処理したリクエストは完了。
+            if getattr(self, "_inflight", False):
+                self._inflight = False
+                inflight_leave()
 
     def log_message(self, fmt, *args):
         started = getattr(self, "_request_started", None)
@@ -21542,11 +21774,11 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"baton manual update: {res.get('result')}", file=sys.stderr)
                 if res.get("updated") and restart:
                     res["restarting"] = True
-                    delayed_restart(2)
+                    graceful_restart(2)
                 self.send_payload(200, res)
                 return
             if path == "/restart":
-                delayed_restart(2)
+                graceful_restart(2)
                 self.send_payload(200, {"ok": True, "restarting": True})
                 return
             self.send_payload(404, {"error": f"not found: {path}"})
@@ -22661,8 +22893,9 @@ def main(argv):
         "repo": str(config.get("repo") or (HOME / "dev/kigawa-net/baton")),
     })
 
-    server = Server((host, port), Handler)
+    server = listen_server(host, port)
     server.daemon_threads = True
+    SERVER_STATE["server"] = server
     server.token = token
     server.require_email = require_email
     server.oidc = oidc
@@ -22687,13 +22920,15 @@ def main(argv):
         print(f"OpenCode: {url}", file=sys.stderr)
     except RelayError as error:
         print(f"警告: {error}", file=sys.stderr)
+    # systemctl の停止・再起動（SIGTERM）でも処理中のリクエストを待ってから終わる。
+    signal.signal(signal.SIGTERM, _sigterm_graceful)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n停止しました。", file=sys.stderr)
     finally:
-        server.server_close()
-    return 0
+        ok = finish_server(server)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

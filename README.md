@@ -29,13 +29,14 @@ cd baton
 
 - `baton` を `~/.local/bin/baton` に置く
 - `~/.config/baton/` に設定とショートカットのサンプルを置く（既存ファイルは上書きしない）
-- `~/.config/systemd/user/baton.service` を置く
+- `~/.config/systemd/user/baton.service` と `baton.socket` を置く（socket の待ち受け先は `baton.json` の `host` / `port` から焼き込む）
 
 起動:
 
 ```bash
 opencode                     # 先に OpenCode を起動しておく
 systemctl --user daemon-reload
+systemctl --user enable --now baton.socket
 systemctl --user enable --now baton
 journalctl --user -u baton -f
 ```
@@ -254,6 +255,14 @@ journalctl --user -u baton-health -n 20
 
 Baton は `main` ブランチの更新を定期的に取り込んで自分を更新します。
 
+- 再起動は処理中のリクエストが終わってから行う（v0.10.344）。送信や応答の途中で
+  切れることはない。待ち受けソケットは旧プロセスから新プロセスへ引き継ぐので、
+  再起動の間も新しい接続は待ち受けのキューに保留され（接続拒否にならず）、
+  新プロセスが起き次第処理される
+- `baton.socket` を有効にしていると、待ち受けソケットを systemd が保持する
+  （socket activation）。`systemctl --user restart baton` やプロセスのクラッシュ後の
+  自動再起動でも接続が拒否されなくなる。`baton.json` の `host` / `port` を変えたときは
+  `install.sh` を再実行して `baton.socket` を焼き直す
 - 60 秒ごとにリポジトリの `baton` を見て、実行中より新しい版なら間隔を待たずに
   `~/.local/bin/baton` に配置して再起動する（v0.10.258。NFS 共有のチェックアウトを直接更新する運用向け）
 - 既定で 60 分ごとに `git pull --ff-only` する。ブランチの upstream（例: `github/main`）が
