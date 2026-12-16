@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.312"
+VERSION = "0.10.313"
 HOME = Path.home()
 
 
@@ -9572,6 +9572,10 @@ function refreshRelativeTimes(root) {
   for (const el of scope.querySelectorAll(".reltime[data-at]")) {
     el.textContent = fmtTime(Number(el.dataset.at) || 0);
   }
+  // 実行中の経過時間も、行の再描画がスキップされても止まって見えないように更新する。
+  for (const el of scope.querySelectorAll(".busytime[data-at]")) {
+    el.textContent = "実行中 " + fmtElapsed(Date.now() - (Number(el.dataset.at) || 0));
+  }
 }
 
 async function loadHealth() {
@@ -10778,14 +10782,25 @@ function renderSessions() {
       // 開いたまま送っていない下書きが残っている（入力欄の中身は見えないため）。
       if (!(state.current && state.current.id === session.id)
           && hasDraftText(loadDraftFor(session.id))) tail.push("下書き");
-      if (active && session.busy) tail.push("実行中 " + fmtElapsed(Date.now() - session.busy));
+      if (active && session.busy) tail.push({busy: session.busy});
       const sessionCost = Number(session.cost) || 0;
       if (sessionCost >= 0.01) tail.push(formatMoney(sessionCost));
       if (session.scheduled) {
         const next = fmtSchedTime(session.scheduled.nextRun);
         if (next) tail.push("次回 " + next);
       }
-      if (tail.length) meta.appendChild(document.createTextNode(" · " + tail.join(" · ")));
+      for (const item of tail) {
+        meta.appendChild(document.createTextNode(" · "));
+        if (item && typeof item === "object" && item.busy) {
+          const busyEl = document.createElement("span");
+          busyEl.className = "busytime";
+          busyEl.dataset.at = String(item.busy);
+          busyEl.textContent = "実行中 " + fmtElapsed(Date.now() - item.busy);
+          meta.appendChild(busyEl);
+          continue;
+        }
+        meta.appendChild(document.createTextNode(String(item)));
+      }
       meta.title = costTitle(session);
       item.appendChild(title);
       item.appendChild(meta);
