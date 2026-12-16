@@ -50,6 +50,7 @@ class OfflineBase(unittest.TestCase):
             self.addCleanup(p.stop)
         baton._BACKENDS_CACHE.update(key=None, value=None)
         baton._MSG_DISK["seen"].clear()
+        baton._MSG_DISK["pending"].clear()
         baton._MSG_DISK["pruned"] = 0.0
         baton._COLDSTART_CONF.update(at=0.0, value=None)
         baton.SESSION_BACKEND.clear()
@@ -90,12 +91,91 @@ class DiskCacheTest(OfflineBase):
             self.assertIsNone(baton.message_cache_disk_get("ses_a"))
         self.assertIsNone(baton.message_cache_disk_get("ses_a"))
 
-    def test_throttled_writes(self):
+    def test_throttled_writes_are_flushed(self):
         baton.message_cache_disk_put("ses_a", MESSAGES)
         updated = [dict(MESSAGES[0], content=[{"type": "text", "text": "追記"}])] + MESSAGES[1:]
-        baton.message_cache_disk_put("ses_a", updated)   # 60秒以内なので書かない
+        baton.message_cache_disk_put("ses_a", updated)   # 60秒以内なので即書きはしない
+        self.assertEqual(baton._MSG_DISK["pending"].keys(), {"ses_a"})
         got = baton.message_cache_disk_get("ses_a")
         self.assertEqual(got["messages"][0]["content"][0]["text"], "最新の返事")
+        baton.message_cache_disk_flush()                # それでも後から書く
+        got = baton.message_cache_disk_get("ses_a")
+        self.assertEqual(got["messages"][0]["content"][0]["text"], "追記")
+        self.assertEqual(baton._MSG_DISK["pending"], {})
+
+    def test_flush_keeps_content_unchanged_out(self):
+        baton.message_cache_disk_put("ses_a", MESSAGES)
+        baton._MSG_DISK["seen"]["ses_a"]["at"] = 0      # 間引き中とみなす
+        baton.message_cache_disk_put("ses_a", MESSAGES)  # 内容は同じ
+        self.assertEqual(baton._MSG_DISK["pending"], {})
+        baton.message_cache_disk_flush()
+        got = baton.message_cache_disk_get("ses_a")
+        self.assertEqual(got["messages"][0]["id"], "m2")
+
+    def test_force_write_ignores_interval(self):
+        baton.message_cache_disk_put("ses_a", MESSAGES)
+        updated = [dict(MESSAGES[0], content=[{"type": "text", "text": "追記"}])] + MESSAGES[1:]
+        baton.message_cache_disk_put("ses_a", updated, force=True)
+        got = baton.message_cache_disk_get("ses_a")
+        self.assertEqual(got["messages"][0]["content"][0]["text"], "追記")
+        self.assertEqual(baton._MSG_DISK["pending"], {})
+
+    def test_flush_before_sleep_saves_latest(self):
+        # 停止直前: 誰も開いていない間に届いた返事を取り直して保存する。
+        baton.message_cache_disk_put("ses_a", MESSAGES)
+        latest = [dict(MESSAGES[0], id="m3", time={"created": 3000},
+                       content=[{"type": "text", "text": "眠る直前の返事"}])] + MESSAGES
+        with mock.patch.object(baton, "load_backends",
+                               return_value={"default": "b",
+                                             "backends": {"b": CFG["backends"][1]},
+                                             "order": ["b"]}), \
+                mock.patch.object(baton, "_oc_request_to") as oc:
+            oc.side_effect = [
+                {"data": [{"id": "ses_a"}]},
+                {"data": latest},
+            ]
+            self.assertEqual(baton.coldstart_flush_messages("b"), 1)
+        got = baton.message_cache_disk_get("ses_a")
+        self.assertEqual(got["messages"][0]["content"][0]["text"], "眠る直前の返事")
+
+
+class SqliteMigrationTest(OfflineBase):
+    def test_sqlite_rows_move_to_mariadb(self):
+        conn = baton._cache_db()
+        baton._db_put_sessions(conn, "b", [
+            {"id": "ses_a", "title": "T", "time": {"updated": 5}}])
+        baton._db_put_messages(conn, "ses_a", MESSAGES, 10)
+        baton._db_put_projects(conn, "b", [{"id": "prj_1", "name": "P"}])
+        baton._sqlite_session_backend_note("ses_a", "b")
+        self.assertTrue(self.db.is_file())
+
+        class FakeDB:
+            def __init__(self):
+                self.calls = []
+
+            def _run(self, statements, reads=False):
+                self.calls.append(statements)
+                return True
+
+        fake = FakeDB()
+        baton._sqlite_to_mariadb(fake)
+        # 5 テーブルぶん移り、移し終えた元の DB は開き直せないよう名前が変わる。
+        self.assertEqual(len(fake.calls), 5)
+        message_rows = fake.calls[3][0][1]
+        self.assertEqual([row[1] for row in message_rows], ["m2", "m1"])
+        self.assertFalse(self.db.exists())
+        self.assertTrue(pathlib.Path(str(self.db) + ".migrated").exists())
+
+    def test_migration_failure_keeps_sqlite(self):
+        conn = baton._cache_db()
+        baton._db_put_sessions(conn, "b", [{"id": "ses_a", "time": {"updated": 5}}])
+
+        class BrokenDB:
+            def _run(self, statements, reads=False):
+                return None
+
+        baton._sqlite_to_mariadb(BrokenDB())
+        self.assertTrue(self.db.exists())
 
 
 class MigrationTest(OfflineBase):

@@ -10,6 +10,11 @@ unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$bin_dir" "$config_dir" "$unit_dir"
 
 install -m 0755 "$repo/baton" "$bin_dir/baton"
+
+# MariaDB 用のクライアント（同梱の pymysql）も実行ディレクトリへ置く。
+rm -rf "$bin_dir/pymysql"
+cp -r "$repo/pymysql" "$bin_dir/pymysql"
+
 install -m 0644 "$repo/systemd/baton.service" "$unit_dir/baton.service"
 
 # 稼働確認（/health と版の比較）。リポジトリの位置を焼き込んで置く。
@@ -39,6 +44,7 @@ fi
 cat <<EOF
 installed:
   $bin_dir/baton
+  $bin_dir/pymysql/
   $config_dir/baton.json
   $config_dir/shortcuts.json
   $unit_dir/baton.service

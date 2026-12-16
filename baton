@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.320"
+VERSION = "0.10.330"
 HOME = Path.home()
 
 
@@ -1631,6 +1631,43 @@ def coldstart_pending_question(name, sessions=5, per_session=4):
     return False
 
 
+def coldstart_flush_messages(name, sessions=10):
+    """停止する前に、その pod の会話を最新のまま DB へ残す。
+
+    表示に使った会話は 60 秒間隔でしか書けないので、止める直前に取り直して
+    確実に保存する。最後に誰も開いていない会話もここで保存される。
+    戻り値は保存したセッション数。
+    """
+    cfg = load_backends()
+    if not cfg or name not in cfg["backends"]:
+        return 0
+    try:
+        conn = backend_conn(cfg["backends"][name])
+        listing = (_oc_request_to(
+            conn, "GET",
+            "/api/session?limit=%d&order=desc&archived=false" % sessions,
+            None, 10) or {}).get("data") or []
+    except RelayError:
+        return 0
+    saved = 0
+    for session in listing:
+        sid = session.get("id") if isinstance(session, dict) else None
+        if not sid:
+            continue
+        try:
+            data = _oc_request_to(
+                conn, "GET",
+                "/api/session/%s/message?limit=%d&order=desc"
+                % (sid, MESSAGE_DISK_MAX), None, 15) or {}
+        except RelayError:
+            continue
+        messages = list((data or {}).get("data") or [])
+        if messages:
+            message_cache_disk_put(sid, messages, force=True)
+            saved += 1
+    return saved
+
+
 def coldstart_idle_tick(now=None):
     """アイドルの pod backend を replicas=0 にする。止めた backend 名を返す。"""
     cfg = load_backends()
@@ -1679,6 +1716,15 @@ def coldstart_idle_tick(now=None):
             # 質問への回答待ちは、止めると回答できなくなる。もうしばらく起こしておく。
             coldstart_mark(name)
             continue
+        # 停止する直前に、その pod の会話を取り直して DB へ残す。
+        # 書き込みは 60 秒間隔で間引いているため、そのままでは眠る直前の
+        # やり取りがキャッシュに残らない（停止中に古い会話しか出ない）ため。
+        try:
+            coldstart_flush_messages(name)
+            message_cache_disk_flush()
+        except Exception as error:  # noqa: BLE001 - 保存の失敗で停止を止めない
+            print(f"baton coldstart: {name} の会話の保存に失敗しました: {error}",
+                  file=sys.stderr)
         try:
             kubectl_scale(full, 0)
         except RelayError as error:
@@ -1696,23 +1742,33 @@ def coldstart_loop():
     time.sleep(20)
     while True:
         try:
+            # 間引きで保留した会話を確定させる（眠る直前のやり取りを残す）。
+            message_cache_disk_flush()
             coldstart_idle_tick()
         except Exception as error:  # noqa: BLE001 - 停止の失敗で baton を落とさない
             print(f"baton coldstart: {error}", file=sys.stderr)
         time.sleep(COLDSTART_TICK)
 
 
-# ------------------------------------------- 停止中 pod のキャッシュ（SQLite）
+# ------------------------------------------- 停止中 pod のキャッシュ
 # 履歴(SQLite)は pod の中にあるため、停止すると /api/session は何も返さない。
-# 最後に取得した一覧・セッションの持ち主・表示した会話を、baton の SQLite
-# （既定 ~/.local/state/baton/cache.db）に残し、停止中の backend はそれを返す。
+# 最後に取得した一覧・セッションの持ち主・表示した会話を保存し、停止中の backend は
+# それを返す（offline 付き）。
+#
+# 保存先（優先順）:
+#   1. MariaDB（専用インスタンス。baton.json の `cache` / 環境変数 / k8s Secret
+#      `baton-cache` の順に接続先を探す。クライアントは同梱の pymysql）
+#   2. SQLite（既定の backends.json のときだけ ~/.local/state/baton/cache.db）
+#   3. メモリ（それも無ければ。テストなど。永続化しない）
 CACHE_DB_FILE = STATE_DIR / "cache.db"
+CACHE_SECRET_NAME = os.environ.get("BATON_CACHE_SECRET") or "baton-cache"
 _CACHE_LOCK = threading.RLock()
 # DB を使えないとき（テストなど既定以外の backends.json）のメモリ内キャッシュ。
 _CACHE = {"key": None, "sessions": {}, "projects": {}}
 _INDEX = {"key": None, "loaded": False, "map": {}}
 _CACHE_DB = {"conn": None, "path": None, "migrated": False}
-CACHE_SCHEMA = """
+_MARIADB_CONF = {"at": 0.0, "dsn": None}
+_CACHE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
   backend TEXT NOT NULL, id TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0,
   payload TEXT NOT NULL, PRIMARY KEY (backend, id));
@@ -1729,18 +1785,422 @@ CREATE INDEX IF NOT EXISTS messages_session_created ON messages(session_id, crea
 CREATE TABLE IF NOT EXISTS message_at (
   session_id TEXT PRIMARY KEY, at INTEGER NOT NULL DEFAULT 0);
 """
+_MARIADB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS `sessions` (
+  `backend` VARCHAR(128) NOT NULL, `id` VARCHAR(128) NOT NULL,
+  `updated` BIGINT NOT NULL DEFAULT 0, `payload` MEDIUMTEXT NOT NULL,
+  PRIMARY KEY (`backend`, `id`), KEY `sessions_backend_updated` (`backend`, `updated`))
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `projects` (
+  `backend` VARCHAR(128) NOT NULL, `id` VARCHAR(128) NOT NULL, `payload` MEDIUMTEXT NOT NULL,
+  PRIMARY KEY (`backend`, `id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `session_backend` (
+  `session_id` VARCHAR(128) NOT NULL PRIMARY KEY, `backend` VARCHAR(128) NOT NULL,
+  `seen` BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `messages` (
+  `session_id` VARCHAR(128) NOT NULL, `id` VARCHAR(128) NOT NULL,
+  `created` BIGINT NOT NULL DEFAULT 0, `payload` MEDIUMTEXT NOT NULL,
+  PRIMARY KEY (`session_id`, `id`), KEY `messages_session_created` (`session_id`, `created`))
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `message_at` (
+  `session_id` VARCHAR(128) NOT NULL PRIMARY KEY, `at` BIGINT NOT NULL DEFAULT 0)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
 
 
 def _cache_db_enabled():
-    """既定の backends.json のときだけ DB を使う（テスト等で実ファイルを汚さない）。"""
+    """既定の backends.json のときだけローカル DB を使う（テスト等で実ファイルを汚さない）。"""
     try:
         return BACKENDS_FILE.parent == CONFIG_DIR
     except Exception:  # noqa: BLE001
         return False
 
 
-def cache_db():
-    """永続キャッシュの SQLite 接続。使えない環境では None（メモリだけで動く）。"""
+def _read_json_file(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _cache_db_log(error):
+    print(f"baton: cache: {error}", file=sys.stderr)
+
+
+def cache_dsn():
+    """MariaDB の接続先 (host, port, database, user, password)。無ければ None。
+
+    baton.json の `cache` → 環境変数 → k8s Secret `baton-cache`（kubectl で読む）の順。
+    見つからないときは1分待ってから探す（kubectl は重い）。
+    """
+    now = time.time()
+    if _MARIADB_CONF["dsn"] is not None:
+        return _MARIADB_CONF["dsn"]
+    if now < _MARIADB_CONF["at"]:
+        return None
+    try:
+        conf = load_config()
+    except Exception:  # noqa: BLE001
+        conf = None
+    section = conf.get("cache") if isinstance(conf, dict) else None
+    if isinstance(section, dict) and section.get("host"):
+        password = str(section.get("password") or "")
+        pfile = section.get("passwordFile")
+        if not password and pfile:
+            try:
+                password = Path(pfile).expanduser().read_text(encoding="utf-8").strip()
+            except OSError:
+                password = ""
+        dsn = {"host": str(section["host"]),
+               "port": int(section.get("port") or 3306),
+               "database": str(section.get("database") or "baton"),
+               "user": str(section.get("user") or "baton"),
+               "password": password}
+        _MARIADB_CONF.update(dsn=dsn)
+        return dsn
+    host = os.environ.get("BATON_CACHE_HOST", "").strip()
+    if host:
+        dsn = {"host": host,
+               "port": int(os.environ.get("BATON_CACHE_PORT") or 3306),
+               "database": os.environ.get("BATON_CACHE_DATABASE") or "baton",
+               "user": os.environ.get("BATON_CACHE_USER") or "baton",
+               "password": os.environ.get("BATON_CACHE_PASSWORD", "")}
+        _MARIADB_CONF.update(dsn=dsn)
+        return dsn
+    dsn = _cache_dsn_from_secret()
+    if dsn:
+        _MARIADB_CONF.update(dsn=dsn)
+        return dsn
+    _MARIADB_CONF["at"] = now + 60
+    return None
+
+
+def _cache_dsn_from_secret():
+    """k8s Secret（baton は kubectl で読める）から接続先を読む。"""
+    try:
+        data = kubectl_get("secret", CACHE_SECRET_NAME)
+    except RelayError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    values = {}
+    for key, raw in (data.get("data") or {}).items():
+        try:
+            values[str(key)] = base64.b64decode(str(raw)).decode("utf-8").strip()
+        except Exception:  # noqa: BLE001
+            continue
+    if not values.get("host"):
+        return None
+    try:
+        port = int(values.get("port") or 3306)
+    except (TypeError, ValueError):
+        port = 3306
+    return {"host": values["host"], "port": port,
+            "database": values.get("database") or "baton",
+            "user": values.get("user") or "baton",
+            "password": values.get("pass") or values.get("password") or ""}
+
+
+class MariaDBCache:
+    """MariaDB に保存するキャッシュ（同梱の pymysql を使う）。
+
+    接続できないとき（DB の停止中・pymysql が無い等）は、その操作を無視するだけに
+    する（キャッシュのため、エラーで会話を読めなくしない）。
+    """
+
+    def __init__(self, dsn):
+        self.dsn = dsn
+        self.conn = None
+        self.failed_until = 0.0
+        self.schema_done = False
+
+    def _connect(self):
+        if self.conn is not None:
+            return self.conn
+        now = time.time()
+        if now < self.failed_until:
+            return None
+        try:
+            import pymysql  # 同梱のクライアント
+        except ImportError:
+            self.failed_until = now + 3600
+            return None
+        try:
+            conn = pymysql.connect(
+                host=self.dsn["host"], port=int(self.dsn["port"]),
+                user=self.dsn["user"], password=self.dsn["password"],
+                database=self.dsn["database"], charset="utf8mb4",
+                connect_timeout=5, read_timeout=30, write_timeout=30,
+                autocommit=False)
+            if not self.schema_done:
+                with conn.cursor() as cursor:
+                    for statement in _MARIADB_SCHEMA.split(";"):
+                        if statement.strip():
+                            cursor.execute(statement)
+                conn.commit()
+                self.schema_done = True
+                self.conn = conn
+                _sqlite_to_mariadb(self)
+            self.conn = conn
+            return conn
+        except Exception as error:  # noqa: BLE001 - 接続不能は無視して次に任せる
+            self.failed_until = now + 30
+            _cache_db_log(f"MariaDB に接続できません: {error}")
+            return None
+
+    def _run(self, statements, reads=False):
+        """statement を1トランザクションで実行する。statements は (sql, params) のリスト。"""
+        conn = self._connect()
+        if conn is None:
+            return None
+        try:
+            with conn.cursor() as cursor:
+                result = None
+                for sql, params in statements:
+                    cursor.execute(sql, params or ())
+                    if reads:
+                        result = cursor.fetchall()
+                if not reads:
+                    conn.commit()
+            return result if reads else True
+        except Exception as error:  # noqa: BLE001
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            _cache_db_log(f"MariaDB: {error}")
+            self.failed_until = time.time() + 30
+            self.conn = None
+            return None
+
+    # --- セッション ID -> backend ---
+    def session_backend_load(self):
+        rows = self._run([("SELECT `session_id`, `backend` FROM `session_backend`", None)], reads=True)
+        if not rows:
+            return {}
+        return {str(sid): str(backend) for sid, backend in rows}
+
+    def session_backend_note(self, session_id, backend):
+        return self._run([
+            ("INSERT INTO `session_backend` (`session_id`, `backend`, `seen`) VALUES (%s, %s, %s) "
+             "ON DUPLICATE KEY UPDATE `backend` = VALUES(`backend`), `seen` = VALUES(`seen`)",
+             (session_id, backend, int(time.time()))),
+            ("DELETE FROM `session_backend` WHERE `session_id` NOT IN "
+             "(SELECT `session_id` FROM (SELECT `session_id` FROM `session_backend` "
+             "ORDER BY `seen` DESC LIMIT %s) AS `keep`)", (COLDSTART_INDEX_MAX,)),
+        ])
+
+    # --- 一覧 ---
+    def sessions(self, name, params):
+        rows = self._run([("SELECT `payload` FROM `sessions` WHERE `backend` = %s "
+                           "ORDER BY `updated` DESC LIMIT %s",
+                           (str(name), COLDSTART_SESSION_CACHE_MAX))], reads=True)
+        items = []
+        for (payload,) in rows or []:
+            try:
+                item = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                items.append(item)
+        return _cache_filter_sessions(items, params)
+
+    def put_sessions(self, name, items):
+        rows = [(name, item["id"], (item.get("time") or {}).get("updated") or 0,
+                 json.dumps(item, ensure_ascii=False))
+                for item in items if isinstance(item, dict) and item.get("id")]
+        if not rows:
+            return
+        statements = [
+            ("INSERT INTO `sessions` (`backend`, `id`, `updated`, `payload`) VALUES (%s, %s, %s, %s) "
+             "ON DUPLICATE KEY UPDATE `updated` = VALUES(`updated`), `payload` = VALUES(`payload`)",
+             rows),
+            ("DELETE FROM `sessions` WHERE `backend` = %s AND `id` NOT IN "
+             "(SELECT `id` FROM (SELECT `id` FROM `sessions` WHERE `backend` = %s "
+             "ORDER BY `updated` DESC LIMIT %s) AS `keep`)",
+             (name, name, COLDSTART_SESSION_CACHE_MAX)),
+        ]
+        conn = self._connect()
+        if conn is None:
+            return
+        try:
+            with conn.cursor() as cursor:
+                for sql, params in statements:
+                    cursor.execute(sql, params)
+                conn.commit()
+        except Exception as error:  # noqa: BLE001
+            _cache_db_log(f"MariaDB: {error}")
+            self.conn = None
+
+    def projects(self, name):
+        rows = self._run([("SELECT `payload` FROM `projects` WHERE `backend` = %s ORDER BY `id`",
+                           (str(name),))], reads=True)
+        items = []
+        for (payload,) in rows or []:
+            try:
+                item = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                items.append(item)
+        return items
+
+    def put_projects(self, name, items):
+        rows = [(name, item["id"], json.dumps(item, ensure_ascii=False))
+                for item in items if isinstance(item, dict) and item.get("id")]
+        if not rows:
+            return
+        self._run([
+            ("DELETE FROM `projects` WHERE `backend` = %s", (name,)),
+            ("INSERT INTO `projects` (`backend`, `id`, `payload`) VALUES (%s, %s, %s)", rows),
+        ])
+
+    # --- 会話 ---
+    def messages_put(self, session_id, messages, at=None):
+        statements = [
+            ("INSERT INTO `messages` (`session_id`, `id`, `created`, `payload`) "
+             "VALUES (%s, %s, %s, %s) "
+             "ON DUPLICATE KEY UPDATE `created` = VALUES(`created`), `payload` = VALUES(`payload`)",
+             [(str(session_id), message["id"], _message_created(message), _message_payload(message))
+              for message in messages if isinstance(message, dict) and message.get("id")]),
+            ("DELETE FROM `messages` WHERE `session_id` = %s AND `id` NOT IN "
+             "(SELECT `id` FROM (SELECT `id` FROM `messages` WHERE `session_id` = %s "
+             "ORDER BY `created` DESC, `id` DESC LIMIT %s) AS `keep`)",
+             (str(session_id), str(session_id), MESSAGE_DISK_MAX)),
+            ("INSERT INTO `message_at` (`session_id`, `at`) VALUES (%s, %s) "
+             "ON DUPLICATE KEY UPDATE `at` = VALUES(`at`)",
+             (str(session_id), int(at or time.time()))),
+        ]
+        if not statements[0][1]:
+            return
+        self._run(statements)
+
+    def messages_get(self, session_id):
+        rows = self._run([("SELECT `payload` FROM `messages` WHERE `session_id` = %s "
+                           "ORDER BY `created` DESC, `id` DESC LIMIT %s",
+                           (str(session_id), MESSAGE_DISK_MAX))], reads=True)
+        row = self._run([("SELECT `at` FROM `message_at` WHERE `session_id` = %s",
+                          (str(session_id),))], reads=True)
+        messages = []
+        for (payload,) in rows or []:
+            try:
+                item = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(item, dict) and item.get("id"):
+                messages.append(item)
+        if not messages:
+            return None
+        return {"messages": messages, "at": (row[0][0] if row else 0)}
+
+    def prune(self, now):
+        if now - _MSG_DISK.get("pruned", 0.0) < 600:
+            return
+        _MSG_DISK["pruned"] = now
+        self._run([
+            ("DELETE FROM `messages` WHERE `session_id` NOT IN "
+             "(SELECT `session_id` FROM (SELECT `session_id` FROM `message_at` "
+             "ORDER BY `at` DESC LIMIT %s) AS `keep`)", (MESSAGE_DISK_SESSIONS,)),
+            ("DELETE FROM `message_at` WHERE `session_id` NOT IN "
+             "(SELECT `session_id` FROM `messages`)", None),
+        ])
+
+
+_MARIADB_STORE = {"at": 0.0, "store": None, "enabled": None}
+
+
+def _sqlite_to_mariadb(db):
+    """旧 SQLite のキャッシュを MariaDB へ一度だけ移す。
+
+    保存先が MariaDB に変わっても、これまでの会話・一覧が消えないようにする。
+    移し終えたら元のファイルを開き直せないよう名前を変える（失敗したときは
+    変えないので、次に接続したときまた移し直す）。
+    """
+    if not CACHE_DB_FILE.is_file():
+        return
+    try:
+        src = sqlite3.connect(f"file:{CACHE_DB_FILE}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error as error:
+        _cache_db_log(error)
+        return
+    plans = [
+        ("SELECT backend, id, updated, payload FROM sessions",
+         "INSERT INTO sessions(backend,id,updated,payload) VALUES(%s,%s,%s,%s) "
+         "ON DUPLICATE KEY UPDATE updated=VALUES(updated), payload=VALUES(payload)", 500),
+        ("SELECT backend, id, payload FROM projects",
+         "INSERT INTO projects(backend,id,payload) VALUES(%s,%s,%s) "
+         "ON DUPLICATE KEY UPDATE payload=VALUES(payload)", 500),
+        ("SELECT session_id, backend, seen FROM session_backend",
+         "INSERT INTO session_backend(session_id,backend,seen) VALUES(%s,%s,%s) "
+         "ON DUPLICATE KEY UPDATE backend=VALUES(backend), seen=VALUES(seen)", 1000),
+        ("SELECT session_id, id, created, payload FROM messages",
+         "INSERT INTO messages(session_id,id,created,payload) VALUES(%s,%s,%s,%s) "
+         "ON DUPLICATE KEY UPDATE created=VALUES(created), payload=VALUES(payload)", 200),
+        ("SELECT session_id, at FROM message_at",
+         "INSERT INTO message_at(session_id,at) VALUES(%s,%s) "
+         "ON DUPLICATE KEY UPDATE at=VALUES(at)", 500),
+    ]
+    ok = True
+    try:
+        for select, insert, batch in plans:
+            cursor = src.execute(select)
+            try:
+                while True:
+                    rows = cursor.fetchmany(batch)
+                    if not rows:
+                        break
+                    if db._run([(insert, rows)]) is None:
+                        ok = False
+                        break
+            finally:
+                cursor.close()
+            if not ok:
+                break
+    except sqlite3.Error as error:
+        _cache_db_log(error)
+        ok = False
+    finally:
+        src.close()
+    if not ok:
+        return
+    try:
+        CACHE_DB_FILE.replace(CACHE_DB_FILE.with_name(CACHE_DB_FILE.name + ".migrated"))
+    except OSError:
+        pass
+
+
+def mariadb():
+    """MariaDB のキャッシュ。使えない（未設定・pymysql が無い等）ときは None。"""
+    with _CACHE_LOCK:
+        if _MARIADB_STORE["enabled"] is None:
+            dsn = cache_dsn()
+            store = None
+            if dsn:
+                try:
+                    import pymysql  # noqa: F401 - 有無の確認だけ
+                    store = MariaDBCache(dsn)
+                except ImportError:
+                    pass
+            _MARIADB_STORE["enabled"] = store is not None
+            _MARIADB_STORE["store"] = store
+        return _MARIADB_STORE["store"]
+
+
+def _close_cache_db():
+    """接続を閉じる（保存先の切り替え・テスト用）。"""
+    with _CACHE_LOCK:
+        if _CACHE_DB["conn"] is not None:
+            try:
+                _CACHE_DB["conn"].close()
+            except sqlite3.Error:
+                pass
+        _CACHE_DB.update(conn=None, path=None, migrated=False)
+        _MARIADB_STORE.update(at=0.0, store=None, enabled=None)
+        _MARIADB_CONF.update(at=0.0, dsn=None)
+
+
+def _cache_db():
+    """SQLite の接続（MariaDB が無いときの保存先）。"""
     if not _cache_db_enabled():
         return None
     with _CACHE_LOCK:
@@ -1758,33 +2218,15 @@ def cache_db():
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute("PRAGMA busy_timeout=5000")
-                conn.executescript(CACHE_SCHEMA)
+                conn.executescript(_CACHE_SCHEMA)
                 conn.commit()
                 _CACHE_DB.update(conn=conn, path=path)
                 _cache_db_migrate(conn)
             except (sqlite3.Error, OSError) as error:
-                print(f"baton: cache.db を開けません: {error}", file=sys.stderr)
+                _cache_db_log(f"cache.db を開けません: {error}")
                 _CACHE_DB.update(conn=None, path=None)
                 return None
         return _CACHE_DB["conn"]
-
-
-def _read_json_file(path):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def _close_cache_db():
-    """接続を閉じる（保存先の切り替え・テスト用）。"""
-    with _CACHE_LOCK:
-        if _CACHE_DB["conn"] is not None:
-            try:
-                _CACHE_DB["conn"].close()
-            except sqlite3.Error:
-                pass
-        _CACHE_DB.update(conn=None, path=None, migrated=False)
 
 
 def _cache_db_migrate(conn):
@@ -1836,29 +2278,22 @@ def _cache_db_migrate(conn):
             pass
 
 
-def _cache_db_log(error):
-    print(f"baton: cache.db: {error}", file=sys.stderr)
-
-
 def session_backend_load():
-    """セッション ID -> backend の対応を返す（DB からは初回だけ読む）。"""
+    """セッション ID -> backend の対応を返す（保存先からは初回だけ読む）。"""
     with _CACHE_LOCK:
         key = str(BACKENDS_FILE)
         if _INDEX["key"] != key or not _INDEX["loaded"]:
-            mapping = {}
-            conn = cache_db()
-            if conn is not None:
-                try:
-                    mapping = {str(sid): str(backend) for sid, backend in
-                               conn.execute("SELECT session_id, backend FROM session_backend")}
-                except sqlite3.Error as error:
-                    _cache_db_log(error)
+            db = mariadb()
+            if db is not None:
+                mapping = db.session_backend_load() or {}
+            else:
+                mapping = _sqlite_session_backend_load()
             _INDEX.update(key=key, loaded=True, map=mapping)
         return _INDEX["map"]
 
 
 def session_backend_note(session_id, backend):
-    """セッション ID の持ち主を覚える（メモリと DB の両方）。"""
+    """セッション ID の持ち主を覚える（メモリと保存先の両方）。"""
     if not session_id or not backend:
         return
     SESSION_BACKEND[session_id] = backend
@@ -1867,21 +2302,11 @@ def session_backend_note(session_id, backend):
         if mapping.get(session_id) == backend:
             return
         mapping[session_id] = backend
-        conn = cache_db()
-        if conn is not None:
-            try:
-                with conn:
-                    conn.execute(
-                        "INSERT INTO session_backend(session_id, backend, seen) VALUES(?,?,?) "
-                        "ON CONFLICT(session_id) DO UPDATE SET backend=excluded.backend, seen=excluded.seen",
-                        (session_id, backend, int(time.time())))
-                    if len(mapping) > COLDSTART_INDEX_MAX:
-                        conn.execute(
-                            "DELETE FROM session_backend WHERE session_id NOT IN "
-                            "(SELECT session_id FROM session_backend ORDER BY seen DESC LIMIT ?)",
-                            (COLDSTART_INDEX_MAX,))
-            except sqlite3.Error as error:
-                _cache_db_log(error)
+        db = mariadb()
+        if db is not None:
+            db.session_backend_note(session_id, backend)
+        else:
+            _sqlite_session_backend_note(session_id, backend)
         while len(mapping) > COLDSTART_INDEX_MAX:
             mapping.pop(next(iter(mapping)))
 
@@ -1930,30 +2355,69 @@ def _cache_filter_sessions(items, params):
 
 def session_cache_sessions(name, params=None):
     """停止中の backend のセッション（最後に取得したもの）。"""
-    name = str(name or "")
-    conn = cache_db()
-    if conn is not None:
-        with _CACHE_LOCK:
-            try:
-                rows = conn.execute(
-                    "SELECT payload FROM sessions WHERE backend=? ORDER BY updated DESC LIMIT ?",
-                    (name, COLDSTART_SESSION_CACHE_MAX)).fetchall()
-            except sqlite3.Error as error:
-                _cache_db_log(error)
-                rows = []
-        items = []
-        for (payload,) in rows:
-            try:
-                item = json.loads(payload)
-            except ValueError:
-                continue
-            if isinstance(item, dict):
-                items.append(item)
-        return _cache_filter_sessions(items, params)
-    cache = session_cache_known()
+    db = mariadb()
+    if db is not None:
+        return db.sessions(name, params)
+    return _sqlite_session_cache_sessions(name, params)
+
+
+def session_cache_put_sessions(name, items):
+    """取得できた一覧でキャッシュを更新する（updated の新しい順に上限まで）。"""
+    db = mariadb()
+    if db is not None:
+        db.put_sessions(name, items)
+        return
+    _sqlite_session_cache_put_sessions(name, items)
+
+
+def session_cache_projects(name):
+    db = mariadb()
+    if db is not None:
+        return db.projects(name)
+    return _sqlite_session_cache_projects(name)
+
+
+def session_cache_put_projects(name, items):
+    db = mariadb()
+    if db is not None:
+        db.put_projects(name, items)
+        return
+    _sqlite_session_cache_put_projects(name, items)
+
+
+# --- MariaDB が無いときの保存先: SQLite（既定の backends.json のときだけ） ---
+
+
+def _sqlite_session_backend_load():
+    conn = _cache_db()
+    if conn is None:
+        return {}
     with _CACHE_LOCK:
-        items = cache["sessions"].get(name) or []
-    return _cache_filter_sessions(items, params)
+        try:
+            return {str(sid): str(backend) for sid, backend in
+                    conn.execute("SELECT session_id, backend FROM session_backend")}
+        except sqlite3.Error as error:
+            _cache_db_log(error)
+    return {}
+
+
+def _sqlite_session_backend_note(session_id, backend):
+    conn = _cache_db()
+    if conn is None:
+        return
+    with _CACHE_LOCK:
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO session_backend(session_id, backend, seen) VALUES(?,?,?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET backend=excluded.backend, seen=excluded.seen",
+                    (session_id, backend, int(time.time())))
+                conn.execute(
+                    "DELETE FROM session_backend WHERE session_id NOT IN "
+                    "(SELECT session_id FROM session_backend ORDER BY seen DESC LIMIT ?)",
+                    (COLDSTART_INDEX_MAX,))
+        except sqlite3.Error as error:
+            _cache_db_log(error)
 
 
 def _cache_session_item(item):
@@ -1997,8 +2461,33 @@ def _db_put_sessions(conn, name, items):
         _cache_db_log(error)
 
 
-def session_cache_put_sessions(name, items):
-    """取得できた一覧でキャッシュを更新する（updated の新しい順に上限まで）。"""
+def _sqlite_session_cache_sessions(name, params=None):
+    conn = _cache_db()
+    if conn is not None:
+        with _CACHE_LOCK:
+            try:
+                rows = conn.execute(
+                    "SELECT payload FROM sessions WHERE backend=? ORDER BY updated DESC LIMIT ?",
+                    (str(name or ""), COLDSTART_SESSION_CACHE_MAX)).fetchall()
+            except sqlite3.Error as error:
+                _cache_db_log(error)
+                rows = []
+        items = []
+        for (payload,) in rows:
+            try:
+                item = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                items.append(item)
+        return _cache_filter_sessions(items, params)
+    cache = session_cache_known()
+    with _CACHE_LOCK:
+        items = cache["sessions"].get(str(name or "")) or []
+    return _cache_filter_sessions(items, params)
+
+
+def _sqlite_session_cache_put_sessions(name, items):
     name = str(name or "")
     if not name or not isinstance(items, list):
         return
@@ -2006,7 +2495,7 @@ def session_cache_put_sessions(name, items):
             if isinstance(item, dict) and item.get("id")]
     if not slim:
         return
-    conn = cache_db()
+    conn = _cache_db()
     if conn is not None:
         with _CACHE_LOCK:
             _db_put_sessions(conn, name, slim)
@@ -2037,39 +2526,39 @@ def _db_put_projects(conn, name, items):
         _cache_db_log(error)
 
 
-def session_cache_projects(name):
-    name = str(name or "")
-    conn = cache_db()
+def _sqlite_session_cache_projects(name):
+    conn = _cache_db()
     if conn is not None:
         with _CACHE_LOCK:
             try:
                 rows = conn.execute(
-                    "SELECT payload FROM projects WHERE backend=? ORDER BY id", (name,)).fetchall()
+                    "SELECT payload FROM projects WHERE backend=? ORDER BY id",
+                    (str(name or ""),)).fetchall()
             except sqlite3.Error as error:
                 _cache_db_log(error)
                 rows = []
-        out = []
+        items = []
         for (payload,) in rows:
             try:
                 item = json.loads(payload)
             except ValueError:
                 continue
             if isinstance(item, dict):
-                out.append(item)
-        return out
+                items.append(item)
+        return items
     cache = session_cache_known()
     with _CACHE_LOCK:
-        return list(cache["projects"].get(name) or [])
+        return list(cache["projects"].get(str(name or "")) or [])
 
 
-def session_cache_put_projects(name, items):
+def _sqlite_session_cache_put_projects(name, items):
     name = str(name or "")
     if not name or not isinstance(items, list):
         return
     wanted = [item for item in items if isinstance(item, dict) and item.get("id")]
     if not wanted:
         return
-    conn = cache_db()
+    conn = _cache_db()
     if conn is not None:
         with _CACHE_LOCK:
             _db_put_projects(conn, name, wanted)
@@ -3995,7 +4484,8 @@ MESSAGE_DISK_ITEM_BYTES = 200000  # 1メッセージの上限（おおよそ）
 MESSAGE_DISK_BYTES = 500000      # 1セッションあたりの上限（おおよそ）
 MESSAGE_DISK_INTERVAL = 60       # 秒。同じセッションの書き込み間隔
 MESSAGE_DISK_SESSIONS = 100      # 残すセッション数（最近見た順）
-_MSG_DISK = {"seen": {}, "pruned": 0.0}
+MESSAGE_DISK_PENDING_MAX = 20    # 間引きで書き残したまま保留するセッション数
+_MSG_DISK = {"seen": {}, "pruned": 0.0, "pending": {}}
 
 
 def _trim_message_text(value):
@@ -4056,17 +4546,8 @@ def _message_payload(message):
 
 
 def _db_put_messages(conn, session_id, messages, at=0):
-    rows, total = [], 0
-    for message in messages:
-        if not isinstance(message, dict) or not message.get("id"):
-            continue
-        payload = _message_payload(message)
-        if rows and total + len(payload) > MESSAGE_DISK_BYTES:
-            break
-        rows.append((str(session_id), message["id"], _message_created(message), payload))
-        total += len(payload)
-        if len(rows) >= MESSAGE_DISK_MAX:
-            break
+    rows = [(str(session_id), message["id"], _message_created(message), payload)
+            for message, payload in _stored_messages(messages)]
     if not rows:
         return
     try:
@@ -4087,25 +4568,92 @@ def _db_put_messages(conn, session_id, messages, at=0):
         _cache_db_log(error)
 
 
-def message_cache_disk_put(session_id, messages):
-    """表示に使った会話を DB へ残す（新しい順の先頭から上限まで）。"""
-    conn = cache_db()
-    if conn is None or not session_id or not messages:
+def _stored_messages(messages):
+    """DB に入れる会話（新しい順のまま、件数とサイズの上限を適用）。"""
+    kept, total = [], 0
+    for message in messages:
+        if not isinstance(message, dict) or not message.get("id"):
+            continue
+        payload = _message_payload(message)
+        if kept and total + len(payload) > MESSAGE_DISK_BYTES:
+            break
+        kept.append((message, payload))
+        total += len(payload)
+        if len(kept) >= MESSAGE_DISK_MAX:
+            break
+    return kept
+
+
+def _message_signature(messages):
+    """保存した会話の目印（新しい1件と件数が変われば別物とみなす）。"""
+    newest = messages[0] if messages and isinstance(messages[0], dict) else {}
+    return (len(messages), newest.get("id"), _message_created(newest),
+            _message_size_hint(newest))
+
+
+def _message_disk_write(session_id, messages, signature, now):
+    """DB へ書き、書いたことを覚える（_CACHE_LOCK の中から呼ぶ）。"""
+    _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature}
+    _MSG_DISK["pending"].pop(session_id, None)
+    db = mariadb()
+    if db is not None:
+        db.messages_put(session_id, _stored_messages(messages), now)
+        db.prune(now)
         return
-    newest = messages[0] if isinstance(messages[0], dict) else {}
-    signature = (len(messages), newest.get("id"), _message_created(newest),
-                 _message_size_hint(newest))
+    conn = _cache_db()
+    if conn is None:
+        return
+    _db_put_messages(conn, session_id, messages, now)
+    _cache_db_prune(conn, now)
+
+
+def message_cache_disk_put(session_id, messages, force=False):
+    """表示に使った会話を DB へ残す（保存先は MariaDB → SQLite の順）。
+
+    60 秒の間引きに当たっても内容が変わっていたら保留に置き、
+    `message_cache_disk_flush()` が後から書く（眠る直前のやり取りを書き損ねない）。
+    force=True は間引きを無視して書く（pod を止める直前など）。
+    """
+    if not session_id or not messages:
+        return
+    if mariadb() is None and _cache_db() is None:
+        return
+    signature = _message_signature(messages)
     now = time.time()
     with _CACHE_LOCK:
         seen = _MSG_DISK["seen"].get(session_id) or {}
-        if now - (seen.get("at") or 0) < MESSAGE_DISK_INTERVAL:
-            return
-        if seen.get("sig") == signature and now - (seen.get("at") or 0) < 600:
-            return
-        _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature}
+        if not force:
+            if seen.get("sig") == signature and now - (seen.get("at") or 0) < 600:
+                _MSG_DISK["pending"].pop(session_id, None)
+                return
+            if now - (seen.get("at") or 0) < MESSAGE_DISK_INTERVAL:
+                pending = _MSG_DISK["pending"]
+                pending[session_id] = {"messages": messages, "sig": signature}
+                while len(pending) > MESSAGE_DISK_PENDING_MAX:
+                    pending.pop(next(iter(pending)))
+                return
+        _message_disk_write(session_id, messages, signature, now)
+
+
+def message_cache_disk_flush():
+    """間引きで保留した会話を DB へ書く（60 秒ごとと、pod を止める前に呼ぶ）。"""
+    if mariadb() is None and _cache_db() is None:
+        return
+    now = time.time()
     with _CACHE_LOCK:
-        _db_put_messages(conn, session_id, messages, now)
-        _cache_db_prune(conn, now)
+        items = list(_MSG_DISK["pending"].items())
+    for session_id, entry in items:
+        messages = entry.get("messages") or []
+        signature = entry.get("sig")
+        with _CACHE_LOCK:
+            if not messages or not signature:
+                _MSG_DISK["pending"].pop(session_id, None)
+                continue
+            if (_MSG_DISK["seen"].get(session_id) or {}).get("sig") == signature:
+                # その間に普通の書き込みで保存済み。
+                _MSG_DISK["pending"].pop(session_id, None)
+                continue
+            _message_disk_write(session_id, messages, signature, now)
 
 
 def _cache_db_prune(conn, now):
@@ -4128,7 +4676,14 @@ def _cache_db_prune(conn, now):
 
 def message_cache_disk_get(session_id):
     """DB に残した会話（無ければ None）。"""
-    conn = cache_db()
+    db = mariadb()
+    if db is not None:
+        return db.messages_get(session_id)
+    return _sqlite_message_cache_get(session_id)
+
+
+def _sqlite_message_cache_get(session_id):
+    conn = _cache_db()
     if conn is None:
         return None
     with _CACHE_LOCK:
@@ -7451,6 +8006,34 @@ def installed_path():
     return path
 
 
+def sync_pymysql(repo, dst=None):
+    """同梱の pymysql を実行ディレクトリへ揃える（MariaDB 用クライアント）。
+
+    自動更新は `baton` 1 ファイルだけを差し替えるため、追加でも同じ場所に
+    展開しないと `import pymysql` が失敗する（キャッシュは SQLite に落ちる）。
+    """
+    src = Path(repo).expanduser() / "pymysql"
+    target = (Path(dst).parent if dst else installed_path().parent) / "pymysql"
+    if not (src / "__init__.py").is_file():
+        return False
+    try:
+        if src.resolve() == target.resolve():
+            return False
+    except OSError:
+        return False
+    if (target / "__init__.py").is_file() and not files_differ(
+            src / "__init__.py", target / "__init__.py"):
+        return False
+    try:
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(src, target)
+    except OSError as error:
+        print(f"baton: pymysql の配置に失敗: {error}", file=sys.stderr)
+        return False
+    return True
+
+
 def file_sha256(path):
     digest = __import__("hashlib").sha256()
     with open(path, "rb") as f:
@@ -7621,6 +8204,7 @@ def _do_update_check(reason="auto"):
     if not ok and not repo_is_newer(repo):
         return {"updated": False, "result": set_update_result(detail)}
     dst = installed_path()
+    sync_pymysql(repo, dst)
     content_differs = files_differ(src, dst)
     repo_version = read_version(src)
     if not needs_update(repo_version, VERSION, content_differs):

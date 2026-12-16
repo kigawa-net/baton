@@ -668,11 +668,12 @@ Service の NodePort は自動採番し、読み戻した URL と
 - 注意: セッションが終わったあともコンテナ内で動き続ける裏プロセス（`&` で起動したビルド等）は、停止した時点で終了します。長い処理を回すときは `idleMinutes` を延ばすか、その接続先を `exclude` にしてください
 - 「利用」は、セッションの作成・送信・停止・名前変更などの操作と定期送信です。一覧・`/health`・認証情報の同期などの定期的な取得、および**会話を読むこと**では起こしません
 - 停止中の pod のセッションは、最後に取得した一覧のローカルキャッシュから返します（一覧・クイック切替に `💤 停止中` と出ます）
-- 停止中でも会話の中身を読めます。表示に使った会話の新しい分（80件まで。長い文字列は8000文字で切り詰め）を SQLite（`~/.local/state/baton/cache.db` の `messages` テーブル）に残し、開くとそれを表示します（`GET /messages` が `offline: true` と `cachedAt` を返します）。そのまま送信すれば pod が起動し、続きは「起動して読み込む」ボタン（`?wake=1`）で最新を取得します。ホバーのプレビュー（`/peek`）も保存した最新1件を返します
+- 停止中でも会話の中身を読めます。表示に使った会話の新しい分（80件まで。長い文字列は8000文字で切り詰め）をキャッシュ DB（MariaDB → SQLite）に残し、開くとそれを表示します（`GET /messages` が `offline: true` と `cachedAt` を返します）。そのまま送信すれば pod が起動し、続きは「起動して読み込む」ボタン（`?wake=1`）で最新を取得します。ホバーのプレビュー（`/peek`）も保存した最新1件を返します。書き込みは 60 秒間隔で間引きますが、間引きに当たった最新のやり取りは保留に置き、60 秒ごとと**pod を止める直前**に取り直して保存します（v0.10.330。止まる直前の返事がキャッシュに残らず、停止中に古い会話しか出ない不具合の対策）
 - 起動待ちが1回のリクエストの上限（45秒）を超えると `503` と `{"waking": true}` を返し、UI は起きるまで自動で再試行します（エラー帯に「pod を起動しています」と出ます）
 - `url` の無い接続先（ホスト上の opencode）は対象外です。`opencode.kigawa.net` のように baton を通らず pod へ直接つなぐ経路は、停止中は 502 になります。その pod を止めたくないときは `exclude` に入れてください
 - 設定は `baton.json` の `coldStart`（再起動不要）: `{"coldStart": {"enabled": true, "idleMinutes": 30, "exclude": ["main"]}}`。環境変数 `BATON_COLDSTART`（`0` で無効）、`BATON_COLDSTART_IDLE_MIN` でも変えられます
-- セッション ID と接続先の対応・停止中に出す一覧・表示した会話は、baton の SQLite（`~/.local/state/baton/cache.db`。`session_backend` / `sessions` / `projects` / `messages` テーブル）に残します。WAL モードで、書き込みは 60 秒間隔・会話は 1 セッション 80 件/約500KB・最近見た 100 セッションまで。baton の再起動後も、起こす相手と一覧・会話を引き継ぎます。旧 JSON キャッシュ（`session-cache.json` など）は初回に DB へ移して消します
+- セッション ID と接続先の対応・停止中に出す一覧・表示した会話は、キャッシュ DB に残します。保存先は優先順に (1) **MariaDB**（専用インスタンス。`baton.json` の `cache`（`host`/`port`/`database`/`user`/`password` または `passwordFile`）→ 環境変数 `BATON_CACHE_HOST` など → k8s Secret `baton-cache` の順に接続先を探します）(2) SQLite（`~/.local/state/baton/cache.db`。MariaDB が無く、設定が既定のときだけ）(3) メモリ（テスト等）。MariaDB 用のクライアントは `pymysql/` をリポジトリに同梱し、`install.sh` と自動更新が実行ディレクトリ（`~/.local/bin/pymysql`）へ配置します。MariaDB が落ちてもエラーにはせず、その操作を無視して会話を読めるようにします
+- DB の内容は `session_backend` / `sessions` / `projects` / `messages` テーブル。会話の書き込みは 60 秒間隔で間引き（最新のやり取りは保留に置き、60 秒ごと・停止直前に確定）、会話は 1 セッション 80 件/約500KB・最近見た 100 セッションまで。baton の再起動後も、起こす相手と一覧・会話を引き継ぎます。旧 JSON キャッシュ（`session-cache.json` など）と旧 SQLite は初回に DB へ移して消します
 - 停止は `kubectl --context prod scale` で行います。ArgoCD 管理の3つの pod（`opencode-backend` / `-baton` / `-infra`）は、同期時に git の `replicas: 1` が適用されると一度起きます（放置すればまた止まります）
 - スクリプトから API を直接叩く場合、停止中の pod 宛ては `503` と `{"waking": true}` が返ります。`POST /pods/{name}/start` で起こすか、少し待って再試行してください（UI は自動で再試行します）
 - API: `GET /backends` の各項目に `coldStart`（対象か）/ `asleep`（停止中か）/ `waking`（起動中か）が付きます

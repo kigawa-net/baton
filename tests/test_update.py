@@ -144,6 +144,26 @@ class UpdateTest(unittest.TestCase):
             ok, detail = baton.git_pull_ff_only(repo)
             self.assertTrue(ok, detail)
 
+    def test_sync_pymysql(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            (repo / "pymysql").mkdir(parents=True)
+            (repo / "pymysql" / "__init__.py").write_text("X = 1\n", encoding="utf-8")
+            bin_dir = Path(directory) / "bin"
+            bin_dir.mkdir()
+            dst = bin_dir / "baton"
+            dst.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            # 自動更新は baton だけを差し替えるので、同梱の pymysql も揃える。
+            self.assertTrue(baton.sync_pymysql(repo, dst))
+            self.assertEqual((bin_dir / "pymysql" / "__init__.py").read_text(
+                encoding="utf-8"), "X = 1\n")
+            # 同じ内容なら毎回のコピーを避ける。
+            self.assertFalse(baton.sync_pymysql(repo, dst))
+            (repo / "pymysql" / "__init__.py").write_text("X = 2\n", encoding="utf-8")
+            self.assertTrue(baton.sync_pymysql(repo, dst))
+            # リポジトリ自身が実行場所のときは触らない。
+            self.assertFalse(baton.sync_pymysql(repo, repo / "baton"))
+
     def test_newer_version(self):
         self.assertTrue(baton.newer_version("0.10.238", "0.10.237"))
         self.assertFalse(baton.newer_version("0.10.9", "0.10.10"))

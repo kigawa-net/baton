@@ -48,6 +48,7 @@ class ColdBase(unittest.TestCase):
         baton._CACHE.update(key=None, sessions={}, projects={})
         baton._INDEX.update(key=None, loaded=False, map={})
         baton._MSG_DISK["seen"].clear()
+        baton._MSG_DISK["pending"].clear()
         baton._MSG_DISK["pruned"] = 0.0
         baton._close_cache_db()
 
@@ -335,7 +336,7 @@ class SessionCacheTest(ColdBase):
     def test_cache_does_not_use_db_outside_config_dir(self):
         baton.session_cache_put_sessions("b", [{"id": "ses_a", "time": {"updated": 1}}])
         baton.session_backend_note("ses_a", "b")
-        self.assertIsNone(baton.cache_db())
+        self.assertIsNone(baton._cache_db())
         self.assertEqual(baton.session_backend_load(), {"ses_a": "b"})
 
     def test_index_and_sessions_persist_in_db(self):
