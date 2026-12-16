@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.314"
+VERSION = "0.10.315"
 HOME = Path.home()
 
 
@@ -19116,11 +19116,27 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+# アクセスログに所要時間を付ける閾値（秒）。
+SLOW_REQUEST_SECONDS = 1.0
+# 質問への回答で、保留かどうかの確認に取る最新メッセージの件数。
+QUESTION_LOOKUP_TAIL = 50
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"baton/{VERSION}"
 
+    def parse_request(self):
+        ok = super().parse_request()
+        # 処理時間の起点。keep-alive の待ち時間を含めないよう、要求行を読んだ後に置く。
+        self._request_started = time.monotonic()
+        return ok
+
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
+        started = getattr(self, "_request_started", None)
+        took = (time.monotonic() - started) if started else 0.0
+        # 遅い要求だけ所要時間を付ける。どの操作が重いかを後から追えるようにする。
+        slow = f" ({took:.1f}s 遅い)" if took >= SLOW_REQUEST_SECONDS else ""
+        sys.stderr.write("%s %s%s\n" % (self.log_date_time_string(), fmt % args, slow))
 
     # ------------------------------------------------------------- helpers
 
@@ -20381,12 +20397,21 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("sessionID の形式が不正です。", 400)
         if not call_id or not label:
             raise RelayError("callID と label を指定してください。", 400)
-        view = self.list_messages({"sessionID": [session_id]})
-        entry = next(
-            (m for m in view.get("messages", [])
-             if m.get("role") == "question" and m.get("id") == call_id),
-            None,
-        )
+        # 保留中の質問は会話の末尾にある。最新だけを取って確かめる（全件取得は重い）。
+        # 見つからなければ、念のため全件で探し直す。
+        entry = None
+        for tail in (True, False):
+            q = {"sessionID": [session_id]}
+            if tail:
+                q.update({"limit": [str(QUESTION_LOOKUP_TAIL)], "tail": ["1"]})
+            view = self.list_messages(q)
+            entry = next(
+                (m for m in view.get("messages", [])
+                 if m.get("role") == "question" and m.get("id") == call_id),
+                None,
+            )
+            if entry is not None:
+                break
         if entry is None:
             raise RelayError("質問が見つかりません。", 404)
         if not entry.get("pending"):
