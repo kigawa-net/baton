@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.349"
+VERSION = "0.10.350"
 HOME = Path.home()
 
 
@@ -15835,9 +15835,22 @@ async function renameSession() {
   } catch (error) { fail(error); }
 }
 
+// --- archive next pick (shared, testable) ---
+// アーカイブで今のセッションが一覧から消えたときに開く候補。
+// 同じプロジェクト（ディレクトリ）の最新を優先し、無ければ全体で最新。
+function pickNextAfterArchive(pool, excludeId, directory) {
+  const list = (pool || []).filter((s) => s && s.id && s.id !== excludeId && !s.archived);
+  const byNew = (a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0);
+  const same = list.filter((s) => (s.directory || "") === (directory || ""));
+  if (same.length) return same.sort(byNew)[0];
+  return list.sort(byNew)[0] || null;
+}
+// --- /archive next pick ---
+
 async function toggleArchive() {
   if (!state.current) return;
   const id = state.current.id;
+  const dir = state.current.directory || "";
   const archived = !state.current.archived;
   const active = isActiveNow(state.current);
   if (archived && active && !confirm("実行中です。アーカイブしますか？（実行は続きます）")) return;
@@ -15852,8 +15865,15 @@ async function toggleArchive() {
     setStatus(note);
     setListStatus(note);
     await loadSessions(true);
-    if ((state.allSessions.length ? state.allSessions : state.sessions).some((s) => s.id === id)) await selectSession(id);
-    else clearSelection();
+    const all = (state.allSessions.length ? state.allSessions : state.sessions);
+    if (all.some((s) => s.id === id)) await selectSession(id);
+    else {
+      // アーカイブ直後に別のセッションを選ぶ流れが最多（利用統計）なので、
+      // 同じプロジェクトの次のセッションをその場で開く。
+      const next = pickNextAfterArchive(all, id, dir);
+      if (next) await selectSession(next.id);
+      else clearSelection();
+    }
   } catch (error) { fail(error); }
 }
 
