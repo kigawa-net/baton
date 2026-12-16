@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.307"
+VERSION = "0.10.308"
 HOME = Path.home()
 
 
@@ -10013,7 +10013,7 @@ function saveDeliveryPref(storage, value) {
 }
 // --- /send prefs ---
 // --- quick session switch (shared, testable) ---
-function quickFilter(sessions, query, limit) {
+function quickFilter(sessions, query, limit, pinned) {
   const q = (query || "").trim().toLowerCase();
   const parts = q ? q.split(/\s+/) : [];
   const out = (sessions || []).filter((s) => {
@@ -10021,7 +10021,14 @@ function quickFilter(sessions, query, limit) {
     const hay = ((s.title || "") + " " + (s.id || "") + " " + (s.directory || "")).toLowerCase();
     return parts.every((part) => hay.includes(part));
   });
-  out.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+  const pinList = Array.isArray(pinned) ? pinned : (pinned instanceof Set ? Array.from(pinned) : []);
+  // 固定したセッションは更新日時に関係なく先頭に出す（一覧と同じ優先度）。
+  out.sort((a, b) => {
+    const pa = pinList.indexOf(a.id) >= 0 ? 0 : 1;
+    const pb = pinList.indexOf(b.id) >= 0 ? 0 : 1;
+    if (pa !== pb) return pa - pb;
+    return (b.updated || 0) - (a.updated || 0);
+  });
   return typeof limit === "number" && limit >= 0 ? out.slice(0, limit) : out;
 }
 function setAllCollapsed(collapsed) {
@@ -18115,7 +18122,7 @@ function openQuickSwitch() {
 function renderQuickList() {
   const list = $("quick-list");
   list.textContent = "";
-  quickItems = quickFilter(state.allSessions.length ? state.allSessions : state.sessions, $("quick-input").value, 60);
+  quickItems = quickFilter(state.allSessions.length ? state.allSessions : state.sessions, $("quick-input").value, 60, state.pinned);
   const countEl = $("quick-count");
   if (countEl) {
     const total = (state.allSessions.length ? state.allSessions : state.sessions || []).length;

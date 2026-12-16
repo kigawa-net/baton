@@ -29,6 +29,32 @@ class PinWiringTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
+class PinQuickFilterTest(unittest.TestCase):
+    def test_pinned_first_in_quick_switch(self):
+        script = extract("quickFilter") + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+const list = [
+  { id: "a", title: "A", updated: 100 },
+  { id: "b", title: "B", updated: 300 },
+  { id: "c", title: "C", updated: 200 },
+];
+check("updated-order-without-pin", quickFilter(list, "", 10), ["b", "c", "a"].map((id) => list.find((x) => x.id === id)));
+check("pinned-first", quickFilter(list, "", 10, ["a"]).map((x) => x.id), ["a", "b", "c"]);
+check("pinned-and-updated", quickFilter(list, "", 10, ["c", "a"]).map((x) => x.id), ["c", "a", "b"]);
+check("pinned-limit", quickFilter(list, "", 1, ["a"]).map((x) => x.id), ["a"]);
+check("pinned-set", quickFilter(list, "", 10, new Set(["a"])).map((x) => x.id), ["a", "b", "c"]);
+console.log("pinfilter OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("pinfilter OK", result.stdout)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
 class PinRuntimeTest(unittest.TestCase):
     def test_helpers_and_rank(self):
         script = (extract("loadPinnedIds") + extract("pinToggle") + extract("sessionRank")
