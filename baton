@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.310"
+VERSION = "0.10.311"
 HOME = Path.home()
 
 
@@ -8879,6 +8879,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="file-reload" class="secondary" title="ツリーと、いま開いているファイル（未保存でなければ）を再読込">再読込</button>
         <button id="file-preview-toggle" class="secondary" disabled title="プレビューできるのは HTML・Markdown・メディアのファイルです">プレビュー</button>
         <button id="file-save" class="secondary" disabled title="未保存の変更はありません">保存</button>
+        <button id="file-attach" class="secondary" title="いま開いているファイルを送信欄の添付に追加">添付に追加</button>
         <button id="file-close" class="secondary">閉じる</button>
       </div>
       <div id="filelist"></div>
@@ -15286,7 +15287,7 @@ const USAGE_LABELS = {
   "ui:notify": "通知切替", "ui:settings": "設定", "ui:remove": "削除",
   "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
-  "ui:file-del": "ファイル削除", "ui:file-preview": "HTMLプレビュー切替", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
+  "ui:file-del": "ファイル削除", "ui:file-attach": "添付に追加", "ui:file-preview": "HTMLプレビュー切替", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
   "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
@@ -18687,6 +18688,25 @@ $("file-preview-toggle").onclick = () => {
   openFile(fileUI.file).finally(() => { fileUI.forceEdit = false; });
 };
 $("file-save").onclick = saveFile;
+// いま見ているファイルを、そのまま送信欄の添付に足せるようにする。
+$("file-attach").onclick = () => {
+  if (!fileUI.file) {
+    fileStatus("先にファイルを選んでください");
+    return;
+  }
+  const path = fileUI.file;
+  const cur = $("files").value || "";
+  const already = cur.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (already.indexOf(path) >= 0) {
+    fileStatus(path + " はすでに添付にあります");
+    return;
+  }
+  $("files").value = (cur && !cur.endsWith("\n") ? cur + "\n" : cur) + path;
+  renderAttachTags();
+  usageRecord(localStorage, "ui:file-attach");
+  usageRecordServer("ui:file-attach");
+  fileStatus(path + " を添付に追加しました（送信欄から送れます）");
+};
 $("filetext").addEventListener("input", () => {
   if (!fileUI.file) return;
   fileUI.dirty = true;
