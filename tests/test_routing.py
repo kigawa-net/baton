@@ -1283,5 +1283,145 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
         self.assertLess(remaining, 6 * 3600 * 1000)
 
 
+class LimitTextDetectionTest(unittest.TestCase):
+    """上限文面の判別と解除時刻の読み取りを広げる。
+
+    プロバイダごとに文面は揺れる。insufficient credits（Anthropic・
+    OpenRouter 系）や resource_exhausted（Google 系）、limit reached といった
+    揺れも上限として拾う。一方 "Rate limit exceeded" は上限ではなく
+    一時的なレート制限のまま保つ。解除時刻は 12時間表記・日付なしの時刻・
+    相対表記も読む。
+    """
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        baton._limit_state = {"providers": {}, "models": {}}
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        # 30分前を観測時刻にする。未来の時刻は base が now に寄るため。
+        # （1時間ちょうどだと実行中の経過ミリ秒で stale 判定が揺れる）
+        self.base_ms = int((time.time() - 1800) * 1000)
+
+    def test_strong_markers_are_quota_and_provider_wide(self):
+        for text in ("Insufficient credits. Add credits to continue.",
+                     "Your credit balance is too low to access the API.",
+                     "429 RESOURCE_EXHAUSTED: Resource has been exhausted",
+                     "You exceeded your current quota, please check your plan"):
+            with self.subTest(text=text):
+                self.assertTrue(baton.looks_like_limit(text))
+                self.assertTrue(baton.note_limit_text(
+                    text, "openrouter", "deepseek-v4.1-flash",
+                    observed_ms=self.base_ms))
+                self.assertIn("openrouter", baton.limit_state()["providers"])
+                baton.clear_limits("openrouter")
+
+    def test_limit_reached_is_quota_but_rate_limit_stays_temporary(self):
+        self.assertTrue(baton.looks_like_limit("Monthly message limit reached."))
+        self.assertTrue(baton.looks_like_limit("Daily limit reached for glm-5.4"))
+        self.assertTrue(baton.looks_like_limit("You've reached your limit"))
+        self.assertTrue(baton.looks_like_limit("You've hit your limit"))
+        self.assertFalse(baton.looks_like_limit("Rate limit exceeded"))
+        self.assertFalse(baton.looks_like_limit(
+            "This request would exceed the rate limit. Please try again later."))
+        self.assertTrue(baton.note_limit_text(
+            "Daily limit reached for glm-5.4", "p1", "m1",
+            observed_ms=self.base_ms))
+        self.assertIn("p1", baton.limit_state()["providers"])
+
+    def test_12h_reset_with_date_reads_local_time(self):
+        for text, expected in (
+                ("Your limit resets at 2026-12-17 1:23 PM",
+                 datetime.datetime(2026, 12, 17, 13, 23)),
+                ("resets on 2026-12-17 at 09:30:15 am",
+                 datetime.datetime(2026, 12, 17, 9, 30, 15)),
+                ("resets at 2026-12-18 12:30 am",
+                 datetime.datetime(2026, 12, 18, 0, 30)),
+                ("resets at 2026-12-17 12:30 pm",
+                 datetime.datetime(2026, 12, 17, 12, 30))):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    baton._parse_reset_ms(text, self.base_ms),
+                    int(expected.timestamp() * 1000))
+
+    def test_dateless_reset_reads_next_occurrence(self):
+        out = baton._parse_reset_ms("Your limit resets at 5:00 PM", self.base_ms)
+        self.assertGreater(out - self.base_ms, 0)
+        self.assertLessEqual(out - self.base_ms, 24 * 3600 * 1000)
+        self.assertEqual(datetime.datetime.fromtimestamp(out / 1000).hour, 17)
+        out = baton._parse_reset_ms("Quota resets at 01:23:45", self.base_ms)
+        self.assertEqual(datetime.datetime.fromtimestamp(out / 1000).hour, 1)
+
+    def test_relative_duration_reads_as_absolute(self):
+        self.assertEqual(
+            baton._parse_reset_ms("Please try again in 45 seconds.", self.base_ms),
+            self.base_ms + 45_000)
+        self.assertEqual(
+            baton._parse_reset_ms("Your weekly limit resets in 2 days", self.base_ms),
+            self.base_ms + 2 * 86400_000)
+        self.assertEqual(
+            baton._parse_reset_ms("Retry after 1h30m", self.base_ms),
+            self.base_ms + 5400_000)
+        self.assertEqual(
+            baton._parse_reset_ms("Resets in 45 days", self.base_ms), 0)
+
+    def test_relative_reset_overrides_guess_for_quota(self):
+        self.assertTrue(baton.note_limit_text(
+            "Your weekly usage limit resets in 2 days", "p1", "m1",
+            observed_ms=self.base_ms))
+        self.assertEqual(baton.limit_state()["providers"]["p1"],
+                         self.base_ms + 2 * 86400_000)
+
+    def test_rate_limit_honors_stated_duration(self):
+        self.assertTrue(baton.note_limit_text(
+            "This request would exceed the rate limit. "
+            "Please try again in 12 seconds.", "p1", "m1",
+            observed_ms=self.base_ms))
+        # 観測時刻が30分前なので記録は直ちに期限切れになる。limit_state()
+        # は期限切れを捨てるため、記録そのものを読む。
+        self.assertEqual(baton._limit_state["models"]["p1/m1"],
+                         self.base_ms + 12_000)
+        self.assertNotIn("p1", baton._limit_state["providers"])
+
+    def test_rate_limit_without_duration_keeps_two_minutes(self):
+        self.assertTrue(baton.note_limit_text(
+            "Rate limit exceeded. Please try again later.", "p1", "m1",
+            observed_ms=self.base_ms))
+        self.assertEqual(baton._limit_state["models"]["p1/m1"],
+                         self.base_ms + 120_000)
+
+    def test_rate_limit_duration_is_capped_at_default(self):
+        self.assertTrue(baton.note_limit_text(
+            "Rate limit exceeded. Try again in 23 hours.", "p1", "m1",
+            observed_ms=self.base_ms))
+        self.assertEqual(baton.limit_state()["models"]["p1/m1"],
+                         self.base_ms + baton.LIMIT_DEFAULT_MS)
+
+    def test_naive_date_time_uses_utc8_only_for_zai(self):
+        text = "Your limit resets on 2026-12-17 01:23:45"
+        # 「limit resets」だけでも上限とみなす（usage limit 等の語が無い文面）。
+        self.assertTrue(baton.looks_like_limit(text))
+        self.assertEqual(
+            baton._parse_reset_ms(text, self.base_ms, "zai-coding-plan"),
+            int(datetime.datetime(
+                2026, 12, 17, 1, 23, 45,
+                tzinfo=datetime.timezone(datetime.timedelta(hours=8))
+            ).timestamp() * 1000))
+        self.assertEqual(
+            baton._parse_reset_ms(text, self.base_ms, "opencode-go"),
+            int(datetime.datetime(2026, 12, 17, 1, 23, 45).timestamp() * 1000))
+
+    def test_tz_qualified_times_are_not_guessed_as_naive(self):
+        # タイムゾーン表記が続くときは、表記なしの規則で誤読しない。
+        iso = baton._parse_reset_ms(
+            "Your limit will reset at 2026-12-17T01:23:45Z", self.base_ms)
+        self.assertEqual(iso, int(datetime.datetime(
+            2026, 12, 17, 1, 23, 45,
+            tzinfo=datetime.timezone.utc).timestamp() * 1000))
+        for text in ("resets at 2026-12-17 01:23:45.000Z",
+                     "resets at 01:23:45Z",
+                     "resets on 2026-12-17 01:23:45 +08:00"):
+            with self.subTest(text=text):
+                self.assertEqual(baton._parse_reset_ms(text, self.base_ms), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

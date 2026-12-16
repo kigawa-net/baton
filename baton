@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.343"
+VERSION = "0.10.344"
 HOME = Path.home()
 
 
@@ -4000,18 +4000,59 @@ LIMIT_MONTHLY_GUESS_MS = LIMIT_MONTHLY_LADDER_MS[0]
 LIMIT_MONTHLY_MARKERS = ("monthly", "extra usage")
 LIMIT_STRIKE_WINDOW_MS = 24 * 3600 * 1000  # これ以内の再発は同じ制限とみなす
 LIMIT_RESET_RE = re.compile(
-    r"resets at (\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)", re.IGNORECASE)
+    r"resets? at (\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)", re.IGNORECASE)
 # Z.ai の実際の文面は未確認。ここでは 'will reset at YYYY-MM-DD HH:MM:SS'
 # を仮定し、タイムゾーン表記のない時刻は UTC+8 として扱う。
 ZAI_LIMIT_RESET_RE = re.compile(
-    r"will reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\b", re.IGNORECASE)
+    r"will reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)\b", re.IGNORECASE)
+# 12時間表記の解除時刻（"resets at 5:00 PM" / "resets on 2026-12-17 at 1:23 PM"）。
+# 日付が無いときは観測時刻から見た「次に訪れるその時刻」。タイムゾーン
+# 表記が無いのでサーバの現地時刻として読む。
+LIMIT_RESET_12H_RE = re.compile(
+    r"resets? (?:at|on) (?:next )?(?:(\d{4}-\d{2}-\d{2})[ T]?(?:at )?)?"
+    r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap])\.?m\.?", re.IGNORECASE)
+# タイムゾーン表記（Z・UTC・±HH:MM、小数秒の後の Z 含む）が続く時刻は
+# ここでは読まない（タイムゾーンの推測で誤るより、既定の推測に委ねる）。
+# 秒の省略へバックトラックしても先読みが効くよう、:SS も先読みの中で見る。
+_LIMIT_TZ_LOOKAHEAD = r"(?!(?::\d{2})?(?:\.\d+)?\s*(?:Z|UTC|[+-]\d{2}:?\d{2}))"
+# タイムゾーン表記のない日付+24時間時刻（"resets on 2026-12-17 01:23:45"）。
+# Z.ai（UTC+8 の配信地域）以外の出所は未知なので、zai-coding-plan だけ
+# UTC+8 で読み、それ以外はサーバの現地時刻とする。
+LIMIT_RESET_NAIVE_RE = re.compile(
+    r"resets? (?:at|on) (\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2})(?::(\d{2}))?\b"
+    + _LIMIT_TZ_LOOKAHEAD, re.IGNORECASE)
+# 日付の無い24時間表記（"resets at 01:23:45"）。次に訪れるその時刻。
+LIMIT_RESET_TIME_RE = re.compile(
+    r"resets? (?:at|on) (\d{1,2}):(\d{2})(?::(\d{2}))?\b" + _LIMIT_TZ_LOOKAHEAD,
+    re.IGNORECASE)
+# 相対表現の再試行・解除の目安（"try again in 45 seconds" / "resets in 2 days"）。
+LIMIT_RETRY_RE = re.compile(
+    r"(?:reset|try again|retry)\w*\s+(?:in|after)\s+"
+    r"((?:\d+\s*(?:days?|d|hours?|hrs?|h|min(?:ute)?s?|m|seconds?|secs?|s)\s*(?:and\s*)?)+)",
+    re.IGNORECASE)
+# 相対表現・次回時刻の解決に使う単位と秒数。これより大きな値は誤読として捨てる。
+LIMIT_RETRY_UNITS = {"d": 86400, "day": 86400, "days": 86400,
+                     "h": 3600, "hr": 3600, "hrs": 3600, "hour": 3600, "hours": 3600,
+                     "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
+                     "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
+LIMIT_RETRY_MAX_S = 30 * 86400  # 相対表現として認める上限（月次の解除は月内）
 LIMIT_ERROR_TYPES = {
     "provider.quota", "provider.go-limit", "provider.free-limit",
     "provider.budget-limit", "provider.model-budget-limit",
 }
+# 明示的な利用上限の文面。これがあれば文面だけで「上限」とみなす。
 LIMIT_TEXT_MARKERS = ("usage limit", "weekly usage", "free usage limit",
                       "quota exceeded", "quota exhausted", "weekly/monthly limit exhausted",
-                      "weekly limit exhausted", "monthly limit exhausted")
+                      "weekly limit exhausted", "monthly limit exhausted",
+                      "usage cap", "weekly cap", "monthly cap",
+                      "insufficient credits", "credit balance is too low",
+                      "out of credits", "billing limit", "spending limit",
+                      "resource_exhausted", "resource has been exhausted",
+                      "exceeded your current quota", "limit reset")
+# 上限を示唆するが "rate limit exceeded" にも当たりうる語。rate limit を含まない
+# 文面だけ「上限」とみなす（rate limit は一時的なレート制限として別経路）。
+LIMIT_WEAK_MARKERS = ("limit reached", "limit exceeded",
+                      "reached your limit", "hit your limit")
 # メッセージ走査で拾う失敗は、古いものほど「今も制限中」の証拠にならない。
 # 明示の解除時刻が無い記録は既定6時間で、それを古いメッセージで延々と
 # 更新し続けると、制限が終わっても上限中表示が消えない（phantom limit）。
@@ -4032,21 +4073,101 @@ _limit_checked_at = 0.0
 LIMIT_LOCK = threading.Lock()
 
 
-def _parse_reset_ms(text):
-    """失敗文面の解除時刻を epoch ms に変換する。無ければ 0。"""
+def _parse_reset_ms(text, base_ms=None, provider_id=None):
+    """失敗文面の解除時刻を epoch ms に変換する。読めなければ 0。
+
+    対応する書式:
+      - "resets at 2026-12-17T01:23:45Z" — タイムゾーン付きの ISO
+      - "will reset at 2026-12-17 01:23:45" — Z.ai 想定。表記なしは UTC+8
+      - "resets at 5:00 PM" / "resets on 2026-12-17 at 1:23 PM" — 12時間表記。
+        日付が無いときは base から見て次に訪れるその時刻（サーバ現地時刻）
+      - "resets on 2026-12-17 01:23:45" — 日付+24時間。provider_id が
+        zai-coding-plan なら UTC+8、それ以外はサーバ現地時刻
+      - "resets at 01:23:45" — 日付なしの24時間。次に訪れるその時刻
+      - "try again in 45 seconds" / "resets in 2 days" — 相対表現。base 起点の
+        絶対時刻にする
+    base_ms は日付の無い書式を解決する起点（epoch ms）。無ければ現在時刻。
+    """
     text = str(text or "")
+    base = datetime.datetime.fromtimestamp(
+        (base_ms if base_ms is not None else time.time() * 1000) / 1000)
+
+    def wall(hour, minute, second=0):
+        """base より後の、最初に訪れるその壁時計時刻（ローカル）。"""
+        candidate = base.replace(hour=hour, minute=minute, second=second,
+                                 microsecond=0)
+        if candidate <= base:
+            candidate += datetime.timedelta(days=1)
+        return candidate
+
     if match := LIMIT_RESET_RE.search(text):
         raw = match.group(1)
-    elif match := ZAI_LIMIT_RESET_RE.search(text):
-        raw = match.group(1) + "+08:00"
-    else:
-        return 0
-    if raw.upper().endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    try:
-        return int(datetime.datetime.fromisoformat(raw).timestamp() * 1000)
-    except ValueError:
-        return 0
+        if raw.upper().endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            return int(datetime.datetime.fromisoformat(raw).timestamp() * 1000)
+        except ValueError:
+            return 0
+    if match := ZAI_LIMIT_RESET_RE.search(text):
+        raw = match.group(1)
+        if len(raw) == 16:  # YYYY-MM-DD HH:MM（秒なし）
+            raw += ":00"
+        try:
+            return int(datetime.datetime.fromisoformat(
+                raw + "+08:00").timestamp() * 1000)
+        except ValueError:
+            return 0
+    if match := LIMIT_RESET_12H_RE.search(text):
+        date_str, hour, minute, second, meridiem = match.groups()
+        hour = int(hour)
+        if not 1 <= hour <= 12:
+            return 0
+        if meridiem.lower().startswith("p"):
+            hour = 12 if hour == 12 else hour + 12
+        elif hour == 12:  # 12:30 am は 0:30
+            hour = 0
+        minute = int(minute)
+        second = int(second) if second else 0
+        if minute > 59 or second > 59:
+            return 0
+        if date_str:
+            try:
+                day = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+            except ValueError:
+                return 0
+            return int(day.replace(hour=hour, minute=minute, second=second,
+                                   microsecond=0).timestamp() * 1000)
+        return int(wall(hour, minute, second).timestamp() * 1000)
+    if match := LIMIT_RESET_NAIVE_RE.search(text):
+        date_str, hour, minute, second = match.groups()
+        hour, minute = int(hour), int(minute)
+        second = int(second) if second else 0
+        if hour > 23 or minute > 59 or second > 59:
+            return 0
+        try:
+            day = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            return 0
+        dt = day.replace(hour=hour, minute=minute, second=second, microsecond=0)
+        if provider_id == "zai-coding-plan":
+            dt = dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
+        return int(dt.timestamp() * 1000)
+    if match := LIMIT_RESET_TIME_RE.search(text):
+        hour, minute = int(match.group(1)), int(match.group(2))
+        second = int(match.group(3)) if match.group(3) else 0
+        if hour > 23 or minute > 59 or second > 59:
+            return 0
+        return int(wall(hour, minute, second).timestamp() * 1000)
+    if match := LIMIT_RETRY_RE.search(text):
+        seconds = 0
+        for amount, unit in re.findall(r"(\d+)\s*([a-z]+)", match.group(1),
+                                       re.IGNORECASE):
+            factor = LIMIT_RETRY_UNITS.get(unit.lower())
+            if factor:
+                seconds += int(amount) * factor
+        if seconds and seconds <= LIMIT_RETRY_MAX_S:
+            return int((base + datetime.timedelta(seconds=seconds)).timestamp() * 1000)
+    return 0
 
 
 def limit_state():
@@ -4336,6 +4457,23 @@ def limit_guess_ms(text, strikes=0):
     return LIMIT_DEFAULT_MS
 
 
+def _limit_text_kind(text):
+    """失敗文面を分類する: "quota"（利用上限）/ "rate"（一時レート制限）/ ""。
+
+    明示マーカーがあれば上限。"rate limit" は一時的なレート制限。
+    "limit reached / limit exceeded" は "rate limit exceeded" にも当たるため、
+    rate limit を含まない文面だけ上限とみなす。
+    """
+    lowered = str(text or "").lower()
+    if any(marker in lowered for marker in LIMIT_TEXT_MARKERS):
+        return "quota"
+    if "rate limit" in lowered:
+        return "rate"
+    if any(marker in lowered for marker in LIMIT_WEAK_MARKERS):
+        return "quota"
+    return ""
+
+
 def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None):
     """失敗文面から利用制限を記録する。制限系だと分かれば True。
 
@@ -4346,11 +4484,9 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
     1時間より古い文面では更新しない。live の失敗は observed_ms=None で
     常に記録する（起点は現在時刻）。
     """
-    lowered = str(text or "").lower()
-    quota_text = looks_like_limit(text)
-    if etype not in LIMIT_ERROR_TYPES and not quota_text:
-        if "rate limit" not in lowered:
-            return False
+    kind = _limit_text_kind(text)
+    if etype not in LIMIT_ERROR_TYPES and kind not in ("quota", "rate"):
+        return False
     if not provider_id:
         return False
     now = int(time.time() * 1000)
@@ -4360,19 +4496,21 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
             observed = int(observed_ms)
         except (TypeError, ValueError):
             observed = 0
-    explicit = _parse_reset_ms(text)
-    if not explicit and observed:
-        if now - observed > LIMIT_MESSAGE_STALE_MS:
-            return False  # 古い推測で今の状態を上書きしない
     # 履歴の走査は同じ文面を何度も読む。期限を now 起点にすると、会話を
     # 開いている間ずっと期限が延び続けて解除されない。推測の起点は
     # 観測時刻にする（同じ文面なら何度読んでも同じ期限になる）。
     base = min(observed, now) if observed else now
-    if "rate limit" in lowered and not quota_text:
-        # 一時的なレート制限。プロバイダごと長く避けない。
+    explicit = _parse_reset_ms(text, base, provider_id)
+    if not explicit and observed:
+        if now - observed > LIMIT_MESSAGE_STALE_MS:
+            return False  # 古い推測で今の状態を上書きしない
+    if kind == "rate":
+        # 一時的なレート制限。プロバイダごと長く避けない。文面に再試行の
+        # 目安があればその長さを優先する（上限は既定の推測と同じ6時間）。
+        duration = min(max(0, explicit - base) or 120_000, LIMIT_DEFAULT_MS)
         if model_id:
             with LIMIT_LOCK:
-                _limit_state["models"][f"{provider_id}/{model_id}"] = base + 120_000
+                _limit_state["models"][f"{provider_id}/{model_id}"] = base + duration
             save_routing_state()
         return True
     until = explicit or (base + limit_guess_ms(text))
@@ -4407,9 +4545,9 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
 
 def looks_like_limit(text, *, for_routing=False):
     """利用上限を判定する。優先順での送信時は一時的なレート制限も含める。"""
-    lowered = str(text or "").lower()
-    return (any(marker in lowered for marker in LIMIT_TEXT_MARKERS)
-            or (for_routing and "rate limit" in lowered and bool(routing_preferred())))
+    kind = _limit_text_kind(text)
+    return (kind == "quota"
+            or (for_routing and kind == "rate" and bool(routing_preferred())))
 
 
 def looks_like_block(text, etype=""):
