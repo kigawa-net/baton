@@ -3120,8 +3120,8 @@ def _pod_bootstrap_command(short):
         "set -e; "
         "mkdir -p /home/kigawa/.config /home/kigawa/.local/state "
         f"{cfg} {POD_DATA_ROOT}/opencode {pod_state_dir(short)}/opencode; "
-        + _link_step(cfg, "/home/kigawa/.config/opencode") + " "
-        + _link_step(state, "/home/kigawa/.local/state/opencode") + " "
+        + _link_step(cfg, "/home/kigawa/.config/opencode") + "; "
+        + _link_step(state, "/home/kigawa/.local/state/opencode") + "; "
         # seed に失敗しても opencode の shell ツールが動くよう、イメージ内の
         # ツール置き場（bin）を無ければつないでおく。
         + f"if [ ! -e {cfg}/bin ] && [ -e /opt/oc/bin/shellwrap ]; then "

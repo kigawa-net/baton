@@ -520,6 +520,16 @@ class SourceWiringTest(unittest.TestCase):
     def test_no_nfs_in_pod_template(self):
         self.assertNotIn('"nfs"', json.dumps(baton._pod_template_spec("docs")))
 
+    def test_bootstrap_command_parses(self):
+        # 複数コマンドの連結で `}` の後ろに区切りが無いと dash で
+        # "Syntax error: word unexpected" になる（v0.10.331 の不具合）。
+        import subprocess
+        script = baton._pod_bootstrap_command("docs")[2]
+        proc = subprocess.run(["sh", "-n"], input=script,
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("}; if", script)
+
     def test_import_flag(self):
         self.assertIn("--import-opencode-assets", SOURCE)
         self.assertIn("def import_opencode_assets", SOURCE)
