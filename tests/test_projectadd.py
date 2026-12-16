@@ -88,3 +88,17 @@ console.log(JSON.stringify(answer));
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CreatePrefillTelemetryTest(unittest.TestCase):
+    def test_prefill_is_stored_on_open(self):
+        # 既定を覚えておき、送信時に「自分で変えたか」を測れるようにする。
+        self.assertIn("newUI.prefill = start;", SOURCE)
+        self.assertIn("const newUI = { dir: \"\", seq: 0, prefill: \"\" };", SOURCE)
+
+    def test_changed_dir_is_recorded(self):
+        idx = SOURCE.index("async function createSession()")
+        block = SOURCE[idx:idx + 900]
+        self.assertIn('moveNormalize(directory) !== (newUI.prefill || "")', block)
+        self.assertIn('usageRecord(localStorage, "ui:create-dir-changed");', block)
+        self.assertIn('"ui:create-dir-changed": "作成時にディレクトリ変更"', SOURCE)

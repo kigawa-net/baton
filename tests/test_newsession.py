@@ -44,7 +44,7 @@ class CreateSessionClientTest(unittest.TestCase):
         # 失敗時はダイアログを閉じず、理由をステータスに出す。
         self.assertIn("} catch (error) { fail(error); }", SOURCE)
         idx_fail = SOURCE.index("async function createSession()")
-        block = SOURCE[idx_fail:idx_fail + 1800]
+        block = SOURCE[idx_fail:idx_fail + 2600]
         self.assertIn("document.getElementById(\"create-dialog\").close();", block)
         self.assertLess(block.index("create-dialog\").close()"), block.index("} catch (error) { fail(error); }"))
 
@@ -53,7 +53,7 @@ class CreateSessionClientTest(unittest.TestCase):
         # 開いて切り替える（selectSession は一覧に無いと黙って false を返す）。
         self.assertIn("function ensureSessionListed(item)", SOURCE)
         idx = SOURCE.index("async function createSession()")
-        block = SOURCE[idx:idx + 1800]
+        block = SOURCE[idx:idx + 2600]
         self.assertIn("ensureSessionListed(data.session);", block)
         self.assertIn("const opened = await selectSession(data.session.id);", block)
         self.assertIn("作成しましたが開けませんでした", block)
