@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.351"
+VERSION = "0.10.352"
 HOME = Path.home()
 
 
@@ -11638,8 +11638,12 @@ async function refreshPendingQ() {
     if (!pendingQStale(s.id, s.updated)) continue;
     checked += 1;
     try {
+      const t0 = Date.now();
       const data = await api("/messages?sessionID=" + encodeURIComponent(s.id) + "&limit=15&tail=1");
       if (setPendingQ(s.id, hasPendingQuestion(data.messages), s.updated)) renderSessions();
+      // 上流が遅いとき（ストリーミング中など45秒級になる）は1件で打ち切る。
+      // 直列に10件見に行くと1回の実行が数分になり、回答待ちの検知が遅れる。
+      if (Date.now() - t0 > 5000) break;
     } catch (error) { /* 個別の失敗は無視（TTL切れで再試行） */ }
   }
 }
