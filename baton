@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.322"
+VERSION = "0.10.323"
 HOME = Path.home()
 
 
@@ -14066,9 +14066,9 @@ async function send(quickText) {
 }
 
 // --- polling (shared, testable) ---
-const POLL_INTERVAL_MS = 3000;
+const POLL_INTERVAL_MS = 1500; // 実行中の待機を短くする（返答の初出が最大1.5秒早くなる）
 const POLL_DEADLINE_MS = 60 * 60 * 1000;
-const IDLE_POLL_EVERY = 5; // 待機中は5回に1回だけ取得（3秒×5＝15秒）
+const IDLE_POLL_EVERY = 10; // 待機中は10回に1回だけ取得（1.5秒×10＝15秒）
 const DEFAULT_MESSAGE_LIMIT = 200; // 最初に描画する直近メッセージ数
 const MESSAGE_LIMIT_STEP = 400; // 「以前を表示」で増やす件数
 const AT_BOTTOM_PX = 8; // 最下部とみなす許容誤差（px）。これより離れていたら追従しない
@@ -19789,7 +19789,10 @@ class Handler(BaseHTTPRequestHandler):
                     # 保存した会話を返している（停止中）ときは作り直しの対象外。
                     self.send_payload(200, payload)
                 else:
-                    self.send_static(pack, "application/json; charset=utf-8", "no-store")
+                    # no-cache にして ETag を効かせる。会話が変わっていなければ
+                    # If-None-Match で 304 になり、ポーリング中の転送をほぼゼロにする
+                    # （no-store だとブラウザが保持しないため、毎回まるごと送る）。
+                    self.send_static(pack, "application/json; charset=utf-8", "no-cache")
                 return
             if path == "/peek":
                 self.send_payload(200, session_peek((query.get("sessionID") or [""])[0]))
