@@ -48,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.321"
+VERSION = "0.10.322"
 HOME = Path.home()
 
 
@@ -11255,6 +11255,8 @@ async function selectSession(id, opts) {
       || confirm("「" + (fileUI.file || "") + "」の未保存の変更を破棄してセッションを切り替えますか？");
     if (discard) closeFiles({focus: false});
   }
+  // 予約フォームは「いまのセッション」を参照するので、切り替えたら閉じる（誤予約の防止）。
+  if (changed && $("reservebox").style.display !== "none") closeReserveForm({focus: false});
   state.messageRunning = cached ? !!cached.running : false;
   state.run = cached ? (cached.run || null) : null;
   state.steps = cached && Array.isArray(cached.steps) ? cached.steps : [];
@@ -18433,10 +18435,10 @@ $("reserve-toggle").onclick = () => {
 };
 $("reserve-save").onclick = reserveFromComposer;
 // 予約せずに閉じる（入力内容は次に開いたときも残る）。
-function closeReserveForm() {
+function closeReserveForm(opts) {
   $("reservebox").style.display = "none";
   reserveStatus("");
-  focusComposer();
+  if (!opts || opts.focus !== false) focusComposer();
 }
 $("reserve-close").onclick = closeReserveForm;
 // フォーム内で Esc を押しても閉じられる（送信欄へフォーカスを戻す）。
