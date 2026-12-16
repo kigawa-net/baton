@@ -9,6 +9,8 @@ class QuickCloseTest(unittest.TestCase):
     def test_quick_dialog_close_button(self):
         # タッチ端末でも閉じ方を迷わないよう、閉じるボタンを置く。
         self.assertIn('<button id="quick-close" class="secondary">閉じる</button>', SOURCE)
+        # 操作方法がフッターに出ている（スマホでキー操作の存在が分からないため）。
+        self.assertIn('<span class="muted">↑↓ 移動 · Enter 開く · Esc 閉じる</span>', SOURCE)
         self.assertIn('$("quick-close").onclick = () => document.getElementById("quick-dialog").close();', SOURCE)
 
 

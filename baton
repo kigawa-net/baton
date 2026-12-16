@@ -9835,6 +9835,7 @@ INDEX_HTML = r"""<!doctype html>
   <input id="quick-input" placeholder="タイトル・パスで絞り込み" autocomplete="off">
   <div id="quick-list"></div>
   <div class="schedrow">
+    <span class="muted">↑↓ 移動 · Enter 開く · Esc 閉じる</span>
     <button id="quick-close" class="secondary">閉じる</button>
   </div>
 </dialog>
@@ -11839,6 +11840,8 @@ async function selectSession(id, opts) {
       || confirm("「" + (fileUI.file || "") + "」の未保存の変更を破棄してセッションを切り替えますか？");
     if (discard) closeFiles({focus: false});
   }
+  // 予約フォームは「いまのセッション」を参照するので、切り替えたら閉じる（誤予約の防止）。
+  if (changed && $("reservebox").style.display !== "none") closeReserveForm({focus: false});
   state.messageRunning = cached ? !!cached.running : false;
   state.run = cached ? (cached.run || null) : null;
   state.steps = cached && Array.isArray(cached.steps) ? cached.steps : [];
@@ -14248,8 +14251,25 @@ async function createSession() {
     document.getElementById("create-dialog").close();
     await loadSessions(true);
     await refreshBackends();
-    await selectSession(data.session.id);
+    // 作成直後は一覧が新しいセッションを返さないことがある（停止中 pod のキャッシュ一覧など）。
+    // そのままだと selectSession が見つけられずに黙って切り替わらないので、
+    // 作成直後のオブジェクトを一覧に入れてから開く。
+    ensureSessionListed(data.session);
+    const opened = await selectSession(data.session.id);
+    if (!opened) {
+      setStatus("作成しましたが開けませんでした（一覧を更新してください）: "
+        + (data.session.title || data.session.id));
+    }
   } catch (error) { fail(error); } finally { unlock(); }
+}
+// 作成直後のセッションを一覧に入れる。selectSession は一覧に無いと黙って false を返すため、
+// 一覧の取得が追いついていないときでも切り替えが失敗しないようにする。
+function ensureSessionListed(item) {
+  if (!item || !item.id) return;
+  if (!(state.allSessions || []).some((s) => s && s.id === item.id)) {
+    state.allSessions = [item].concat(state.allSessions || []);
+  }
+  state.sessions = filterSessionsByQuery(state.allSessions, $("search").value.trim());
 }
 function isMissingDirectoryError(error) {
   return !!(error && /directory が存在しません/.test(error.message || ""));
@@ -19000,10 +19020,10 @@ $("reserve-toggle").onclick = () => {
 };
 $("reserve-save").onclick = reserveFromComposer;
 // 予約せずに閉じる（入力内容は次に開いたときも残る）。
-function closeReserveForm() {
+function closeReserveForm(opts) {
   $("reservebox").style.display = "none";
   reserveStatus("");
-  focusComposer();
+  if (!opts || opts.focus !== false) focusComposer();
 }
 $("reserve-close").onclick = closeReserveForm;
 // フォーム内で Esc を押しても閉じられる（送信欄へフォーカスを戻す）。

@@ -44,9 +44,21 @@ class CreateSessionClientTest(unittest.TestCase):
         # 失敗時はダイアログを閉じず、理由をステータスに出す。
         self.assertIn("} catch (error) { fail(error); }", SOURCE)
         idx_fail = SOURCE.index("async function createSession()")
-        block = SOURCE[idx_fail:idx_fail + 1600]
+        block = SOURCE[idx_fail:idx_fail + 1800]
         self.assertIn("document.getElementById(\"create-dialog\").close();", block)
         self.assertLess(block.index("create-dialog\").close()"), block.index("} catch (error) { fail(error); }"))
+
+    def test_switches_even_when_list_lags(self):
+        # 一覧が作成直後のセッションを返さないときも、作成直後のオブジェクトで
+        # 開いて切り替える（selectSession は一覧に無いと黙って false を返す）。
+        self.assertIn("function ensureSessionListed(item)", SOURCE)
+        idx = SOURCE.index("async function createSession()")
+        block = SOURCE[idx:idx + 1800]
+        self.assertIn("ensureSessionListed(data.session);", block)
+        self.assertIn("const opened = await selectSession(data.session.id);", block)
+        self.assertIn("作成しましたが開けませんでした", block)
+        # 一覧の取得が追いついていないときの保険であること。
+        self.assertIn("state.allSessions = [item].concat(state.allSessions || []);", SOURCE)
 
 
 if __name__ == "__main__":
