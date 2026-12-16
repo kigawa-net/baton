@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.332"
+VERSION = "0.10.333"
 HOME = Path.home()
 
 
@@ -3921,13 +3921,19 @@ LIMIT_MONTHLY_LADDER_MS = (1 * 3600 * 1000, 6 * 3600 * 1000, 24 * 3600 * 1000)
 LIMIT_MONTHLY_GUESS_MS = LIMIT_MONTHLY_LADDER_MS[0]
 LIMIT_MONTHLY_MARKERS = ("monthly", "extra usage")
 LIMIT_STRIKE_WINDOW_MS = 24 * 3600 * 1000  # これ以内の再発は同じ制限とみなす
-LIMIT_RESET_RE = re.compile(r"resets at (\d{4}-\d{2}-\d{2}T[0-9:.]+Z?)", re.IGNORECASE)
+LIMIT_RESET_RE = re.compile(
+    r"resets at (\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)", re.IGNORECASE)
+# Z.ai の実際の文面は未確認。ここでは 'will reset at YYYY-MM-DD HH:MM:SS'
+# を仮定し、タイムゾーン表記のない時刻は UTC+8 として扱う。
+ZAI_LIMIT_RESET_RE = re.compile(
+    r"will reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\b", re.IGNORECASE)
 LIMIT_ERROR_TYPES = {
     "provider.quota", "provider.go-limit", "provider.free-limit",
     "provider.budget-limit", "provider.model-budget-limit",
 }
 LIMIT_TEXT_MARKERS = ("usage limit", "weekly usage", "free usage limit",
-                      "quota exceeded", "quota exhausted")
+                      "quota exceeded", "quota exhausted", "weekly/monthly limit exhausted",
+                      "weekly limit exhausted", "monthly limit exhausted")
 # メッセージ走査で拾う失敗は、古いものほど「今も制限中」の証拠にならない。
 # 明示の解除時刻が無い記録は既定6時間で、それを古いメッセージで延々と
 # 更新し続けると、制限が終わっても上限中表示が消えない（phantom limit）。
@@ -3949,12 +3955,15 @@ LIMIT_LOCK = threading.Lock()
 
 
 def _parse_reset_ms(text):
-    """失敗文面の 'resets at <ISO8601>' を epoch ms に変換する。無ければ 0。"""
-    match = LIMIT_RESET_RE.search(str(text or ""))
-    if not match:
+    """失敗文面の解除時刻を epoch ms に変換する。無ければ 0。"""
+    text = str(text or "")
+    if match := LIMIT_RESET_RE.search(text):
+        raw = match.group(1)
+    elif match := ZAI_LIMIT_RESET_RE.search(text):
+        raw = match.group(1) + "+08:00"
+    else:
         return 0
-    raw = match.group(1)
-    if raw.endswith("Z"):
+    if raw.upper().endswith("Z"):
         raw = raw[:-1] + "+00:00"
     try:
         return int(datetime.datetime.fromisoformat(raw).timestamp() * 1000)
@@ -4146,18 +4155,65 @@ def _current_managed(current_key):
     return allow is None or current_key in allow
 
 
-def switch_if_preferred(session_id):
-    """期限の近いサブスクへ寄せる（送信ごとの自動ルーティング）。
+def routing_preferred():
+    """baton.json の管理対象向け優先順を読む。設定が無ければ空リスト。"""
+    try:
+        routing = load_config().get("routing")
+        if isinstance(routing, dict) and routing.get("scope", "managed") == "managed":
+            return validate_model_keys(routing.get("preferred", []), "routing.preferred")
+    except RelayError:
+        pass  # 設定を読めなくても既存の経路で送信する。
+    return []
 
-    現在が既に優先プロバイダなら何もしない。上限・ブロック・自動復帰の
-    あとに呼ぶ（それらが発動したらそちらを優先する）。
+
+def switch_if_preferred(session_id):
+    """設定した優先モデルか、期限の近いサブスクへ送信ごとに寄せる。
+
+    上限・ブロック・自動復帰のあとに呼ぶ（それらが発動したらそちらを優先する）。
     ルーティングの失敗で送信を止めないため、例外は握って None を返す。
     """
     try:
+        preferred = routing_preferred()
+        if preferred:
+            return _switch_to_routing_preferred(session_id, preferred)
         return _switch_if_preferred(session_id)
     except Exception as error:  # noqa: BLE001 - 寄せられなくても送る
         print(f"baton preferred routing: {error}", file=sys.stderr)
         return None
+
+
+def _switch_to_routing_preferred(session_id, preferred):
+    """管理対象のセッションを、使える優先モデルの先頭へ寄せる。"""
+    with AUTO_RETURN_LOCK:
+        entry = AUTO_RETURN.get(session_id)
+    current = session_model(session_id).get("model") or {}
+    if not current.get("id"):
+        return None
+    current_key = f"{current['providerID']}/{current['id']}"
+    if not _current_managed(current_key):
+        return None
+    for key in preferred:
+        provider_id, _, model_id = key.partition("/")
+        if (not model_selectable(key) or is_model_limited(provider_id, model_id)
+                or is_avoided(provider_id, model_id)):
+            continue
+        if key == current_key:
+            return None
+        switch_session_model(session_id, provider_id, model_id)
+        # 寄せによる変更は手動変更と区別し、復帰待ちなら行き先を引き継ぐ。
+        if entry:
+            with AUTO_RETURN_LOCK:
+                changed = AUTO_RETURN.get(session_id) is entry
+                if changed:
+                    if entry["to"] == current_key and entry["from"] != key:
+                        AUTO_RETURN[session_id] = {**entry, "to": key}
+                    else:
+                        AUTO_RETURN.pop(session_id, None)
+            if changed:
+                save_routing_state()
+        return {"from": current_key, "to": key, "reason": "preferred",
+                "retryAt": 0, "retryAfterMs": 0}
+    return None
 
 
 def _switch_if_preferred(session_id):
@@ -4213,7 +4269,8 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
     常に記録する（起点は現在時刻）。
     """
     lowered = str(text or "").lower()
-    if etype not in LIMIT_ERROR_TYPES and not any(m in lowered for m in LIMIT_TEXT_MARKERS):
+    quota_text = looks_like_limit(text)
+    if etype not in LIMIT_ERROR_TYPES and not quota_text:
         if "rate limit" not in lowered:
             return False
     if not provider_id:
@@ -4233,7 +4290,7 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
     # 開いている間ずっと期限が延び続けて解除されない。推測の起点は
     # 観測時刻にする（同じ文面なら何度読んでも同じ期限になる）。
     base = min(observed, now) if observed else now
-    if "rate limit" in lowered and "usage limit" not in lowered:
+    if "rate limit" in lowered and not quota_text:
         # 一時的なレート制限。プロバイダごと長く避けない。
         if model_id:
             with LIMIT_LOCK:
@@ -4242,7 +4299,8 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
         return True
     until = explicit or (base + limit_guess_ms(text))
     with LIMIT_LOCK:
-        if etype == "provider.model-budget-limit" and model_id:
+        if (etype == "provider.model-budget-limit" and model_id
+                and not (provider_id == "zai-coding-plan" and explicit)):
             key = f"{provider_id}/{model_id}"
             if until > _limit_state["models"].get(key, 0):
                 _limit_state["models"][key] = until
@@ -4269,10 +4327,11 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
     return True
 
 
-def looks_like_limit(text):
-    """失敗文面が利用上限によるものなら True。"""
+def looks_like_limit(text, *, for_routing=False):
+    """利用上限を判定する。優先順での送信時は一時的なレート制限も含める。"""
     lowered = str(text or "").lower()
-    return any(marker in lowered for marker in LIMIT_TEXT_MARKERS)
+    return (any(marker in lowered for marker in LIMIT_TEXT_MARKERS)
+            or (for_routing and "rate limit" in lowered and bool(routing_preferred())))
 
 
 def looks_like_block(text, etype=""):
@@ -4427,7 +4486,7 @@ def async_watch_tick(now_ms=None):
             if (err.get("type") or "") == "aborted" or "interrupt" in text.lower():
                 drop_async_watch(session_id)
                 continue
-            if not looks_like_limit(text):
+            if not looks_like_limit(text, for_routing=True):
                 drop_async_watch(session_id)  # 上限以外の失敗は従来どおり
                 continue
             if entry["attempts"] >= ASYNC_RESEND_MAX:
@@ -4490,8 +4549,10 @@ def resend_after_limit(session_id, entry, message):
         oc_request("POST", f"/api/session/{session_id}/prompt", payload)
     except RelayError as error:
         print(f"baton auto-resend failed: {session_id}: {error}", file=sys.stderr)
-        if looks_like_limit(str(error)):
-            note_limit_text(str(error), current.get("providerID"), current.get("id"))
+        if looks_like_limit(str(error), for_routing=True):
+            # 優先順での再送に失敗した場合も、次はその再送先を候補から外す。
+            failed = alt if routing_preferred() else current
+            note_limit_text(str(error), failed.get("providerID"), failed.get("id"))
         drop_async_watch(session_id)
         return False
     print(f"baton auto-resend: session={session_id} {current_key} -> {alt_key}",
@@ -6691,10 +6752,10 @@ def switch_session_model(session_id, provider_id, model_id):
 
 
 def fallback_model(exclude=None, exclude_provider=None):
-    """コスパ順に並んだ候補から、制限中でない代替モデルを1つ返す。無ければ None。
+    """優先順・コスパ順に、制限中でない代替モデルを1つ返す。無ければ None。
 
-    list_models が価格の安い順（同額は許可リスト順）で返すので、そのまま先頭を
-    返す。制限が何も無ければ呼び出し側が切り替えないので None にはならない。
+    routing.preferred の候補を先に並べ、残りは list_models の価格順
+    （同額は許可リスト順）を保つ。
     同じモデルは候補から外す（exclude は "provider/id"）。
     プロバイダのブロックで逃がすときは exclude_provider にそのプロバイダを
     渡す（同じモデレーションに再び当たらないよう、別プロバイダから選ぶ）。
@@ -6704,6 +6765,10 @@ def fallback_model(exclude=None, exclude_provider=None):
         models = list_models().get("models") or []
     except RelayError:
         return None
+    preferred = {key: rank for rank, key in enumerate(routing_preferred())}
+    if preferred:
+        models = sorted(models, key=lambda m: preferred.get(
+            f"{m['providerID']}/{m['id']}", len(preferred)))
     for m in models:
         key = f"{m['providerID']}/{m['id']}"
         if key == exclude:
@@ -6862,7 +6927,7 @@ def switch_if_blocked(session_id):
     err_key = (f"{mdl['providerID']}/{mdl['id']}" if mdl.get("id") else None)
     if err_key != current_key:
         return None  # 別のモデルでの失敗。手動で変えたなら触らない。
-    if looks_like_limit(str(err.get("message") or "")):
+    if looks_like_limit(err["message"], for_routing=True):
         # 上限系は制限として記録し、通常の制限経路（解除期限・自動復帰付き）へ。
         note_limit_error(newest)
         return switch_if_limited(session_id)
@@ -22158,7 +22223,7 @@ class Handler(BaseHTTPRequestHandler):
             except RelayError:
                 switched = None
         if switched is None:
-            # 期限の近いサブスクへ寄せる（送信ごとの自動ルーティング）。
+            # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
             # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
             try:
                 switched = switch_if_preferred(session_id)
@@ -22218,7 +22283,9 @@ class Handler(BaseHTTPRequestHandler):
             current = session_model(session_id).get("model") or {}
         except RelayError:
             return
-        if current.get("id"):
+        # Z.ai の送信受理だけではプラン上限の解除を確認できない。
+        # 並行セッションの受理で、別の送信が記録した解除期限を消さない。
+        if current.get("id") and current.get("providerID") != "zai-coding-plan":
             clear_limit(current.get("providerID"), current.get("id"))
 
     def prompt_with_fallback(self, session_id, payload, switched):
@@ -22229,11 +22296,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
         except RelayError as error:
-            if switched:
-                raise
-            if looks_like_limit(str(error)):
-                return self.prompt_retry_limited(session_id, payload, error)
-            if looks_like_block(str(error)):
+            if looks_like_limit(str(error), for_routing=True):
+                # 優先順があるときは、送信前に替えた先の上限でも次へ逃がす。
+                if not switched or routing_preferred():
+                    return self.prompt_retry_limited(session_id, payload, error)
+            if not switched and looks_like_block(str(error)):
                 return self.prompt_retry_blocked(session_id, payload, error)
             raise
 
@@ -22267,7 +22334,13 @@ class Handler(BaseHTTPRequestHandler):
         switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
                     "retryAfterMs": max(0, until - now) if until else 0,
                     "retryAt": until}
-        return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+        try:
+            return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+        except RelayError as retry_error:
+            # 再送先の上限も記録しておくと、次の送信でさらに次の候補を選べる。
+            if looks_like_limit(str(retry_error), for_routing=True) and routing_preferred():
+                note_limit_text(str(retry_error), alt["providerID"], alt["id"])
+            raise
 
     def prompt_retry_blocked(self, session_id, payload, error):
         """送信時にプロバイダにブロックされた。別プロバイダへ逃がして1回だけ再送する。
