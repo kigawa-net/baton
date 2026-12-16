@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import re
 import threading
 import time
 import tempfile
@@ -30,7 +31,8 @@ PLAIN = {"type": "assistant", "id": "msg_a", "finish": "stop",
 class FakeOC:
     """最小の偽 OpenCode。送信の成否とモデル切替を記録する。"""
 
-    def __init__(self, prompt_results=None, models=None, active=("ses_1",)):
+    def __init__(self, prompt_results=None, models=None, active=("ses_1",),
+                 messages=None):
         # prompt_results: POST /prompt の応答キュー。RelayError ならそのまま送出。
         self.prompt_results = list(prompt_results or [{"data": {"id": "msg_ok"}}])
         self.models = models if models is not None else [
@@ -38,9 +40,12 @@ class FakeOC:
             {"providerID": "p2", "id": "m2"},
         ]
         self.active = list(active)
+        self.messages = messages if messages is not None else {"ses_1": [PLAIN]}
         self.prompts = []
         self.switches = []
         self.interrupts = 0
+        self.created = []
+        self.deleted = []
         self.current_model = {"providerID": "go", "id": "m1"}
 
     def fail_prompt_with(self, error):
@@ -55,26 +60,37 @@ class FakeOC:
             return {"data": [dict(m) for m in self.models]}
         if path == "/api/config":
             return []
-        if path.startswith("/api/session/ses_1/message"):
-            return {"data": [dict(PLAIN)]}
-        if path.startswith("/api/session/ses_1/inbox"):
-            return {"data": []}
-        if path == "/api/session/ses_1":
-            return {"data": {"model": dict(self.current_model)}}
-        if path == "/api/session/ses_1/model":
-            model = (body or {}).get("model") or {}
-            self.switches.append(dict(model))
-            self.current_model = dict(model)
-            return {"data": {}}
-        if path == "/api/session/ses_1/interrupt":
-            self.interrupts += 1
-            return {"data": {}}
-        if path == "/api/session/ses_1/prompt":
-            self.prompts.append(dict(body or {}))
-            result = self.prompt_results.pop(0) if self.prompt_results else {"data": {"id": "msg_ok"}}
-            if isinstance(result, Exception):
-                raise result
-            return {"data": result}
+        if path == "/api/session" and method == "POST":
+            sid = "ses_new_%d" % (len(self.created) + 1)
+            self.created.append(sid)
+            return {"data": {"id": sid}}
+        match = re.match(r"^/api/session/([^/]+)(/.*)?$", path)
+        if match:
+            sid, rest = match.group(1), match.group(2) or ""
+            if rest == "" and method == "GET":
+                return {"data": {"model": dict(self.current_model)}}
+            if rest == "" and method == "DELETE":
+                self.deleted.append(sid)
+                return {"data": {}}
+            if rest == "/model":
+                model = (body or {}).get("model") or {}
+                self.switches.append(dict(model))
+                self.current_model = dict(model)
+                return {"data": {}}
+            if rest == "/interrupt":
+                self.interrupts += 1
+                return {"data": {}}
+            if rest.startswith("/message"):
+                return {"data": [dict(m) for m in self.messages.get(sid, [])]}
+            if rest.startswith("/inbox"):
+                return {"data": []}
+            if rest == "/prompt":
+                self.prompts.append(dict(body or {}))
+                result = (self.prompt_results.pop(0)
+                          if self.prompt_results else {"data": {"id": "msg_ok"}})
+                if isinstance(result, Exception):
+                    raise result
+                return {"data": result}
         raise AssertionError(f"unexpected: {method} {path}")
 
 
@@ -208,6 +224,37 @@ class SendIntegrityTest(unittest.TestCase):
             handler.prompt({"text": "テスト", "sessionID": "ses_1"})
         self.assertEqual(oc.interrupts, 0)
         self.assertNotIn("割り込みは実行済み", str(ctx.exception))
+
+    # --- 失敗した新規セッションの抜け殻を消す ---
+
+    def test_failed_new_session_send_removes_empty_session(self):
+        oc = FakeOC(active=())
+        oc.fail_prompt_with(baton.RelayError("upstream exploded", 502))
+        handler = make_handler(oc)
+        with self.assertRaises(baton.RelayError):
+            handler.prompt({"text": "テスト", "directory": handler.server.directory,
+                            "newSession": True})
+        self.assertEqual(oc.created, ["ses_new_1"])
+        self.assertEqual(oc.deleted, ["ses_new_1"])  # 空の抜け殻を消す
+
+    def test_failed_new_session_send_keeps_session_with_messages(self):
+        # OpenCode 側に発言が残っているときは消さない（失敗の記録が残る）。
+        oc = FakeOC(active=(), messages={"ses_1": [PLAIN], "ses_new_1": [PLAIN]})
+        oc.fail_prompt_with(baton.RelayError("upstream exploded", 502))
+        handler = make_handler(oc)
+        with self.assertRaises(baton.RelayError):
+            handler.prompt({"text": "テスト", "directory": handler.server.directory,
+                            "newSession": True})
+        self.assertEqual(oc.created, ["ses_new_1"])
+        self.assertEqual(oc.deleted, [])
+
+    def test_failed_given_session_send_keeps_session(self):
+        oc = FakeOC(messages={"ses_1": []})
+        oc.fail_prompt_with(baton.RelayError("upstream exploded", 502))
+        handler = make_handler(oc)
+        with self.assertRaises(baton.RelayError):
+            handler.prompt({"text": "テスト", "sessionID": "ses_1"})
+        self.assertEqual(oc.deleted, [])  # 既存セッションは触らない
 
     # --- 自動再送された発言の注記 ---
 

@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.347"
+VERSION = "0.10.348"
 HOME = Path.home()
 
 
@@ -23001,6 +23001,8 @@ class Handler(BaseHTTPRequestHandler):
                         "同じ内容の送信が処理中です。しばらく待って会話を確認してください。", 409)
                 # 先の送信は失敗した。この呼び出しが送り直す。
                 pending_id = None
+        new_session_id = None
+        delivered = False
         try:
             session_id, how = choose_session(
                 directory,
@@ -23010,6 +23012,8 @@ class Handler(BaseHTTPRequestHandler):
                 agent=body.get("agent"),
                 model=body.get("model"),
             )
+            if how == "new":
+                new_session_id = session_id
 
             # フォーク直後に止めた fork-notice は、この送信に合わせて積み直す
             # （未配信のまま残すと、場所の起動時に勝手に実行される）。
@@ -23076,6 +23080,7 @@ class Handler(BaseHTTPRequestHandler):
                         + "（割り込みは実行済みで、実行は止まっています。本文は届いていません）",
                         getattr(error, "status", 502) or 502)
                 raise
+            delivered = True
             self.note_model_ok(session_id)
             watch_async_failure(session_id, payload)
             item = (data or {}).get("data") or {}
@@ -23092,9 +23097,35 @@ class Handler(BaseHTTPRequestHandler):
         except BaseException:
             # 失敗した送信は記録を残さない（時間をおいての送り直しを通す）。
             prompt_drop(pending_id, entry)
+            if not delivered:
+                # この要求で作ったセッションは送信が失敗したので空のまま残る。
+                # 会話が付いていなければ消して、一覧に抜け殻を残さない。
+                self.drop_empty_new_session(new_session_id)
             raise
         prompt_store(pending_id, entry, result)
         return result
+
+    def drop_empty_new_session(self, session_id):
+        """送信に失敗したとき、この要求で作った空のセッションを消す（最善努力）。
+
+        会話が1件でもあれば残す（失敗の記録や回答が残っている可能性がある）。
+        消せなくても送信の失敗はそのまま伝える。
+        """
+        if not session_id:
+            return
+        try:
+            data = oc_request("GET", f"/api/session/{session_id}/message?limit=1",
+                              timeout=15)
+        except RelayError:
+            return  # 確認できないときは消さない（触らないほうが安全）
+        if (data or {}).get("data"):
+            return
+        try:
+            oc_request("DELETE", f"/api/session/{session_id}", timeout=30)
+            print(f"baton: 送信に失敗した新規セッションを消しました: {session_id}",
+                  file=sys.stderr)
+        except RelayError:
+            pass
 
     def note_model_ok(self, session_id):
         """送信が受け付けられたモデルの制限記録を消す（解除の証拠）。
