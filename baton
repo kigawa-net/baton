@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime
 import fcntl
 import gzip
@@ -47,7 +48,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.318"
+VERSION = "0.10.319"
 HOME = Path.home()
 
 
@@ -2255,6 +2256,36 @@ def backend_for_session(cfg, session_id):
     return cfg["default"]
 
 
+# 停止中の可能性がある pod への一覧取得の待ち時間の上限（秒）。
+# 無応答の pod（replicas=0 の NodePort）を、既定の 20 秒まで待たないための値。
+FANOUT_COLD_TIMEOUT = 5.0
+FANOUT_MAX_WORKERS = 8
+
+
+def _fanout_get(cfg, jobs, timeout):
+    """複数のバックエンドへ GET を並列に送る。jobs は [(name, path)]。
+
+    戻り値は {name: (data, error)}。停止中（replicas=0 と観測済み）の pod には送らず、
+    すぐ RelayError を返す。コールドスタート対象は短い待ち時間で諦める。
+    直列だと、無応答の pod の数だけ待ち時間が積み上がる（17 個で最大 90 秒）。"""
+    def run(job):
+        name, path = job
+        if coldstart_asleep(name):
+            return name, None, RelayError("pod は停止中です。", 503)
+        wait = min(timeout, FANOUT_COLD_TIMEOUT) if coldstart_is_target(name) else timeout
+        try:
+            conn = backend_conn(cfg["backends"][name])
+            return name, _oc_request_to(conn, "GET", path, None, wait), None
+        except RelayError as error:
+            return name, None, error
+
+    if not jobs:
+        return {}
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(FANOUT_MAX_WORKERS, len(jobs))) as pool:
+        return {name: (data, error) for name, data, error in pool.map(run, jobs)}
+
+
 def _merge_session_lists(cfg, method, path, body, timeout):
     """全バックエンドの /api/session を合成する。カーソルはバックエンドごとの値をまとめて持つ。"""
     base, _, qs = path.partition("?")
@@ -2268,6 +2299,7 @@ def _merge_session_lists(cfg, method, path, body, timeout):
     merged, next_cursors, ok = [], {}, 0
     last_error = None
     paging = bool(params.get("cursor"))
+    subs, jobs = {}, []
     for name in cfg["order"]:
         if paging and name not in cursors:
             continue
@@ -2275,10 +2307,13 @@ def _merge_session_lists(cfg, method, path, body, timeout):
         sub.pop("cursor", None)
         if name in cursors:
             sub["cursor"] = cursors[name]
-        try:
-            data = _oc_request_to(backend_conn(cfg["backends"][name]), method,
-                                  base + "?" + urllib.parse.urlencode(sub), None, timeout)
-        except RelayError as error:
+        subs[name] = sub
+        jobs.append((name, base + "?" + urllib.parse.urlencode(sub)))
+    results = _fanout_get(cfg, jobs, timeout)
+    for name in subs:
+        sub = subs[name]
+        data, error = results[name]
+        if error is not None:
             last_error = error
             # 停止中の pod は、最後に取得した一覧を返す（クリックで起動する）。
             if not paging and coldstart_is_target(name):
@@ -2319,10 +2354,10 @@ def _merge_session_lists(cfg, method, path, body, timeout):
 
 def _merge_active(cfg, timeout):
     merged, ok, last_error = {}, 0, None
+    results = _fanout_get(cfg, [(n, "/api/session/active") for n in cfg["order"]], timeout)
     for name in cfg["order"]:
-        try:
-            data = _oc_request_to(backend_conn(cfg["backends"][name]), "GET", "/api/session/active", None, timeout)
-        except RelayError as error:
+        data, error = results[name]
+        if error is not None:
             last_error = error
             continue
         ok += 1
@@ -6689,11 +6724,10 @@ def fetch_all_projects(timeout=20):
             data = data.get("data", data)
         return [item for item in data or [] if isinstance(item, dict)]
     out, seen = [], set()
+    results = _fanout_get(cfg, [(n, "/api/project") for n in cfg["order"]], timeout)
     for name in cfg["order"]:
-        try:
-            data = _oc_request_to(backend_conn(cfg["backends"][name]),
-                                   "GET", "/api/project", None, timeout)
-        except RelayError:
+        data, error = results[name]
+        if error is not None:
             # 停止中の pod は、最後に取得したプロジェクト一覧を使う。
             if coldstart_is_target(name):
                 for item in session_cache_projects(name):
