@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.338"
+VERSION = "0.10.339"
 HOME = Path.home()
 
 
@@ -11338,6 +11338,17 @@ function visibleGroups(sessions, projects, order, flat) {
   }
   return groupSessions(sessions, projects, order);
 }
+// --- recent sessions (shared, testable) ---
+// サイドバー（グループ表示）の先頭に出す「最新」の件数。
+const RECENT_SESSIONS_MAX = 5;
+// 全体で更新が新しい順に n 件。現在開いているセッションは除く（今そこにいるのは分かっているため）。
+function recentSessions(sessions, n, currentId) {
+  const limit = Number(n) || 0;
+  const list = (sessions || []).filter((s) => s && s.id && s.id !== currentId).slice();
+  list.sort((a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0));
+  return list.slice(0, limit);
+}
+// --- /recent sessions ---
 // --- session sort (shared, testable) ---
 function isPinned(id) {
   return !!(id && (state.pinned || []).includes(id));
@@ -11976,8 +11987,19 @@ function renderSessions() {
   let unreadTotal = 0;
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id), pinned: isPinned(s.id) });
-  const groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat)
-    .map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
+  let groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat);
+  if (!flat && !searching && groups.length >= 2) {
+    // グループ表示の先頭に「最新」（全体で更新が新しい順）を出し、どのプロジェクトが
+    // 動いたかはフラットへ切り替えなくても分かるようにする。
+    const recents = recentSessions(visible, RECENT_SESSIONS_MAX, currentId);
+    if (recents.length >= 2) {
+      groups = [{ id: "__recent", name: "最新", directory: "", sessions: recents }].concat(groups);
+    }
+  }
+  // 「最新」は更新の新しい順のまま（未読などを優先しない）。
+  groups = groups.map((group) => ({ ...group, sessions: group.id === "__recent"
+    ? group.sessions.slice()
+    : sortSessionsVisible(group.sessions, flagsOf) }));
   if (!flat) {
     const orphans = groups.filter((g) => g.id === "__other" || String(g.id || "").startsWith("d:"));
     if (orphans.length) {
@@ -12000,26 +12022,32 @@ function renderSessions() {
   }
   for (const group of groups) {
     const collapsed = !searching && !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
+    // 「最新」は各プロジェクトと同じ行が重複するため、合計の集計には数えない。
+    const dup = group.id === "__recent";
     const unread = countUnread(group.sessions, readState, currentId);
     if (unread > 0) hasUnread = true;
-    unreadTotal += unread;
+    if (!dup) unreadTotal += unread;
     const running = countActive(group.sessions, isActiveNow);
     const pendingCount = group.sessions.filter((s) => isPendingQ(s.id)).length;
-    if (pendingCount > 0) pendingTotal += pendingCount;
+    if (!dup && pendingCount > 0) pendingTotal += pendingCount;
     // 畳んだプロジェクトでも下書きの存在に気づけるようにする（現在のセッションは除く）。
-    const draftCount = group.sessions.filter((s) => s.id !== currentId
+    const draftCount = dup ? 0 : group.sessions.filter((s) => s.id !== currentId
       && hasDraftText(loadDraftFor(s.id))).length;
     if (!flat) {
     const header = document.createElement("div");
-    header.className = "treenode" + (unread > 0 ? " unread" : "");
+    header.className = "treenode" + (!dup && unread > 0 ? " unread" : "");
     header.dataset.key = "g:" + group.id;
-    const movable = group.id !== "__other" && !String(group.id || "").startsWith("d:");
-    header.title = (group.directory || "")
-      + (movable ? "（ドラッグで並び替え・クリックで折りたたみ/展開）" : "（クリックで折りたたみ/展開）");
+    const movable = group.id !== "__recent" && group.id !== "__other" && !String(group.id || "").startsWith("d:");
+    header.title = dup
+      ? "全体で更新が新しいセッション（クリックで折りたたみ/展開）"
+      : (group.directory || "")
+        + (movable ? "（ドラッグで並び替え・クリックで折りたたみ/展開）" : "（クリックで折りたたみ/展開）");
     header.setAttribute("role", "button");
     header.setAttribute("tabindex", "0");
     header.setAttribute("aria-expanded", String(!collapsed));
-    header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount, pendingCount));
+    header.setAttribute("aria-label", dup
+      ? "最新のセッション " + group.sessions.length + "件（全体で更新が新しい順）"
+      : projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount, pendingCount));
     if (movable) {
       header.draggable = true;
       header.addEventListener("dragstart", (event) => {
@@ -12081,24 +12109,24 @@ function renderSessions() {
     };
     const label = document.createElement("span");
     label.className = "t";
-    label.textContent = group.name + " (" + group.sessions.length + ")";
+    label.textContent = (dup ? "🕐 " : "") + group.name + " (" + group.sessions.length + ")";
     header.appendChild(caret);
     header.appendChild(label);
-    if (unread > 0) {
+    if (!dup && unread > 0) {
       const ubadge = document.createElement("span");
       ubadge.className = "ubadge";
       ubadge.textContent = "●" + unread;
       ubadge.title = "未読 " + unread + "件";
       header.appendChild(ubadge);
     }
-    if (running > 0) {
+    if (!dup && running > 0) {
       const rbadge = document.createElement("span");
       rbadge.className = "rbadge";
       rbadge.textContent = "▶" + running;
       rbadge.title = "実行中 " + running + "件";
       header.appendChild(rbadge);
     }
-    if (pendingCount > 0) {
+    if (!dup && pendingCount > 0) {
       const qbadge = document.createElement("button");
       qbadge.type = "button";
       qbadge.className = "pbadge";
@@ -12121,7 +12149,7 @@ function renderSessions() {
       dbadge.title = "送っていない下書きがあるセッション: " + draftCount + "件";
       header.appendChild(dbadge);
     }
-    const groupCost = sumCost(group.sessions);
+    const groupCost = dup ? -1 : sumCost(group.sessions);
     if (groupCost >= 0.01) {
       const costEl = document.createElement("span");
       costEl.className = "gcost";
