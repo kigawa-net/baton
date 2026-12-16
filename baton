@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.305"
+VERSION = "0.10.306"
 HOME = Path.home()
 
 
@@ -17551,6 +17551,9 @@ function showConfigTab(name) {
   document.querySelectorAll("#config-detail .cfgpane").forEach((pane) => {
     pane.hidden = pane.dataset.pane !== name;
   });
+  // タブを切り替えたら、前のタブのスクロール位置を持ち越さない。
+  const dialog = document.getElementById("config-detail");
+  if (dialog) dialog.scrollTop = 0;
   return pending;
 }
 function focusConfigTab(name) {
