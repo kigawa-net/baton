@@ -27,6 +27,8 @@ check("kind-unread", listEmptyKind(5, false, false, true), "unread");
 check("kind-running", listEmptyKind(5, false, true, false), "running");
 check("kind-none", listEmptyKind(0, false, false, false), "none");
 check("text-search", listEmptyText("search"), "条件に合うセッションがありません");
+check("text-search-query", listEmptyText("search", "  infra "), "「infra」に一致するセッションがありません");
+check("text-search-blank", listEmptyText("search", "   "), "条件に合うセッションがありません");
 check("has-filter", hasListFilter(true, false, false), true);
 check("has-nofilter", hasListFilter(false, false, false), false);
 check("header", projectHeaderLabel("P", 3, 1, 2), "P (3件)、未読 1件、実行中 2件");
@@ -49,6 +51,8 @@ class SessionListWiringTest(unittest.TestCase):
         self.assertIn('id="filter-count"', SOURCE)
         self.assertIn("function clearListFilters", SOURCE)
         self.assertIn("条件をクリア", SOURCE)
+        # 空状態に検索語を出して、何で絞って0件か分かるようにする。
+        self.assertIn('listEmptyText(kind, $("search").value)', SOURCE)
         self.assertIn('role", "button"', SOURCE)
         # プロジェクト見出しの aria-label に回答待ちも含める。
         self.assertIn("projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount, pendingCount)", SOURCE)

@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.308"
+VERSION = "0.10.309"
 HOME = Path.home()
 
 
@@ -10356,8 +10356,11 @@ function listEmptyKind(total, searching, runningOnly, unreadOnly) {
   if (runningOnly) return "running";
   return "none";
 }
-function listEmptyText(kind) {
-  if (kind === "search") return "条件に合うセッションがありません";
+function listEmptyText(kind, query) {
+  if (kind === "search") {
+    const q = String(query || "").trim();
+    return q ? "「" + q + "」に一致するセッションがありません" : "条件に合うセッションがありません";
+  }
   if (kind === "unread") return "未読のセッションはありません";
   if (kind === "running") return "実行中のセッションはありません";
   return "セッションがありません";
@@ -10508,7 +10511,7 @@ function renderSessions() {
     const kind = listEmptyKind(totalCount, searching, runningOnly, unreadOnly);
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = listEmptyText(kind);
+    empty.textContent = listEmptyText(kind, $("search").value);
     box.appendChild(empty);
     if (!totalCount) {
       // 初回起動など、まだ1件も無いときはここから作成できるようにする。
