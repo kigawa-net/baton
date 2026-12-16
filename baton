@@ -47,7 +47,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.309"
+VERSION = "0.10.310"
 HOME = Path.home()
 
 
@@ -8876,7 +8876,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="file-rename" class="secondary">改名</button>
         <button id="file-del" class="secondary danger">削除</button>
         <button id="file-collapse" class="secondary">全て閉じる</button>
-        <button id="file-reload" class="secondary">再読込</button>
+        <button id="file-reload" class="secondary" title="ツリーと、いま開いているファイル（未保存でなければ）を再読込">再読込</button>
         <button id="file-preview-toggle" class="secondary" disabled title="プレビューできるのは HTML・Markdown・メディアのファイルです">プレビュー</button>
         <button id="file-save" class="secondary" disabled title="未保存の変更はありません">保存</button>
         <button id="file-close" class="secondary">閉じる</button>
@@ -18664,7 +18664,16 @@ $("file-new").onclick = createFile;
 $("file-rename").onclick = renameFile;
 $("file-del").onclick = deleteFile;
 $("file-collapse").onclick = () => { fileUI.expanded = {}; renderFileTree(); };
-$("file-reload").onclick = () => renderFileTree();
+// AI がファイルを書き換えたときのために、開いているファイルも読み直す。
+$("file-reload").onclick = async () => {
+  const open = fileUI.file;
+  if (open && fileUI.dirty) {
+    fileStatus("未保存の変更があるため、開いているファイルは再読込しません（保存するか、別のファイルを開いてください）");
+  } else if (open) {
+    await openFile(open);
+  }
+  await renderFileTree();
+};
 $("file-preview-toggle").onclick = () => {
   if (!fileUI.file) {
     fileStatus("先にファイルを選んでください");
