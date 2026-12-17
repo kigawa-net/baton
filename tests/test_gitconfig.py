@@ -264,6 +264,29 @@ class GitProjectApplyTest(unittest.TestCase):
         self.assertIn("user.name N", execs[0][1])
         self.assertIn("user.email n@x", execs[0][1])
 
+    def test_skips_non_repo_host_dir(self):
+        pods = {"pods": []}
+        with tempfile.TemporaryDirectory() as directory:
+            entry = {"directory": directory, "name": "N", "email": "n@x"}
+            with mock.patch.object(baton, "pods_list", return_value=pods), \
+                    mock.patch.object(baton, "_run_git") as git_mock:
+                warnings = baton.apply_git_project_entry(entry, [entry])
+            self.assertEqual(warnings, [])
+            git_mock.assert_not_called()
+
+    def test_writes_real_repo(self):
+        pods = {"pods": []}
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "-C", directory, "init"], capture_output=True)
+            entry = {"directory": directory, "name": "N", "email": "n@x"}
+            with mock.patch.object(baton, "pods_list", return_value=pods):
+                warnings = baton.apply_git_project_entry(entry, [entry])
+            self.assertEqual(warnings, [])
+            for key, want in (("user.name", "N"), ("user.email", "n@x")):
+                got = subprocess.run(["git", "-C", directory, "config", "--local", key],
+                                     capture_output=True, text=True).stdout.strip()
+                self.assertEqual(got, want)
+
     def test_unsets_when_empty(self):
         execs = []
         pods = {"pods": [{"short": "docs", "running": 1}]}
