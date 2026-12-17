@@ -43,7 +43,8 @@ class RowAdvanceWiringTest(unittest.TestCase):
         # 行から直接送れるボタンを出す。実行中のセッションには出さない。
         self.assertIn('advBtn.className = "sessionadvance secondary";', SOURCE)
         self.assertIn('advBtn.textContent = "進め";', SOURCE)
-        self.assertIn("if (!flags.active) {", SOURCE)
+        # 回答待ち（❓）の行は質問に答えるべきなので、進めてボタンを出さない。
+        self.assertIn("if (!flags.active && !flags.pending) {", SOURCE)
         self.assertIn("advanceSessionRow(session, advBtn);", SOURCE)
         # クリックが行の選択と競合しないように stopPropagation する。
         self.assertIn("event.stopPropagation();", SOURCE)

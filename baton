@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.359"
+VERSION = "0.10.360"
 HOME = Path.home()
 
 
@@ -12826,7 +12826,8 @@ function renderSessions() {
       item.addEventListener("focus", () => showPeek(session, item));
       item.addEventListener("blur", hidePeek);
       // 実行中でないセッションには、行から直接「進めて」を送れるボタンを出す。
-      if (!flags.active) {
+      // 回答待ち（❓）の行には出さない（質問に答えず「進めて」を送るのを防ぐ）。
+      if (!flags.active && !flags.pending) {
         const advBtn = document.createElement("button");
         advBtn.type = "button";
         advBtn.className = "sessionadvance secondary";
