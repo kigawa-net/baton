@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.382"
+VERSION = "0.10.383"
 HOME = Path.home()
 
 
@@ -2014,17 +2014,20 @@ def _waking_error(name):
 def coldstart_pod_up(name, timeout=3.0):
     """pod の OpenCode が応答するか。接続できない(503)だけを「起きていない」とみなす。"""
     cfg = load_backends()
-    if not cfg or name not in cfg["backends"]:
-        return False
     try:
-        conn = backend_conn(cfg["backends"][name])
+        if name is None and not cfg:
+            conn = None  # backends.json を使わない単一接続
+        elif cfg and name in cfg["backends"]:
+            conn = backend_conn(cfg["backends"][name])
+        else:
+            return False
     except RelayError:
         return False
     try:
         _oc_request_to(conn, "GET", "/api/info", None, timeout)
         return True
     except RelayError as error:
-        return getattr(error, "status", 503) != 503
+        return error.status != 503
 
 
 def _coldstart_scale_up(name):
@@ -3975,7 +3978,7 @@ def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120
             detail = parsed.get("message") or parsed.get("_tag") or detail
         except (ValueError, AttributeError):
             pass
-        status = error.code if 400 <= error.code < 500 else 502
+        status = error.code if 400 <= error.code < 500 or error.code == 503 else 502
         raise RelayError(f"OpenCode {method} {path} が {error.code} を返しました: {detail}", status)
     except (urllib.error.URLError, ConnectionError, TimeoutError,
             http.client.HTTPException) as error:
@@ -9342,6 +9345,169 @@ def execute_prompt(body, default_directory):
     handler = object.__new__(Handler)
     handler.server = SimpleNamespace(directory=default_directory)
     return handler.prompt(merged)
+
+
+SEND_QUEUE_LOCK = threading.Lock()
+SEND_QUEUE_TICK_LOCK = threading.Lock()
+SEND_QUEUE_INFLIGHT = set()
+SEND_QUEUE_TTL = 24 * 60 * 60
+SEND_QUEUE_FIELDS = ("sessionID", "text", "directory", "delivery", "pendingId",
+                     "resume", "metadata", "skills")
+
+
+def _load_send_queue():
+    # 呼び出し側が SEND_QUEUE_LOCK を保持する。
+    try:
+        return json.loads((CONFIG_DIR / "send-queue.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"queue": [], "failures": []}
+
+
+def _save_send_queue(state):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    path = CONFIG_DIR / "send-queue.json"
+    fd, name = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".send-queue-")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            os.fchmod(file.fileno(), 0o600)
+            json.dump(state, file, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _find_queued_prompt(state, pending_id):
+    if isinstance(pending_id, str) and pending_id:
+        return next((item for item in state["queue"]
+                     if item.get("pendingId") == pending_id), None)
+    return None
+
+
+def _send_queue_response(item):
+    return {"queued": True, "queueID": item["id"], "sessionID": item["sessionID"]}
+
+
+def queued_prompt(pending_id):
+    if not isinstance(pending_id, str) or not pending_id:
+        return None
+    with SEND_QUEUE_LOCK:
+        item = _find_queued_prompt(_load_send_queue(), pending_id)
+        return _send_queue_response(item) if item else None
+
+
+def enqueue_prompt(body, directory, text):
+    with SEND_QUEUE_LOCK:
+        state = _load_send_queue()
+        item = _find_queued_prompt(state, body.get("pendingId"))
+        if item is None:
+            item = {key: body[key] for key in SEND_QUEUE_FIELDS if key in body}
+            item.update(id=secrets.token_hex(16), directory=directory, text=text,
+                        createdAt=time.time(), attempts=0)
+            if body.get("id"):
+                item["promptID"] = body["id"]
+            state["queue"].append(item)
+            _save_send_queue(state)
+        return _send_queue_response(item)
+
+
+def list_send_queue():
+    with SEND_QUEUE_LOCK:
+        return _load_send_queue()
+
+
+def cancel_send_queue(queue_id):
+    if not isinstance(queue_id, str) or not queue_id:
+        raise RelayError("id を指定してください。", 400)
+    with SEND_QUEUE_LOCK:
+        if queue_id in SEND_QUEUE_INFLIGHT:
+            raise RelayError("この送信は処理中です。", 409)
+        state = _load_send_queue()
+        queue = [item for item in state["queue"] if item["id"] != queue_id]
+        if len(queue) == len(state["queue"]):
+            raise RelayError("送信待ちが見つかりません。", 404)
+        state["queue"] = queue
+        _save_send_queue(state)
+    return {"cancelled": True, "id": queue_id}
+
+
+def _send_queued_prompt(queue_id, default_directory):
+    with SEND_QUEUE_LOCK:
+        state = _load_send_queue()
+        item = next((item for item in state["queue"] if item["id"] == queue_id), None)
+        if item is None:  # 復帰確認中に取り消された
+            return True
+        item["attempts"] += 1
+        _save_send_queue(state)
+        SEND_QUEUE_INFLIGHT.add(queue_id)
+    try:
+        body = {key: item[key] for key in SEND_QUEUE_FIELDS if key in item}
+        if item.get("promptID"):
+            body["id"] = item["promptID"]
+        if not isinstance(body.get("pendingId"), str) or not PROMPT_ID_RE.match(body["pendingId"]):
+            body["pendingId"] = "sendqueue-" + queue_id
+        error = None
+        try:
+            execute_prompt(body, default_directory)
+        except Exception as exc:  # noqa: BLE001
+            error = exc
+        retry = isinstance(error, RelayError) and error.status == 503
+        with SEND_QUEUE_LOCK:
+            state = _load_send_queue()
+            if retry:
+                current = next(item for item in state["queue"] if item["id"] == queue_id)
+                current["lastError"] = str(error)[:1000]
+            else:
+                state["queue"] = [item for item in state["queue"] if item["id"] != queue_id]
+                if error is not None:
+                    state["failures"].append({
+                        "id": queue_id, "sessionID": item["sessionID"],
+                        "createdAt": item["createdAt"], "attempts": item["attempts"],
+                        "failedAt": time.time(), "lastError": str(error)[:1000],
+                    })
+                    state["failures"] = state["failures"][-100:]
+            _save_send_queue(state)
+        return not retry
+    finally:
+        with SEND_QUEUE_LOCK:
+            SEND_QUEUE_INFLIGHT.discard(queue_id)
+
+
+def send_queue_tick(default_directory, now=None):
+    with SEND_QUEUE_TICK_LOCK:
+        now = time.time() if now is None else now
+        with SEND_QUEUE_LOCK:
+            state = _load_send_queue()
+            queue = [item for item in state["queue"] if now - item["createdAt"] <= SEND_QUEUE_TTL]
+            if len(queue) != len(state["queue"]):
+                state["queue"] = queue
+                _save_send_queue(state)
+        if not queue:
+            return
+        cfg = load_backends()
+        up = {}
+        blocked_sessions = set()
+        # 追加順に進め、503 が出たセッションの後続は次回まで待つ。
+        for item in queue:
+            session_id = item["sessionID"]
+            if session_id in blocked_sessions:
+                continue
+            name = backend_for_session(cfg, session_id) if cfg else None
+            if name not in up:
+                up[name] = coldstart_pod_up(name)
+            if not up[name] or not _send_queued_prompt(item["id"], default_directory):
+                blocked_sessions.add(session_id)
+
+
+def send_queue_loop(default_directory):
+    while True:
+        try:
+            send_queue_tick(default_directory)
+        except Exception as error:  # noqa: BLE001
+            print(f"baton send queue: {error}", file=sys.stderr)
+        time.sleep(15)
 
 
 def resolve_delivery(on_busy, is_active):
@@ -17127,7 +17293,11 @@ async function retryLastPrompt(errorMsg, button) {
     // エラーの ID をそのまま pendingId にする。再送の応答が届かず結果を
     // 確認できないときも、もう一度押せば同じ送信としてまとまる（二重にならない）。
     if (/^[A-Za-z0-9_-]{8,64}$/.test(errorMsg.id || "")) payload.pendingId = errorMsg.id;
-    await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
+    const data = await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
+    if (data && data.queued) {
+      showQueuedPrompt();
+      return;
+    }
     usageRecord(localStorage, "ui:retry");
     usageRecordServer("ui:retry");
     setStatus("再送しました");
@@ -17146,6 +17316,11 @@ async function retryLastPrompt(errorMsg, button) {
   } finally {
     button.disabled = false;
   }
+}
+
+function showQueuedPrompt() {
+  setStatus("停止中のため送信待ちに入れました(復帰後に自動送信)");
+  startPolling();
 }
 
 async function send(quickText) {
@@ -17197,6 +17372,10 @@ async function send(quickText) {
       body: JSON.stringify(payload),
     });
     delivered = true;
+    if (data && data.queued) {
+      showQueuedPrompt();
+      return;
+    }
     if (!quick) {
       $("text").value = "";
       $("text").style.height = "auto";
@@ -17287,7 +17466,12 @@ async function sendSessionRow(session, button, text, base, usageKey) {
   const label = session.title || session.id;
   if (button) { button.disabled = true; button.textContent = "…"; }
   try {
-    await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
+    const data = await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
+    if (data && data.queued) {
+      showQueuedPrompt();
+      if (button) { button.textContent = base; button.disabled = false; }
+      return;
+    }
     if (button) {
       button.textContent = "✓";
       setTimeout(() => { button.textContent = base; button.disabled = false; }, 1200);
@@ -23194,6 +23378,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/shortcuts":
                 self.send_payload(200, {"shortcuts": load_shortcuts()})
                 return
+            if path == "/send-queue":
+                self.send_payload(200, list_send_queue())
+                return
             if path == "/sessions":
                 self.send_payload(200, self.list_sessions(query))
                 return
@@ -23393,7 +23580,10 @@ class Handler(BaseHTTPRequestHandler):
             # 発言・セッション作成・停止・複製など、利用者の操作は停止中の pod を起こす。
             wake_context(_wake_for_post(path))
             if path == "/prompt":
-                self.send_payload(200, self.prompt(body))
+                self.send_payload(200, self.prompt(body, queue_on_unavailable=True))
+                return
+            if path == "/send-queue/cancel":
+                self.send_payload(200, cancel_send_queue(body.get("id")))
                 return
             if path == "/question/answer":
                 self.send_payload(200, self.answer_question_route(body or {}))
@@ -24491,7 +24681,7 @@ class Handler(BaseHTTPRequestHandler):
                 _MESSAGES_PACK.pop(key, None)
         return payload, pack
 
-    def prompt(self, body):
+    def prompt(self, body, *, queue_on_unavailable=False):
         directory = validate_directory(body.get("directory") or self.server.directory)
         text = body.get("text") or body.get("prompt") or ""
         if not isinstance(text, str):
@@ -24503,6 +24693,7 @@ class Handler(BaseHTTPRequestHandler):
         if not text.strip() and not (body.get("files") or body.get("urls")):
             raise RelayError("text か files/urls のどれかを指定してください。", 400)
 
+        original_text = text
         text, expanded = expand_shortcut(text, directory or str(Path.cwd()))
 
         items = []
@@ -24521,23 +24712,36 @@ class Handler(BaseHTTPRequestHandler):
         # 同じ送信の二重を防ぐ。同じ pendingId が受理済みなら、その結果を
         # 返して終わる（タイムアウトのあとの送り直しで二重にならない）。
         pending_id = body.get("pendingId")
+        target = body.get("sessionID")
+        can_queue = (queue_on_unavailable and isinstance(target, str) and SESSION_RE.fullmatch(target)
+                     and not any(body.get(key) for key in ("newSession", "files", "urls", "clipboard")))
         entry = None
         if isinstance(pending_id, str) and PROMPT_ID_RE.match(pending_id):
-            entry, owned = prompt_claim(pending_id)
-            if not owned:
+            while True:
+                entry, owned = prompt_claim(pending_id)
+                if owned:
+                    break
+                if can_queue:
+                    queued = queued_prompt(pending_id)
+                    if queued is not None:
+                        return queued
                 cached, retryable = prompt_wait(entry, pending_id)
                 if cached is not None:
                     return cached
                 if not retryable:
                     raise RelayError(
                         "同じ内容の送信が処理中です。しばらく待って会話を確認してください。", 409)
-                # 先の送信は失敗した。この呼び出しが送り直す。
-                pending_id = None
+                # 先の送信が失敗したので、再取得してから送り直す。
         new_session_id = None
         delivered = False
         # この送信のあいだ、現在モデルの読み直しをまとめる（往復を減らす）。
         _PRECHECK_SCOPE.cache = {}
         try:
+            if can_queue:
+                queued = queued_prompt(pending_id)
+                if queued is not None:
+                    prompt_drop(pending_id, entry)
+                    return queued
             session_id, how = choose_session(
                 directory,
                 session_id=body.get("sessionID"),
@@ -24628,7 +24832,13 @@ class Handler(BaseHTTPRequestHandler):
                 "steered": steered,
                 "modelSwitched": switched,
             }
-        except BaseException:
+        except BaseException as error:
+            if (can_queue and not delivered and isinstance(error, RelayError)
+                    and error.status == 503):
+                try:
+                    return enqueue_prompt(body, directory, original_text)
+                finally:
+                    prompt_drop(pending_id, entry)
             # 失敗した送信は記録を残さない（時間をおいての送り直しを通す）。
             prompt_drop(pending_id, entry)
             if not delivered:
@@ -24856,6 +25066,7 @@ def main(argv):
     server.directory = directory
     scheduler = threading.Thread(target=scheduler_loop, args=(directory,), daemon=True)
     scheduler.start()
+    threading.Thread(target=send_queue_loop, args=(directory,), daemon=True).start()
     updater = threading.Thread(target=update_loop, daemon=True)
     updater.start()
     threading.Thread(target=async_watch_loop, daemon=True).start()

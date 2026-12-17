@@ -123,7 +123,7 @@ class CancelForkNoticeTest(unittest.TestCase):
 
     def test_prompt_restores_notice_before_sending(self):
         source = (ROOT / "baton").read_text(encoding="utf-8")
-        head = source.index("def prompt(self, body):")
+        head = source.index("def prompt(self, body")
         body = source[head:head + 9000]
         self.assertIn("restore_fork_notice(session_id)", body)
         # 送信（/prompt）より前に積み直す。
