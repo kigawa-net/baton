@@ -22,6 +22,7 @@ import gzip
 import hashlib
 import hmac
 import html
+import http.client
 import io
 import json
 import mimetypes
@@ -51,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.370"
+VERSION = "0.10.371"
 HOME = Path.home()
 
 
@@ -3567,6 +3568,10 @@ def _fanout_get(cfg, jobs, timeout):
             return name, _oc_request_to(conn, "GET", path, None, wait), None
         except RelayError as error:
             return name, None, error
+        except Exception as error:  # noqa: BLE001 - 一つの backend の想外の失敗で合成を壊さない
+            # IncompleteRead など RelayError 以外も「その backend が駄目だった」に変換する。
+            # ここを素通りするとマージ全体が死んで一覧が 500 になる（2026-12-17 実測）。
+            return name, None, RelayError(f"{name}: {type(error).__name__}: {error}", 502)
 
     if not jobs:
         return {}
@@ -3901,7 +3906,10 @@ def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120
             pass
         status = error.code if 400 <= error.code < 500 else 502
         raise RelayError(f"OpenCode {method} {path} が {error.code} を返しました: {detail}", status)
-    except (urllib.error.URLError, ConnectionError, TimeoutError) as error:
+    except (urllib.error.URLError, ConnectionError, TimeoutError,
+            http.client.HTTPException) as error:
+        # IncompleteRead（応答の途中で切れた）もここで受ける。放置すると
+        # ハンドラまで素通りして 500 になり、原因が journal に残らない。
         reason = getattr(error, "reason", error)
         raise RelayError(f"OpenCode に接続できません（{url}）: {reason}", 503)
 
@@ -5274,6 +5282,18 @@ def inbox_cache_invalidate(session_id=None):
         _INBOX_CACHE.clear()
     else:
         _INBOX_CACHE.pop(session_id, None)
+
+
+def error_log_line(method, path, error, limit=220):
+    """500番台で返した例外の1行サマリ。種類・内容・一番深いフレームの位置を残す。"""
+    where = ""
+    tb = getattr(error, "__traceback__", None)
+    if tb is not None:
+        while tb.tb_next:
+            tb = tb.tb_next
+        where = f" ({tb.tb_frame.f_code.co_filename}:{tb.tb_lineno})"
+    text = f"{type(error).__name__}: {error}{where} on {method} {path}"
+    return text[:limit]
 
 
 def session_inbox_cached(session_id):
@@ -22462,6 +22482,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error_json(self, error):
         status = error.status if isinstance(error, RelayError) else 500
+        if status >= 500:
+            # 500番台の原因を journal に残す。access log の「500」だけだと
+            # 後から原因を追えない（2026-12-17 の /sessions 500 で匙になった）。
+            sys.stderr.write("%s %s\n" % (self.log_date_time_string(),
+                                          error_log_line(self.command, self.path, error)))
         payload = {"error": str(error)}
         if isinstance(error, RelayError) and error.extra:
             payload.update(error.extra)
