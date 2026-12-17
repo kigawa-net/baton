@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.385"
+VERSION = "0.10.386"
 HOME = Path.home()
 
 
@@ -12258,7 +12258,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pinned: [] };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pinned: [] };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -17584,6 +17584,16 @@ function shouldPollFetch(tick, running) {
   if (running) return true;
   return tick % IDLE_POLL_EVERY === 0;
 }
+// --- poll backoff (shared, testable) ---
+// 連続失敗（podの起動待ち等）でポーリングを段階的に間引く。
+// 失敗が続くセッションを1.5秒毎に打ち続けると、起動2分で240回になる
+// （2026-12-18 02:11-03:0x、2425回の実測）。成功したら間隔を戻す。
+function pollSkipCount(fails) {
+  const n = Number(fails) || 0;
+  if (n < 3) return 1;
+  return Math.min(1 << Math.min(n - 2, 4), 16);
+}
+// --- /poll backoff ---
 // --- /polling ---
 
 function startPolling() {
@@ -17606,10 +17616,12 @@ function startPolling() {
     }
     ticks += 1;
     if (!shouldPollFetch(ticks, state.messageRunning)) return;
+    if (ticks % pollSkipCount(state.pollFails) !== 0) return;
     try {
       await loadMessages({ poll: true });
+      state.pollFails = 0;
       if (ticks % 5 === 0) await loadSessions(true);
-    } catch (error) {}
+    } catch (error) { state.pollFails += 1; }
   }, POLL_INTERVAL_MS);
 }
 
