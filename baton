@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.366"
+VERSION = "0.10.367"
 HOME = Path.home()
 
 
@@ -10816,6 +10816,7 @@ INDEX_HTML = r"""<!doctype html>
   .session mark.hit { background:var(--accent); color:var(--bg); border-radius:2px; padding:0 1px; }
   .schedbadge { font-size:10px; color:var(--accent); border:1px solid var(--line); border-radius:4px; padding:0 4px; margin-left:5px; }
   .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .session .snippet { color:var(--fg); opacity:.75; }
   .session.archived { opacity:.55; }
   .session.unread .t { font-weight:700; color:var(--fg); }
   .session .dot { color:var(--accent); margin-right:4px; }
@@ -12746,6 +12747,23 @@ function cachedMessages(cache, sessionId) {
   if (entry && entry.sessionID && entry.sessionID !== sessionId) return null;
   return entry;
 }
+// --- row snippet (shared, testable) ---
+// 一覧の行に出す最終発言の要点。クライアントの会話キャッシュがあるセッションだけ
+// （開いたことがあるセッション。追加の通信はしない）。空行・空textの発言は飛ばす。
+function lastMessageSnippet(cache, sessionId, max) {
+  const entry = cachedMessages(cache, sessionId);
+  const messages = (entry && entry.messages) || [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m || m.role === "question") continue;
+    const text = String(m.text || "").replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    const limit = Number(max) || 40;
+    return text.length > limit ? text.slice(0, limit) + "…" : text;
+  }
+  return "";
+}
+// --- /row snippet ---
 function anchorAdjust(rowTop, containerTop, offset) {
   // 基準にした行が元の位置に戻るためのスクロール補正量。
   return (rowTop - containerTop) - offset;
@@ -13305,6 +13323,15 @@ function renderSessions() {
       // 相対時刻だけでは正確な時刻が分からないので、絶対時刻をツールチップに入れる。
       if (session.updated) when.title = new Date(session.updated).toLocaleString("ja-JP");
       meta.appendChild(when);
+      // 最終発言の要点（キャッシュがあるセッションのみ）。開かずに状況が分かる。
+      const snippet = lastMessageSnippet(state.msgCache, session.id, 40);
+      if (snippet) {
+        meta.appendChild(document.createTextNode(" · "));
+        const snippetEl = document.createElement("span");
+        snippetEl.className = "snippet";
+        snippetEl.textContent = snippet;
+        meta.appendChild(snippetEl);
+      }
       const tail = [];
       if (session.archived) tail.push("アーカイブ");
       // 停止中の pod のセッション（開くと自動で起動する）。
