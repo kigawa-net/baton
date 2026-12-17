@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.362"
+VERSION = "0.10.363"
 HOME = Path.home()
 
 
@@ -16694,6 +16694,9 @@ async function retryLastPrompt(errorMsg, button) {
   try {
     const payload = {text, sessionID: state.current.id};
     if (state.current.active) payload.delivery = "queue";
+    // エラーの ID をそのまま pendingId にする。再送の応答が届かず結果を
+    // 確認できないときも、もう一度押せば同じ送信としてまとまる（二重にならない）。
+    if (/^[A-Za-z0-9_-]{8,64}$/.test(errorMsg.id || "")) payload.pendingId = errorMsg.id;
     await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
     usageRecord(localStorage, "ui:retry");
     usageRecordServer("ui:retry");

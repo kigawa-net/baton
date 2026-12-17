@@ -90,6 +90,8 @@ class ErrorResentGuardWiringTest(unittest.TestCase):
         # 再送実行側も二重に送らない（描画だけに頼らない）。
         self.assertIn("errorResentAfter(list, idx)", SOURCE)
         self.assertIn("このエラーの内容は後で送られています（再送すると二重になります）", SOURCE)
+        # 再送にも pendingId を付ける（応答が届かなかった再送の送り直しをまとめる）。
+        self.assertIn('payload.pendingId = errorMsg.id', SOURCE)
 
 
 if __name__ == "__main__":
