@@ -4491,7 +4491,7 @@ def _switch_to_routing_preferred(session_id, preferred):
         order = order[start:] + order[:start]
     with AUTO_RETURN_LOCK:
         entry = AUTO_RETURN.get(session_id)
-    current = session_model(session_id).get("model") or {}
+    current = precheck_session_model(session_id).get("model") or {}
     if not current.get("id"):
         return None
     current_key = f"{current['providerID']}/{current['id']}"
@@ -4527,7 +4527,7 @@ def _switch_if_preferred(session_id):
         return None
     provider, _deadline = pref
     try:
-        current = session_model(session_id).get("model") or {}
+        current = precheck_session_model(session_id).get("model") or {}
     except RelayError:
         return None
     if not current.get("id"):
@@ -4839,7 +4839,7 @@ def resend_after_limit(session_id, entry, message):
     """上限エラーを受けたセッションを別モデルへ切り替え、同じ内容を送り直す。"""
     note_limit_error(message)
     try:
-        current = session_model(session_id).get("model") or {}
+        current = precheck_session_model(session_id).get("model") or {}
     except RelayError:
         drop_async_watch(session_id)
         return False
@@ -7311,6 +7311,50 @@ def session_model(session_id):
     return {"sessionID": session_id, "agent": info.get("agent"), "model": out}
 
 
+# ---------------------------------------------------------------- 現在モデルの短いキャッシュ
+# 送信まわり（上限・ブロック・優先・自動復帰の調査）は、1回の送信の中で
+# 同じセッションの現在モデルを何度も取り直す。OpenCode への往復が送信の
+# 待ち時間に乗るので、prompt のあいだだけ覚えて重複をなくす。
+# prompt の外では覚えない（ほかの経路の挙動は変えない）。モデルを替えた
+# あとは switch_session_model が捨てるので、替えた直後の判断が古い
+# 現在モデルを見ることはない。
+PRECHECK_MODEL_TTL = 2.0  # 秒
+_PRECHECK_SCOPE = threading.local()
+
+
+class precheck_scope:
+    """prompt のあいだ、現在モデルの読み直しをまとめるスコープ。"""
+
+    def __enter__(self):
+        _PRECHECK_SCOPE.cache = {}
+        return self
+
+    def __exit__(self, *exc):
+        _PRECHECK_SCOPE.cache = None
+        return False
+
+
+def precheck_session_model(session_id):
+    """送信まわりの調査用の session_model（スコープ内では2秒は取り直さない）。"""
+    cache = getattr(_PRECHECK_SCOPE, "cache", None)
+    if cache is None:
+        return session_model(session_id)  # スコープ外は従来どおり毎回取る
+    now = time.time()
+    entry = cache.get(session_id)
+    if entry is not None and now - entry[0] < PRECHECK_MODEL_TTL:
+        return entry[1]
+    value = session_model(session_id)
+    cache[session_id] = (now, value)
+    return value
+
+
+def precheck_model_forget():
+    """現在モデルの覚えを捨てる（モデルを替えたあとに呼ぶ）。"""
+    cache = getattr(_PRECHECK_SCOPE, "cache", None)
+    if cache:
+        cache.clear()
+
+
 def switch_session_model(session_id, provider_id, model_id):
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
         raise RelayError("sessionID の形式が不正です。", 400)
@@ -7318,6 +7362,7 @@ def switch_session_model(session_id, provider_id, model_id):
         raise RelayError("providerID と id を指定してください。", 400)
     oc_request("POST", f"/api/session/{session_id}/model",
                {"model": {"providerID": provider_id, "id": model_id}}, timeout=30)
+    precheck_model_forget()
     return {"sessionID": session_id,
             "model": {"providerID": provider_id, "id": model_id}}
 
@@ -7424,7 +7469,7 @@ def maybe_return_model(session_id):
         # まだ解除されていない。ここでは API を呼ばない（送信ごとの遅延を増やさない）。
         return None
     try:
-        current = session_model(session_id).get("model") or {}
+        current = precheck_session_model(session_id).get("model") or {}
     except Exception:  # noqa: BLE001 - 戻る試送が失敗しても送信は止めない
         return None
     current_key = (f"{current['providerID']}/{current['id']}"
@@ -7473,7 +7518,7 @@ def switch_if_blocked(session_id):
     上限系の失敗が最新なら、そちらを記録して通常の制限経路へ渡す。
     """
     try:
-        current = session_model(session_id).get("model") or {}
+        current = precheck_session_model(session_id).get("model") or {}
     except RelayError:
         return None
     if not current.get("id"):
@@ -7631,7 +7676,7 @@ def switch_if_limited(session_id):
     if not limits_active():
         return None
     try:
-        current = session_model(session_id).get("model")
+        current = precheck_session_model(session_id).get("model")
     except RelayError:
         return None
     if not current or not current.get("id"):
@@ -24264,6 +24309,8 @@ class Handler(BaseHTTPRequestHandler):
                 pending_id = None
         new_session_id = None
         delivered = False
+        # この送信のあいだ、現在モデルの読み直しをまとめる（往復を減らす）。
+        _PRECHECK_SCOPE.cache = {}
         try:
             session_id, how = choose_session(
                 directory,
@@ -24400,7 +24447,7 @@ class Handler(BaseHTTPRequestHandler):
         if not state["providers"] and not state["models"]:
             return
         try:
-            current = session_model(session_id).get("model") or {}
+            current = precheck_session_model(session_id).get("model") or {}
         except RelayError:
             return
         # Z.ai の送信受理だけではプラン上限の解除を確認できない。
@@ -24427,7 +24474,7 @@ class Handler(BaseHTTPRequestHandler):
     def prompt_retry_limited(self, session_id, payload, error):
         """送信時に上限へ当たった。モデルを記録して替えて、1回だけ再送する。"""
         try:
-            current = session_model(session_id).get("model") or {}
+            current = precheck_session_model(session_id).get("model") or {}
         except RelayError:
             raise error
         note_limit_text(str(error), current.get("providerID"), current.get("id"))
@@ -24473,7 +24520,7 @@ class Handler(BaseHTTPRequestHandler):
         よう、別プロバイダから選び直す。
         """
         try:
-            current = session_model(session_id).get("model") or {}
+            current = precheck_session_model(session_id).get("model") or {}
         except RelayError:
             raise error
         current_key = (f"{current['providerID']}/{current['id']}"

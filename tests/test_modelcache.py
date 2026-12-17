@@ -1,80 +1,125 @@
 import importlib.machinery
 import importlib.util
-import json
-import pathlib
-import tempfile
 import unittest
-from unittest import mock
+from pathlib import Path
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
-_loader = importlib.machinery.SourceFileLoader("baton_modelcache", str(ROOT / "baton"))
-_spec = importlib.util.spec_from_loader("baton_modelcache", _loader)
-baton = importlib.util.module_from_spec(_spec)
-_loader.exec_module(baton)
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("baton_precheck_mod", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton_precheck_mod", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+baton.ROUTING_PERSIST = False
+baton._limit_state = {"providers": {}, "models": {}}
+baton._avoid_until = {}
+baton.AUTO_RETURN.clear()
+baton._limit_cache = {"at": 0.0, "limits": None}
 
-MODELS_OUT = {"models": [{"id": "gpt", "providerID": "openai"}]}
+SID = "ses_precheck000000000000000000000"
+OTHER = "ses_other00000000000000000000000"
 
 
-class ModelsDiskCacheTest(unittest.TestCase):
+def session_payload(model=("p1", "m1")):
+    return {"data": {"id": SID, "agent": "build",
+                     "model": {"providerID": model[0], "id": model[1]}}}
+
+
+class PrecheckModelCacheTest(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.TemporaryDirectory()
-        self.addCleanup(self.d.cleanup)
-        self.file = pathlib.Path(self.d.name) / "models-last-good.json"
-        saver = mock.patch.object(baton, "_MODELS_FILE", self.file)
-        saver.start()
-        self.addCleanup(saver.stop)
-        baton._MODELS_LAST_GOOD.pop(False, None)
-        baton._MODELS_LAST_GOOD.pop(True, None)
+        baton._PRECHECK_SCOPE.cache = {}  # prompt と同じ状態にする
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton._limit_checked_at = 0.0
+        self.original = baton.oc_request
+        self.calls = []
+        self.model = ("p1", "m1")
 
-    def test_save_and_load_roundtrip(self):
-        with mock.patch.object(baton, "ROUTING_PERSIST", True):
-            baton._MODELS_LAST_GOOD[False] = MODELS_OUT
-            baton._MODELS_SAVE_AT = 0.0
-            baton._models_save_disk()
-            self.assertTrue(self.file.exists())
-            baton._MODELS_LAST_GOOD.pop(False, None)
-            baton._models_load_disk()
-        self.assertEqual(baton._MODELS_LAST_GOOD[False], MODELS_OUT)
+    def tearDown(self):
+        baton.oc_request = self.original
+        baton._PRECHECK_SCOPE.cache = None
 
-    def test_persist_off_writes_nothing(self):
-        with mock.patch.object(baton, "ROUTING_PERSIST", False):
-            baton._MODELS_LAST_GOOD[False] = MODELS_OUT
-            baton._MODELS_SAVE_AT = 0.0
-            baton._models_save_disk()
-        self.assertFalse(self.file.exists())
+    def use_backend(self):
+        def fake(method, path, body=None, timeout=120.0):
+            self.calls.append(path)
+            if path.startswith("/api/session/"):
+                if "/message" in path:
+                    return {"data": []}
+                if path.endswith("/model"):
+                    return {"data": {}}
+                return session_payload(self.model)
+            if path == "/api/experimental/usage/limits":
+                return {"data": {}}
+            if path.startswith("/api/model"):
+                return {"data": []}
+            raise AssertionError(f"unexpected: {method} {path}")
 
-    def test_resilient_serves_disk_restored_stale(self):
-        # 再起動でメモリが消えても、ファイルの成功一覧で 503 を回避する
-        # （2026-12-17、/models の503が14回/9時間の実測）。
-        self.file.write_text(json.dumps({"version": 1, "default": MODELS_OUT}), encoding="utf-8")
-        baton._models_load_disk()
-        error = baton.RelayError("OpenCode に接続できません: timed out", 503)
-        with mock.patch.object(baton, "list_models", side_effect=error):
-            out = baton.list_models_resilient()
-        self.assertTrue(out["stale"])
-        self.assertEqual(out["models"], MODELS_OUT["models"])
+        baton.oc_request = fake
 
-    def test_resilient_success_saves(self):
-        with mock.patch.object(baton, "ROUTING_PERSIST", True), \
-                mock.patch.object(baton, "list_models", return_value=MODELS_OUT):
-            baton._MODELS_SAVE_AT = 0.0
-            out = baton.list_models_resilient()
-        self.assertEqual(out, MODELS_OUT)
-        self.assertTrue(self.file.exists())
+    def session_gets(self):
+        return [c for c in self.calls if c.startswith("/api/session/")
+                and "/model" not in c and "/message" not in c]
 
+    def test_same_session_is_fetched_once_within_scope(self):
+        self.use_backend()
+        first = baton.precheck_session_model(SID)
+        second = baton.precheck_session_model(SID)
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.session_gets()), 1)  # 2回目は取り直さない
 
-class ErrorLogNoiseTest(unittest.TestCase):
-    def test_broken_pipe_is_not_logged_as_cause(self):
-        # クライアントのfetch中断（BrokenPipe）はアプリ障害ではないのでノイズにしない。
-        self.assertIn(
-            "not isinstance(error, (BrokenPipeError, ConnectionResetError))", SOURCE)
+    def test_other_session_is_fetched(self):
+        self.use_backend()
+        baton.precheck_session_model(SID)
+        baton.precheck_session_model(OTHER)
+        self.assertEqual(len(self.session_gets()), 2)
 
-    def test_error_response_write_is_guarded(self):
-        self.assertIn("except OSError:\n            pass", SOURCE)
+    def test_expired_entry_is_refetched(self):
+        self.use_backend()
+        baton.precheck_session_model(SID)
+        at, value = baton._PRECHECK_SCOPE.cache[SID]
+        baton._PRECHECK_SCOPE.cache[SID] = (at - baton.PRECHECK_MODEL_TTL - 1.0, value)
+        baton.precheck_session_model(SID)
+        self.assertEqual(len(self.session_gets()), 2)
 
-    def test_startup_loads_models_disk(self):
-        self.assertIn("load_routing_state()\n_models_load_disk()", SOURCE)
+    def test_switch_invalidates_cache(self):
+        self.use_backend()
+        baton.precheck_session_model(SID)
+        baton.switch_session_model(SID, "p2", "m2")
+        baton.precheck_session_model(SID)
+        self.assertEqual(len(self.session_gets()), 2)  # 替えたあとは取り直す
+
+    def test_error_is_not_cached(self):
+        state = {"fail": True}
+
+        def fake(method, path, body=None, timeout=120.0):
+            self.calls.append(path)
+            if state["fail"] and path.startswith(f"/api/session/{SID}"):
+                raise baton.RelayError("backend down", 503)
+            if path == "/api/experimental/usage/limits":
+                return {"data": {}}
+            return session_payload(self.model)
+
+        baton.oc_request = fake
+        with self.assertRaises(baton.RelayError):
+            baton.precheck_session_model(SID)
+        state["fail"] = False
+        value = baton.precheck_session_model(SID)
+        self.assertEqual(value["model"]["id"], "m1")  # 失敗は覚えない
+
+    def test_no_scope_reads_every_time(self):
+        # prompt の外では従来どおり毎回取る（ほかの経路の挙動を変えない）
+        baton._PRECHECK_SCOPE.cache = None
+        self.use_backend()
+        baton.precheck_session_model(SID)
+        baton.precheck_session_model(SID)
+        self.assertEqual(len(self.session_gets()), 2)
+
+    def test_send_flow_reads_session_once(self):
+        # 上限チェック→ブロック確認→自動復帰 の一連の調査で、現在モデルの
+        # 取得は1回になる（scope は prompt が開く。テストでは setUp で開く）。
+        self.use_backend()
+        baton.precheck_session_model(SID)
+        baton.switch_if_blocked(SID)
+        baton.switch_if_limited(SID)
+        baton.maybe_return_model(SID)
+        self.assertEqual(len(self.session_gets()), 1)
 
 
 if __name__ == "__main__":
