@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.383"
+VERSION = "0.10.384"
 HOME = Path.home()
 
 
@@ -2097,7 +2097,86 @@ def coldstart_wake(name, wait=None):
         lock.release()
 
 
+POD_DEV_ROOT = "/home/kigawa/dev"
+_CLONE_TRIED = {}  # (backend, directory) -> 試した時刻。失敗を繰り返さない
+CLONE_RETRY_SECONDS = 300
+_LOCATION_MISSING = "Location not found: "
+
+
+def missing_location(error):
+    """OpenCode の「作業ディレクトリが無い」404 から、そのパスを取り出す。"""
+    if getattr(error, "status", 0) != 404:
+        return None
+    text = str(error)
+    at = text.find(_LOCATION_MISSING)
+    if at < 0:
+        return None
+    path = text[at + len(_LOCATION_MISSING):].strip().splitlines()[0].strip()
+    return path or None
+
+
+def clone_source_for(directory):
+    """ホストの同じパスのチェックアウトから (リモート名, URL)。無ければ None。
+
+    pod の workspace は空で始まる。ホストの ~/dev 配下の git リポジトリだけを
+    対象にし、認証情報つきの URL・https 以外は使わない。
+    """
+    path = os.path.normpath(str(directory or ""))
+    if not path.startswith(POD_DEV_ROOT + "/") or path != str(directory).rstrip("/"):
+        return None
+    if not os.path.isdir(os.path.join(path, ".git")):
+        return None
+    for remote in ("github", "origin"):
+        try:
+            proc = subprocess.run(["git", "-C", path, "remote", "get-url", remote],
+                                  capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        url = (proc.stdout or b"").decode("utf-8", "replace").strip()
+        if proc.returncode == 0 and url.startswith("https://"):
+            netloc = urllib.parse.urlsplit(url).netloc
+            if netloc and "@" not in netloc:
+                return remote, url
+    return None
+
+
+def ensure_pod_directory(name, directory):
+    """pod に directory が無ければ、ホストのリモートから clone する。True=用意できた。"""
+    key = (str(name), str(directory))
+    now = time.time()
+    last = _CLONE_TRIED.get(key)
+    if last is not None and now - last < CLONE_RETRY_SECONDS:
+        return False
+    _CLONE_TRIED[key] = now
+    source = clone_source_for(directory)
+    if source is None:
+        return False
+    remote, url = source
+    script = ('if [ -d "$2" ]; then exit 0; fi; mkdir -p "$(dirname "$2")" && '
+              'git clone -q -o "$3" -- "$1" "$2"')
+    try:
+        kubectl_run(["exec", "deploy/" + pod_full_of(name), "--", "sh", "-c", script,
+                     "sh", url, str(directory), remote], timeout=300)
+    except RelayError as error:
+        print(f"baton: {name} に {directory} を clone できません: {error}", file=sys.stderr)
+        return False
+    print(f"baton: {name} に {directory} を clone しました", file=sys.stderr)
+    return True
+
+
 def coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True):
+    """送信し、作業ディレクトリが pod に無い 404 なら clone して1回だけ再送する。"""
+    try:
+        return _coldstart_request(name, conn, method, path, body, timeout, wake)
+    except RelayError as error:
+        directory = missing_location(error)
+        if (directory is None or method == "GET" or not coldstart_is_target(name)
+                or not ensure_pod_directory(name, directory)):
+            raise
+        return _coldstart_request(name, conn, method, path, body, timeout, wake)
+
+
+def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True):
     """送信し、pod が止まっていれば起こして1回だけ再送する。
 
     正常時は余計な通信をしない（起動の確認は失敗したときだけ）。停止中の pod は
