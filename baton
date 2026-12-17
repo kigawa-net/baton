@@ -10304,7 +10304,10 @@ def apply_git_project_entry(entry, items):
     name = entry["name"]
     email = entry["email"]
     warnings = []
-    if Path(directory).is_dir() and not _set_host_repo_git(directory, name, email):
+    # ホスト側は git リポジトリのときだけ書く（普通のディレクトリに
+    # git config を試みて失敗の警告を出さないため）。
+    if (Path(directory) / ".git").exists() and \
+            not _set_host_repo_git(directory, name, email):
         warnings.append(f"{directory} の .git/config を書けませんでした")
     try:
         rows = (pods_list().get("pods") or [])
