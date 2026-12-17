@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.376"
+VERSION = "0.10.377"
 HOME = Path.home()
 
 
@@ -10952,6 +10952,11 @@ INDEX_HTML = r"""<!doctype html>
   #search-clear { position:absolute; right:4px; top:50%; transform:translateY(-50%); width:auto; min-height:0; padding:2px 8px; font-size:13px; background:transparent; border:0; color:var(--muted); cursor:pointer; border-radius:4px; }
   #search-clear:hover { color:var(--fg); background:var(--input); }
   #filter-count { flex:none; font-size:11px; color:var(--muted); white-space:nowrap; }
+  /* 絞り込みの各種はラッパーごと畳めるようにする。広い画面では
+     display:contents で透過して、従来どおり1行に並ぶ。 */
+  #filter-opts { display:contents; }
+  #filter-toggle { display:none; flex:none; }
+  #filter-toggle.on { color:var(--accent); border-color:var(--accent); font-weight:600; }
   #filter-count:empty { display:none; }
   #list-status { font-size:11px; color:var(--accent); padding:0 10px 6px; }
   #list-status:empty { display:none; }
@@ -11331,16 +11336,26 @@ INDEX_HTML = r"""<!doctype html>
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
     header .titles { flex:1 1 auto; min-width:0; }
-    .actions { flex:1 1 100%; justify-content:flex-end; }
-    .actions button { padding:7px 9px; font-size:13px; }
-    .actions details.menu > summary { padding:7px 10px; font-size:14px; min-height:40px; display:flex; align-items:center; }
+    /* ヘッダーの操作はボタンが増えた（停止・ファイル・モデル・ターミナル・検索・︙）。
+       折り返すと2段分の高さを食うため、間隔と横余白を詰めて1行に収める。 */
+    .actions { flex:1 1 100%; justify-content:flex-end; gap:4px; }
+    .actions button { padding:7px 7px; font-size:13px; }
+    .actions details.menu > summary { padding:7px 8px; font-size:14px; min-height:40px; display:flex; align-items:center; }
     .actions .menuitems { min-width:min(220px, 80vw); }
     .filter { flex-wrap:wrap; }
     .filter input { flex:1 1 100%; }
+    /* 絞り込み（チェック4種＋すべて既読）は折りたたむ。常時出していると
+       検索欄の下に2〜3行消費し、一覧そのものが見えなくなる。 */
+    #filter-toggle { display:inline-block; min-height:36px; }
+    #filter-opts { display:none; flex:1 1 100%; flex-wrap:wrap; gap:8px; align-items:center; }
+    #filter-opts.open { display:flex; }
     .check { min-height:30px; font-size:13px; }
     .session { padding:11px 10px; min-width:0; }
     .session .t { font-size:14px; }
     .sessionrow { min-width:0; }
+    /* 行の [マージ][進め][↔] はタッチでは常時表示。本文がボタンの下に入り込んで
+       開こうとしたタップで誤送信しないよう、ボタンがある行は右に余白を空ける。 */
+    .sessionrow.has-actions .session { padding-right:144px; }
     /* 長いコードや表はページごと横に広げず、ブロック内で横スクロールさせる */
     .md pre { overflow-x:auto; }
     body { overflow-x:hidden; }
@@ -11391,12 +11406,15 @@ INDEX_HTML = r"""<!doctype html>
       <span class="searchwrap"><input id="search" type="text" placeholder="タイトル・パスで検索（/）" title="Enterで先頭を開く・×/Escでクリア" autocomplete="off"><button id="search-clear" type="button" title="検索をクリア" aria-label="検索をクリア" style="display:none">×</button></span>
       <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
       <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
-      <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
-      <label class="check"><input id="flat" type="checkbox"> フラット</label>
-      <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
-      <label class="check"><input id="unread" type="checkbox"> 未読</label>
-      <button id="mark-read" class="secondary" title="未読をすべて既読にする（回答待ちは除く）">すべて既読</button>
+      <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示（スマホでは折りたたみ）">絞り込み</button>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
+      <div id="filter-opts">
+        <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
+        <label class="check"><input id="flat" type="checkbox"> フラット</label>
+        <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
+        <label class="check"><input id="unread" type="checkbox"> 未読</label>
+        <button id="mark-read" class="secondary" title="未読をすべて既読にする（回答待ちは除く）">すべて既読</button>
+      </div>
     </div>
     <div id="list-status" class="muted" role="status" aria-live="polite"></div>
 
@@ -13572,6 +13590,8 @@ function renderSessions() {
       // 実行中でないセッションには、行から直接「進めて」を送れるボタンを出す。
       // 回答待ち（❓）の行には出さない（質問に答えず「進めて」を送るのを防ぐ）。
       if (!flags.active && !flags.pending) {
+        // ボタンがある行はスマホで本文の右に余白を空ける（誤タップ防止）。
+        row.classList.add("has-actions");
         const advBtn = document.createElement("button");
         advBtn.type = "button";
         advBtn.className = "sessionadvance secondary";
@@ -14205,6 +14225,16 @@ window.addEventListener("popstate", () => {
   selectSession(target, { fromHistory: true });
 });
 // --- /mobile view ---
+// --- filter toggle (shared, testable) ---
+// スマホでは絞り込み（チェック4種＋すべて既読）を折りたたむ。
+// 有効な絞り込みが隠れて分からなくならないよう、ボタンに件数と色を出す。
+function filterActiveCount(prefs) {
+  return ["archived", "flat", "running", "unread"].filter((key) => !!(prefs && prefs[key])).length;
+}
+function filterToggleLabel(count) {
+  return count > 0 ? "絞り込み (" + count + ")" : "絞り込み";
+}
+// --- /filter toggle ---
 // --- pwa (shared, testable) ---
 function registerServiceWorker() {
   // ホーム画面追加・全画面表示用。失敗しても通常のタブ利用には影響させない。
@@ -18502,7 +18532,7 @@ const USAGE_LABELS = {
   "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
-  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ",
+  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
@@ -22087,8 +22117,38 @@ $("unread").addEventListener("change", () => {
   setUnreadOnly($("unread").checked);
   usageRecord(localStorage, "ui:unread");
   usageRecordServer("ui:unread");
+  syncFilterToggle();
   renderSessions();
 });
+// スマホでは折りたたんだ絞り込みのボタンに、有効件数と色を出す。
+// チェックは他の経路（初期化・URL 引数）でも変わるため change とは別に全再描画時に合わせる。
+function syncFilterToggle() {
+  const btn = document.getElementById("filter-toggle");
+  if (!btn) return;
+  const prefs = {};
+  for (const id of ["archived", "flat", "running", "unread"]) {
+    const el = document.getElementById(id);
+    prefs[id] = !!(el && el.checked);
+  }
+  const n = filterActiveCount(prefs);
+  btn.textContent = filterToggleLabel(n);
+  btn.classList.toggle("on", n > 0);
+}
+$("filter-toggle").onclick = () => {
+  const opts = document.getElementById("filter-opts");
+  if (!opts) return;
+  const open = !opts.classList.contains("open");
+  opts.classList.toggle("open", open);
+  const btn = document.getElementById("filter-toggle");
+  if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+  usageRecord(localStorage, "ui:filter-toggle");
+  usageRecordServer("ui:filter-toggle");
+};
+["archived", "flat", "running", "unread"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("change", syncFilterToggle);
+});
+syncFilterToggle();
 $("mark-read").onclick = () => {
   const all = state.allSessions.length ? state.allSessions : state.sessions;
   const skip = (all || []).filter((s) => isPendingQ(s.id)).map((s) => s.id);
@@ -22156,6 +22216,7 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { $("running").checked = isRunningOnly(); });
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
   await safe(async () => { $("archived").checked = isArchivedView(); });
+  await safe(async () => { syncFilterToggle(); });
   await safe(async () => { $("delivery").value = loadDeliveryPref(localStorage); });
   await safe(loadHealth);
   // /usage/limits は OpenCode の集計中だと最大20秒塞がる。起動処理

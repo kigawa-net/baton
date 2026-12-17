@@ -78,7 +78,9 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn("input, textarea, select { font-size:16px; }", head)
         self.assertIn("button { min-height:40px; }", head)
         self.assertIn("header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top));", head)
-        self.assertIn(".actions { flex:1 1 100%; justify-content:flex-end; }", head)
+        self.assertIn(".actions { flex:1 1 100%; justify-content:flex-end; gap:4px; }", head)
+        # ボタンが増えた（ターミナル等）ため、折り返さず1行に収める。
+        self.assertIn(".actions button { padding:7px 7px; font-size:13px; }", head)
         self.assertIn(".sendrow select { max-width:none;", head)
         # 横長コンテンツとタッチ端末向けの調整
         self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", head)
