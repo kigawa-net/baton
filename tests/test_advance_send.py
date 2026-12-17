@@ -29,6 +29,7 @@ const els = {
   clip: { checked: false },
   send: { disabled: false, textContent: "送信 ↵" },
   advance: { disabled: false },
+  mergesend: { disabled: false },
   delivery: { value: "" },
   status: { textContent: "" },
 };
@@ -81,7 +82,7 @@ function check(name, actual, expected) {
 }
 (async () => {
   const p = send("進めて");
-  check("disabled-while-sending", [els.send.disabled, els.advance.disabled], [true, true]);
+  check("disabled-while-sending", [els.send.disabled, els.advance.disabled, els.mergesend.disabled], [true, true, true]);
   await p;
   check("sent-text", bodies[0].text, "進めて");
   check("sent-files", bodies[0].files, ["/tmp/a.txt"]);
@@ -90,7 +91,7 @@ function check(name, actual, expected) {
   check("files-cleared", els.files.value, "");
   check("hist", state.hist, ["進めて"]);
   check("hist-draft", state.histDraft, "下書きの本文");
-  check("advance-enabled", els.advance.disabled, false);
+  check("advance-enabled", [els.advance.disabled, els.mergesend.disabled], [false, false]);
   // 通常の送信は従来どおり入力欄を空にする。
   const p2 = send();
   await p2;
@@ -111,6 +112,13 @@ class AdvanceSendWiringTest(unittest.TestCase):
         self.assertIn('$("advance").onclick', SOURCE)
         self.assertIn('send("進めて")', SOURCE)
         self.assertIn('"ui:advance"', SOURCE)
+
+    def test_merge_button_and_handler_exist(self):
+        # 「マージ」は「進めて」と同じく、本文だけを送る定型送信ボタン。
+        self.assertIn('<button id="mergesend"', SOURCE)
+        self.assertIn('$("mergesend").onclick', SOURCE)
+        self.assertIn('send("マージ")', SOURCE)
+        self.assertIn('"ui:merge-send"', SOURCE)
         # 送信ボタンはイベントを直接渡さない（引数にイベントが渡るため）。
         self.assertNotIn('$("send").onclick = send;', SOURCE)
 
