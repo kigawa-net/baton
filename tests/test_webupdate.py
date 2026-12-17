@@ -83,7 +83,7 @@ class WebUpdateTest(unittest.TestCase):
         # 横長コンテンツとタッチ端末向けの調整
         self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", head)
         self.assertIn(".md pre { padding:10px 12px; font-size:12px; }", head)
-        self.assertIn(".md pre .copybtn, .sessionrow .sessionmove { opacity:1; }", head)
+        self.assertIn(".md pre .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance { opacity:1; }", head)
         # キーボード・セーフエリア対応
         self.assertIn("interactive-widget=resizes-content", head)
         self.assertIn("height:var(--app-height, 100dvh); }", head)

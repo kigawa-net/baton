@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.356"
+VERSION = "0.10.358"
 HOME = Path.home()
 
 
@@ -5478,6 +5478,26 @@ def make_dirs(root, rel):
 SESSION_MAX_PAGES = 10
 MESSAGE_MAX_PAGES = 30
 MESSAGE_ALL_MAX = 3000
+# OpenCode の 1 ページあたりの上限。これを超えると 400 になる
+# （opencode 2.3.0 で limit=200 は 200、201 以上は
+#  "Expected a value less than or equal to 200" で 400 を実測）。
+# 従来は 100 までしか叩かないので、全件取得のページ数が倍になっていた
+# （3000件なら 30 ページ → 15 ページ。1ページごとの往復が減る）。
+MESSAGE_PAGE_MAX = 200
+# limit の受け付けが狭い OpenCode（古い版）が 400 を返したときの引き下げ先。
+MESSAGE_PAGE_FLOOR = 100
+_MESSAGE_PAGE_LIMIT = {"value": MESSAGE_PAGE_MAX}
+
+
+def message_page_max():
+    """いま使ってよい 1 ページあたりの件数。"""
+    return _MESSAGE_PAGE_LIMIT["value"]
+
+
+def shrink_message_page_limit():
+    """limit を狭くしか受け付けない OpenCode を受けたら、以降は小さいページで取る。"""
+    if _MESSAGE_PAGE_LIMIT["value"] > MESSAGE_PAGE_FLOOR:
+        _MESSAGE_PAGE_LIMIT["value"] = MESSAGE_PAGE_FLOOR
 
 # --- message cache ---
 # /messages は開いている間ずっと呼ばれる。毎回全履歴（数百件×十数ページ）を
@@ -5487,6 +5507,31 @@ MESSAGE_CACHE_MAX = 4
 MESSAGE_CACHE_TTL = 300  # 秒。古いキャッシュは全件取り直してズレを解消する
 MESSAGE_CACHE = {}
 MESSAGE_CACHE_LOCK = threading.Lock()
+
+# /messages の配信分（JSON と gzip をまとめたもの）。会話が変わっていないときは
+# 作り直さずそのまま返す。実行中のポーリングは3秒ごとに来るため、
+# 毎回の JSON 化（3000件で約45ms）と gzip（約25ms）を避ける。
+MESSAGES_PACK_MAX = 8
+_MESSAGES_PACK = {}
+
+
+def messages_sig(messages, running, inbox_count):
+    """会話が変わったかを安いコストで確かめる（配信分の使い回し判定）。
+
+    ID と時刻は全件取り込むので、途中での巻き戻し・削除にも気づく。本文の全量は
+    取り込まない（それだと作り直しと同じだけ重い）。先頭と末尾の大きさだけ取り込む
+    ので、実行中の応答の伸びは拾える。
+    """
+    ids = tuple(
+        (str(m.get("id")), str(m.get("time") or "")) if isinstance(m, dict) else None
+        for m in messages
+    )
+    head = messages[0] if messages else None
+    tail = messages[-1] if messages else None
+    return (len(messages), hash(ids),
+            len(str(head)) if isinstance(head, dict) else 0,
+            len(str(tail)) if isinstance(tail, dict) else 0,
+            running, inbox_count)
 
 
 def message_cache_get(session_id):
@@ -5774,10 +5819,23 @@ def fetch_session_messages(session_id, limit):
       新しい分を先頭に足して残りはキャッシュを使う。
     - 先頭ページが丸ごと未知（巻き戻し・再生成など）なら全件取り直す。
     """
-    params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
-    data = oc_request(
-        "GET", f"/api/session/{session_id}/message?" + params, timeout=30
-    )
+    limit = min(limit, message_page_max())
+    try:
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?"
+            + urllib.parse.urlencode({"limit": str(limit), "order": "desc"}), timeout=30
+        )
+    except RelayError as error:
+        # limit の上限が狭い OpenCode（古い版）は 400 で返してくる。
+        # 一度受けたら以降は引き下げた値で叩き、読み込み不能にはしない。
+        if getattr(error, "status", 0) != 400 or message_page_max() <= MESSAGE_PAGE_FLOOR:
+            raise
+        shrink_message_page_limit()
+        limit = message_page_max()
+        data = oc_request(
+            "GET", f"/api/session/{session_id}/message?"
+            + urllib.parse.urlencode({"limit": str(limit), "order": "desc"}), timeout=30
+        )
     head = list((data or {}).get("data") or [])
     if not head:
         return message_cache_put(session_id, [])
@@ -10228,8 +10286,11 @@ INDEX_HTML = r"""<!doctype html>
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .sessionrow { position:relative; }
   .sessionrow .session { padding-right:40px; }
-  .sessionmove { position:absolute; right:6px; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; }
-  .sessionrow:hover .sessionmove, .sessionmove:focus, .sessionrow:focus-within .sessionmove { opacity:1; }
+  .sessionmove, .sessionadvance { position:absolute; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; }
+  .sessionmove { right:6px; }
+  .sessionadvance { right:44px; }
+  .sessionrow:hover .sessionmove, .sessionmove:focus, .sessionrow:focus-within .sessionmove,
+  .sessionrow:hover .sessionadvance, .sessionadvance:focus, .sessionrow:focus-within .sessionadvance { opacity:1; }
   .sessionmove:focus-visible { outline:2px solid var(--accent); outline-offset:-1px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
@@ -10558,7 +10619,7 @@ INDEX_HTML = r"""<!doctype html>
     main.term-open #termbox { border-top:0; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:40px; }
-    .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove,
+    .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove, .sessionadvance,
     .treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
@@ -10587,7 +10648,7 @@ INDEX_HTML = r"""<!doctype html>
     .md th, .md td { padding:5px 8px; }
     .md table { max-width:100%; }
     /* タッチ端末には hover が無いので、hover で出すボタンは常時表示にする */
-    .md pre .copybtn, .sessionrow .sessionmove { opacity:1; }
+    .md pre .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance { opacity:1; }
     /* キーボード表示時もモーダルが画面内に収まるようにする */
     dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
     /* ホームインジケータの下に送信欄が隠れないようにする */
@@ -12762,6 +12823,21 @@ function renderSessions() {
       item.addEventListener("mouseleave", hidePeek);
       item.addEventListener("focus", () => showPeek(session, item));
       item.addEventListener("blur", hidePeek);
+      // 実行中でないセッションには、行から直接「進めて」を送れるボタンを出す。
+      if (!flags.active) {
+        const advBtn = document.createElement("button");
+        advBtn.type = "button";
+        advBtn.className = "sessionadvance secondary";
+        advBtn.textContent = "進め";
+        advBtn.title = "このセッションに「進めて」を送る（開かずに送れます）";
+        advBtn.setAttribute("aria-label", "「" + (session.title || session.id) + "」に進めてを送る");
+        advBtn.onclick = (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          advanceSessionRow(session, advBtn);
+        };
+        row.appendChild(advBtn);
+      }
       const moveBtn = document.createElement("button");
       moveBtn.type = "button";
       moveBtn.className = "sessionmove secondary";
@@ -16124,10 +16200,41 @@ async function refreshAfterSendError() {
   syncComposerModel();
 }
 
+// --- row advance (shared, testable) ---
+// 一覧の行から「進めて」を送る。選択して開かなくてよいので、
+// 複数セッションを順送りに進めるときの負担が下がる（利用統計: 進めては1日27回）。
+function advancePayloadFor(session, delivery) {
+  const payload = { text: "進めて", sessionID: session.id };
+  const d = delivery || (isActiveNow(session) ? "queue" : "");
+  if (d) payload.delivery = d;
+  return payload;
+}
+async function advanceSessionRow(session, button) {
+  if (!session || !session.id) return;
+  usageRecord(localStorage, "ui:row-advance");
+  usageRecordServer("ui:row-advance");
+  const payload = advancePayloadFor(session, ($("delivery") || {}).value || "");
+  const label = session.title || session.id;
+  if (button) { button.disabled = true; button.textContent = "…"; }
+  try {
+    await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
+    if (button) {
+      button.textContent = "✓";
+      setTimeout(() => { button.textContent = "進め"; button.disabled = false; }, 1200);
+    }
+    setStatus("「進めて」を送りました: " + label);
+    await loadSessions(true);
+  } catch (error) {
+    if (button) { button.textContent = "進め"; button.disabled = false; }
+    fail(error);
+  }
+}
+// --- /row advance ---
+
 // --- polling (shared, testable) ---
-const POLL_INTERVAL_MS = 3000;
+const POLL_INTERVAL_MS = 1500; // 実行中の待機を短くする（返答の初出が最大1.5秒早くなる）
 const POLL_DEADLINE_MS = 60 * 60 * 1000;
-const IDLE_POLL_EVERY = 5; // 待機中は5回に1回だけ取得（3秒×5＝15秒）
+const IDLE_POLL_EVERY = 10; // 待機中は10回に1回だけ取得（1.5秒×10＝15秒）
 const DEFAULT_MESSAGE_LIMIT = 200; // 最初に描画する直近メッセージ数
 const MESSAGE_LIMIT_STEP = 400; // 「以前を表示」で増やす件数
 const AT_BOTTOM_PX = 8; // 最下部とみなす許容誤差（px）。これより離れていたら追従しない
@@ -17488,7 +17595,7 @@ const USAGE_LABELS = {
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
-  "ui:advance": "「進めて」送信",
+  "ui:advance": "「進めて」送信", "ui:row-advance": "行から「進めて」",
   "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:pin": "先頭に固定", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
   "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:term-font": "ターミナル文字サイズ", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
@@ -21328,7 +21435,39 @@ def sw_js():
 
 
 def index_html():
-    return INDEX_HTML.replace("__BATON_VERSION__", VERSION)
+    src = INDEX_HTML
+    if _INDEX_TEXT["src"] is not src or _INDEX_TEXT["ver"] != VERSION:
+        _INDEX_TEXT.update(src=src, ver=VERSION, text=src.replace("__BATON_VERSION__", VERSION))
+    return _INDEX_TEXT["text"]
+
+
+# シェルの文字列（版が変わるまで作り直さない。毎回 replace しないため）。
+_INDEX_TEXT = {"src": None, "ver": None, "text": ""}
+# 静的応答（アプリシェル・同梱ライブラリ）の配信用一式。
+# gzip を毎回し直さないためのキャッシュ。版が変わったら中身が変わるため、
+# src の同一性で判定して作り直す。
+_STATIC_PACKS = {}
+
+
+def static_pack(key, text):
+    """配信用のバイト列・gzip・ETag を1組にして覚えておく。"""
+    pack = _STATIC_PACKS.get(key)
+    if pack is not None and pack["src"] is text:
+        return pack
+    raw = text.encode("utf-8")
+    pack = {
+        "src": text,
+        "raw": raw,
+        # 1KB 未満は圧縮しても得しないため作らない。
+        "gz": gzip.compress(raw, 6) if len(raw) >= 1024 else b"",
+        "etag": 'W/"' + hashlib.sha256(raw).hexdigest()[:32] + '"',
+    }
+    _STATIC_PACKS[key] = pack
+    return pack
+
+
+def index_pack():
+    return static_pack("index", index_html())
 
 
 class Server(ThreadingHTTPServer):
@@ -21552,15 +21691,56 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_vendor(self, content, content_type):
         """同梱ライブラリの配信（認証なし・長めにキャッシュ）。"""
-        raw = content.encode("utf-8")
+        self.send_static(static_pack("vendor:" + content_type, content),
+                         content_type, "public, max-age=86400")
+
+    @staticmethod
+    def not_modified_for(header_value, etag):
+        """If-None-Match が一致すれば True（静的応答の 304 判定）。"""
+        value = str(header_value or "")
+        if not value:
+            return False
+        want = etag.replace('"', "").lstrip("W/")
+        for candidate in value.split(","):
+            candidate = candidate.strip()
+            if not candidate:
+                continue
+            if candidate == "*":
+                return True
+            # プロキシが引用符を落とす場合があるため、正規化して比べる。
+            if candidate.replace('"', "").lstrip("W/") == want:
+                return True
+        return False
+
+    def send_static(self, pack, content_type, cache_control):
+        """gzip・ETag 付きの静的応答。要求が一致すれば 304 で本文を返さない。
+
+        毎回の gzip を避け、リロード時は 1KB 未満の 304 だけで済ませる。
+        """
+        vary = "Accept-Encoding" if pack["gz"] else ""
+        if self.not_modified_for(self.headers.get("If-None-Match"), pack["etag"]):
+            self.send_response(304)
+            self.send_header("ETag", pack["etag"])
+            self.send_header("Cache-Control", cache_control)
+            if vary:
+                self.send_header("Vary", vary)
+            self.end_headers()
+            return
+        use_gzip = bool(pack["gz"]) and self.accepts_gzip()
+        body = pack["gz"] if use_gzip else pack["raw"]
         self.send_response(200)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "public, max-age=86400")
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("ETag", pack["etag"])
+        if vary:
+            self.send_header("Vary", vary)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(raw)
+            self.wfile.write(body)
 
     def send_static_bytes(self, raw, content_type):
         """アイコン等の静的バイト列の配信（認証なし・長めにキャッシュ）。"""
@@ -21812,7 +21992,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.redirect_to_login(parsed)
                 return
             if path == "/":
-                self.send_payload(200, index_html(), "text/html; charset=utf-8")
+                # ETag 付きで配信し、リロード時は 304 で済ませる（毎回の gzip と
+                # 100KB 超の再取得を避ける）。中身は版を入れて作り直している。
+                self.send_static(index_pack(), "text/html; charset=utf-8", "no-cache")
                 return
             if path == "/health":
                 self.send_payload(200, {
@@ -21905,7 +22087,15 @@ class Handler(BaseHTTPRequestHandler):
                 # セッションを開いて読む（wake=1）のは利用者の操作。停止中の pod なら起こす。
                 # 回答待ちの裏検査などは wake を付けないので、勝手に起こさない。
                 wake_context((query.get("wake") or [""])[0] in ("1", "true", "yes"))
-                self.send_payload(200, self.list_messages(query))
+                payload, pack = self.messages_view(query, packed=True)
+                if pack is None:
+                    # 保存した会話を返している（停止中）ときは作り直しの対象外。
+                    self.send_payload(200, payload)
+                else:
+                    # no-cache にして ETag を効かせる。会話が変わっていなければ
+                    # If-None-Match で 304 になり、ポーリング中の転送をほぼゼロにする
+                    # （no-store だとブラウザが保持しないため、毎回まるごと送る）。
+                    self.send_static(pack, "application/json; charset=utf-8", "no-cache")
                 return
             if path == "/peek":
                 self.send_payload(200, session_peek((query.get("sessionID") or [""])[0]))
@@ -22958,10 +23148,26 @@ class Handler(BaseHTTPRequestHandler):
         return {"scheduleID": sched_id, "status": status, "sessionID": status.get("sessionID")}
 
     def list_messages(self, query):
+        """会話を返す。毎回作り直す（テストと裏の確認はこの経路）。
+
+        テストは未インスタンス化のまま（self=None）で呼ぶため、
+        self 経由にせず Handler を指す。
+        """
+        payload, _pack = Handler.messages_view(self, query)
+        return payload
+
+    def messages_view(self, query, packed=False):
+        """(payload, pack) を返す。pack は JSON と gzip をまとめて覚えた配信分。
+
+        packed=True（画面からの取得）で、会話が変わっていなければ前回の pack を
+        そのまま返して、JSON 化・gzip・表示への変換を省く。実行中のポーリングは
+        3秒ごとに来るので、ここで省かせる。pack が使えるとき payload は None。
+        pack が False（毎回作り直す経路）は前回分を参照しない。
+        """
         session_id = (query.get("sessionID") or [""])[0]
         if not SESSION_RE.match(session_id):
             raise RelayError("sessionID が不正です。", 400)
-        limit = int_param(query, "limit", 20, 1, 100)
+        limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
         offline = False
         cached_at = None
@@ -23003,6 +23209,18 @@ class Handler(BaseHTTPRequestHandler):
         # ツールの running 状態だけで判断すると、中断・失敗した run の
         # 取り残しで終了済みが実行中のままになる。/active を正とする。
         running = session_id in active_session_ids()
+        try:
+            inbox = session_inbox(session_id)["inbox"]
+            inbox_count = len(inbox)
+        except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
+            inbox_count = None
+        # 停止中は保存した会話を返しているので、中の変化は分からない。作り直す。
+        sig = messages_sig(messages, running, inbox_count) if not offline else None
+        if packed and sig is not None:
+            cached = _MESSAGES_PACK.get(session_id)
+            if cached is not None and cached["sig"] == sig:
+                # 中身が同じ。前回の配信分をそのまま返す。
+                return None, cached["pack"]
         # 実行中バーの「詳細」に出す、今動いている（無ければ直近の）ツール。
         run = running_tool_info(messages) if running else None
         # 「裏で動いている動作」。今のターンのツール実行を古い順に並べる。
@@ -23073,17 +23291,24 @@ class Handler(BaseHTTPRequestHandler):
                         and result[-1].get("detail") == entry.get("detail")):
                     entry["time"] = created
                     result.append(entry)
-        try:
-            inbox = session_inbox(session_id)["inbox"]
-            inbox_count = len(inbox)
-        except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
-            inbox_count = None
         payload = {"sessionID": session_id, "messages": result, "running": running,
                    "run": run, "steps": steps, "inbox": inbox_count}
         if offline:
             # pod が止まっているので、保存してある内容を返している。
             payload.update({"offline": True, "cachedAt": cached_at})
-        return payload
+            return payload, None
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        pack = {
+            "raw": raw,
+            "gz": gzip.compress(raw, 6),
+            "etag": 'W/"' + hashlib.sha256(raw).hexdigest()[:32] + '"',
+        }
+        # セッションごとに最新の配信分だけ覚える（会話は増える一方なので）。
+        _MESSAGES_PACK[session_id] = {"sig": sig, "pack": pack}
+        if len(_MESSAGES_PACK) > MESSAGES_PACK_MAX:
+            for key in list(_MESSAGES_PACK)[:len(_MESSAGES_PACK) - MESSAGES_PACK_MAX]:
+                _MESSAGES_PACK.pop(key, None)
+        return payload, pack
 
     def prompt(self, body):
         directory = validate_directory(body.get("directory") or self.server.directory)

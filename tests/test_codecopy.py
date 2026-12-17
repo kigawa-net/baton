@@ -179,4 +179,4 @@ class CodeCopyStyleTest(unittest.TestCase):
         # hover で濃くなる。
         self.assertIn(".md pre:hover .copybtn, .md pre:focus-within .copybtn { opacity:1; }", SOURCE)
         # タッチ端末は常時表示のまま。
-        self.assertIn(".md pre .copybtn, .sessionrow .sessionmove { opacity:1; }", SOURCE)
+        self.assertIn(".md pre .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance { opacity:1; }", SOURCE)
