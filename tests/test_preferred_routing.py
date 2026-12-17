@@ -231,3 +231,60 @@ class PreferredRoutingTest(unittest.TestCase):
         self.assertEqual(baton.limit_state(), {"providers": {}, "models": {GLM: int(NOW * 1000) + 120_000}})
         self.clock.return_value = NOW + 120
         self.assertFalse(baton.limits_active())
+
+
+class SpreadRoutingTest(PreferredRoutingTest):
+    """routing.spread: 優先候補をセッションへ分散させる。
+
+    既定（無効）は従来どおり使える先頭の候補へ寄せる。有効なときは
+    セッションIDで決めた位置から順に使える候補を探す。同じセッションは
+    常に同じ位置から始まり、上限中の候補は飛ばして次へ行く。
+    """
+
+    def prompt_session(self, sid):
+        return self.handler.prompt({"sessionID": sid, "text": "hi"})
+
+    def slot(self, sid, preferred):
+        return preferred[baton._preferred_start(sid, len(preferred))]
+
+    def test_default_keeps_first_usable(self):
+        self.settings([GLM, GO, MIMO])
+        self.assertEqual(self.prompt()["modelSwitched"]["to"], GLM)
+
+    def test_spread_assigns_each_session_its_slot(self):
+        self.settings([GLM, GO, MIMO], spread=True)
+        # スロットが重ならないセッションIDを決定的に選ぶ（ses_1=1, ses_4=0）。
+        sid_a, sid_b = "ses_1", "ses_4"
+        self.assertNotEqual(baton._preferred_start(sid_a, 3),
+                            baton._preferred_start(sid_b, 3))
+        self.sessions[sid_a] = MIMO
+        self.sessions[sid_b] = MIMO
+        out_a = self.prompt_session(sid_a)["modelSwitched"]
+        out_b = self.prompt_session(sid_b)["modelSwitched"]
+        self.assertEqual(out_a["to"], self.slot(sid_a, [GLM, GO, MIMO]))
+        self.assertEqual(out_b["to"], self.slot(sid_b, [GLM, GO, MIMO]))
+        self.assertNotEqual(out_a["to"], out_b["to"])
+
+    def test_spread_is_stable_across_sends(self):
+        self.settings([GLM, GO, MIMO], spread=True)
+        first = self.prompt()["modelSwitched"]
+        self.assertEqual(first["to"], self.slot("ses_1", [GLM, GO, MIMO]))
+        self.assertIsNone(self.prompt()["modelSwitched"])
+
+    def test_spread_skips_limited_slot(self):
+        self.settings([GLM, GO, MIMO], spread=True)
+        # preferred に含まれないモデルから開始する（既に候補上なら動かない）。
+        self.sessions["ses_1"] = LOCAL
+        start = baton._preferred_start("ses_1", 3)
+        order = [GLM, GO, MIMO][start:] + [GLM, GO, MIMO][:start]
+        # 割り当てスロットだけ上限にする。解除時刻は遠い未来。
+        baton._limit_state["models"][order[0]] = int((NOW + 86400) * 1000)
+        self.assertEqual(self.prompt()["modelSwitched"]["to"], order[1])
+
+    def test_spread_off_when_config_invalid(self):
+        # spread の型が不正でも従来どおり動く（壊れた設定で送れないままにしない）。
+        baton.CONFIG_FILE.write_text(
+            json.dumps({"routing": {"preferred": [GLM, GO, MIMO], "spread": "yes"}}),
+            encoding="utf-8")
+        self.assertFalse(baton.routing_spread())
+        self.assertEqual(self.prompt()["modelSwitched"]["to"], GLM)
