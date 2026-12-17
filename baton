@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.369"
+VERSION = "0.10.370"
 HOME = Path.home()
 
 
@@ -3609,6 +3609,16 @@ def _merge_session_lists(cfg, method, path, body, timeout):
                 for item in session_cache_sessions(name, sub):
                     cached = dict(item)
                     cached["offline"] = True
+                    cached["backend"] = name
+                    session_backend_note(cached.get("id"), name)
+                    merged.append(cached)
+            elif not paging:
+                # 停止中でなく一時的に応答しない backend（負荷で固まったサーバーなど）
+                # も、最後に取得した一覧を見せる。エラーで一覧ごと壊れるより
+                # 少し古い一覧の方がいい（上流停滞時に /sessions が 127〜158 秒後に
+                # 500 になった実測がある。2026-12-17）。
+                for item in session_cache_sessions(name, sub):
+                    cached = dict(item)
                     cached["backend"] = name
                     session_backend_note(cached.get("id"), name)
                     merged.append(cached)
