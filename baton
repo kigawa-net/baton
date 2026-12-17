@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.364"
+VERSION = "0.10.365"
 HOME = Path.home()
 
 
@@ -11540,6 +11540,7 @@ INDEX_HTML = r"""<!doctype html>
       <div class="sendrow">
         <span id="status" class="muted" role="status" aria-live="polite"></span>
         <button id="advance" class="secondary" title="「進めて」と送信する（入力中の下書きは残ります）">進めて</button>
+        <button id="mergelesssend" class="secondary" title="「マージせずに進めて」と送信する（入力中の下書きは残ります）">マージせずに進め</button>
         <button id="mergesend" class="secondary" title="「マージ」と送信する（入力中の下書きは残ります）">マージ</button>
         <button id="send" class="primary">送信 ↵</button>
       </div>
@@ -16784,7 +16785,7 @@ async function send(quickText) {
   $("send").disabled = true;
   $("send").textContent = "送信中…";
   // 「進めて」「マージ」の定型送信ボタンも送信中は無効化する。
-  const quickBtns = ["advance", "mergesend"].map((id) => $(id)).filter(Boolean);
+  const quickBtns = ["advance", "mergelesssend", "mergesend"].map((id) => $(id)).filter(Boolean);
   quickBtns.forEach((b) => { b.disabled = true; });
   startBusyStatus("送信中…", { button: "send", buttonLabel: "送信中…" });
   // 二重送信防止用の ID。失敗して入力欄に残った本文の送り直しは同じ ID になり、
@@ -18285,7 +18286,7 @@ const USAGE_LABELS = {
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
-  "ui:advance": "「進めて」送信", "ui:merge-send": "「マージ」送信", "ui:row-merge": "行から「マージ」", "ui:row-advance": "行から「進めて」",
+  "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信", "ui:merge-send": "「マージ」送信", "ui:row-merge": "行から「マージ」", "ui:row-advance": "行から「進めて」",
   "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:pin": "先頭に固定", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
   "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:term-font": "ターミナル文字サイズ", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
@@ -20780,6 +20781,11 @@ $("mergesend").onclick = () => {
   usageRecord(localStorage, "ui:merge-send");
   usageRecordServer("ui:merge-send");
   send("マージ");
+};
+$("mergelesssend").onclick = () => {
+  usageRecord(localStorage, "ui:mergeless-send");
+  usageRecordServer("ui:mergeless-send");
+  send("マージせずに進めて");
 };
 
 // 「一番下へ」: 最下部から離れているときだけ送信欄の上に表示する。
