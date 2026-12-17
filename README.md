@@ -369,6 +369,7 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - **pod 内の仕組み**: pod の `~/.gitconfig` は data PVC 側のファイル（`state/pods/<短名>/gitconfig`）への symlink にする（`_pod_bootstrap_command`）。旧式の bootstrap の pod も、起動直前の seed で command を今の式に揃えるので次の起動から効く
 - **プロジェクトタブ**: 各行の「Git」で、そのプロジェクト専用のユーザー名・メール（`~/.config/baton/git-projects.json`）。ホストのリポジトリの `.git/config` と、担当する pod 内のリポジトリ（workspace PVC）に書く。pod 起動時には `git-projects.tsv` が bootstrap で適用される（起動時に存在したリポジトリが対象。起動後に clone したものはもう一度「保存」する）
 - 値を空にすると項目を消す（全体は `~/.gitconfig` から、プロジェクトはリポジトリの `.git/config` から `--unset-all`）
+- pod の bootstrap 更新は `kubectl patch`（Strategic Merge）で行う（v0.10.376。`apply` に部分的なマニフェストを渡すと必須項目の欠けで拒否される）
 
 API: `GET /git`（現在値）、`PATCH /git`（`{"name", "email"}`・全体）、`POST /git/project`（`{"directory", "name", "email"}`。両方空なら削除）、`DELETE /git/project?directory=`
 
