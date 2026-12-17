@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.377"
+VERSION = "0.10.378"
 HOME = Path.home()
 
 
@@ -1844,6 +1844,13 @@ COLDSTART_WAKE_WAIT_LONG = 110  # 秒。定期送信など、待てる呼び出�
 COLDSTART_HTTP_POLL = 2         # 秒。起動待ちの問い合わせ間隔
 COLDSTART_SESSION_CACHE_MAX = 200   # backend ごとに残すセッション数
 COLDSTART_INDEX_MAX = 20000         # 覚えておくセッション ID の数
+# 固まった run を実行中扱いしない境界。/active に載った run は、上流の応答停止
+# などで完了も中断も書かれないまま残ることがあり、その間 pod を止められず
+# 「数時間実行したまま」になる。進捗（メッセージ更新・run 開始）がこれより古い
+# 実行だけが残っていれば固まった run とみなし、止められるようにする。
+# 長い正当な実行（待機コマンド・大きなビルド）を殺さないよう、余裕を持った値。
+COLDSTART_STUCK_SECONDS = 3 * 3600
+COLDSTART_STUCK_MAX_IDS = 20    # 1回の確認で調べる /active の件数上限
 
 COLDSTART = {
     "lock": threading.Lock(),
@@ -2137,12 +2144,52 @@ def coldstart_wake_directory(directory):
     return coldstart_wake(name, wait=COLDSTART_WAKE_WAIT_LONG)
 
 
+def coldstart_run_stuck(conn, session_id, now_s=None):
+    """/active に載っている1件が、進捗無しで長時間経過しているか。
+
+    進捗は session の time の新しい方（メッセージ更新・run 開始）。読めない
+    ときは分からないので False（止めない側）を返す。
+    """
+    if now_s is None:
+        now_s = time.time()
+    try:
+        data = _oc_request_to(conn, "GET", "/api/session/" + str(session_id), None, 8)
+    except (RelayError, OSError):
+        return False
+    session = (data or {}).get("data") if isinstance(data, dict) else None
+    if not isinstance(session, dict):
+        return False
+    times = session.get("time") or {}
+    values = [times.get("updated"), times.get("busy")]
+    values = [v for v in values if isinstance(v, (int, float)) and v > 0]
+    if not values:
+        return False
+    return (now_s * 1000 - max(values)) >= COLDSTART_STUCK_SECONDS * 1000
+
+
+def coldstart_active_all_stuck(conn, active):
+    """/active に載った実行がすべて固まっている（長時間無進捗）か。
+
+    1件でも新しいうちや読めないものがあれば False（止めない）。失敗を
+    実行中扱いするより、固まった pod が残る方が困るのは長時間放置されてから。
+    """
+    ids = [str(key) for key in active]
+    if not ids or len(ids) > COLDSTART_STUCK_MAX_IDS:
+        return False
+    now_s = time.time()
+    return all(coldstart_run_stuck(conn, sid, now_s) for sid in ids)
+
+
 def coldstart_busy(name):
     """その pod で実行中のセッションがあるか。
 
     確認に失敗したとき（タイムアウト・接続エラー・応答の異常）は安全側で
     True（止めない）。誤って止めると実行中の処理ごと消えるため、止め損ねる
     （次の tick でもう一度確認する）方が安い。
+
+    ただし /active は固まった run（完了も中断も書かれない）をいつまでも載せた
+    ままにすることがある。載っている実行がすべて長時間無進捗なら固まった
+    run とみなし、止められるようにする（COLDSTART_STUCK_SECONDS）。
     """
     cfg = load_backends()
     if not cfg or name not in cfg["backends"]:
@@ -2160,7 +2207,14 @@ def coldstart_busy(name):
         print(f"baton coldstart: {name} の実行中の応答が読めないので止めません",
               file=sys.stderr)
         return True
-    return bool(active)
+    if not active:
+        return False
+    if coldstart_active_all_stuck(backend_conn(cfg["backends"][name]), active):
+        print(f"baton coldstart: {name} の実行中はすべて長時間無進捗なので"
+              f"固まった run 扱いで止めます（{COLDSTART_STUCK_SECONDS // 3600}時間）",
+              file=sys.stderr)
+        return False
+    return True
 
 
 def coldstart_pending_question(name, sessions=5, per_session=4):
@@ -5452,6 +5506,37 @@ def session_is_running(session, active_ids, now_ms=None):
     return 0 <= now_ms - busy <= STALE_BUSY_SECONDS * 1000
 
 
+def session_stall_seconds(session, now_ms=None):
+    """実行中セッションの最後の進捗からの経過ミリ秒（進捗が読めないときは None）。
+
+    進捗はメッセージの最終更新（time.updated）と run の開始（time.busy）の
+    新しい方。長いツール実行や待機でも無進捗になるので、この値が大きいこと
+    だけでは固まったと断定できない。断定ではなく「応答なし」の目安として使う。
+    """
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    times = session.get("time") or {}
+    values = [times.get("updated"), times.get("busy")]
+    values = [v for v in values if isinstance(v, (int, float)) and v > 0]
+    if not values:
+        return None
+    return max(0, now_ms - max(values))
+
+
+def session_is_stalled(session, running, now_ms=None):
+    """実行中表示のセッションが長時間無進捗か（固まっている可能性）。
+
+    /active は固まった run をいつまでも載せたままにすることがあるため、
+    実行中の表示に「応答なし」を添えるかどうかの判定に使う。
+    """
+    if not running:
+        return False
+    stall = session_stall_seconds(session, now_ms)
+    if stall is None:
+        return False
+    return stall >= RUN_STALL_SECONDS * 1000
+
+
 def validate_directory(value):
     if not value:
         return None
@@ -6372,6 +6457,12 @@ LIVE_CHECK_SECONDS = 300
 # /active に載るまでの猶予。busy > idle がこれより古ければ、失敗した run の
 # 書き残し（idle 未記録）とみなして終了扱いにする。
 STALE_BUSY_SECONDS = 90
+# 実行中セッションの無進捗（メッセージの更新なし）検出。OpenCode は固まった
+# run（上流の応答が止まる・ツールで止まるなどで完了も中断も書かれない）を
+# /active から降ろさないことがあり、baton は /active を正とするため
+# 「実行中」表示が数時間続いてしまう。進捗がこれより古い実行は「応答なし」を
+# 添えて出し、固まっていることに気づけるようにする（表示だけ。止めはしない）。
+RUN_STALL_SECONDS = 30 * 60
 
 
 def session_has_live_work(session_id):
@@ -12270,6 +12361,14 @@ function fmtMsgTime(ms, now) {
   if (date.getFullYear() === base.getFullYear()) return (date.getMonth() + 1) + "/" + date.getDate() + " " + hm;
   return date.getFullYear() + "/" + (date.getMonth() + 1) + "/" + date.getDate();
 }
+function busytimeText(el) {
+  // 一覧の「実行中 N分」。固まっている（無進捗）ときは応答なしも添える。
+  let text = "実行中 " + fmtElapsed(Date.now() - (Number(el.dataset.at) || 0));
+  if (el.dataset.stallat) {
+    text += " · 応答なし " + fmtElapsed(Date.now() - (Number(el.dataset.stallat) || 0));
+  }
+  return text;
+}
 function refreshRelativeTimes(root) {
   // 一覧の再描画を待たずに「N分前」を更新する（内容が変わらないと描画がスキップされるため）。
   const scope = root || document;
@@ -12278,7 +12377,20 @@ function refreshRelativeTimes(root) {
   }
   // 実行中の経過時間も、行の再描画がスキップされても止まって見えないように更新する。
   for (const el of scope.querySelectorAll(".busytime[data-at]")) {
-    el.textContent = "実行中 " + fmtElapsed(Date.now() - (Number(el.dataset.at) || 0));
+    el.textContent = busytimeText(el);
+  }
+  // 実行中バー。固まった run は /active に残り続けるため、経過だけでなく
+  // 無進捗（応答なし）を出して気づけるようにする（stalled はサーバー判定）。
+  const bar = scope.querySelector(".running:not(.done) .runtext");
+  if (bar) {
+    const cur = state.current;
+    if (cur && cur.active && cur.stalled) {
+      const at = Number(cur.updated) || Number(cur.busy) || 0;
+      bar.textContent = "OpenCode が実行中… 応答なし " + fmtElapsed(Date.now() - at)
+        + "（固まっているときは停止してください）";
+    } else {
+      bar.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
+    }
   }
 }
 
@@ -13550,7 +13662,7 @@ function renderSessions() {
       // 開いたまま送っていない下書きが残っている（入力欄の中身は見えないため）。
       if (!(state.current && state.current.id === session.id)
           && hasDraftText(loadDraftFor(session.id))) tail.push("下書き");
-      if (active && session.busy) tail.push({busy: session.busy});
+      if (active && session.busy) tail.push({busy: session.busy, stallat: session.stalled ? (session.updated || session.busy) : 0});
       const sessionCost = Number(session.cost) || 0;
       if (sessionCost >= 0.01) tail.push(formatMoney(sessionCost));
       if (session.scheduled) {
@@ -13563,7 +13675,8 @@ function renderSessions() {
           const busyEl = document.createElement("span");
           busyEl.className = "busytime";
           busyEl.dataset.at = String(item.busy);
-          busyEl.textContent = "実行中 " + fmtElapsed(Date.now() - item.busy);
+          if (item.stallat) busyEl.dataset.stallat = String(item.stallat);
+          busyEl.textContent = busytimeText(busyEl);
           meta.appendChild(busyEl);
           continue;
         }
@@ -13693,6 +13806,11 @@ function runningDetailRows(session, info, now, hasSteps) {
   if (busy) {
     rows.push(["経過時間", fmtElapsed(now - busy)]);
     rows.push(["開始", new Date(busy).toLocaleString("ja-JP")]);
+  }
+  // 固まった run（/active に残ったまま進捗が止まっているもの）の目安。
+  if (session && session.stalled) {
+    const at = Number(session.updated) || Number(session.busy) || now;
+    rows.push(["応答なし", fmtElapsed(now - at)]);
   }
   const model = (session && session.model) || {};
   if (model.id) {
@@ -23677,6 +23795,9 @@ class Handler(BaseHTTPRequestHandler):
             "archived": bool(times.get("archived")),
             "busy": times.get("busy"),
             "active": running,
+            # 実行中なのに進捗（メッセージ更新）が長時間無い。固まった run が
+            # /active に残り続けることがあるため、表示で気づけるようにする。
+            "stalled": session_is_stalled(session, running),
             # 停止中の pod のセッション（最後に取得した一覧から返している）。
             "offline": bool(session.get("offline")),
             "cost": session.get("cost") or 0,

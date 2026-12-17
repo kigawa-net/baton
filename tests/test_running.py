@@ -53,6 +53,63 @@ class RunningTest(unittest.TestCase):
             {"id": "s1", "time": {"busy": "x", "idle": 0}}, set()))
 
 
+class StallTest(unittest.TestCase):
+    """固まった run（実行中のまま長時間無進捗）の検出。
+
+    OpenCode は固まった run を /active から降ろさないことがあり、baton は
+    /active を正とするため実行中表示が数時間続く。進捗（メッセージ更新）が
+    古い実行は「応答なし」として区別する。
+    """
+
+    def test_stall_seconds_none_when_no_times(self):
+        self.assertIsNone(baton.session_stall_seconds({"id": "s1"}))
+        self.assertIsNone(baton.session_stall_seconds({"id": "s1", "time": {}}))
+        self.assertIsNone(baton.session_stall_seconds(
+            {"id": "s1", "time": {"busy": "x", "updated": None}}))
+
+    def test_stall_seconds_uses_latest_progress(self):
+        now_ms = 10_000_000
+        self.assertEqual(baton.session_stall_seconds(
+            {"id": "s1", "time": {"busy": now_ms - 1000, "updated": now_ms - 500}},
+            now_ms), 500)
+        self.assertEqual(baton.session_stall_seconds(
+            {"id": "s1", "time": {"busy": now_ms - 100}}, now_ms), 100)
+        self.assertEqual(baton.session_stall_seconds(
+            {"id": "s1", "time": {"busy": now_ms - 900, "updated": now_ms - 100}},
+            now_ms), 100)
+
+    def test_stalled_requires_running(self):
+        now_ms = int(time.time() * 1000)
+        old = {"id": "s1", "time": {"busy": now_ms - 10 * 3600_000}}
+        self.assertTrue(baton.session_is_stalled(old, True, now_ms))
+        self.assertFalse(baton.session_is_stalled(old, False, now_ms))
+
+    def test_stalled_threshold(self):
+        now_ms = int(time.time() * 1000)
+        fresh = {"id": "s1", "time": {"busy": now_ms - 60_000}}
+        self.assertFalse(baton.session_is_stalled(fresh, True, now_ms))
+        stale = {"id": "s1",
+                 "time": {"busy": now_ms - (baton.RUN_STALL_SECONDS + 60) * 1000}}
+        self.assertTrue(baton.session_is_stalled(stale, True, now_ms))
+
+    def test_simplify_marks_stalled(self):
+        handler = object.__new__(baton.Handler)
+        now_ms = int(time.time() * 1000)
+        stuck = {"id": "s1", "time": {"busy": now_ms - 2 * 3600_000, "idle": 0,
+                                      "updated": now_ms - 2 * 3600_000}}
+        out = handler.simplify_session(stuck, {"s1"})
+        self.assertTrue(out["active"])
+        self.assertTrue(out["stalled"])
+        fresh = {"id": "s2", "time": {"busy": now_ms - 60_000, "idle": 0}}
+        out = handler.simplify_session(fresh, {"s2"})
+        self.assertTrue(out["active"])
+        self.assertFalse(out["stalled"])
+        # 実行中でなければ固まっていても付けない。
+        out = handler.simplify_session(stuck, set())
+        self.assertFalse(out["active"])
+        self.assertFalse(out["stalled"])
+
+
 class LiveToolTest(unittest.TestCase):
     def test_running_tool(self):
         self.assertTrue(baton.tool_is_live(tool_part()))
