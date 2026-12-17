@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.362"
+VERSION = "0.10.363"
 HOME = Path.home()
 
 
@@ -4413,6 +4413,36 @@ def routing_preferred():
     return []
 
 
+def routing_spread():
+    """routing.spread を読む。true なら優先候補をセッションに分散させる。
+
+    無効（既定）は従来どおり、使える先頭の候補へ全セッションを寄せる。
+    真偽値の true だけ有効にする（"yes" などの値は無効扱い。壊れた
+    設定で意図せず挙動が変わらないように）。設定が読めなくても既定で
+    動く。
+    """
+    try:
+        routing = load_config().get("routing")
+        if isinstance(routing, dict):
+            return routing.get("spread", False) is True
+    except RelayError:
+        pass
+    return False
+
+
+def _preferred_start(session_id, count):
+    """セッションIDから決定的な開始位置を返す（routing.spread 用）。
+
+    同じセッションは常に同じ位置から始めるので、送信ごとに行き先が
+    ふらつかない。セッションが違えば違う位置になりやすく、優先候補への
+    集中を散らせる。
+    """
+    if count <= 0:
+        return 0
+    digest = hashlib.sha256(str(session_id).encode("utf-8", "ignore")).hexdigest()
+    return int(digest[:16], 16) % count
+
+
 def switch_if_preferred(session_id):
     """設定した優先モデルか、期限の近いサブスクへ送信ごとに寄せる。
 
@@ -4430,7 +4460,17 @@ def switch_if_preferred(session_id):
 
 
 def _switch_to_routing_preferred(session_id, preferred):
-    """管理対象のセッションを、使える優先モデルの先頭へ寄せる。"""
+    """管理対象のセッションを、使える優先モデルへ寄せる。
+
+    routing.spread が有効なときは、セッションIDで決めた位置から順に
+    使える候補を探す（全セッションが先頭の候補に集中して、同じ
+    プロバイダの上限に一緒に当たるのを避ける）。無効なら従来どおり
+    先頭から。上限中・回避中の候補は飛ばす点は共通。
+    """
+    order = list(preferred)
+    if routing_spread():
+        start = _preferred_start(session_id, len(order))
+        order = order[start:] + order[:start]
     with AUTO_RETURN_LOCK:
         entry = AUTO_RETURN.get(session_id)
     current = session_model(session_id).get("model") or {}
@@ -4439,7 +4479,7 @@ def _switch_to_routing_preferred(session_id, preferred):
     current_key = f"{current['providerID']}/{current['id']}"
     if not _current_managed(current_key):
         return None
-    for key in preferred:
+    for key in order:
         provider_id, _, model_id = key.partition("/")
         if (not model_selectable(key) or is_model_limited(provider_id, model_id)
                 or is_avoided(provider_id, model_id)):
