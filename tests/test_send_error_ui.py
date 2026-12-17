@@ -39,6 +39,8 @@ function usageRecord() {}
 function usageRecordServer() {}
 let statusText = "";
 function setStatus(t) { statusText = t; }
+function startBusyStatus(label, opts) { if (opts && opts.button && els[opts.button]) els[opts.button].textContent = label; }
+function stopBusyStatus() {}
 let failedWith = undefined;
 function fail(e) { failedWith = e; }
 let clearedDraft = 0;

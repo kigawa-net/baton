@@ -38,6 +38,8 @@ function usageRecord() {}
 function usageRecordServer() {}
 let statusText = "";
 function setStatus(t) { statusText = t; }
+function startBusyStatus(label, opts) { if (opts && opts.button && els[opts.button]) els[opts.button].textContent = label; }
+function stopBusyStatus() {}
 function fail(e) { throw new Error("unexpected fail: " + (e && e.message)); }
 function clearDraft() {}
 function renderAttachTags() {}

@@ -64,6 +64,8 @@ const statuses = [];
 globalThis.document = { createElement: (tag) => makeEl(tag) };
 globalThis.state = { current: { id: "ses_1" }, lastMessages: [] };
 globalThis.setStatus = (t) => { statuses.push(t); };
+globalThis.startBusyStatus = () => {};
+globalThis.stopBusyStatus = () => {};
 globalThis.fail = (e) => { statuses.push("fail:" + (e && e.message)); };
 globalThis.markQuestionAnswered = () => {};
 globalThis.loadMessages = async () => {};

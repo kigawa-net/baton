@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.354"
+VERSION = "0.10.355"
 HOME = Path.home()
 
 
@@ -11125,11 +11125,47 @@ const state = { sessions: [], allSessions: [], projects: [], backends: [], backe
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
+  // 明示的なステータスが来たら経過秒表示は役目を終える。
+  stopBusyStatus();
   const el = $("status");
   const next = text || "";
   // 同じ文言を入れ直すと読み上げが繰り返されるため、変わったときだけ書く。
   if (el.textContent !== next) el.textContent = next;
 }
+// --- busy status (shared, testable) ---
+// 上流が混むと送信・回答に2分以上待つことがある（本番ログで200秒級を確認）。
+// 固まって見えないため、経過秒を出す。次の setStatus で止まる。
+let busyStatusTimer = null;
+function stopBusyStatus() {
+  if (busyStatusTimer) {
+    clearTimeout(busyStatusTimer);
+    busyStatusTimer = null;
+  }
+}
+function busyStatusNote(sec) {
+  return sec >= 60
+    ? "（" + sec + "秒経過・上流が混み合っています）"
+    : "（" + sec + "秒経過）";
+}
+function startBusyStatus(label, opts) {
+  stopBusyStatus();
+  const button = opts && opts.button ? $(opts.button) : null;
+  const t0 = Date.now();
+  const tick = () => {
+    const sec = Math.floor((Date.now() - t0) / 1000);
+    if (button) {
+      button.textContent = (opts && opts.buttonLabel || label) + " " + sec + "秒";
+    }
+    // ステータス行は role=status（読み上げされるため、更新は5秒おき）。
+    if (sec === 0 || sec % 5 === 0) {
+      const el = $("status");
+      if (el) el.textContent = label + busyStatusNote(sec);
+    }
+    busyStatusTimer = setTimeout(tick, 1000);
+  };
+  tick();
+}
+// --- /busy status ---
 // 一覧側の操作（並び替え・既読・修復）の結果。スマホではチャット（送信欄）が
 // 隠れているため、サイドバーの一覧の下にも出す。しばらくすると自動で消す。
 // danger=true は接続エラー等（消えるまで残す）。
@@ -14534,7 +14570,7 @@ async function answerQuestion(callID, label, button, qindex) {
   };
   try {
     setBoxEnabled(false);
-    setStatus("回答中…");
+    startBusyStatus("回答中…");
     await api("/question/answer", {method: "POST", body: JSON.stringify({sessionID: state.current.id, callID, label})});
     setStatus("回答しました");
     markQuestionAnswered(callID, qindex);
@@ -15993,7 +16029,7 @@ async function send(quickText) {
   $("send").textContent = "送信中…";
   const advance = $("advance");
   if (advance) advance.disabled = true;
-  setStatus("送信中…");
+  startBusyStatus("送信中…", { button: "send", buttonLabel: "送信中…" });
   // 二重送信防止用の ID。失敗して入力欄に残った本文の送り直しは同じ ID になり、
   // サーバーは受理済みの送信に同じ応答を返す（二重にならない）。
   const pendingId = sendPendingId(quick);
@@ -16072,6 +16108,7 @@ async function send(quickText) {
     }
   } finally {
     state.sending = false;
+    stopBusyStatus();
     $("send").disabled = false;
     $("send").textContent = "送信 ↵";
     if (advance) advance.disabled = false;
