@@ -329,11 +329,19 @@ class ListMessagesOfflineTest(OfflineBase):
         self.assertTrue(out["offline"])
         self.assertTrue(out["messages"])
 
-    def test_waking_error_is_not_hidden(self):
+    def test_waking_with_cache_serves_cache(self):
+        error = baton.RelayError("起動中", 503, {"waking": True})
+        with mock.patch.object(baton, "oc_request", side_effect=error):
+            out = self.handler.list_messages({"sessionID": ["ses_a"], "limit": ["100"]})
+        self.assertTrue(out["offline"])
+        self.assertTrue(out["waking"])
+        self.assertTrue(out["messages"])
+
+    def test_waking_without_cache_is_not_hidden(self):
         error = baton.RelayError("起動中", 503, {"waking": True})
         with mock.patch.object(baton, "oc_request", side_effect=error):
             with self.assertRaises(baton.RelayError) as caught:
-                self.handler.list_messages({"sessionID": ["ses_a"], "limit": ["100"]})
+                self.handler.list_messages({"sessionID": ["ses_nocache"], "limit": ["100"]})
         self.assertTrue(caught.exception.extra.get("waking"))
 
     def test_cold_backend_without_cache_is_empty_but_offline(self):
