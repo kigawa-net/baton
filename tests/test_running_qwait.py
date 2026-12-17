@@ -50,8 +50,13 @@ console.log("runningqwait OK");
 
     def test_banner_suppressed_on_pending(self):
         # renderMessages と loadMessages が質問待ちで実行中バナーを出さないこと。
+        # （終了後の記録バーも同じガードの中で出す。質問待ちは質問を優先する）
         self.assertIn(
-            "if (state.current && isActiveNow(state.current) && !hasPendingQuestion(messages))",
+            "if (state.current && !hasPendingQuestion(messages)) {",
+            SOURCE,
+        )
+        self.assertIn(
+            "if (isActiveNow(state.current)) items.push({key: \"__running\", sig: \"run\", done: false});",
             SOURCE,
         )
         self.assertIn("const pendingNow = hasPendingQuestion(data.messages);", SOURCE)

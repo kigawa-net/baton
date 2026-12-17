@@ -219,13 +219,18 @@ class ListMessagesRunTest(unittest.TestCase):
         self.assertEqual(data["steps"][0]["output"], "hello")
 
     def test_run_is_null_when_idle(self):
-        # 終了済みでツールが running のまま残っていても詳細は出さない。
+        # 終了済みでツールが running のまま残っていても詳細（run）は出さない。
+        # ただし steps は実行後も残す。実行が終わっても裏側の動作を
+        # 確認できるようにするため（表示側で薄い記録バーに出す）。
         messages = [{"type": "assistant", "id": "m1",
-                     "content": [tool("bash", input={"command": "npm test"})]}]
+                     "content": [tool("bash", status="completed", executed=True,
+                                      input={"command": "npm test"},
+                                      output={"content": "3 passed"})]}]
         data = self.run_list(set(), messages)
         self.assertFalse(data["running"])
         self.assertIsNone(data["run"])
-        self.assertEqual(data["steps"], [])
+        self.assertEqual([s["name"] for s in data["steps"]], ["bash"])
+        self.assertEqual(data["steps"][0]["output"], "3 passed")
 
 
 class RunningDetailSourceTest(unittest.TestCase):
@@ -249,6 +254,15 @@ class RunningDetailSourceTest(unittest.TestCase):
         self.assertIn("out.className = \"dout\";", SOURCE)
         self.assertIn("out.textContent = step.output;", SOURCE)
         self.assertIn('"output": tool_output_summary(state),', SOURCE)
+
+    def test_last_run_bar_is_kept_after_finish(self):
+        # 実行が終わってもバーを薄く残し、裏側の動作を後から確認できる。
+        self.assertIn('items.push({key: "__running", sig: "last", done: true});', SOURCE)
+        self.assertIn('el.className = "running" + (done ? " done" : "");', SOURCE)
+        self.assertIn("直近の実行の記録", SOURCE)
+        # 停止ボタンは実行中だけ出す。記録表示では点滅を止めて薄くする。
+        self.assertIn("if (!done) {", SOURCE)
+        self.assertIn(".running.done .runtext::before { animation:none;", SOURCE)
 
     def test_limits_match_server(self):
         self.assertEqual(baton.RUN_STEPS_LIMIT, 12)
