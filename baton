@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.378"
+VERSION = "0.10.379"
 HOME = Path.home()
 
 
@@ -823,7 +823,7 @@ def _all_secret_requests(short):
 
 # 登録リクエストの pod 読み取りは kubectl exec（重い）。バッジは30秒おきに
 # 全バックエンドを見に行くため、TTL 内は同じ結果を使い回す（v0.10.354）。
-SECRET_REQ_CACHE_TTL = 30
+SECRET_REQ_CACHE_TTL = 60
 SECRET_REQ_CACHE = {}
 SECRET_REQ_CACHE_LOCK = threading.Lock()
 
@@ -22408,7 +22408,7 @@ $("text").addEventListener("keydown", (event) => {
   checkClientVersion();
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
   refreshSecretRequestBadge();
-  setInterval(() => { if (!document.hidden) refreshSecretRequestBadge(); }, 30000);
+  setInterval(() => { if (!document.hidden) refreshSecretRequestBadge(); }, 60000);
 })();
 </script>
 </body>
