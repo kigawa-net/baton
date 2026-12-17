@@ -177,6 +177,10 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `DELETE` | `/mcp/{name}` | MCPサーバーの削除 |
 | `POST` | `/mcp/{name}/connect` | MCPサーバーの接続（ランタイム＋有効化） |
 | `POST` | `/mcp/{name}/disconnect` | MCPサーバーの切断（ランタイム＋無効化） |
+| `GET` | `/git` | Git の識別情報の現在値（全体・ホスト・プロジェクト別） |
+| `PATCH` | `/git` | 全体の Git 識別情報を保存して全環境に反映（`name`, `email`） |
+| `POST` | `/git/project` | プロジェクト別の Git 識別情報（`directory`, `name`, `email`。両方空なら削除） |
+| `DELETE` | `/git/project?directory=` | プロジェクト別の Git 識別情報の削除 |
 | `GET` | `/secrets?backend=` | シークレットの一覧（値は返さない） |
 | `GET` | `/secrets/{name}?backend=` | シークレットの値の取得 |
 | `POST` | `/secrets` | シークレットの追加（`backend`, `name`, `value`） |
@@ -306,7 +310,7 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 
 ヘッダーの「⚙」から開きます。送信欄の下に表示されます。
 
-- host / port（変更は再起動後に反映）、既定ディレクトリ、API トークン（空のままなら変更しない）、認証メール、CORS、自動アップデート用リポジトリ・有効/無効・間隔
+- host / port（変更は再起動後に反映）、既定ディレクトリ、API トークン（空のままなら変更しない）、認証メール、CORS、自動アップデート用リポジトリ・有効/無効・間隔、Git のユーザー名・メール（v0.10.361）
 - 「保存」は再起動不要の項目を即時反映。「保存して再起動」は保存後にサーバーを再起動する。連打しても二重に実行しない（v0.10.312）
 - token の値は返さない（設定済みかだけ表示）
 - リポジトリが無い・`git pull` が失敗した場合はスキップしてログに残す（通常運転は続く）
@@ -345,6 +349,18 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - 新規追加・編集・削除・リネーム（編集時の名前変更）に対応。`local` は `command`（1行1引数）・`cwd`・`environment`（`KEY=VALUE`）、`remote` は `url`・`headers`（`KEY=VALUE`）を編集。`oauth` は保持のみ（OpenCode 側で設定）
 - 保存前に既存ファイルは `.bak` に退避。JSONC のコメントは除去されて JSON として保存される
 - API: `GET /mcp`、`POST /mcp`（`{name, config}`）、`PATCH /mcp/{name}`（`{config, newName}`）、`DELETE /mcp/{name}`、`POST /mcp/{name}/connect`、`POST /mcp/{name}/disconnect`
+
+### Git の識別情報（v0.10.361）
+
+コミットの `user.name` / `user.email` を設定画面から登録できる。`baton.json` の
+`git_name` / `git_email` が正で、保存時に main ホストの `~/.gitconfig` と各 pod に反映する。
+
+- **基本タブ**: 全体のユーザー名・メール。保存するとホストの `~/.gitconfig`（`git config --global`）と、すべての pod に反映する。実行中の pod には即座に書き、停止中の pod は次回起動時（seed＋bootstrap）に反映される
+- **pod 内の仕組み**: pod の `~/.gitconfig` は data PVC 側のファイル（`state/pods/<短名>/gitconfig`）への symlink にする（`_pod_bootstrap_command`）。旧式の bootstrap の pod も、起動直前の seed で command を今の式に揃えるので次の起動から効く
+- **プロジェクトタブ**: 各行の「Git」で、そのプロジェクト専用のユーザー名・メール（`~/.config/baton/git-projects.json`）。ホストのリポジトリの `.git/config` と、担当する pod 内のリポジトリ（workspace PVC）に書く。pod 起動時には `git-projects.tsv` が bootstrap で適用される（起動時に存在したリポジトリが対象。起動後に clone したものはもう一度「保存」する）
+- 値を空にすると項目を消す（全体は `~/.gitconfig` から、プロジェクトはリポジトリの `.git/config` から `--unset-all`）
+
+API: `GET /git`（現在値）、`PATCH /git`（`{"name", "email"}`・全体）、`POST /git/project`（`{"directory", "name", "email"}`。両方空なら削除）、`DELETE /git/project?directory=`
 
 ### パッケージ導入MCP（`mcp-package-install`）
 

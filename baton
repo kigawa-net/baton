@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.360"
+VERSION = "0.10.361"
 HOME = Path.home()
 
 
@@ -3183,15 +3183,30 @@ def _pod_bootstrap_command(short):
 
     pod は NFS を見ないので、config と state は data PVC（/data/opencode）に
     seed される。~/.config/opencode と ~/.local/state/opencode をそこへ向ける。
+    git の識別情報も seed に乗る: state 側の gitconfig を ~/.gitconfig へ繋ぎ、
+    git-projects.tsv（プロジェクト別の上書き）を起動時にリポジトリへ書く。
     """
     cfg = f"{POD_DATA_ROOT}/config"
     state = f"{POD_DATA_ROOT}/state"
+    pod_state = pod_state_dir(short)
     script = (
         "set -e; "
         "mkdir -p /home/kigawa/.config /home/kigawa/.local/state "
-        f"{cfg} {POD_DATA_ROOT}/opencode {pod_state_dir(short)}/opencode; "
+        f"{cfg} {POD_DATA_ROOT}/opencode {pod_state}/opencode; "
         + _link_step(cfg, "/home/kigawa/.config/opencode") + "; "
         + _link_step(state, "/home/kigawa/.local/state/opencode") + "; "
+        # git の全体設定（baton.json の git_name / git_email）。無ければ何もしない。
+        + f"if [ -s {pod_state}/gitconfig ]; then "
+        + f"ln -sfn {pod_state}/gitconfig /home/kigawa/.gitconfig || true; fi; "
+        # プロジェクト別の上書き。区切りは TAB（名前に空白を許す）。
+        + f"if [ -s {pod_state}/git-projects.tsv ]; then "
+        + "while IFS='\t' read -r d n e; do "
+        + "if [ -d \"$d\" ]; then "
+        + "if [ -n \"$n\" ]; then git -C \"$d\" config user.name \"$n\" "
+        + ">/dev/null 2>&1 || true; fi; "
+        + "if [ -n \"$e\" ]; then git -C \"$d\" config user.email \"$e\" "
+        + ">/dev/null 2>&1 || true; fi; "
+        + "fi; done < " + pod_state + "/git-projects.tsv; fi; "
         # seed に失敗しても opencode の shell ツールが動くよう、イメージ内の
         # ツール置き場（bin）を無ければつないでおく。
         + f"if [ ! -e {cfg}/bin ] && [ -e /opt/oc/bin/shellwrap ]; then "
@@ -3312,16 +3327,22 @@ def pod_seed(short, image=None, timeout=90):
     short = str(short or "")
     if not BACKEND_NAME_RE.match(short) or short == "main":
         raise RelayError(f"seed の対象外の pod です: {short}", 400)
+    warnings = []
     if image is None:
         deploy = kubectl_get("deploy", pod_full_of(short)) or {}
         containers = (((deploy.get("spec") or {}).get("template") or {})
                       .get("spec", {}) or {}).get("containers") or []
         if containers and isinstance(containers[0], dict):
             image = containers[0].get("image")
+    # git の識別情報を seed に乗せる前に最新化し、bootstrap（~/.gitconfig への
+    # symlink など）も現在の式に揃える。旧式の pod も次回起動から反映される。
+    boot_warning = ensure_pod_bootstrap(short)
+    if boot_warning:
+        warnings.append(boot_warning)
+    ensure_pod_git_seed(short)
     files = seed_config_files() + seed_state_files(short)
     tar_data = build_seed_tar(files)
     auth = seed_auth_file()
-    warnings = []
     name = pod_full_of(short) + "-seed"
     applied = False
     try:
@@ -9549,6 +9570,7 @@ def load_config():
 CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
     "auto_update", "update_interval_minutes", "repo", "default_model", "oidc",
+    "git_name", "git_email",
 )
 
 
@@ -9638,6 +9660,22 @@ def validate_config_update(body):
         if model:
             parse_model(model)  # 形式チェック（"provider/id"）
         data["default_model"] = model
+    if "git_name" in body:
+        name = body["git_name"]
+        if name is not None and not isinstance(name, str):
+            raise RelayError("git_name は文字列で指定してください。", 400)
+        name = (name or "").strip()
+        if len(name) > GIT_NAME_MAX:
+            raise RelayError(f"git_name が長すぎます（{GIT_NAME_MAX}文字まで）。", 400)
+        data["git_name"] = name
+    if "git_email" in body:
+        email = body["git_email"]
+        if email is not None and not isinstance(email, str):
+            raise RelayError("git_email は文字列で指定してください。", 400)
+        email = (email or "").strip()
+        if email and ("@" not in email or len(email) > GIT_EMAIL_MAX):
+            raise RelayError("git_email はメールアドレス形式で指定してください。", 400)
+        data["git_email"] = email
     if "oidc" in body:
         data["oidc"] = normalize_oidc_config(body.get("oidc"))
     if not data:
@@ -9657,6 +9695,442 @@ def request_email(headers):
     """oauth2-proxy が付ける認証済みメール。proxy モードでは X-Forwarded-Email になる。"""
     value = headers.get("X-Auth-Request-Email") or headers.get("X-Forwarded-Email") or ""
     return str(value).strip().lower()
+
+
+# ------------------------------------------------------- Git の識別情報（v0.10.361）
+# コミットの user.name / user.email。baton.json（git_name / git_email）が正で、
+# 保存時に main ホストの ~/.gitconfig と各 pod に反映する。
+# pod は NFS を見ないため、~/.gitconfig は data PVC 側のファイル（seed が書く
+# state/pods/<短名>/gitconfig）への symlink にする（_pod_bootstrap_command）。
+# プロジェクトごとの上書きは ~/.config/baton/git-projects.json に置き、ホストの
+# リポジトリと、担当 pod 内のリポジトリ（workspace PVC なので再起動でも残る）の
+# .git/config に書く。停止中の pod は起動時の bootstrap が git-projects.tsv を
+# 適用する（起動時に存在したリポジトリが対象。起動後に clone したものは再度保存）。
+GIT_PROJECTS_FILE = CONFIG_DIR / "git-projects.json"
+GIT_NAME_MAX = 200
+GIT_EMAIL_MAX = 320
+
+
+def git_config_ini(name, email):
+    """pod に渡す ~/.gitconfig の中身（user セクションだけの最小限）。空なら None。"""
+    lines = ["[user]"]
+    if name:
+        lines.append("\tname = " + str(name))
+    if email:
+        lines.append("\temail = " + str(email))
+    if len(lines) == 1:
+        return None
+    return "\n".join(lines) + "\n"
+
+
+def _run_git(args, cwd=None, timeout=15):
+    """ホスト側の git を動かす。成功は True、失敗（git 無しも含む）は False。"""
+    try:
+        proc = subprocess.run(["git", *args], cwd=cwd, timeout=timeout,
+                              capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def host_git_value(key):
+    """ホストの ~/.gitconfig の user.<key> の現在値。無ければ空文字。"""
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--global", "--get", "user." + str(key)],
+            timeout=15, capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def apply_host_git(name, email):
+    """main ホストの ~/.gitconfig に書く。空の値は項目を消す。戻り値は warnings。"""
+    warnings = []
+    for key, value in (("name", name), ("email", email)):
+        if value:
+            if not _run_git(["config", "--global", "user." + key, value]):
+                warnings.append(f"ホストの git config user.{key} を書けませんでした")
+        else:
+            # 未設定のときも失敗するだけで構わない（消すのが目的）。
+            _run_git(["config", "--global", "--unset-all", "user." + key])
+    return warnings
+
+
+def pod_gitconfig_file(short):
+    """main ホスト上の pod 用 ~/.gitconfig（seed で data PVC に渡す）。"""
+    return POD_PASSWORD_BASE / short / "gitconfig"
+
+
+def pod_git_projects_file(short):
+    """pod に渡すプロジェクト別設定（TSV。bootstrap が起動時に適用する）。"""
+    return POD_PASSWORD_BASE / short / "git-projects.tsv"
+
+
+def _write_pod_state_file(path, raw):
+    """pod state 用の小さなテキストファイルを安全に書く。raw が空なら消す。"""
+    try:
+        if not raw:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".tmp-{secrets.token_hex(4)}")
+        tmp.write_text(raw, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as error:
+        print(f"baton: {path} を書けません: {error}", file=sys.stderr)
+
+
+def write_pod_gitconfig(short, name, email):
+    """pod の gitconfig ファイルを最新化する（両方空なら消す）。"""
+    _write_pod_state_file(pod_gitconfig_file(short), git_config_ini(name, email))
+
+
+def git_projects_tsv(items):
+    """プロジェクト別設定を bootstrap が読める TSV にする（純粋関数）。空なら ""。
+
+    1 行は「directory<TAB>name<TAB>email」。name は空白を含められる（区切りは TAB）。
+    """
+    lines = []
+    for item in items:
+        fields = [str(item.get(key) or "") for key in ("directory", "name", "email")]
+        if not fields[0] or not (fields[1] or fields[2]):
+            continue
+        if any("\t" in field or "\n" in field for field in fields):
+            continue
+        lines.append("\t".join(fields))
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def write_pod_git_projects(short, items):
+    """pod の git-projects.tsv を最新化する（空なら消す）。"""
+    _write_pod_state_file(pod_git_projects_file(short), git_projects_tsv(items))
+
+
+def sync_pod_git_files(items=None):
+    """全 pod backend の git 関連ファイルを最新化する（次回起動の bootstrap 用）。"""
+    if items is None:
+        items = load_git_projects()
+    cfg = load_backends()
+    for short in (cfg["order"] if cfg else []):
+        if short == "main" or not BACKEND_NAME_RE.match(short):
+            continue
+        write_pod_git_projects(short, items)
+
+
+def _pod_exec_sh(short, script, timeout=30):
+    """実行中の pod で sh -c を動かす。失敗は RelayError。"""
+    return kubectl_run(["exec", "-i", "deploy/" + pod_full_of(short), "--",
+                        "sh", "-c", script], timeout=timeout)
+
+
+def apply_pod_git_global(short, name, email):
+    """pod に全体の git 識別情報を反映する。戻り値は warning 文か None。
+
+    実行中の pod には即座に書き、全 pod のファイルは次回起動の seed・bootstrap 用に
+    最新化しておく（~/.gitconfig は symlink なので起動のたびに効く）。
+    """
+    write_pod_gitconfig(short, name, email)
+    if not _pod_is_running(short):
+        return None
+    parts = ["git config --global user." + key + " " + shlex.quote(str(value))
+             for key, value in (("name", name), ("email", email)) if value]
+    parts += ["git config --global --unset-all user." + key + " 2>/dev/null || true"
+              for key, value in (("name", name), ("email", email)) if not value]
+    try:
+        _pod_exec_sh(short, "; ".join(parts) or "true")
+    except RelayError as error:
+        return f"pod {short} への反映に失敗（次回起動時に反映されます）: {error}"
+    return None
+
+
+def apply_git_everywhere(name, email):
+    """全体の git 識別情報を main ホストと全 pod に反映する。戻り値は warnings。"""
+    warnings = apply_host_git(name, email)
+    try:
+        rows = (pods_list().get("pods") or [])
+    except (RelayError, OSError, ValueError) as error:
+        warnings.append(f"pod の一覧を取れないため pod への反映を省きました: {error}")
+        return warnings
+    for row in rows:
+        short = str(row.get("short") or "")
+        if short == "main" or not BACKEND_NAME_RE.match(short):
+            continue
+        warning = apply_pod_git_global(short, name, email)
+        if warning:
+            warnings.append(warning)
+    return warnings
+
+
+def _git_repo_script(directory, name, email):
+    """リポジトリの .git/config に書く sh 断片（set -e 下でも失敗を通す）。"""
+    d = shlex.quote(str(directory))
+    parts = []
+    for key, value in (("name", name), ("email", email)):
+        if value:
+            parts.append("git -C " + d + " config user." + key + " "
+                         + shlex.quote(str(value)) + " 2>/dev/null || true")
+        else:
+            parts.append("git -C " + d + " config --unset-all user." + key
+                         + " 2>/dev/null || true")
+    return "; ".join(parts) or "true"
+
+
+def _set_host_repo_git(directory, name, email):
+    """ホスト側リポジトリの .git/config に書く（消すのは best-effort）。"""
+    ok = True
+    for key, value in (("name", name), ("email", email)):
+        if value:
+            ok = _run_git(["config", "user." + key, value], cwd=directory) and ok
+        else:
+            _run_git(["config", "--unset-all", "user." + key], cwd=directory)
+    return ok
+
+
+def load_git_projects():
+    """プロジェクト別の git 識別情報の一覧（directory 順）。無ければ []。"""
+    try:
+        raw = GIT_PROJECTS_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise RelayError(f"git-projects.json を読めません: {error}", 500)
+    return normalize_git_projects(raw)
+
+
+def normalize_git_projects(raw):
+    """git-projects.json のテキストを正規化する（純粋関数）。"""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    items = data.get("projects") if isinstance(data, dict) else data
+    out = []
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            directory = _normalize_backend_dir(item.get("directory"))
+        except RelayError:
+            continue
+        if not directory or directory == "/":
+            continue
+        out.append({"directory": directory,
+                    "name": str(item.get("name") or "").strip()[:GIT_NAME_MAX],
+                    "email": str(item.get("email") or "").strip()[:GIT_EMAIL_MAX]})
+    out.sort(key=lambda item: item["directory"])
+    return out
+
+
+def save_git_projects(items):
+    """プロジェクト別設定を保存する。"""
+    GIT_PROJECTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"projects": list(items)}
+    tmp = GIT_PROJECTS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, GIT_PROJECTS_FILE)
+
+
+def validate_git_project_body(body):
+    """プロジェクト別設定の入力を検証する（directory は実在を問わない絶対パス）。"""
+    if not isinstance(body, dict):
+        raise RelayError("JSON オブジェクトで指定してください。", 400)
+    try:
+        directory = _normalize_backend_dir(body.get("directory"))
+    except RelayError:
+        raise RelayError("directory はプロジェクトの絶対パスで指定してください。", 400)
+    if not directory or directory == "/":
+        raise RelayError("directory はプロジェクトの絶対パスで指定してください。", 400)
+    name = str(body.get("name") or "").strip()
+    email = str(body.get("email") or "").strip()
+    if len(name) > GIT_NAME_MAX:
+        raise RelayError(f"name が長すぎます（{GIT_NAME_MAX}文字まで）。", 400)
+    if email and ("@" not in email or len(email) > GIT_EMAIL_MAX):
+        raise RelayError("email はメールアドレス形式で指定してください。", 400)
+    return {"directory": directory, "name": name, "email": email}
+
+
+def pod_matches_directory(short, directory):
+    """その backend（pod）がプロジェクトのディレクトリを担うか（最長一致の要領）。"""
+    cfg = load_backends()
+    if not cfg:
+        return False
+    entry = cfg["backends"].get(short)
+    if not entry:
+        return False
+    target = _normalize_backend_dir(directory)
+    for d in entry.get("directories") or []:
+        try:
+            norm = _normalize_backend_dir(d)
+        except RelayError:
+            continue
+        if norm and (target == norm or target.startswith(norm + "/")):
+            return True
+    return False
+
+
+def apply_git_project_entry(entry, items):
+    """1件のプロジェクト別設定をホストと pod に反映する。戻り値は warnings。
+
+    pod 内のリポジトリは workspace PVC なので、実行中に書けば再起動でも残る。
+    停止中の pod は次回起動の bootstrap が tsv を適用するので、ここでは触らない。
+    """
+    directory = entry["directory"]
+    name = entry["name"]
+    email = entry["email"]
+    warnings = []
+    if Path(directory).is_dir() and not _set_host_repo_git(directory, name, email):
+        warnings.append(f"{directory} の .git/config を書けませんでした")
+    try:
+        rows = (pods_list().get("pods") or [])
+    except (RelayError, OSError, ValueError):
+        rows = []
+    script = _git_repo_script(directory, name, email)
+    for row in rows:
+        short = str(row.get("short") or "")
+        if short == "main" or not BACKEND_NAME_RE.match(short):
+            continue
+        if not pod_matches_directory(short, directory):
+            continue
+        if not row.get("running"):
+            continue
+        try:
+            _pod_exec_sh(short, script)
+        except RelayError as error:
+            warnings.append(f"pod {short} への反映に失敗: {error}")
+    return warnings
+
+
+def upsert_git_project(body):
+    """プロジェクト別の git 識別情報を保存して反映する。
+
+    name と email が両方空なら、その設定を消す（リポジトリ側の値も消す）。
+    """
+    entry = validate_git_project_body(body)
+    items = load_git_projects()
+    exists = any(item["directory"] == entry["directory"] for item in items)
+    if not entry["name"] and not entry["email"]:
+        if not exists:
+            raise RelayError(f"設定がありません: {entry['directory']}", 404)
+        items = [item for item in items if item["directory"] != entry["directory"]]
+        save_git_projects(items)
+        warnings = apply_git_project_entry(
+            {"directory": entry["directory"], "name": "", "email": ""}, items)
+        sync_pod_git_files(items)
+        return {"ok": True, "removed": True, "projects": items,
+                **({"warnings": warnings} if warnings else {})}
+    if exists:
+        items = [entry if item["directory"] == entry["directory"] else item
+                 for item in items]
+    else:
+        items.append(entry)
+        items.sort(key=lambda item: item["directory"])
+    save_git_projects(items)
+    warnings = apply_git_project_entry(entry, items)
+    sync_pod_git_files(items)
+    return {"ok": True, "projects": items,
+            **({"warnings": warnings} if warnings else {})}
+
+
+def delete_git_project(directory):
+    """プロジェクト別設定を消す。リポジトリ側の値も消す（best-effort）。"""
+    try:
+        directory = _normalize_backend_dir(directory)
+    except RelayError:
+        raise RelayError("directory はプロジェクトの絶対パスで指定してください。", 400)
+    if not directory:
+        raise RelayError("directory を指定してください。", 400)
+    items = load_git_projects()
+    if not any(item["directory"] == directory for item in items):
+        raise RelayError(f"設定がありません: {directory}", 404)
+    items = [item for item in items if item["directory"] != directory]
+    save_git_projects(items)
+    warnings = apply_git_project_entry(
+        {"directory": directory, "name": "", "email": ""}, items)
+    sync_pod_git_files(items)
+    return {"ok": True, "projects": items,
+            **({"warnings": warnings} if warnings else {})}
+
+
+def git_status():
+    """設定画面用の現在値（baton.json の値とホストの ~/.gitconfig の実値）。"""
+    config = load_config()
+    config = config if isinstance(config, dict) else {}
+    return {
+        "global": {"name": str(config.get("git_name") or ""),
+                   "email": str(config.get("git_email") or "")},
+        "host": {"name": host_git_value("name"), "email": host_git_value("email")},
+        "projects": load_git_projects(),
+    }
+
+
+def update_git_global(body):
+    """git_name / git_email（name / email も可）を保存し、全環境へ反映する。"""
+    body = body or {}
+    payload = {}
+    if "name" in body or "git_name" in body:
+        payload["git_name"] = body.get("name", body.get("git_name"))
+    if "email" in body or "git_email" in body:
+        payload["git_email"] = body.get("email", body.get("git_email"))
+    updates = validate_config_update(payload)
+    current = load_config()
+    merged = dict(current if isinstance(current, dict) else {})
+    merged.update(updates)
+    save_config_file(merged)
+    name = str(merged.get("git_name") or "")
+    email = str(merged.get("git_email") or "")
+    warnings = apply_git_everywhere(name, email)
+    return {"ok": True, "global": {"name": name, "email": email},
+            **({"warnings": warnings} if warnings else {})}
+
+
+def ensure_pod_git_seed(short):
+    """起動直前の seed 用に、pod の git 関連ファイルを最新化する。
+
+    pod_seed が seed_state_files を集める前に呼ぶ。baton.json や
+    git-projects.json が新しくなっていても、次の起動から確実に効く。
+    """
+    config = load_config()
+    config = config if isinstance(config, dict) else {}
+    write_pod_gitconfig(short, str(config.get("git_name") or ""),
+                        str(config.get("git_email") or ""))
+    write_pod_git_projects(short, load_git_projects())
+
+
+def ensure_pod_bootstrap(short):
+    """既存 pod の bootstrap を現在の式に揃える（seed の起動直前に 1 回）。
+
+    古い baton が焼いた command のままだと ~/.gitconfig への symlink が作られない
+    ため、replicas=0 で動かせる seed のタイミングで差し替える。戻り値は warning 文。
+    """
+    full = pod_full_of(short)
+    deploy = kubectl_get("deploy", full)
+    if deploy is None:
+        return None
+    try:
+        containers = (((deploy.get("spec") or {}).get("template") or {})
+                      .get("spec", {}) or {}).get("containers") or []
+        if not containers or not isinstance(containers[0], dict):
+            return None
+        wanted = _pod_bootstrap_command(short)
+        if list(containers[0].get("command") or []) == list(wanted):
+            return None
+        name = containers[0].get("name")
+        if not name:
+            return None
+        # 全体の再適用は避け、command だけの差分 apply（Strategic Merge で部分更新）。
+        kubectl_apply({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": full, "namespace": PODS_NAMESPACE},
+            "spec": {"template": {"spec": {"containers": [
+                {"name": name, "command": wanted}]}}},
+        })
+    except RelayError as error:
+        return f"bootstrap を更新できません（gitconfig の自動反映は旧式のまま）: {error}"
+    except (KeyError, TypeError) as error:
+        return f"bootstrap を更新できません: {error}"
+    return None
 
 
 # ---------------------------------------------------------------------- OIDC
@@ -10851,6 +11325,12 @@ INDEX_HTML = r"""<!doctype html>
         <input id="cfg-directory" placeholder="/home/kigawa/dev">
         <label>既定モデル（新規セッション用。例: opencode/claude-sonnet。空ならOpenCode既定）</label>
         <input id="cfg-model" placeholder="例: opencode/claude-sonnet">
+        <h4>Git（コミットの識別情報。サーバーと各 pod の ~/.gitconfig に反映）</h4>
+        <label>ユーザー名（user.name）</label>
+        <input id="cfg-git-name" placeholder="例: Kigawa Taro">
+        <label>メール（user.email）</label>
+        <input id="cfg-git-email" type="email" placeholder="例: you@example.com">
+        <div class="muted">プロジェクトごとに変えたいときは「プロジェクト」タブの各行の「Git」から。</div>
         <h4>自動アップデート</h4>
         <label>リポジトリ</label>
         <input id="cfg-repo" placeholder="/home/kigawa/dev/kigawa-net/baton">
@@ -15491,6 +15971,96 @@ function projectPanelStatus(text) {
   const el = $("cfg-projects-status");
   if (el) el.textContent = text || "";
 }
+// --- プロジェクトごとの Git 識別情報（v0.10.361） ---
+let gitProjectsCache = [];
+async function refreshGitProjects() {
+  try {
+    const data = await api("/git");
+    gitProjectsCache = Array.isArray(data.projects) ? data.projects : [];
+  } catch (error) {
+    gitProjectsCache = [];
+  }
+  return gitProjectsCache;
+}
+function projectGitEntry(directory) {
+  return (gitProjectsCache || []).find((p) => p.directory === directory) || null;
+}
+function toggleProjectGitEditor(btn, directory) {
+  projectPanelStatus("");
+  const line = btn.closest(".prow");
+  if (!line) return;
+  const open = line.nextElementSibling;
+  if (open && open.classList.contains("pgiteditor")) {
+    open.remove();
+    return;
+  }
+  document.querySelectorAll(".pgiteditor").forEach((el) => el.remove());
+  const entry = projectGitEntry(directory);
+  const box = document.createElement("div");
+  box.className = "pgiteditor";
+  const note = document.createElement("div");
+  note.className = "muted";
+  note.textContent = "このプロジェクトのコミット識別情報。リポジトリの .git/config と、担当する pod に反映します（空欄は基本設定に従う）。";
+  box.append(note);
+  const mk = (label, value, placeholder, type) => {
+    const lab = document.createElement("label");
+    lab.textContent = label;
+    const input = document.createElement("input");
+    input.value = value || "";
+    input.placeholder = placeholder || "";
+    if (type) input.type = type;
+    lab.append(input);
+    box.append(lab);
+    return input;
+  };
+  const nameIn = mk("ユーザー名（user.name）", entry && entry.name, "基本設定に従う");
+  const emailIn = mk("メール（user.email）", entry && entry.email, "基本設定に従う", "email");
+  const row = document.createElement("div");
+  row.className = "schedrow";
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "secondary";
+  save.textContent = entry ? "保存" : "追加";
+  save.onclick = async () => {
+    save.disabled = true;
+    projectPanelStatus("保存中…");
+    try {
+      const data = await api("/git/project", {method: "POST", body: JSON.stringify({
+        directory, name: nameIn.value.trim(), email: emailIn.value.trim()})});
+      gitProjectsCache = Array.isArray(data.projects) ? data.projects : [];
+      projectPanelStatus(Array.isArray(data.warnings) && data.warnings.length
+        ? "保存しました（一部反映に失敗: " + data.warnings[0] + "）" : "保存しました");
+      renderProjectsPanel();
+    } catch (error) {
+      projectPanelStatus("失敗: " + error.message);
+    } finally {
+      save.disabled = false;
+    }
+  };
+  const del = document.createElement("button");
+  del.type = "button";
+  del.className = "secondary";
+  del.textContent = "削除";
+  del.hidden = !entry;
+  del.onclick = async () => {
+    del.disabled = true;
+    projectPanelStatus("削除中…");
+    try {
+      const data = await api("/git/project?directory=" + encodeURIComponent(directory),
+        {method: "DELETE"});
+      gitProjectsCache = Array.isArray(data.projects) ? data.projects : [];
+      projectPanelStatus("削除しました");
+      renderProjectsPanel();
+    } catch (error) {
+      projectPanelStatus("失敗: " + error.message);
+    } finally {
+      del.disabled = false;
+    }
+  };
+  row.append(save, del);
+  box.append(row);
+  line.after(box);
+}
 // --- backend helpers (shared, testable) ---
 function backendForDirectory(dir, backends, defaultName) {
   const target = (dir || "").replace(/\/+$/, "") || "/";
@@ -15534,6 +16104,7 @@ async function loadProjectsPanel() {
     await loadProjects();
     await loadSessions(true);
     await refreshBackends();
+    await refreshGitProjects();
     renderProjectsPanel();
     syncPanelBackendOptions();
   } catch (error) {
@@ -15585,6 +16156,17 @@ function renderProjectsPanel() {
     sel.dataset.directory = row.directory;
     backendRow.append(sel);
     meta.append(backendRow);
+    const gitRow = document.createElement("div");
+    gitRow.className = "pbackend";
+    const gitBtn = document.createElement("button");
+    gitBtn.type = "button";
+    gitBtn.className = "secondary";
+    gitBtn.textContent = "Git";
+    gitBtn.title = "このプロジェクトの Git 識別情報（user.name / user.email）"
+      + (projectGitEntry(row.directory) ? "・設定済み" : "");
+    gitBtn.onclick = () => toggleProjectGitEditor(gitBtn, row.directory);
+    gitRow.append(gitBtn);
+    meta.append(gitRow);
     const move = document.createElement("div");
     move.className = "pmove";
     const up = document.createElement("button");
@@ -16826,6 +17408,7 @@ function savedConfigTab() {
   return "basic";
 }
 let cfgOidcWasSet = false;
+let cfgGitLoaded = {name: "", email: ""};
 async function loadConfigBasic() {
   try {
     configStatus("読み込み中…");
@@ -16852,6 +17435,9 @@ async function loadConfigBasic() {
     $("cfg-cors").value = (config.cors || []).join(", ");
     $("cfg-repo").value = config.repo || "";
     $("cfg-model").value = config.default_model || "";
+    $("cfg-git-name").value = config.git_name || "";
+    $("cfg-git-email").value = config.git_email || "";
+    cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
     $("cfg-auto").checked = !!config.auto_update;
     $("cfg-interval").value = config.update_interval_minutes || "";
     try {
@@ -17935,6 +18521,11 @@ function collectConfig(restart) {
   if ($("cfg-cors").value.trim()) body.cors = $("cfg-cors").value.trim();
   put("repo", $("cfg-repo").value.trim());
   body["default_model"] = $("cfg-model").value.trim();
+  // Git の識別情報は変わったときだけ送る（保存のたびに pod へ書きに行かない）。
+  const gitName = $("cfg-git-name").value.trim();
+  const gitEmail = $("cfg-git-email").value.trim();
+  if (gitName !== cfgGitLoaded.name) body.git_name = gitName;
+  if (gitEmail !== cfgGitLoaded.email) body.git_email = gitEmail;
   body.auto_update = $("cfg-auto").checked;
   if ($("cfg-interval").value.trim()) body.update_interval_minutes = $("cfg-interval").value.trim();
   return {body, restart};
@@ -17954,10 +18545,19 @@ async function saveConfig(restart) {
     configStatus("保存中…");
     const data = await api("/config", {method: "PATCH", body: JSON.stringify(body)});
     $("cfg-token").value = "";
+    if ("git_name" in body || "git_email" in body) {
+      cfgGitLoaded = {
+        name: "git_name" in body ? body.git_name : cfgGitLoaded.name,
+        email: "git_email" in body ? body.git_email : cfgGitLoaded.email,
+      };
+    }
+    const gitWarn = Array.isArray(data.gitWarnings) ? data.gitWarnings : [];
     if (data.needsRestart && !restart) {
-      configStatus("保存しました。host/port の変更は再起動後に反映されます");
+      configStatus("保存しました。host/port の変更は再起動後に反映されます"
+        + (gitWarn.length ? "（Git の pod への反映に一部失敗: " + gitWarn[0] + "）" : ""));
     } else {
-      configStatus("保存しました");
+      configStatus("保存しました"
+        + (gitWarn.length ? "（Git の pod への反映に一部失敗: " + gitWarn[0] + "）" : ""));
     }
     if (restart) await restartServer();
     else await loadHealth();
@@ -22097,6 +22697,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/models/config":
                 self.send_payload(200, {"config": load_models_file()})
                 return
+            if path == "/git":
+                self.send_payload(200, git_status())
+                return
             if path == "/accounts":
                 self.send_payload(200, list_accounts())
                 return
@@ -22385,6 +22988,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/mcp":
                 self.send_payload(200, create_mcp(body or {}))
                 return
+            if path == "/git/project":
+                self.send_payload(200, upsert_git_project(body or {}))
+                return
             if path == "/backends":
                 payload = create_backend_entry(body or {})
                 self.send_payload(200, {"ok": True, "backends": payload,
@@ -22465,6 +23071,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/config":
                 self.send_payload(200, self.update_config(self.read_body()))
                 return
+            if path == "/git":
+                self.send_payload(200, update_git_global(self.read_body()))
+                return
             if path == "/models/config":
                 self.send_payload(200, update_models_config(self.read_body()))
                 return
@@ -22516,6 +23125,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, {"ok": True, "total": 0})
                 return
             parts = path.strip("/").split("/")
+            if len(parts) == 2 and parts[0] == "git" and parts[1] == "project":
+                self.send_payload(200, delete_git_project(
+                    (query.get("directory") or [""])[0]))
+                return
             if len(parts) == 2 and parts[0] == "accounts":
                 self.send_payload(200, delete_account(parts[1]))
                 return
@@ -23150,7 +23763,13 @@ class Handler(BaseHTTPRequestHandler):
             UPDATE_STATE["repo"] = str(data["repo"])
         if "host" in data or "port" in data:
             needs_restart = True
-        return {"config": sanitize_config(merged), "needsRestart": needs_restart}
+        git_warnings = []
+        if "git_name" in data or "git_email" in data:
+            # 保存できたらホストと各 pod へも反映する（ベストエフォート）。
+            git_warnings = apply_git_everywhere(
+                str(merged.get("git_name") or ""), str(merged.get("git_email") or ""))
+        return {"config": sanitize_config(merged), "needsRestart": needs_restart,
+                **({"gitWarnings": git_warnings} if git_warnings else {})}
 
     def run_schedule(self, sched_id):
         if not SCHED_ID_RE.match(sched_id):
