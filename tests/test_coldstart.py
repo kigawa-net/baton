@@ -4,6 +4,7 @@ import importlib.util
 import json
 import pathlib
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -334,6 +335,66 @@ class BusyGuardTest(ColdBase):
         baton.terminal_session_note("x", -1)  # マイナスにはしない
         self.assertEqual(baton.terminal_sessions_open("x"), 0)
         self.assertEqual(baton.terminal_sessions_open(""), 0)  # main は常に 0
+
+
+class StuckRunTest(ColdBase):
+    """/active に固まった run が残っていても、すべて長時間無進捗なら止められる。
+
+    固まった run（完了も中断も書かれない）が /active に残り続けると pod を
+    止められず「数時間実行したまま」になる。進捗が古い実行だけなら固まった
+    run 扱いにする。分からないものが混ざったら従来どおり止めない。
+    """
+
+    def _fake(self, active, sessions):
+        def fake(conn, method, path, body=None, timeout=1):
+            if path == "/api/session/active":
+                return {"data": active}
+            for sid, times in sessions.items():
+                if path == "/api/session/" + sid:
+                    return {"data": {"id": sid, "time": times}}
+            raise baton.RelayError("not found", 404)
+        return fake
+
+    def test_all_stuck_allows_stop(self):
+        now_ms = int(time.time() * 1000)
+        old = now_ms - (baton.COLDSTART_STUCK_SECONDS + 600) * 1000
+        fake = self._fake({"ses_a": {"type": "running"}},
+                          {"ses_a": {"busy": old, "updated": old}})
+        with mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertFalse(baton.coldstart_busy("b"))
+
+    def test_fresh_run_keeps_alive(self):
+        now_ms = int(time.time() * 1000)
+        fresh = now_ms - 60_000
+        fake = self._fake({"ses_a": {"type": "running"}},
+                          {"ses_a": {"busy": fresh, "updated": fresh}})
+        with mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertTrue(baton.coldstart_busy("b"))
+
+    def test_unknown_session_keeps_alive(self):
+        fake = self._fake({"ses_a": {"type": "running"}}, {})
+        with mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertTrue(baton.coldstart_busy("b"))
+
+    def test_mixed_keeps_alive(self):
+        now_ms = int(time.time() * 1000)
+        old = now_ms - (baton.COLDSTART_STUCK_SECONDS + 600) * 1000
+        fake = self._fake(
+            {"ses_a": {"type": "running"}, "ses_b": {"type": "running"}},
+            {"ses_a": {"busy": old, "updated": old},
+             "ses_b": {"busy": now_ms - 60_000, "updated": now_ms - 60_000}})
+        with mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertTrue(baton.coldstart_busy("b"))
+
+    def test_idle_written_stuck_allows_stop(self):
+        # 完了記録のあるセッションでも /active に残り続けることがあり、
+        # 進捗が古ければ固まった run として扱う。
+        now_ms = int(time.time() * 1000)
+        old = now_ms - (baton.COLDSTART_STUCK_SECONDS + 600) * 1000
+        fake = self._fake({"ses_a": {"type": "running"}},
+                          {"ses_a": {"busy": old, "idle": old + 1000, "updated": old}})
+        with mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertFalse(baton.coldstart_busy("b"))
 
 
 class PendingQuestionTest(ColdBase):
