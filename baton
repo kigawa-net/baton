@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.353"
+VERSION = "0.10.354"
 HOME = Path.home()
 
 
@@ -741,6 +741,7 @@ def approve_secret_request(name, body):
     _write_secret_file(path, body.get("value"))
     _write_secret_requests(short, [item for item in items if item["name"] != key])
     _push_secret_requests_pod(short)
+    secret_req_cache_invalidate(short)
     # 依頼元の pod が読めるよう、値も pod に反映する。
     warning = secret_sync_pod(short, key, body.get("value"))
     return {"ok": True, "backend": short, "name": key,
@@ -758,6 +759,7 @@ def delete_secret_request(name, backend=None):
         raise RelayError(f"登録リクエストがありません: {key}", 404)
     _write_secret_requests(short, kept)
     _push_secret_requests_pod(short)
+    secret_req_cache_invalidate(short)
     return {"ok": True, "backend": short, "name": key}
 
 
@@ -818,17 +820,41 @@ def _all_secret_requests(short):
     return items
 
 
+# 登録リクエストの pod 読み取りは kubectl exec（重い）。バッジは30秒おきに
+# 全バックエンドを見に行くため、TTL 内は同じ結果を使い回す（v0.10.354）。
+SECRET_REQ_CACHE_TTL = 30
+SECRET_REQ_CACHE = {}
+SECRET_REQ_CACHE_LOCK = threading.Lock()
+
+
+def secret_req_cache_invalidate(short=None):
+    """承認・却下など pod の内容を変えた操作の後に呼ぶ。"""
+    with SECRET_REQ_CACHE_LOCK:
+        if short is None:
+            SECRET_REQ_CACHE.clear()
+        else:
+            SECRET_REQ_CACHE.pop(short, None)
+
+
 def secret_requests_from_pod(short):
     """実行中の pod が書いた登録リクエストを取りに行く（pod は NFS を見ない）。"""
     if not _pod_is_running(short):
         return []
+    now = time.time()
+    with SECRET_REQ_CACHE_LOCK:
+        entry = SECRET_REQ_CACHE.get(short)
+        if entry and now - entry["at"] < SECRET_REQ_CACHE_TTL:
+            return entry["items"]
     path = pod_state_dir(short) + "/secret-requests.json"
     try:
         raw = kubectl_run(["exec", "deploy/" + pod_full_of(short), "--",
                            "cat", path], timeout=15)
     except RelayError:
         return []
-    return _parse_secret_requests(raw)
+    items = _parse_secret_requests(raw)
+    with SECRET_REQ_CACHE_LOCK:
+        SECRET_REQ_CACHE[short] = {"at": time.time(), "items": items}
+    return items
 
 
 def _push_secret_requests_pod(short):
