@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.368"
+VERSION = "0.10.369"
 HOME = Path.home()
 
 
@@ -5254,6 +5254,36 @@ def session_inbox(session_id):
     return {"sessionID": session_id, "inbox": items}
 
 
+_INBOX_CACHE_TTL = 2.0  # 秒。tail ポーリングの件数表示用。開封・取消しの画面は素通りのまま
+_INBOX_CACHE = {}
+_INBOX_CACHE_MAX = 64
+
+
+def inbox_cache_invalidate(session_id=None):
+    if session_id is None:
+        _INBOX_CACHE.clear()
+    else:
+        _INBOX_CACHE.pop(session_id, None)
+
+
+def session_inbox_cached(session_id):
+    """tail ポーリング用の送信待ち一覧（2秒 TTL）。
+
+    送信待ちを開く・取り消す画面は session_inbox を直接使い、取消し直後に
+    古い一覧を見ない。この関数は会話表示の件数（sig）だけに使う。
+    テストが oc_request を差し替えたときは素通りする（active 側と同じ）。"""
+    now = time.time()
+    entry = _INBOX_CACHE.get(session_id)
+    if (entry and entry["fn"] is oc_request
+            and now - entry["at"] < _INBOX_CACHE_TTL):
+        return entry["data"]
+    data = session_inbox(session_id)
+    if len(_INBOX_CACHE) >= _INBOX_CACHE_MAX:
+        _INBOX_CACHE.clear()
+    _INBOX_CACHE[session_id] = {"at": now, "fn": oc_request, "data": data}
+    return data
+
+
 def delete_inbox_item(session_id, item_id):
     """送信待ちを1件取り消す。"""
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
@@ -6152,19 +6182,41 @@ def running_tool_info(messages):
     return latest
 
 
+_ACTIVE_CACHE_TTL = 2.0  # 秒。tail ポーリング(3秒)より短いので古さは表示に見えない
+_ACTIVE_CACHE = {"at": 0.0, "fn": None, "ids": frozenset()}
+
+
+def active_cache_invalidate():
+    _ACTIVE_CACHE["at"] = 0.0
+    _ACTIVE_CACHE["ids"] = frozenset()
+
+
 def active_session_ids():
     """OpenCode が実行中としているセッション ID の集合。
 
     実行中かどうかは OpenCode の /active を正とする。中断・失敗した run は
-    ツールが running のまま残ることがあり、メッセージだけでは判定できない。"""
+    ツールが running のまま残ることがあり、メッセージだけでは判定できない。
+
+    会話の一覧・表示のたびに上流へ問うと、tail ポーリングのたびに /active が
+    飛ぶ。上流が停滞すると message(30秒)＋active(10秒)＋inbox(15秒) の直列待ち
+    になり、アクセスログの 50.1秒 固まりの正体になった。2秒の TTL で間引き、
+    失敗時は覚えずに直近の値を返す。テストが oc_request を差し替えたときは
+    関数が変わるのでキャッシュを使わず素通りする（本番は同一関数で効く）。"""
+    fn = oc_request
+    now = time.time()
+    if _ACTIVE_CACHE["fn"] is fn and now - _ACTIVE_CACHE["at"] < _ACTIVE_CACHE_TTL:
+        return _ACTIVE_CACHE["ids"]
     try:
-        data = oc_request("GET", "/api/session/active", timeout=10) or {}
+        data = fn("GET", "/api/session/active", timeout=10) or {}
     except RelayError:
-        return set()
+        # 失敗はキャッシュしない（次の呼び出しが再試行する）。直近の値があればそれを使う。
+        return _ACTIVE_CACHE["ids"]
     active = data.get("data") if isinstance(data, dict) else None
     if not isinstance(active, dict):
-        return set()
-    return {str(key) for key in active}
+        return _ACTIVE_CACHE["ids"]
+    ids = frozenset(str(key) for key in active)
+    _ACTIVE_CACHE.update(at=now, fn=fn, ids=ids)
+    return ids
 
 
 def message_time(message):
@@ -23975,7 +24027,7 @@ class Handler(BaseHTTPRequestHandler):
         # 取り残しで終了済みが実行中のままになる。/active を正とする。
         running = session_id in active_session_ids()
         try:
-            inbox = session_inbox(session_id)["inbox"]
+            inbox = session_inbox_cached(session_id)["inbox"]
             inbox_count = len(inbox)
         except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
             inbox_count = None
