@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.380"
+VERSION = "0.10.381"
 HOME = Path.home()
 
 
@@ -24334,6 +24334,7 @@ class Handler(BaseHTTPRequestHandler):
         limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
         offline = False
+        waking_now = False
         cached_at = None
         try:
             if tail:
@@ -24358,13 +24359,16 @@ class Handler(BaseHTTPRequestHandler):
             stopping = (getattr(error, "status", 0) == 503
                         and not waking
                         and coldstart_is_target(backend))
-            # 起動待ちは従来どおり返して、UI に再試行させる（起動中表示を壊さない）。
-            if waking or (entry is None and not stopping):
+            # 保存した会話があれば、起動待ちでも見せる（起動できない・遅いときに
+            # 画面が 503 で空になるのを避ける）。保存が無い会話だけは起動待ちを
+            # そのまま返して、UI に再試行させる（起動中表示を壊さない）。
+            if entry is None and (waking or not stopping):
                 raise
             # まだ保存していない会話は、空のまま「停止中」と伝える（怒らない）。
             messages = list(entry["messages"]) if entry else []
             cached_at = (entry or {}).get("at") or 0
             offline = True
+            waking_now = bool(waking)
         seen = set()
         unique = []
         for m in messages:
@@ -24468,6 +24472,8 @@ class Handler(BaseHTTPRequestHandler):
         if offline:
             # pod が止まっているので、保存してある内容を返している。
             payload.update({"offline": True, "cachedAt": cached_at})
+            if waking_now:
+                payload["waking"] = True
             return payload, None
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         pack = {
