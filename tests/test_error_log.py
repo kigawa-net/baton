@@ -77,7 +77,9 @@ class OcRequestIncompleteReadTest(unittest.TestCase):
 class ErrorLogWiringTest(unittest.TestCase):
     def test_send_error_json_logs_5xx(self):
         # access log の「500」だけだと原因が消えるので、journal に1行サマリを出す。
-        self.assertIn("if status >= 500:", SOURCE)
+        # ただしクライアント中断（BrokenPipe 等）はアプリ障害ではないので除く。
+        self.assertIn("if status >= 500 and not isinstance(error, "
+                      "(BrokenPipeError, ConnectionResetError)):", SOURCE)
         self.assertIn("error_log_line(self.command, self.path, error)", SOURCE)
 
     def test_catch_sites(self):

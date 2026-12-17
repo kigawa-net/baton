@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.372"
+VERSION = "0.10.373"
 HOME = Path.home()
 
 
@@ -7230,6 +7230,51 @@ def list_models(all_models=False):
 
 _MODELS_LAST_GOOD = {}
 MODELS_REQUEST_TIMEOUT = 10
+_MODELS_FILE = STATE_DIR / "models-last-good.json"
+_MODELS_SAVE_AT = 0.0
+_MODELS_SAVE_LOCK = threading.Lock()
+
+
+def _models_save_disk():
+    """直近の成功一覧をファイルへ（再起動後も stale 応答の種にする）。60秒の間引き。
+
+    テストは ROUTING_PERSIST=False で実ファイルに書かない（routing と同じ）。"""
+    global _MODELS_SAVE_AT
+    if not ROUTING_PERSIST:
+        return
+    now = time.time()
+    with _MODELS_SAVE_LOCK:
+        if now - _MODELS_SAVE_AT < 60.0:
+            return
+        _MODELS_SAVE_AT = now
+        try:
+            raw = json.dumps({"version": 1, "at": int(now * 1000),
+                              "default": _MODELS_LAST_GOOD.get(False),
+                              "all": _MODELS_LAST_GOOD.get(True)},
+                             ensure_ascii=False)
+        except (TypeError, ValueError):
+            return
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            temporary = _MODELS_FILE.with_suffix(".tmp")
+            temporary.write_text(raw, encoding="utf-8")
+            os.replace(temporary, _MODELS_FILE)
+        except OSError as error:
+            print(f"baton models save: {error}", file=sys.stderr)
+
+
+def _models_load_disk():
+    """起動時にファイルから戻す。壊れていても空で始める。"""
+    try:
+        data = json.loads(_MODELS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    for key, flag in (("default", False), ("all", True)):
+        value = data.get(key)
+        if isinstance(value, dict) and value.get("models"):
+            _MODELS_LAST_GOOD.setdefault(flag, value)
 
 
 def list_models_resilient(all_models=False):
@@ -7248,6 +7293,7 @@ def list_models_resilient(all_models=False):
             raise
         return {**last, "stale": True, "staleReason": str(error)}
     _MODELS_LAST_GOOD[bool(all_models)] = out
+    _models_save_disk()
     return out
 
 
@@ -7570,6 +7616,7 @@ def load_routing_state():
 
 
 load_routing_state()
+_models_load_disk()
 
 
 def switch_if_limited(session_id):
@@ -22482,7 +22529,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error_json(self, error):
         status = error.status if isinstance(error, RelayError) else 500
-        if status >= 500:
+        # BrokenPipe 等はクライアントが先に切った（遅い応答のfetch中断）跡で、
+        # アプリの障害ではない。原因ログのノイズになるので残さない。
+        if status >= 500 and not isinstance(error, (BrokenPipeError, ConnectionResetError)):
             # 500番台の原因を journal に残す。access log の「500」だけだと
             # 後から原因を追えない（2026-12-17 の /sessions 500 で匙になった）。
             sys.stderr.write("%s %s\n" % (self.log_date_time_string(),
@@ -22490,7 +22539,10 @@ class Handler(BaseHTTPRequestHandler):
         payload = {"error": str(error)}
         if isinstance(error, RelayError) and error.extra:
             payload.update(error.extra)
-        self.send_payload(status, payload)
+        try:
+            self.send_payload(status, payload)
+        except OSError:
+            pass  # 切れた接続への書き込み。ここで失敗しても呼び出し側に戻さない
 
     def send_file_bytes(self, body, mime, name, total, content_range=None, download=False):
         """ファイル内容を配信する。content_range=(start, end) のとき 206 を返す。"""
