@@ -78,8 +78,9 @@ class ErrorLogWiringTest(unittest.TestCase):
     def test_send_error_json_logs_5xx(self):
         # access log の「500」だけだと原因が消えるので、journal に1行サマリを出す。
         # ただしクライアント中断（BrokenPipe 等）はアプリ障害ではないので除く。
-        self.assertIn("if status >= 500 and not isinstance(error, "
-                      "(BrokenPipeError, ConnectionResetError)):", SOURCE)
+        self.assertIn("if status >= 500 and not expected:", SOURCE)
+        # waking（pod起動中）も期待された信号なのでノイズにしない。
+        self.assertIn("or (isinstance(error, RelayError) and error.extra.get(\"waking\"))", SOURCE)
         self.assertIn("error_log_line(self.command, self.path, error)", SOURCE)
 
     def test_catch_sites(self):

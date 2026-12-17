@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.384"
+VERSION = "0.10.385"
 HOME = Path.home()
 
 
@@ -23053,8 +23053,11 @@ class Handler(BaseHTTPRequestHandler):
     def send_error_json(self, error):
         status = error.status if isinstance(error, RelayError) else 500
         # BrokenPipe 等はクライアントが先に切った（遅い応答のfetch中断）跡で、
-        # アプリの障害ではない。原因ログのノイズになるので残さない。
-        if status >= 500 and not isinstance(error, (BrokenPipeError, ConnectionResetError)):
+        # アプリの障害ではない。waking も pod 起動中の期待された信号なので、
+        # どちらも原因ログのノイズにならないように残さない。
+        expected = (isinstance(error, (BrokenPipeError, ConnectionResetError))
+                    or (isinstance(error, RelayError) and error.extra.get("waking")))
+        if status >= 500 and not expected:
             # 500番台の原因を journal に残す。access log の「500」だけだと
             # 後から原因を追えない（2026-12-17 の /sessions 500 で匙になった）。
             sys.stderr.write("%s %s\n" % (self.log_date_time_string(),
