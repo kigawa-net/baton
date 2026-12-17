@@ -16,6 +16,9 @@ baton.AUTO_RETURN.clear()
 baton._limit_cache = {"at": 0.0, "limits": None}
 
 
+USAGE_LOG_MAX_DEFAULT = baton.USAGE_LOG_MAX  # import 直後の値（各テストの setUp で上書きされる前）
+
+
 class UsageServerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -23,6 +26,12 @@ class UsageServerTest(unittest.TestCase):
         self.orig_max = baton.USAGE_LOG_MAX
         baton.USAGE_FILE = Path(self.tmp.name) / "usage.json"
         baton.USAGE_LOG_MAX = 5
+
+    def test_log_cap_is_10000(self):
+        # 利用履歴は分析用に約1週間分を残す（v0.10.354 で README だけ更新して
+        # 本体の変更が漏れていたので、定数を明示的に固定する）。
+        # setUp が上書きする前の値（import 直後）を見る。
+        self.assertEqual(USAGE_LOG_MAX_DEFAULT, 10000)
 
     def tearDown(self):
         baton.USAGE_FILE = self.orig_file

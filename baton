@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.367"
+VERSION = "0.10.368"
 HOME = Path.home()
 
 
@@ -8347,7 +8347,7 @@ def history_get(session_id):
 # ------------------------------------------------------------------ 操作利用率（サーバー保存）
 USAGE_FILE = CONFIG_DIR / "usage.json"
 USAGE_LOCK = threading.Lock()
-USAGE_LOG_MAX = 2000
+USAGE_LOG_MAX = 10000
 USAGE_KEY_RE = re.compile(r"^ui:[A-Za-z0-9_-]{1,48}$")
 
 
