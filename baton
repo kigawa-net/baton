@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.376"
+VERSION = "0.10.377"
 HOME = Path.home()
 
 
@@ -6175,7 +6175,8 @@ def recent_tool_steps(messages, limit=RUN_STEPS_LIMIT):
     """今のターン（最後のユーザー発言以降）のツール実行を古い順に返す。
 
     messages は古い順（list_messages で反転した後）を渡す。
-    実行中バーの「裏で動いている動作」用。長いターンでは直近 limit 件に絞る。"""
+    実行中バーの「裏で動いている動作」用。実行が終わっても確認できるよう、
+    停止中の会話でも直近のターンの記録を返す。長いターンでは直近 limit 件に絞る。"""
     items = list(messages or [])
     first = 0
     for index in range(len(items) - 1, -1, -1):
@@ -11220,6 +11221,9 @@ INDEX_HTML = r"""<!doctype html>
     word-break:break-word; border-left:2px solid var(--line); padding-left:6px; }
   .running .stoprunning { width:auto; margin-left:8px; padding:2px 10px; font-size:11px; vertical-align:middle; }
   .running .runtext::before { content:"●"; color:var(--accent); margin-right:6px; animation:pulse 1.2s ease-in-out infinite; }
+  /* 終了後の記録表示。点滅を止めて薄く出す（開けば直近の動作と出力を見られる）。 */
+  .running.done { opacity:.82; }
+  .running.done .runtext::before { animation:none; color:var(--muted); }
   @keyframes pulse { 0%,100% { opacity:.35; } 50% { opacity:1; } }
   #update-banner { border-top:1px solid var(--line); background:#2f3828; padding:10px 16px; display:flex; gap:8px; align-items:center; font-size:13px; }
   #update-banner button { flex:none; }
@@ -15883,7 +15887,14 @@ function renderAttachments(box, message) {
     items.push({key: msgDivKey(message), sig: msgDivSig(message, qgroup, resent), message, qgroup, resent});
     if (qgroup) mi += qgroup.length - 1;
   }
-  if (state.current && isActiveNow(state.current) && !hasPendingQuestion(messages)) items.push({key: "__running", sig: "run"});
+  // 実行中は動作バーを出す。終了後も裏側の動作を確認できるよう、
+  // 直近のターンにツール実行があれば薄い記録バーを出す（質問待ちでは質問を優先）。
+  if (state.current && !hasPendingQuestion(messages)) {
+    if (isActiveNow(state.current)) items.push({key: "__running", sig: "run", done: false});
+    else if (Array.isArray(state.steps) && state.steps.length) {
+      items.push({key: "__running", sig: "last", done: true});
+    }
+  }
   // 承認待ちのシークレット依頼は、この会話に関係するものだけ末尾にメッセージとして並べる。
   for (const r of sreqs) {
     items.push({
@@ -15919,20 +15930,24 @@ function renderAttachments(box, message) {
         older.onclick = showOlderMessages;
         el.appendChild(older);
       } else if (item.key === "__running") {
+        // done は実行終了後の記録表示。実行中とは変わり、停止ボタンを出さず薄く出す。
+        const done = !!item.done;
         el = document.createElement("div");
-        el.className = "running";
+        el.className = "running" + (done ? " done" : "");
         const line = document.createElement("div");
         line.className = "runline";
         const text = document.createElement("span");
         text.className = "runtext";
-        text.textContent = "OpenCode が実行中…（返答が来るまで自動更新します）";
+        text.textContent = done
+          ? "直近の実行の記録（詳細 ▾ で裏側の動作を確認できます）"
+          : "OpenCode が実行中…（返答が来るまで自動更新します）";
         line.appendChild(text);
         const detail = document.createElement("div");
         detail.className = "rundetailbox";
         const detailBtn = document.createElement("button");
         detailBtn.type = "button";
         detailBtn.className = "secondary rundetail";
-        detailBtn.title = "実行中の詳細を開閉（経過時間・モデル・直近のツール）";
+        detailBtn.title = (done ? "直近の実行" : "実行中") + "の詳細を開閉（経過時間・モデル・直近のツール）";
         const syncDetail = (open) => {
           state.runDetailOpen = open;
           detail.hidden = !open;
@@ -15945,12 +15960,15 @@ function renderAttachments(box, message) {
           try { localStorage.setItem("baton-rundetail", state.runDetailOpen ? "1" : "0"); } catch (error) {}
         };
         line.appendChild(detailBtn);
-        const stop = document.createElement("button");
-        stop.className = "secondary danger stoprunning";
-        stop.textContent = "停止";
-        stop.title = "実行中の操作を停止";
-        stop.onclick = stopSession;
-        line.appendChild(stop);
+        if (!done) {
+          // 停止は実行中だけ。終了後の記録表示では出さない。
+          const stop = document.createElement("button");
+          stop.className = "secondary danger stoprunning";
+          stop.textContent = "停止";
+          stop.title = "実行中の操作を停止";
+          stop.onclick = stopSession;
+          line.appendChild(stop);
+        }
         el.appendChild(line);
         el.appendChild(detail);
         // 前回の開閉状態を引き継ぐ。中身は paintRunningDetail が埋める。
@@ -24194,7 +24212,9 @@ class Handler(BaseHTTPRequestHandler):
         # 実行中バーの「詳細」に出す、今動いている（無ければ直近の）ツール。
         run = running_tool_info(messages) if running else None
         # 「裏で動いている動作」。今のターンのツール実行を古い順に並べる。
-        steps = recent_tool_steps(messages) if running else []
+        # 実行が終わっても裏側の動作を確認できるように、停止中も直近のターンの
+        # 記録を返す（表示側で薄く出す。run は実行中のときだけ出す）。
+        steps = recent_tool_steps(messages)
         # 質問より後にユーザーの発言があれば、その質問はもう有効でない
         # （回答・割込・別件送信のいずれかで会話が進んでいる）。
         later_user = [False] * len(messages)
