@@ -24410,6 +24410,10 @@ class Handler(BaseHTTPRequestHandler):
                 # 会話が付いていなければ消して、一覧に抜け殻を残さない。
                 self.drop_empty_new_session(new_session_id)
             raise
+        finally:
+            # この送信の覚えは必ず捨てる。prompt の外（自動送り直しの監視
+            # スレッドなど）では従来どおり毎回取り直す。
+            _PRECHECK_SCOPE.cache = None
         prompt_store(pending_id, entry, result)
         return result
 
