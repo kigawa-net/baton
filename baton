@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.355"
+VERSION = "0.10.356"
 HOME = Path.home()
 
 
@@ -11827,10 +11827,11 @@ function visibleGroups(sessions, projects, order, flat) {
 // --- recent sessions (shared, testable) ---
 // サイドバー（グループ表示）の先頭に出す「最新」の件数。
 const RECENT_SESSIONS_MAX = 5;
-// 全体で更新が新しい順に n 件。現在開いているセッションは除く（今そこにいるのは分かっているため）。
-function recentSessions(sessions, n, currentId) {
+// 全体で更新が新しい順に n 件。現在開いているセッションも含める
+// （除外すると選ぶたびに行が詰まって、次に押そうとした行がずれるため）。
+function recentSessions(sessions, n) {
   const limit = Number(n) || 0;
-  const list = (sessions || []).filter((s) => s && s.id && s.id !== currentId).slice();
+  const list = (sessions || []).filter((s) => s && s.id).slice();
   list.sort((a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0));
   return list.slice(0, limit);
 }
@@ -12477,7 +12478,7 @@ function renderSessions() {
   if (!flat && !searching && groups.length >= 2) {
     // グループ表示の先頭に「最新」（全体で更新が新しい順）を出し、どのプロジェクトが
     // 動いたかはフラットへ切り替えなくても分かるようにする。
-    const recents = recentSessions(visible, RECENT_SESSIONS_MAX, currentId);
+    const recents = recentSessions(visible, RECENT_SESSIONS_MAX);
     if (recents.length >= 2) {
       groups = [{ id: "__recent", name: "最新", directory: "", sessions: recents }].concat(groups);
     }

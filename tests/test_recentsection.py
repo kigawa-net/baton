@@ -21,10 +21,9 @@ function check(name, actual, expected) {
 }
 const s = (id, updated) => ({ id, updated });
 const sessions = [s("a", 100), s("b", 300), s("c", 200), s("d", 400)];
-check("order-and-limit", recentSessions(sessions, 2, null).map((x) => x.id), ["d", "b"]);
-check("exclude-current", recentSessions(sessions, 5, "d").map((x) => x.id), ["b", "c", "a"]);
-check("no-updated", recentSessions([s("x"), s("y", 1)], 5, null).map((x) => x.id), ["y", "x"]);
-check("empty", recentSessions([], 5, null), []);
+check("order-and-limit", recentSessions(sessions, 2).map((x) => x.id), ["d", "b"]);
+check("no-updated", recentSessions([s("x"), s("y", 1)], 5).map((x) => x.id), ["y", "x"]);
+check("empty", recentSessions([], 5), []);
 console.log("recent OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
