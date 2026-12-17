@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.387"
+VERSION = "0.10.388"
 HOME = Path.home()
 
 
@@ -5782,6 +5782,7 @@ def make_dirs(root, rel):
         raise RelayError(f"作成できません: {error}", 500)
     return {"path": norm}
 SESSION_MAX_PAGES = 10
+SESSION_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial（一覧は次のポーリングで取り直す）
 MESSAGE_MAX_PAGES = 30
 MESSAGE_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial 保存（次回の開きで全件再取得）
 MESSAGE_ALL_MAX = 3000
@@ -24021,8 +24022,13 @@ class Handler(BaseHTTPRequestHandler):
         sessions = list((data or {}).get("data") or [])
         # 50件で切ると古い履歴が見えないため、カーソルを辿って全件取る（上限あり）。
         cursor = (data.get("cursor") or {}).get("next")
+        paging_started = time.time()
         for _ in range(SESSION_MAX_PAGES):
             if not cursor:
+                break
+            if time.time() - paging_started > SESSION_PAGING_BUDGET:
+                # 上流が遅いとき頁ごとに20秒ずつ積み上がる（35秒の開きの実測）。
+                # partial で返す。一覧は次のポーリングで取り直すので印は不要。
                 break
             params["cursor"] = cursor
             data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
@@ -24280,8 +24286,11 @@ class Handler(BaseHTTPRequestHandler):
             "GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
         sessions = list((first or {}).get("data") or [])
         cursor = (first.get("cursor") or {}).get("next")
+        paging_started = time.time()
         for _ in range(SESSION_MAX_PAGES):
             if not cursor:
+                break
+            if time.time() - paging_started > SESSION_PAGING_BUDGET:
                 break
             params["cursor"] = cursor
             chunk = oc_request(
