@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.360"
+VERSION = "0.10.361"
 HOME = Path.home()
 
 
@@ -10286,11 +10286,13 @@ INDEX_HTML = r"""<!doctype html>
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .sessionrow { position:relative; }
   .sessionrow .session { padding-right:40px; }
-  .sessionmove, .sessionadvance { position:absolute; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; }
+  .sessionmove, .sessionadvance, .sessionmerge { position:absolute; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; }
   .sessionmove { right:6px; }
   .sessionadvance { right:44px; }
+  .sessionmerge { right:92px; }
   .sessionrow:hover .sessionmove, .sessionmove:focus, .sessionrow:focus-within .sessionmove,
-  .sessionrow:hover .sessionadvance, .sessionadvance:focus, .sessionrow:focus-within .sessionadvance { opacity:1; }
+  .sessionrow:hover .sessionadvance, .sessionadvance:focus, .sessionrow:focus-within .sessionadvance,
+  .sessionrow:hover .sessionmerge, .sessionmerge:focus, .sessionrow:focus-within .sessionmerge { opacity:1; }
   .sessionmove:focus-visible { outline:2px solid var(--accent); outline-offset:-1px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
@@ -10619,7 +10621,7 @@ INDEX_HTML = r"""<!doctype html>
     main.term-open #termbox { border-top:0; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:40px; }
-    .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove, .sessionadvance,
+    .msg .copybtn, .md pre .copybtn, .inbox-item .m button, .sessionmove, .sessionadvance, .sessionmerge,
     .treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
@@ -10648,7 +10650,7 @@ INDEX_HTML = r"""<!doctype html>
     .md th, .md td { padding:5px 8px; }
     .md table { max-width:100%; }
     /* タッチ端末には hover が無いので、hover で出すボタンは常時表示にする */
-    .md pre .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance { opacity:1; }
+    .md pre .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance, .sessionrow .sessionmerge { opacity:1; }
     /* キーボード表示時もモーダルが画面内に収まるようにする */
     dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
     /* ホームインジケータの下に送信欄が隠れないようにする */
@@ -11018,6 +11020,7 @@ INDEX_HTML = r"""<!doctype html>
       <div class="sendrow">
         <span id="status" class="muted" role="status" aria-live="polite"></span>
         <button id="advance" class="secondary" title="「進めて」と送信する（入力中の下書きは残ります）">進めて</button>
+        <button id="mergesend" class="secondary" title="「マージ」と送信する（入力中の下書きは残ります）">マージ</button>
         <button id="send" class="primary">送信 ↵</button>
       </div>
       <div id="reservebox" style="display:none">
@@ -12840,6 +12843,19 @@ function renderSessions() {
           advanceSessionRow(session, advBtn);
         };
         row.appendChild(advBtn);
+        // 「マージ」も行から送れる（worktree で作業したセッションに、開かずに merge を依頼する）。
+        const mgBtn = document.createElement("button");
+        mgBtn.type = "button";
+        mgBtn.className = "sessionmerge secondary";
+        mgBtn.textContent = "マージ";
+        mgBtn.title = "このセッションに「マージ」を送る（開かずに送れます）";
+        mgBtn.setAttribute("aria-label", "「" + (session.title || session.id) + "」にマージを送る");
+        mgBtn.onclick = (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          mergeSessionRow(session, mgBtn);
+        };
+        row.appendChild(mgBtn);
       }
       const moveBtn = document.createElement("button");
       moveBtn.type = "button";
@@ -16142,8 +16158,9 @@ async function send(quickText) {
   usageRecordServer("ui:send");
   $("send").disabled = true;
   $("send").textContent = "送信中…";
-  const advance = $("advance");
-  if (advance) advance.disabled = true;
+  // 「進めて」「マージ」の定型送信ボタンも送信中は無効化する。
+  const quickBtns = ["advance", "mergesend"].map((id) => $(id)).filter(Boolean);
+  quickBtns.forEach((b) => { b.disabled = true; });
   startBusyStatus("送信中…", { button: "send", buttonLabel: "送信中…" });
   // 二重送信防止用の ID。失敗して入力欄に残った本文の送り直しは同じ ID になり、
   // サーバーは受理済みの送信に同じ応答を返す（二重にならない）。
@@ -16226,7 +16243,7 @@ async function send(quickText) {
     stopBusyStatus();
     $("send").disabled = false;
     $("send").textContent = "送信 ↵";
-    if (advance) advance.disabled = false;
+    quickBtns.forEach((b) => { b.disabled = false; });
   }
 }
 
@@ -16241,31 +16258,37 @@ async function refreshAfterSendError() {
 // --- row advance (shared, testable) ---
 // 一覧の行から「進めて」を送る。選択して開かなくてよいので、
 // 複数セッションを順送りに進めるときの負担が下がる（利用統計: 進めては1日27回）。
-function advancePayloadFor(session, delivery) {
-  const payload = { text: "進めて", sessionID: session.id };
+function advancePayloadFor(session, delivery, text) {
+  const payload = { text: text || "進めて", sessionID: session.id };
   const d = delivery || (isActiveNow(session) ? "queue" : "");
   if (d) payload.delivery = d;
   return payload;
 }
-async function advanceSessionRow(session, button) {
+async function sendSessionRow(session, button, text, base, usageKey) {
   if (!session || !session.id) return;
-  usageRecord(localStorage, "ui:row-advance");
-  usageRecordServer("ui:row-advance");
-  const payload = advancePayloadFor(session, ($("delivery") || {}).value || "");
+  usageRecord(localStorage, usageKey);
+  usageRecordServer(usageKey);
+  const payload = advancePayloadFor(session, ($("delivery") || {}).value || "", text);
   const label = session.title || session.id;
   if (button) { button.disabled = true; button.textContent = "…"; }
   try {
     await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
     if (button) {
       button.textContent = "✓";
-      setTimeout(() => { button.textContent = "進め"; button.disabled = false; }, 1200);
+      setTimeout(() => { button.textContent = base; button.disabled = false; }, 1200);
     }
-    setStatus("「進めて」を送りました: " + label);
+    setStatus("「" + text + "」を送りました: " + label);
     await loadSessions(true);
   } catch (error) {
-    if (button) { button.textContent = "進め"; button.disabled = false; }
+    if (button) { button.textContent = base; button.disabled = false; }
     fail(error);
   }
+}
+async function advanceSessionRow(session, button) {
+  return sendSessionRow(session, button, "進めて", "進め", "ui:row-advance");
+}
+async function mergeSessionRow(session, button) {
+  return sendSessionRow(session, button, "マージ", "マージ", "ui:row-merge");
 }
 // --- /row advance ---
 
@@ -17633,7 +17656,7 @@ const USAGE_LABELS = {
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
-  "ui:advance": "「進めて」送信", "ui:row-advance": "行から「進めて」",
+  "ui:advance": "「進めて」送信", "ui:merge-send": "「マージ」送信", "ui:row-merge": "行から「マージ」", "ui:row-advance": "行から「進めて」",
   "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:pin": "先頭に固定", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
   "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:term-font": "ターミナル文字サイズ", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
@@ -20109,6 +20132,11 @@ $("advance").onclick = () => {
   usageRecord(localStorage, "ui:advance");
   usageRecordServer("ui:advance");
   send("進めて");
+};
+$("mergesend").onclick = () => {
+  usageRecord(localStorage, "ui:merge-send");
+  usageRecordServer("ui:merge-send");
+  send("マージ");
 };
 
 // 「一番下へ」: 最下部から離れているときだけ送信欄の上に表示する。
