@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.358"
+VERSION = "0.10.359"
 HOME = Path.home()
 
 
@@ -12322,9 +12322,11 @@ function msgDivKey(m) {
   if (m && m.role === "question" && m.id) return "q:" + m.id;
   return (m ? m.role : "?") + ":" + (m && m.id != null ? m.id : "") + ":" + (m && m.index != null ? m.index : "");
 }
-function msgDivSig(m, group) {
+function msgDivSig(m, group, resent) {
   const list = group || [m];
-  return list.map((q) => [q.role, q.id, q.index == null ? "" : q.index, q.header || "", q.text || "",
+  // エラーの「再送」が出せるかどうか（後で同じ本文が送られていないか）も
+  // 状態の一部。変わったら要素を作り直す。
+  return (resent ? "resent:1\n" : "") + list.map((q) => [q.role, q.id, q.index == null ? "" : q.index, q.header || "", q.text || "",
     q.pending ? "1" : "0", q.retryable ? "1" : "0", q.hint || "",
     ((q.options || []).map((o) => o.label || "")).join(","),
     q.files || 0, ((q.attachments || []).map((a) => (a.name || "") + ":" + (a.mime || "") + ":" + (a.size || 0))).join(",")
@@ -14911,7 +14913,7 @@ function renderMessages(messages, opts) {
   // 以前の発言を表示する側で補正するときは二重になるので付けない。
   const keepTop = action === "none" && !hidden && !noAnchor ? log.scrollTop : null;
   const anchor = action === "none" && !hidden && !noAnchor ? logAnchor(log) : null;
-  function buildDiv(message, qgroup) {
+  function buildDiv(message, qgroup, resent) {
     const div = document.createElement("div");
     div.className = "msg " + message.role;
     const head = document.createElement("div");
@@ -15037,7 +15039,14 @@ function renderMessages(messages, opts) {
         hint.textContent = message.hint;
         retry.appendChild(hint);
       }
-      if (message.retryable) {
+      if (message.retryable && resent) {
+        // 同じ本文が後で送られている（自動再送・送り直し済み）。
+        // 「再送」を出すと二重送信になるので、済みであることだけを出す。
+        const note = document.createElement("div");
+        note.className = "muted";
+        note.textContent = "この内容は後で送られています（再送済み）";
+        retry.appendChild(note);
+      } else if (message.retryable) {
         const btn = document.createElement("button");
         btn.className = "secondary";
         btn.textContent = "再送";
@@ -15112,7 +15121,8 @@ function renderAttachments(box, message) {
       }
       if (qgroup.length < 2) qgroup = null;
     }
-    items.push({key: msgDivKey(message), sig: msgDivSig(message, qgroup), message, qgroup});
+    const resent = !!(message && message.role === "error" && errorResentAfter(messages, mi));
+    items.push({key: msgDivKey(message), sig: msgDivSig(message, qgroup, resent), message, qgroup, resent});
     if (qgroup) mi += qgroup.length - 1;
   }
   if (state.current && isActiveNow(state.current) && !hasPendingQuestion(messages)) items.push({key: "__running", sig: "run"});
@@ -15204,7 +15214,7 @@ function renderAttachments(box, message) {
       } else if (item.key.startsWith("__sreq:")) {
         el = buildSecretRequestMessage(item.request);
       } else {
-        el = buildDiv(item.message, item.qgroup);
+        el = buildDiv(item.message, item.qgroup, item.resent);
       }
     }
     el.dataset.mk = item.key;
@@ -16038,12 +16048,39 @@ async function removeSession() {
   } catch (error) { fail(error); }
 }
 
+// --- error resend guard (shared, testable) ---
+// エラーの前に送った本文が、エラーの後にもう一度送られていたら true。
+// 上限の自動再送や後続の同じ本文の送信のあとで「再送」を押すと二重送信に
+// なるため、ボタンを出さず、押しても送らない。
+function errorResentAfter(messages, index) {
+  const list = messages || [];
+  let text = "";
+  for (let i = index - 1; i >= 0; i--) {
+    const m = list[i];
+    if (m && m.role === "user" && (m.text || "").trim()) { text = m.text.trim(); break; }
+  }
+  if (!text) return false;
+  for (let i = index + 1; i < list.length; i++) {
+    const m = list[i];
+    if (!m || m.role !== "user") continue;
+    if (m.autoResend) return true;
+    if ((m.text || "").trim() === text) return true;
+  }
+  return false;
+}
+// --- /error resend guard ---
+
 async function retryLastPrompt(errorMsg, button) {
   // 直前に失敗した入力（エラーより前の最後のユーザー発言）を送り直す。
   if (!state.current) return;
   const list = state.lastMessages || [];
   let idx = list.findIndex((m) => m && m.role === "error" && m.id === errorMsg.id);
   if (idx < 0) idx = list.length;
+  if (idx < list.length && errorResentAfter(list, idx)) {
+    // 自動再送や送り直しで、このエラーの本文はすでに後から送られている。
+    setStatus("このエラーの内容は後で送られています（再送すると二重になります）");
+    return;
+  }
   let text = "";
   for (let i = idx - 1; i >= 0; i--) {
     const m = list[i];
