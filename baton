@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.373"
+VERSION = "0.10.374"
 HOME = Path.home()
 
 
@@ -2083,6 +2083,12 @@ def coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=T
     即座に 503（接続できない）になるので、そこで起こして再試行する。
     """
     user = method != "GET" or wake_wanted()
+    if method == "GET" and coldstart_is_target(name) and coldstart_waking(name):
+        # 別リクエストが起動を進めている最中。接続しに行くと TCP が飲まれて
+        # 表示取得が数十秒固まる（2026-12-17 23:48、表示取得が95秒の実測）。
+        # 起動中表示（waking）を即返して、UI に再試行させる。
+        # 送信は起動を待ちたいので従来どおり（ waking でも待ってから送る）。
+        raise _waking_error(name)
     coldstart_begin_request(name)
     try:
         if user:
