@@ -345,12 +345,33 @@ class ListMessagesOfflineTest(OfflineBase):
         self.assertEqual(out["messages"], [])
         self.assertEqual(out["cachedAt"], 0)
 
-    def test_unknown_backend_is_not_hidden(self):
+    def test_wedged_noncold_backend_serves_cache(self):
+        # 固まった（停止中でない）サーバーの500でチャットを壊さない。
+        # 2026-12-17、/messages の500が14時以降41回の実測。
+        self.assertFalse(baton.coldstart_is_target("main"))
+        baton.SESSION_BACKEND["ses_a"] = "main"
+        with mock.patch.object(baton, "oc_request",
+                               side_effect=baton.RelayError("接続できません", 503)):
+            out = self.handler.list_messages({"sessionID": ["ses_a"], "limit": ["100"]})
+        self.assertTrue(out["offline"])
+        self.assertEqual(out["messages"][1]["text"], "最新の返事")
+
+    def test_unknown_backend_with_cache_serves_stale(self):
+        # backend の対応が分からない場合も、キャッシュはそのセッションのものなので見せる
+        # （offline と cachedAt で古さは UI に伝わる）。
         baton.SESSION_BACKEND.pop("ses_a", None)
         with mock.patch.object(baton, "oc_request",
                                side_effect=baton.RelayError("接続できません", 503)):
+            out = self.handler.list_messages({"sessionID": ["ses_a"], "limit": ["100"]})
+        self.assertTrue(out["offline"])
+        self.assertTrue(out["messages"])
+
+    def test_unknown_backend_without_cache_raises(self):
+        baton.SESSION_BACKEND["ses_nocache"] = "main"
+        with mock.patch.object(baton, "oc_request",
+                               side_effect=baton.RelayError("接続できません", 503)):
             with self.assertRaises(baton.RelayError):
-                self.handler.list_messages({"sessionID": ["ses_a"], "limit": ["100"]})
+                self.handler.list_messages({"sessionID": ["ses_nocache"], "limit": ["100"]})
 
     def test_peek_uses_disk_cache(self):
         with mock.patch.object(baton, "oc_request",

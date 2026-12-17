@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.371"
+VERSION = "0.10.372"
 HOME = Path.home()
 
 
@@ -24036,12 +24036,18 @@ class Handler(BaseHTTPRequestHandler):
                 # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
                 messages = fetch_session_messages(session_id, limit)
         except RelayError as error:
-            # 停止中の pod は、保存してある会話を返す（起動しない）。
+            # 上流が止まっている・固まっている間は、保存してある会話を見せる
+            # （固まったサーバーの500でチャットを壊すより、少し古い会話の方がいい。
+            # 2026-12-17、/messages の500が14時以降41回の実測）。
             # 起動待ち（waking）はそのまま返して、UI に再試行させる。
             backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
             entry = message_cache_disk_get(session_id)
-            if (getattr(error, "status", 0) != 503 or error.extra.get("waking")
-                    or not coldstart_is_target(backend)):
+            waking = error.extra.get("waking")
+            stopping = (getattr(error, "status", 0) == 503
+                        and not waking
+                        and coldstart_is_target(backend))
+            # 起動待ちは従来どおり返して、UI に再試行させる（起動中表示を壊さない）。
+            if waking or (entry is None and not stopping):
                 raise
             # まだ保存していない会話は、空のまま「停止中」と伝える（怒らない）。
             messages = list(entry["messages"]) if entry else []
