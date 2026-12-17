@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.375"
+VERSION = "0.10.376"
 HOME = Path.home()
 
 
@@ -1381,6 +1381,17 @@ def kubectl_get(kind, name):
 def kubectl_apply(obj):
     out = kubectl_run(["apply", "-f", "-"], timeout=60,
                       input_data=json.dumps(obj).encode("utf-8"))
+    return out.strip()
+
+
+def kubectl_patch(kind, name, patch):
+    """Strategic Merge Patch。部分的な変更（containers の command など）向け。
+
+    `kubectl apply -f -` は部分的なマニフェストを渡すと必須項目の欠けで
+    拒否されるため、差分更新はこちらを使う（v0.10.376 の不具合修正）。
+    """
+    out = kubectl_run(["patch", kind, name, "--type", "strategic",
+                       "-p", json.dumps(patch)], timeout=60)
     return out.strip()
 
 
@@ -10340,13 +10351,11 @@ def ensure_pod_bootstrap(short):
         name = containers[0].get("name")
         if not name:
             return None
-        # 全体の再適用は避け、command だけの差分 apply（Strategic Merge で部分更新）。
-        kubectl_apply({
-            "apiVersion": "apps/v1", "kind": "Deployment",
-            "metadata": {"name": full, "namespace": PODS_NAMESPACE},
-            "spec": {"template": {"spec": {"containers": [
-                {"name": name, "command": wanted}]}}},
-        })
+        # 全体の再適用は避け、command だけの Strategic Merge Patch。
+        # apply に部分的なマニフェストを渡すと selector 等の必須項目の欠けで
+        # API に拒否される（v0.10.376 の不具合修正）。
+        kubectl_patch("deploy", full, {"spec": {"template": {"spec": {
+            "containers": [{"name": name, "command": wanted}]}}}})
     except RelayError as error:
         return f"bootstrap を更新できません（gitconfig の自動反映は旧式のまま）: {error}"
     except (KeyError, TypeError) as error:

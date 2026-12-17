@@ -372,16 +372,18 @@ class SeedAndBootstrapTest(unittest.TestCase):
     def test_ensure_pod_bootstrap_updates_stale_command(self):
         deploy = {"spec": {"template": {"spec": {"containers": [
             {"name": "opencode", "command": ["sh", "-c", "old"]}]}}}}
-        applied = []
+        patched = []
         with mock.patch.object(baton, "kubectl_get",
                                side_effect=lambda kind, name: deploy), \
-                mock.patch.object(baton, "kubectl_apply",
-                                  side_effect=lambda obj: applied.append(obj)):
+                mock.patch.object(baton, "kubectl_patch",
+                                  side_effect=lambda kind, name, p:
+                                  patched.append((kind, name, p)) or "patched"):
             warning = baton.ensure_pod_bootstrap("docs")
         self.assertIsNone(warning)
-        self.assertEqual(len(applied), 1)
-        self.assertEqual(applied[0]["spec"]["template"]["spec"]["containers"][0]["command"],
-                         baton._pod_bootstrap_command("docs"))
+        self.assertEqual(patched, [("deploy", baton.pod_full_of("docs"),
+                                    {"spec": {"template": {"spec": {"containers": [
+                                        {"name": "opencode",
+                                         "command": baton._pod_bootstrap_command("docs")}]}}}})])
 
     def test_ensure_pod_bootstrap_skips_when_current(self):
         calls = []
@@ -390,10 +392,20 @@ class SeedAndBootstrapTest(unittest.TestCase):
              "command": baton._pod_bootstrap_command("docs")}]}}}}
         with mock.patch.object(baton, "kubectl_get",
                                side_effect=lambda kind, name: deploy), \
-                mock.patch.object(baton, "kubectl_apply",
-                                  side_effect=lambda obj: calls.append(obj)):
+                mock.patch.object(baton, "kubectl_patch",
+                                  side_effect=lambda *a, **kw: calls.append(a)):
             self.assertIsNone(baton.ensure_pod_bootstrap("docs"))
         self.assertEqual(calls, [])
+
+    def test_ensure_pod_bootstrap_reports_patch_failure(self):
+        deploy = {"spec": {"template": {"spec": {"containers": [
+            {"name": "opencode", "command": ["sh", "-c", "old"]}]}}}}
+        with mock.patch.object(baton, "kubectl_get",
+                               side_effect=lambda kind, name: deploy), \
+                mock.patch.object(baton, "kubectl_patch",
+                                  side_effect=baton.RelayError("boom", 502)):
+            warning = baton.ensure_pod_bootstrap("docs")
+        self.assertIn("bootstrap を更新できません", warning)
 
     def test_ensure_pod_bootstrap_missing_deploy(self):
         with mock.patch.object(baton, "kubectl_get", return_value=None):
