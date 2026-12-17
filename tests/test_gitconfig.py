@@ -1,4 +1,4 @@
-"""git の識別情報（v0.10.361）。
+"""git の識別情報（v0.10.362）。
 
 - baton.json の git_name / git_email（全体・ホストと各 pod に反映）
 - ~/.config/baton/git-projects.json（プロジェクト別の上書き）
@@ -402,7 +402,7 @@ class SeedAndBootstrapTest(unittest.TestCase):
 
 class PodSeedWiringTest(unittest.TestCase):
     def test_pod_seed_refreshes_git_files(self):
-        # pod_seed が seed 前に git ファイルを最新化すること（v0.10.361）。
+        # pod_seed が seed 前に git ファイルを最新化すること（v0.10.362）。
         source = (ROOT / "baton").read_text(encoding="utf-8")
         start = source.index("def pod_seed(")
         body = source[start:source.index("\ndef ", start + 10)]

@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.361"
+VERSION = "0.10.362"
 HOME = Path.home()
 
 
@@ -9697,7 +9697,7 @@ def request_email(headers):
     return str(value).strip().lower()
 
 
-# ------------------------------------------------------- Git の識別情報（v0.10.361）
+# ------------------------------------------------------- Git の識別情報（v0.10.362）
 # コミットの user.name / user.email。baton.json（git_name / git_email）が正で、
 # 保存時に main ホストの ~/.gitconfig と各 pod に反映する。
 # pod は NFS を見ないため、~/.gitconfig は data PVC 側のファイル（seed が書く
@@ -15971,7 +15971,7 @@ function projectPanelStatus(text) {
   const el = $("cfg-projects-status");
   if (el) el.textContent = text || "";
 }
-// --- プロジェクトごとの Git 識別情報（v0.10.361） ---
+// --- プロジェクトごとの Git 識別情報（v0.10.362） ---
 let gitProjectsCache = [];
 async function refreshGitProjects() {
   try {
