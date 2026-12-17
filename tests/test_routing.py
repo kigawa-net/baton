@@ -1052,6 +1052,10 @@ const text = switchedMessage({ from: "p1/m1", to: "p2/m2", reason: "preferred" }
 if (text !== "期限の近いサブスクを使うため p2/m2 に切り替えました。") {
   console.error(text); process.exit(1);
 }
+const routing = switchedMessage({ from: "p1/m1", to: "p2/m2", reason: "preferred", rule: "routing" });
+if (routing !== "routing.preferred に従い p2/m2 に切り替えました。") {
+  console.error(routing); process.exit(1);
+}
 console.log("ok");
 ''')
 

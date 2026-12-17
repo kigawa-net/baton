@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.365"
+VERSION = "0.10.366"
 HOME = Path.home()
 
 
@@ -4499,7 +4499,7 @@ def _switch_to_routing_preferred(session_id, preferred):
             if changed:
                 save_routing_state()
         return {"from": current_key, "to": key, "reason": "preferred",
-                "retryAt": 0, "retryAfterMs": 0}
+                "rule": "routing", "retryAt": 0, "retryAfterMs": 0}
     return None
 
 
@@ -4529,7 +4529,8 @@ def _switch_if_preferred(session_id):
     except RelayError:
         return None
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
-            "reason": "preferred", "retryAt": 0, "retryAfterMs": 0}
+            "reason": "preferred", "rule": "deadline", "retryAt": 0,
+            "retryAfterMs": 0}
 
 
 def limit_guess_ms(text, strikes=0):
@@ -12575,6 +12576,9 @@ function switchedMessage(switched) {
     return "プロバイダのブロックのため " + switched.to + " に切り替えました。";
   }
   if (switched.reason === "preferred") {
+    if (switched.rule === "routing") {
+      return "routing.preferred に従い " + switched.to + " に切り替えました。";
+    }
     return "期限の近いサブスクを使うため " + switched.to + " に切り替えました。";
   }
   let text = "利用上限のため " + switched.to + " に切り替えました。";

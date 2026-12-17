@@ -106,7 +106,8 @@ class PreferredRoutingTest(unittest.TestCase):
         self.settings([GLM, GO])
         self.allow(MIMO, GO, GLM)
         self.assertEqual(self.prompt()["modelSwitched"], {
-            "from": MIMO, "to": GLM, "reason": "preferred", "retryAt": 0, "retryAfterMs": 0,
+            "from": MIMO, "to": GLM, "reason": "preferred", "rule": "routing",
+            "retryAt": 0, "retryAfterMs": 0,
         })
         self.assertIsNone(self.prompt()["modelSwitched"])
         self.assertEqual(self.sends, [GLM, GLM])
