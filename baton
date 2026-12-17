@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.386"
+VERSION = "0.10.387"
 HOME = Path.home()
 
 
@@ -5783,6 +5783,7 @@ def make_dirs(root, rel):
     return {"path": norm}
 SESSION_MAX_PAGES = 10
 MESSAGE_MAX_PAGES = 30
+MESSAGE_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial 保存（次回の開きで全件再取得）
 MESSAGE_ALL_MAX = 3000
 # OpenCode の 1 ページあたりの上限。これを超えると 400 になる
 # （opencode 2.3.0 で limit=200 は 200、201 以上は
@@ -6164,12 +6165,17 @@ def fetch_session_messages(session_id, limit):
                 rest = [m for m in entry["messages"] if m.get("id") not in head_ids]
                 return message_cache_put(session_id, head + rest)
     messages = head
+    paging_started = time.time()
     for _ in range(MESSAGE_MAX_PAGES):
         if not cursor or len(messages) >= MESSAGE_ALL_MAX:
             break
+        if time.time() - paging_started > MESSAGE_PAGING_BUDGET:
+            # 上流が遅いとき頁ごとに待ちが積み上がる（35秒・218秒の開きの実測）。
+            # partial で返して（full にしない）、全件取り直しは次回の開きで再試行。
+            return message_cache_put(session_id, messages[:MESSAGE_ALL_MAX])
         params = urllib.parse.urlencode({"limit": str(limit), "cursor": cursor})
         data = oc_request(
-            "GET", f"/api/session/{session_id}/message?" + params, timeout=30
+            "GET", f"/api/session/{session_id}/message?" + params, timeout=15
         )
         page = list((data or {}).get("data") or [])
         if not page:
