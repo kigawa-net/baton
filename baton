@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.408"
+VERSION = "0.10.409"
 HOME = Path.home()
 
 
@@ -14987,6 +14987,15 @@ INDEX_HTML = r"""<!doctype html>
   /* ターミナルはチャットに被せず、上下に分割して並べる。 */
   main.term-open #log { flex:1 1 40%; min-height:100px; }
   main.term-open #termbox { flex:1 1 40%; min-height:160px; border-top:1px solid var(--line); }
+  /* 分割表示: 会話（左）とターミナル/ファイル（右）を並べる（v0.10.409）。
+     全幅の帯は上に、会話とパネルが1行に並ぶ。狭幅では使わない（JS が付けない）。 */
+  main.split { flex-direction:row; flex-wrap:wrap; align-items:stretch; }
+  main.split > header, main.split > #err-banner, main.split > #offline-bar,
+  main.split > #findbar, main.split > #chat-loadbar, main.split > #sched-detail,
+  main.split > #update-banner { flex:0 0 100%; }
+  main.split #log { flex:1 1 55%; min-height:0; }
+  main.split #termbox, main.split #filebox { flex:1 1 45%; min-width:0; border-top:0; border-left:1px solid var(--line); }
+  main.split > #composerbox, main.split > #dropzone { flex:0 0 100%; }
   .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .termbar #file-jump { flex:1 1 160px; min-width:120px; font-size:12px; padding:4px 8px; }
   .termbar #term-status { margin-right:auto; }
@@ -15114,6 +15123,8 @@ INDEX_HTML = r"""<!doctype html>
     #filebox .termbar #file-jump { flex:1 0 150px; min-width:150px; }
     /* 12px指定が残っている入力欄もスマホでは16pxにする（iOSの自動ズーム対策） */
     .qfree input, .termbar #file-jump { font-size:16px; }
+    /* 狭幅では分割表示を使わない（排他切替のまま）。 */
+    #term-split, #file-split { display:none; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
     dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
     dialog#quick-dialog[open], dialog#config-detail[open] {
@@ -15215,6 +15226,7 @@ INDEX_HTML = r"""<!doctype html>
         <span id="term-status" class="muted" role="status" aria-live="polite">未接続</span>
         <span id="term-cwd" class="muted"></span>
         <button id="term-conn" class="secondary">接続</button>
+        <button id="term-split" class="secondary" title="会話と並べて表示／縦に並べるに戻す">◫ 分割</button>
         <button id="term-font-down" class="secondary" title="文字サイズを小さく（端末内に記憶します）">A−</button>
         <button id="term-font-up" class="secondary" title="文字サイズを大きく（端末内に記憶します）">A＋</button>
         <button id="term-clear" class="secondary" title="表示を消す（シェルは続行します）">クリア</button>
@@ -15236,6 +15248,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="file-reload" class="secondary" title="ツリーと、いま開いているファイル（未保存でなければ）を再読込">再読込</button>
         <button id="file-preview-toggle" class="secondary" disabled title="プレビューできるのは HTML・Markdown・メディアのファイルです">プレビュー</button>
         <button id="file-save" class="secondary" disabled title="未保存の変更はありません">保存</button>
+        <button id="file-split" class="secondary" title="会話と並べて表示／会話を隠すに戻す">◫ 分割</button>
         <button id="file-attach" class="secondary" title="いま開いているファイルを送信欄の添付に追加">添付に追加</button>
         <button id="file-close" class="secondary">閉じる</button>
       </div>
@@ -22647,6 +22660,43 @@ async function ensureTermLibs() {
   termUI.libs = true;
 }
 function termOpen() { return $("termbox").style.display !== "none"; }
+// --- split view (shared, testable) ---
+function loadSplitPref(storage) {
+  // 既定は分割表示する。明示的に切ったときだけ "0" を覚える。
+  try { return (storage.getItem("baton-split") || "1") !== "0"; } catch (error) { return true; }
+}
+function saveSplitPref(storage, on) {
+  try {
+    if (on) storage.removeItem("baton-split");
+    else storage.setItem("baton-split", "0");
+  } catch (error) {}
+}
+function splitActive(pref, narrow, anyPanelOpen) {
+  // 狭幅では常に排他切替。パネルが閉じていれば分割クラスも付けない。
+  return !!pref && !narrow && !!anyPanelOpen;
+}
+// --- /split view ---
+let splitPref = loadSplitPref(localStorage);
+function fileOpen() { return $("filebox").style.display !== "none"; }
+function panelOpen() { return termOpen() || fileOpen(); }
+function syncChatVisibility() {
+  // 分割クラスの付け替え。狭幅では常に排他切替（従来動作）。
+  const on = splitActive(splitPref, isNarrowScreen(), panelOpen());
+  $("mainbox").classList.toggle("split", on);
+  // ファイルパネルでは、分割しないときだけ会話を隠す（従来動作）。
+  const exclusiveFile = fileOpen() && !on;
+  $("log").style.display = exclusiveFile ? "none" : "";
+  $("composerbox").style.display = exclusiveFile ? "none" : "";
+}
+function toggleSplitPref() {
+  splitPref = !splitPref;
+  saveSplitPref(localStorage, splitPref);
+  usageRecord(localStorage, "ui:split");
+  usageRecordServer("ui:split");
+  syncChatVisibility();
+  // ターミナルの幅が変わるので再フィット。
+  refitTerminal();
+}
 function termKey() { return termEntryKey(state.current && state.current.id); }
 function termEntry(key) { return termEntries.get(String(key == null ? "" : key)) || null; }
 function activeTerm() { return termActiveKey == null ? null : termEntry(termActiveKey); }
@@ -22855,15 +22905,14 @@ async function syncTermSession() {
 async function toggleTerminal() {
   const show = !termOpen();
   if (show) saveLogScroll();
-  // ターミナルはチャットに被せず、上下に分割して並べる（スマホ幅は全画面）。
+  // ターミナルはチャットに被せず並べる。広い画面では左右分割も選べる（スマホ幅は全画面）。
   $("mainbox").classList.toggle("term-open", show);
   $("termbox").style.display = show ? "" : "none";
-  if (show && $("filebox").style.display !== "none") {
-    // ファイルパネルが開いていたら閉じてチャットを戻す（排他）。
+  if (show && fileOpen()) {
+    // ファイルパネルが開いていたら閉じる（排他）。
     $("filebox").style.display = "none";
-    $("log").style.display = "";
-    $("composerbox").style.display = "";
   }
+  syncChatVisibility();
   if (!show) applyPendingLogScroll();
   if (show) {
     try {
@@ -22882,6 +22931,7 @@ function closeTerminal() {
   if (entry) { entry.pane.hidden = true; termActiveKey = null; }
   $("mainbox").classList.remove("term-open");
   $("termbox").style.display = "none";
+  syncChatVisibility();
   applyPendingLogScroll();
   focusComposer();
 }
@@ -23193,10 +23243,9 @@ async function openChatPath(path, opts) {
   if ($("filebox").style.display === "none") {
     saveLogScroll();
     $("filebox").style.display = "";
-    $("log").style.display = "none";
-    $("composerbox").style.display = "none";
     $("mainbox").classList.remove("term-open");
     $("termbox").style.display = "none";
+    syncChatVisibility();
   }
   usageRecordServer("ui:path-open");
   $("file-jump").value = abs;
@@ -23585,10 +23634,9 @@ async function toggleFiles() {
   const show = $("filebox").style.display === "none";
   if (show) saveLogScroll();
   $("filebox").style.display = show ? "" : "none";
-  $("log").style.display = show ? "none" : "";
-  $("composerbox").style.display = show ? "none" : "";
   $("mainbox").classList.remove("term-open");
   $("termbox").style.display = "none";
+  syncChatVisibility();
   if (show) {
     fileUI.root = state.current && state.current.directory ? state.current.directory : "";
     fileUI.expanded = {};
@@ -23602,8 +23650,7 @@ async function toggleFiles() {
 }
 function closeFiles(opts) {
   $("filebox").style.display = "none";
-  $("log").style.display = "";
-  $("composerbox").style.display = "";
+  syncChatVisibility();
   fileStatus("");
   applyPendingLogScroll();
   // セッション切替の途中など、フォーカスを動かしたくない場合は focus:false。
@@ -24770,6 +24817,7 @@ $("log").addEventListener("scroll", () => {
   scheduleAutoOlder();
 });
 window.addEventListener("resize", updateLogBottomBtn);
+window.addEventListener("resize", syncChatVisibility);
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
@@ -25281,6 +25329,8 @@ $("reservebox").addEventListener("keydown", (event) => {
 });
 $("terminal").onclick = toggleTerminal;
 $("backlist").onclick = backToList;
+$("term-split").onclick = toggleSplitPref;
+$("file-split").onclick = toggleSplitPref;
 $("term-conn").onclick = () => {
   if (termConnected()) disconnectTerm();
   else if (activeTerm()) { connectTerm(); activeTerm().term.focus(); }
