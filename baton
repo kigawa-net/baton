@@ -1954,21 +1954,9 @@ def ensure_service_account(deploy, name=None):
     return deploy
 
 
-def pod_create(short, from_short=None, image=None, start=True, node_port=None,
-               wait_ready_s=120, wait_password_s=120):
-    """pod 一式を作成し backends.json に登録する。
-
-    - from_short の Deployment/Service/PVC を複製する（無ければ内蔵テンプレート）。
-    - Service の nodePort は自動採番（node_port 指定があればそれを使う）。
-    - 待ち（起動・パスワード）は期限切れでも作成自体は残し、warnings で返す。
-    """
-    short = str(short or "")
-    if not BACKEND_NAME_RE.match(short) or short == "main":
-        raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
-    full = pod_full_of(short)
-    from_short = str(from_short or POD_REF_DEFAULT or "baton")
-    if kubectl_get("deploy", full) is not None:
-        raise RelayError(f"同名の pod があります: {full}", 409)
+def _pod_build_manifests(short, from_short, image, node_port):
+    # 複製元の deploy/svc を取り込んで新しい pod の分に仕立てる。
+    # 複製元が無ければ内蔵テンプレート。戻り値は (deploy, svc, warnings, used_template)。
     ref_deploy = kubectl_get("deploy", pod_full_of(from_short))
     ref_svc = kubectl_get("svc", pod_full_of(from_short))
     warnings = []
@@ -2004,7 +1992,13 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
         for port in ((svc.get("spec") or {}).get("ports") or []):
             if isinstance(port, dict):
                 port["nodePort"] = node_port
-    pvc_name = None
+    return ref_deploy, svc, warnings, used_template
+
+
+def _pod_create_pvcs(short, full, from_short, ref_deploy, used_template):
+    # pod に必要な PVC を揃えて apply する。作れない分は警告に積んで続行する。
+    # 戻り値は (pvc_names, warnings)。
+    warnings = []
     pvc_names = []
     if used_template:
         try:
@@ -2047,13 +2041,51 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
             pvc_names.append(claim)
         except RelayError as error:
             warnings.append(f"PVC {claim} を作成できません: {error}")
-    if pvc_names:
-        pvc_name = ", ".join(pvc_names)
     # gh 認証の共有 PVC（全 pod で1つ。既存なら apply は無変更で通る）。
     try:
         kubectl_apply(_pod_template_gh_pvc())
     except RelayError as error:
         warnings.append(f"gh共有PVC の確保に失敗: {error}")
+    return pvc_names, warnings
+
+
+def _pod_register_backend(short, url, password_file):
+    # backends.json へ自動登録（既存エントリがあれば URL 等を更新）。
+    # 失敗しても作成は続行する（警告文を返す）。
+    try:
+        raw = read_backends_raw()
+        names = [b["name"] for b in (raw.get("backends") or [])] if raw else []
+        if short in names:
+            update_backend_entry(short, {"url": url, "password_file": password_file})
+        else:
+            create_backend_entry({"name": short, "url": url,
+                                  "password_file": password_file})
+        return None
+    except RelayError as error:
+        return f"backends.json 登録に失敗: {error}"
+
+
+def pod_create(short, from_short=None, image=None, start=True, node_port=None,
+               wait_ready_s=120, wait_password_s=120):
+    """pod 一式を作成し backends.json に登録する。
+
+    - from_short の Deployment/Service/PVC を複製する（無ければ内蔵テンプレート）。
+    - Service の nodePort は自動採番（node_port 指定があればそれを使う）。
+    - 待ち（起動・パスワード）は期限切れでも作成自体は残し、warnings で返す。
+    """
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
+    full = pod_full_of(short)
+    from_short = str(from_short or POD_REF_DEFAULT or "baton")
+    if kubectl_get("deploy", full) is not None:
+        raise RelayError(f"同名の pod があります: {full}", 409)
+    ref_deploy, svc, warnings, used_template = _pod_build_manifests(
+        short, from_short, image, node_port)
+    pvc_names, more = _pod_create_pvcs(short, full, from_short, ref_deploy,
+                                       used_template)
+    warnings.extend(more)
+    pvc_name = ", ".join(pvc_names) if pvc_names else None
     ref_deploy = ensure_service_account(ref_deploy)
     kubectl_apply(ref_deploy)
     kubectl_apply(svc)
@@ -2068,17 +2100,9 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
         ensure_pod_password(short)
     except RelayError as error:
         warnings.append(str(error))
-    # backends.json へ自動登録（既存エントリがあれば URL 等を更新）。
-    try:
-        raw = read_backends_raw()
-        names = [b["name"] for b in (raw.get("backends") or [])] if raw else []
-        if short in names:
-            update_backend_entry(short, {"url": url, "password_file": password_file})
-        else:
-            create_backend_entry({"name": short, "url": url,
-                                  "password_file": password_file})
-    except RelayError as error:
-        warnings.append(f"backends.json 登録に失敗: {error}")
+    warning = _pod_register_backend(short, url, password_file)
+    if warning:
+        warnings.append(warning)
     result = {"name": full, "short": short, "nodePort": got_port, "url": url,
               "passwordFile": password_file, "pvc": pvc_name, "started": False,
               "warnings": warnings}
@@ -26558,6 +26582,222 @@ DELETE_ROUTES = {
 }
 
 
+def _fetch_conversation(session_id, limit, tail):
+    # 会話の取り直し。tail は回答待ち検知用の1ページ、それ以外は先頭ページだけ
+    # 取り直して古い分はキャッシュから引く。上流が止まっている間は保存してある
+    # 会話に落とす。戻り値は (messages, offline, waking_now, cached_at)。
+    offline = False
+    waking_now = False
+    cached_at = None
+    try:
+        if tail:
+            # 回答待ち検知用。最新 limit 件だけを1ページで取る。
+            # ポーリング用なので上流停滞時の塞がりを短めに（朝の窓で30秒超92件の
+            # 実測。通常時は1〜5秒）。失敗したら表示は古いままで再試行になる。
+            # 同じ会話の取り直しは 1 つにまとめる（上流が遅いときポーリングが
+            # 同時多発して待ち行列になるのを防ぐ）。
+            cached = message_cache_disk_get(session_id)
+            with messages_tail_gate(session_id) as leader:
+                if leader or cached is None:
+                    params = urllib.parse.urlencode(
+                        {"limit": str(limit), "order": "desc"})
+                    data = oc_request(
+                        "GET", f"/api/session/{session_id}/message?" + params,
+                        timeout=TAIL_TIMEOUT
+                    )
+                    messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
+                    message_cache_disk_put(session_id, messages)
+                else:
+                    # 別リクエストが取り直し中。保存済みで応答する（完了後の
+                    # 次のポーリングが差分を取る）。
+                    messages = list(cached["messages"])[:MESSAGE_ALL_MAX]
+        else:
+            # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
+            messages = fetch_session_messages(session_id, limit)
+    except RelayError as error:
+        # 上流が止まっている・固まっている間は、保存してある会話を見せる
+        # （固まったサーバーの500でチャットを壊すより、少し古い会話の方がいい。
+        # 2026-12-17、/messages の500が14時以降41回の実測）。
+        # 起動待ち（waking）はそのまま返して、UI に再試行させる。
+        backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
+        entry = message_cache_disk_get(session_id)
+        waking = error.extra.get("waking")
+        stopping = (getattr(error, "status", 0) == 503
+                    and not waking
+                    and coldstart_is_target(backend))
+        # 保存した会話があれば、起動待ちでも見せる（起動できない・遅いときに
+        # 画面が 503 で空になるのを避ける）。保存が無い会話だけは起動待ちを
+        # そのまま返して、UI に再試行させる（起動中表示を壊さない）。
+        if entry is None and (waking or not stopping):
+            raise
+        # まだ保存していない会話は、空のまま「停止中」と伝える（怒らない）。
+        messages = list(entry["messages"]) if entry else []
+        cached_at = (entry or {}).get("at") or 0
+        offline = True
+        waking_now = bool(waking)
+    return messages, offline, waking_now, cached_at
+
+
+def _render_conversation(messages):
+    # OpenCode のメッセージ列を表示用に組み立てる。質問より後にユーザーの発言が
+    # あれば、その質問はもう有効でない（回答・割込・別件送信のいずれかで会話が
+    # 進んでいる）。
+    later_user = [False] * len(messages)
+    seen_user = False
+    for i in range(len(messages) - 1, -1, -1):
+        later_user[i] = seen_user
+        m = messages[i]
+        if isinstance(m, dict) and m.get("type") == "user":
+            seen_user = True
+    result = []
+    for index, message in enumerate(messages):
+        kind = message.get("type")
+        created = message_time(message)
+        if kind == "user":
+            # OpenCode 2.x は本文を message.text に置く（payload.text ではない）。旧形式も受ける。
+            payload = message.get("payload") or {}
+            files = message.get("files")
+            if files is None:
+                files = payload.get("files") or []
+            text = message.get("text")
+            if text is None:
+                text = payload.get("text") or ""
+            # 上限の自動再送で積まれた発言。見た目が二重に見えるので、
+            # UI が理由を出せるように注記の元を添える。
+            meta = message.get("metadata")
+            if not isinstance(meta, dict):
+                meta = payload.get("metadata")
+            auto = None
+            if isinstance(meta, dict) and isinstance(meta.get("autoResend"), dict):
+                auto = meta["autoResend"]
+            result.append({
+                "role": "user",
+                "id": message.get("id"),
+                "text": text,
+                "time": created,
+                "files": len(files),
+                "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
+                "autoResend": auto,
+            })
+        elif kind == "assistant":
+            text = "\n".join(
+                part.get("text") or ""
+                for part in message.get("content") or []
+                if part.get("type") == "text"
+            )
+            if text.strip():
+                result.append({"role": "assistant", "id": message.get("id"), "text": text, "time": created})
+            for part in message.get("content") or []:
+                for entry in question_entries(part, superseded=later_user[index]):
+                    entry["time"] = created
+                    result.append(entry)
+            entry = error_entry(message)
+            if entry is not None:
+                note_limit_error(message)
+                entry["time"] = created
+                result.append(entry)
+        elif kind == "idle":
+            # 直前が同じ失敗の表示なら重複表示しない（detail で判定）。
+            entry = error_entry(message)
+            if entry is not None:
+                note_limit_error(message)
+            if entry is not None and not (
+                    result and result[-1].get("role") == "error"
+                    and result[-1].get("detail") == entry.get("detail")):
+                entry["time"] = created
+                result.append(entry)
+    return result
+
+
+def _prompt_prepare(body, directory):
+    # 送信内容の下準備。text/prompt の受け、クリップボードの足し合わせ、
+    # ショートカット展開、添付の解決まで。戻り値は (text, original_text, expanded, files)。
+    text = body.get("text") or body.get("prompt") or ""
+    if not isinstance(text, str):
+        raise RelayError("text は文字列で指定してください。", 400)
+
+    if body.get("clipboard"):
+        clip = clipboard_text()
+        text = (text.rstrip() + "\n\n" + clip).strip() if text.strip() else clip
+    if not text.strip() and not (body.get("files") or body.get("urls")):
+        raise RelayError("text か files/urls のどれかを指定してください。", 400)
+
+    original_text = text
+    text, expanded = expand_shortcut(text, directory or str(Path.cwd()))
+
+    items = []
+    if body.get("files"):
+        if not isinstance(body["files"], list):
+            raise RelayError("files は配列で指定してください。", 400)
+        items.extend(body["files"])
+    if body.get("urls"):
+        if not isinstance(body["urls"], list):
+            raise RelayError("urls は配列で指定してください。", 400)
+        items.extend(body["urls"])
+    files = resolve_attachments(items, directory or str(Path.cwd()))
+    if not text.strip() and files:
+        text = "添付ファイルを確認してください。"
+    return text, original_text, expanded, files
+
+
+def _preset_model_switch(session_id):
+    # 送信前にモデルを寄せる。上限・ブロック・解除期限・優先モデルの順に試し、
+    # どれかで替えられたらその結果（替らなければ None）を返す。
+    switched = None
+    try:
+        switched = switch_if_limited(session_id)
+    except RelayError:
+        switched = None
+    if switched is None:
+        # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
+        try:
+            switched = switch_if_blocked(session_id)
+        except RelayError:
+            switched = None
+    if switched is None:
+        # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
+        # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
+        try:
+            switched = maybe_return_model(session_id)
+        except RelayError:
+            switched = None
+    if switched is None:
+        # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
+        # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
+        try:
+            switched = switch_if_preferred(session_id)
+        except RelayError:
+            switched = None
+    return switched
+
+
+def _prompt_payload(session_id, body, text, files, how):
+    # OpenCode へ渡す payload を組み立てる。実行中への steer は inbox に溜まる
+    # だけで割り込まないため、先に割り込んでから通常送信する（再送と同じ手順）。
+    # 戻り値は (payload, steered)。
+    payload = {"text": text}
+    if files:
+        payload["files"] = files
+    if body.get("id"):
+        payload["id"] = body["id"]
+    steered = False
+    if body.get("delivery") == "steer" and how != "new" and session_id in active_sessions():
+        try:
+            oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
+            steered = True
+        except RelayError:
+            pass
+    if body.get("delivery") in ("steer", "queue") and not steered:
+        payload["delivery"] = body["delivery"]
+    if body.get("resume") is not None:
+        payload["resume"] = bool(body["resume"])
+    if isinstance(body.get("metadata"), dict):
+        payload["metadata"] = body["metadata"]
+    if isinstance(body.get("skills"), list):
+        payload["skills"] = body["skills"]
+    return payload, steered
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"baton/{VERSION}"
 
@@ -27934,55 +28174,8 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("sessionID が不正です。", 400)
         limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
-        offline = False
-        waking_now = False
-        cached_at = None
-        try:
-            if tail:
-                # 回答待ち検知用。最新 limit 件だけを1ページで取る。
-                # ポーリング用なので上流停滞時の塞がりを短めに（朝の窓で30秒超92件の
-                # 実測。通常時は1〜5秒）。失敗したら表示は古いままで再試行になる。
-                # 同じ会話の取り直しは 1 つにまとめる（上流が遅いときポーリングが
-                # 同時多発して待ち行列になるのを防ぐ）。
-                cached = message_cache_disk_get(session_id)
-                with messages_tail_gate(session_id) as leader:
-                    if leader or cached is None:
-                        params = urllib.parse.urlencode(
-                            {"limit": str(limit), "order": "desc"})
-                        data = oc_request(
-                            "GET", f"/api/session/{session_id}/message?" + params,
-                            timeout=TAIL_TIMEOUT
-                        )
-                        messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
-                        message_cache_disk_put(session_id, messages)
-                    else:
-                        # 別リクエストが取り直し中。保存済みで応答する（完了後の
-                        # 次のポーリングが差分を取る）。
-                        messages = list(cached["messages"])[:MESSAGE_ALL_MAX]
-            else:
-                # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
-                messages = fetch_session_messages(session_id, limit)
-        except RelayError as error:
-            # 上流が止まっている・固まっている間は、保存してある会話を見せる
-            # （固まったサーバーの500でチャットを壊すより、少し古い会話の方がいい。
-            # 2026-12-17、/messages の500が14時以降41回の実測）。
-            # 起動待ち（waking）はそのまま返して、UI に再試行させる。
-            backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
-            entry = message_cache_disk_get(session_id)
-            waking = error.extra.get("waking")
-            stopping = (getattr(error, "status", 0) == 503
-                        and not waking
-                        and coldstart_is_target(backend))
-            # 保存した会話があれば、起動待ちでも見せる（起動できない・遅いときに
-            # 画面が 503 で空になるのを避ける）。保存が無い会話だけは起動待ちを
-            # そのまま返して、UI に再試行させる（起動中表示を壊さない）。
-            if entry is None and (waking or not stopping):
-                raise
-            # まだ保存していない会話は、空のまま「停止中」と伝える（怒らない）。
-            messages = list(entry["messages"]) if entry else []
-            cached_at = (entry or {}).get("at") or 0
-            offline = True
-            waking_now = bool(waking)
+        messages, offline, waking_now, cached_at = _fetch_conversation(
+            session_id, limit, tail)
         seen = set()
         unique = []
         for m in messages:
@@ -28015,72 +28208,7 @@ class Handler(BaseHTTPRequestHandler):
         # 実行が終わっても裏側の動作を確認できるように、停止中も直近のターンの
         # 記録を返す（表示側で薄く出す。run は実行中のときだけ出す）。
         steps = recent_tool_steps(messages)
-        # 質問より後にユーザーの発言があれば、その質問はもう有効でない
-        # （回答・割込・別件送信のいずれかで会話が進んでいる）。
-        later_user = [False] * len(messages)
-        seen_user = False
-        for i in range(len(messages) - 1, -1, -1):
-            later_user[i] = seen_user
-            m = messages[i]
-            if isinstance(m, dict) and m.get("type") == "user":
-                seen_user = True
-        result = []
-        for index, message in enumerate(messages):
-            kind = message.get("type")
-            created = message_time(message)
-            if kind == "user":
-                # OpenCode 2.x は本文を message.text に置く（payload.text ではない）。旧形式も受ける。
-                payload = message.get("payload") or {}
-                files = message.get("files")
-                if files is None:
-                    files = payload.get("files") or []
-                text = message.get("text")
-                if text is None:
-                    text = payload.get("text") or ""
-                # 上限の自動再送で積まれた発言。見た目が二重に見えるので、
-                # UI が理由を出せるように注記の元を添える。
-                meta = message.get("metadata")
-                if not isinstance(meta, dict):
-                    meta = payload.get("metadata")
-                auto = None
-                if isinstance(meta, dict) and isinstance(meta.get("autoResend"), dict):
-                    auto = meta["autoResend"]
-                result.append({
-                    "role": "user",
-                    "id": message.get("id"),
-                    "text": text,
-                    "time": created,
-                    "files": len(files),
-                    "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
-                    "autoResend": auto,
-                })
-            elif kind == "assistant":
-                text = "\n".join(
-                    part.get("text") or ""
-                    for part in message.get("content") or []
-                    if part.get("type") == "text"
-                )
-                if text.strip():
-                    result.append({"role": "assistant", "id": message.get("id"), "text": text, "time": created})
-                for part in message.get("content") or []:
-                    for entry in question_entries(part, superseded=later_user[index]):
-                        entry["time"] = created
-                        result.append(entry)
-                entry = error_entry(message)
-                if entry is not None:
-                    note_limit_error(message)
-                    entry["time"] = created
-                    result.append(entry)
-            elif kind == "idle":
-                # 直前が同じ失敗の表示なら重複表示しない（detail で判定）。
-                entry = error_entry(message)
-                if entry is not None:
-                    note_limit_error(message)
-                if entry is not None and not (
-                        result and result[-1].get("role") == "error"
-                        and result[-1].get("detail") == entry.get("detail")):
-                    entry["time"] = created
-                    result.append(entry)
+        result = _render_conversation(messages)
         payload = {"sessionID": session_id, "messages": result, "running": running,
                    "run": run, "steps": steps, "inbox": inbox_count}
         if offline:
@@ -28104,31 +28232,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def prompt(self, body, *, queue_on_unavailable=False):
         directory = validate_directory(body.get("directory") or self.server.directory)
-        text = body.get("text") or body.get("prompt") or ""
-        if not isinstance(text, str):
-            raise RelayError("text は文字列で指定してください。", 400)
-
-        if body.get("clipboard"):
-            clip = clipboard_text()
-            text = (text.rstrip() + "\n\n" + clip).strip() if text.strip() else clip
-        if not text.strip() and not (body.get("files") or body.get("urls")):
-            raise RelayError("text か files/urls のどれかを指定してください。", 400)
-
-        original_text = text
-        text, expanded = expand_shortcut(text, directory or str(Path.cwd()))
-
-        items = []
-        if body.get("files"):
-            if not isinstance(body["files"], list):
-                raise RelayError("files は配列で指定してください。", 400)
-            items.extend(body["files"])
-        if body.get("urls"):
-            if not isinstance(body["urls"], list):
-                raise RelayError("urls は配列で指定してください。", 400)
-            items.extend(body["urls"])
-        files = resolve_attachments(items, directory or str(Path.cwd()))
-        if not text.strip() and files:
-            text = "添付ファイルを確認してください。"
+        text, original_text, expanded, files = _prompt_prepare(body, directory)
 
         # 同じ送信の二重を防ぐ。同じ pendingId が受理済みなら、その結果を
         # 返して終わる（タイムアウトのあとの送り直しで二重にならない）。
@@ -28179,54 +28283,8 @@ class Handler(BaseHTTPRequestHandler):
             restore_fork_notice(session_id)
 
             # サブスク上限に当たったモデルなら、送信前に許可リストの別モデルへ替える。
-            switched = None
-            try:
-                switched = switch_if_limited(session_id)
-            except RelayError:
-                switched = None
-            if switched is None:
-                # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
-                try:
-                    switched = switch_if_blocked(session_id)
-                except RelayError:
-                    switched = None
-            if switched is None:
-                # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
-                # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
-                try:
-                    switched = maybe_return_model(session_id)
-                except RelayError:
-                    switched = None
-            if switched is None:
-                # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
-                # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
-                try:
-                    switched = switch_if_preferred(session_id)
-                except RelayError:
-                    switched = None
-
-            payload = {"text": text}
-            if files:
-                payload["files"] = files
-            if body.get("id"):
-                payload["id"] = body["id"]
-            steered = False
-            if body.get("delivery") == "steer" and how != "new" and session_id in active_sessions():
-                # 実行中への steer は inbox に溜まるだけで割り込まないため、
-                # 先に割り込んでから通常送信する（再送と同じ手順）。
-                try:
-                    oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
-                    steered = True
-                except RelayError:
-                    pass
-            if body.get("delivery") in ("steer", "queue") and not steered:
-                payload["delivery"] = body["delivery"]
-            if body.get("resume") is not None:
-                payload["resume"] = bool(body["resume"])
-            if isinstance(body.get("metadata"), dict):
-                payload["metadata"] = body["metadata"]
-            if isinstance(body.get("skills"), list):
-                payload["skills"] = body["skills"]
+            switched = _preset_model_switch(session_id)
+            payload, steered = _prompt_payload(session_id, body, text, files, how)
 
             try:
                 data, switched = self.prompt_with_fallback(session_id, payload, switched)
