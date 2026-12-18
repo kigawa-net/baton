@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.424"
+VERSION = "0.10.425"
 HOME = Path.home()
 
 
@@ -27716,8 +27716,9 @@ class Handler(BaseHTTPRequestHandler):
         return "gzip" in value
 
     def send_payload(self, status, payload, content_type="application/json; charset=utf-8",
-                     extra_headers=None):
-        if status >= 400 and status != 401 and isinstance(payload, dict) and payload.get("error"):
+                     extra_headers=None, log_reason=True):
+        if (log_reason and status >= 400 and status != 401
+                and isinstance(payload, dict) and payload.get("error")):
             # 失敗の理由が、アクセスログ(ステータスだけ)に残らないため、標準エラーに出す。
             print(f"baton: {getattr(self, 'command', '?')} {str(getattr(self, 'path', '?'))[:120]} "
                   f"-> {status}: {str(payload['error'])[:300]}", file=sys.stderr)
@@ -27772,7 +27773,7 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(error, RelayError) and error.extra:
             payload.update(error.extra)
         try:
-            self.send_payload(status, payload)
+            self.send_payload(status, payload, log_reason=not expected)
         except OSError:
             pass  # 切れた接続への書き込み。ここで失敗しても呼び出し側に戻さない
 

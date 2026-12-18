@@ -83,6 +83,13 @@ class ErrorLogWiringTest(unittest.TestCase):
         self.assertIn("or (isinstance(error, RelayError) and error.extra.get(\"waking\"))", SOURCE)
         self.assertIn("error_log_line(self.command, self.path, error)", SOURCE)
 
+    def test_send_payload_suppresses_expected_reasons(self):
+        # send_payload 側の理由行も expected（BrokenPipe・waking）では出さない。
+        # 動画シークなど正常なクライアント切断が「-> 500」と騒ぐのを防ぐ。
+        self.assertIn('extra_headers=None, log_reason=True):', SOURCE)
+        self.assertIn("if (log_reason and status >= 400 and status != 401", SOURCE)
+        self.assertIn("self.send_payload(status, payload, log_reason=not expected)", SOURCE)
+
     def test_catch_sites(self):
         self.assertIn("http.client.HTTPException", SOURCE)
         self.assertIn("一つの backend の想外の失敗で合成を壊さない", SOURCE)
