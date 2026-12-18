@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.410"
+VERSION = "0.10.411"
 HOME = Path.home()
 
 
@@ -14638,14 +14638,7 @@ INDEX_HTML = r"""<!doctype html>
   dialog#inbox-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   dialog#inbox-dialog .muted { font-size:12px; }
   #inbox-list { display:grid; gap:8px; max-height:50vh; overflow:auto; }
-  dialog#rewind-dialog:not([open]) { display:none; }
-  dialog#rewind-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
-  dialog#rewind-dialog::backdrop { background:rgba(0,0,0,.5); }
-  dialog#rewind-dialog h3 { margin:0; font-size:14px; }
-  #rewind-list { display:grid; gap:6px; max-height:50vh; overflow:auto; }
-  .rewind-item { display:flex; gap:8px; align-items:flex-start; text-align:left; background:transparent; border:1px solid var(--line); border-radius:6px; padding:8px 10px; color:var(--fg); cursor:pointer; font-size:12px; }
-  .rewind-item:hover { background:var(--input); }
-  .rewind-item .t { white-space:pre-wrap; word-break:break-word; }  .inbox-item { border:1px solid var(--line); border-radius:6px; padding:8px 10px; display:grid; gap:4px; }
+  .inbox-item { border:1px solid var(--line); border-radius:6px; padding:8px 10px; display:grid; gap:4px; }
   .inbox-item .t { font-size:12px; white-space:pre-wrap; word-break:break-word; max-height:12em; overflow:auto; background:var(--input); padding:6px 8px; border-radius:4px; }
   .inbox-item .m { font-size:11px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .inbox-item .m button { width:auto; font-size:11px; padding:2px 8px; }
@@ -15126,7 +15119,7 @@ INDEX_HTML = r"""<!doctype html>
     /* 狭幅では分割表示を使わない（排他切替のまま）。 */
     #term-split, #file-split { display:none; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
-    dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
+    dialog#move-dialog[open], dialog#inbox-dialog[open],
     dialog#quick-dialog[open], dialog#config-detail[open] {
       width:min(520px, 94vw); padding:16px;
     }
@@ -15195,7 +15188,6 @@ INDEX_HTML = r"""<!doctype html>
             <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
             <button id="copyid" class="secondary" disabled title="セッションID（ses_…）をコピー">IDをコピー</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
-            <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
@@ -15627,21 +15619,6 @@ INDEX_HTML = r"""<!doctype html>
       <option value="steer">割り込む</option>
     </select>
     <button id="inbox-close" class="secondary">閉じる</button>
-  </div>
-</dialog>
-<dialog id="rewind-dialog">
-  <h3>巻き戻し・分岐先の選択</h3>
-  <div id="rewind-list"></div>
-  <div id="rewind-confirm" style="display:none">
-    <div id="rewind-files" class="muted"></div>
-    <div class="schedrow">
-      <button id="rewind-cancel" class="secondary">やめる</button>
-      <button id="rewind-fork" class="secondary" title="この発言から先を別セッションに分岐">ここから分岐</button>
-      <button id="rewind-commit" class="secondary danger">ここまで戻す</button>
-    </div>
-  </div>
-  <div class="schedrow">
-    <button id="rewind-close" class="secondary">閉じる</button>
   </div>
 </dialog>
 <div id="peek" class="peek"></div>
@@ -18181,67 +18158,6 @@ async function openInbox() {
     fail(error);
   }
 }
-let rewindStaged = null;
-let rewindSelected = null;
-async function openRewind() {
-  if (!state.current) return;
-  // 実行中に巻き戻すと、進行中のターンと競合する。停止してから行う。
-  if (isActiveNow(state.current)) {
-    setStatus("実行中は巻き戻せません。停止してから行ってください");
-    return;
-  }
-  try {
-    rewindStaged = null;
-    rewindSelected = null;
-    $("rewind-confirm").style.display = "none";
-    const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=3000&wake=1");
-    const box = $("rewind-list");
-    box.textContent = "";
-    const users = (data.messages || []).filter((m) => m.role === "user");
-    if (!users.length) {
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "巻き戻せる発言がありません";
-      box.appendChild(empty);
-    }
-    for (const m of users) {
-      const row = document.createElement("button");
-      row.className = "rewind-item";
-      const radio = document.createElement("input");
-      radio.type = "radio";
-      radio.name = "rewind-target";
-      radio.value = m.id;
-      const label = document.createElement("span");
-      label.className = "t";
-      label.textContent = "ここまで戻す: " + (m.text || "").slice(0, 80);
-      label.title = m.text || "";
-      row.appendChild(radio);
-      row.appendChild(label);
-      row.onclick = () => { radio.checked = true; rewindSelected = m.id; stageRewind(m.id); };
-      box.appendChild(row);
-    }
-    document.getElementById("rewind-dialog").showModal();
-  } catch (error) {
-    fail(error);
-  }
-}
-async function stageRewind(messageID) {
-  if (!state.current) return;
-  try {
-    setStatus("巻き戻し内容を確認中…");
-    const data = await api("/sessions/" + state.current.id + "/revert/stage",
-      { method: "POST", body: JSON.stringify({ messageID }) });
-    rewindStaged = data;
-    const files = data.files || [];
-    $("rewind-files").textContent = files.length
-      ? "ファイル " + files.length + "件も戻ります: " + files.map((f) => f.path).join(", ")
-      : "ファイルの変更はありません";
-    $("rewind-confirm").style.display = "";
-    setStatus("");
-  } catch (error) {
-    fail(error);
-  }
-}
 // --- double-submit guard (shared, testable) ---
 function lockButton(button, busyLabel) {
   // 二重実行防止のため、処理中はボタンを無効化して表示を変える。
@@ -18257,52 +18173,6 @@ function lockButton(button, busyLabel) {
   };
 }
 // --- /double-submit guard ---
-async function forkFromHere() {
-  if (!state.current || !rewindSelected) return;
-  const unlock = lockButton($("rewind-fork"), "フォーク中…");
-  if (!unlock) return;
-  const wasActive = isActiveNow(state.current);
-  try {
-    await cancelRewind();
-    setStatus("フォーク中…");
-    const data = await api("/sessions/" + state.current.id + "/fork",
-      { method: "POST", body: JSON.stringify({ before: rewindSelected }) });
-    document.getElementById("rewind-dialog").close();
-    rewindSelected = null;
-    await openFork(data, wasActive);
-  } catch (error) {
-    fail(error);
-  } finally {
-    unlock();
-  }
-}
-async function commitRewind() {
-  if (!state.current || !rewindStaged) return;
-  const unlock = lockButton($("rewind-commit"), "巻き戻し中…");
-  if (!unlock) return;
-  try {
-    setStatus("巻き戻し中…");
-    await api("/sessions/" + state.current.id + "/revert/commit", { method: "POST", body: "{}" });
-    document.getElementById("rewind-dialog").close();
-    rewindStaged = null;
-    setStatus("巻き戻しました");
-    await loadMessages();
-    await loadSessions(true);
-  } catch (error) {
-    fail(error);
-  } finally {
-    unlock();
-  }
-}
-async function cancelRewind() {
-  if (state.current && rewindStaged) {
-    try {
-      await api("/sessions/" + state.current.id + "/revert", { method: "DELETE" });
-    } catch (error) {}
-    rewindStaged = null;
-  }
-  $("rewind-confirm").style.display = "none";
-}
 async function cancelInboxItem(itemID, button) {
   if (!state.current) return;
   if (!confirm("この送信待ちを取り消しますか？")) return;
@@ -19093,20 +18963,6 @@ async function mermaidRenderPending() {
 }
 // --- /mermaid render ---
 
-function forkStatusText(data, wasActive) {
-  let text = "フォークしました";
-  if (data && data.fresh) text = "空だったため新規セッションを作成しました";
-  else if (data && data.trimmed) text = "実行中のため、完了済みの地点までをフォークしました";
-  return text + (wasActive ? "（元のセッションは実行中です）" : "");
-}
-// フォークを開く。一覧が追いつかず開けなかったときは、元の会話を残したまま黙らずに知らせる。
-async function openFork(data, wasActive) {
-  await loadSessions(true);
-  const opened = await selectSession(data.sessionID);
-  const text = forkStatusText(data, wasActive);
-  setStatus(opened ? text : text + "が、開けませんでした（一覧を更新してください）");
-  return opened;
-}
 function markQuestionAnswered(callID, qindex) {
   // 送信成功を即座に反映する（サーバー側の反映待ちだと無反応に見えるため）。
   // 次のポーリングで本物の状態に置き換わる。
@@ -24635,7 +24491,7 @@ $("files").addEventListener("input", renderAttachTags);
 $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
 // 操作の利用率を端末内に記録する（レイアウト判断の材料）。
-for (const id of ["attach", "rewind", "reserve-toggle", "reserve-save", "stop",
+for (const id of ["attach", "reserve-toggle", "reserve-save", "stop",
     "inbox", "model", "rename", "move", "archive",
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
@@ -25581,14 +25437,6 @@ document.addEventListener("keydown", (event) => {
 });
 document.addEventListener("scroll", hidePeek, true);
 window.addEventListener("resize", hidePeek);
-$("rewind").onclick = openRewind;
-$("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
-$("rewind-cancel").onclick = cancelRewind;
-$("rewind-commit").onclick = commitRewind;
-$("rewind-fork").onclick = forkFromHere;
-document.getElementById("rewind-dialog").addEventListener("click", (event) => {
-  if (event.target.id === "rewind-dialog") { cancelRewind(); event.target.close(); }
-});
 $("inbox-close").onclick = () => document.getElementById("inbox-dialog").close();
 document.getElementById("inbox-dialog").addEventListener("click", (event) => {
   if (event.target.id === "inbox-dialog") event.target.close();
