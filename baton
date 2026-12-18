@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.417"
+VERSION = "0.10.418"
 HOME = Path.home()
 
 
@@ -972,6 +972,11 @@ def db_settings():
         "charset": "utf8mb4",
         "autocommit": True,
         "connect_timeout": 5,
+        # 読み書きにも締切を置く。無いと MariaDB が死にかけのとき SSL 読み取りが
+        # 無期限にブロックし、_DB["lock"] を掴んだまま全ハンドラが止まる
+        # （2026-12-19 00:41-00:48 に7分間の完全凍結を実測。baton-cache 側と同じ値）。
+        "read_timeout": 30,
+        "write_timeout": 30,
     }
 
 

@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -136,6 +137,16 @@ class OwnStoreDbModeTest(OwnStoreTestBase):
     def setUp(self):
         super().setUp()
         self.enable_db()
+
+    def test_db_settings_has_deadline(self):
+        # MariaDB が死にかけのとき読み書きが無期限にブロックすると
+        # _DB["lock"] を掴んだまま全ハンドラが止まる（2026-12-19 00:41-00:48 に
+        # 7分間の完全凍結を実測）。読み書きに締切を置いて最短で解放する。
+        with mock.patch.dict(os.environ, {"BATON_DB_HOST": "192.0.2.10"}):
+            settings = baton.db_settings()
+        self.assertEqual(settings["connect_timeout"], 5)
+        self.assertEqual(settings["read_timeout"], 30)
+        self.assertEqual(settings["write_timeout"], 30)
 
     def test_read_prefers_db_and_imports_file_once(self):
         path = self.dir / "schedules.json"
