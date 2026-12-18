@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -21,6 +23,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PORT = 8788
+UNIT = "baton"
 
 
 def repo_version(root: Path = ROOT) -> str:
@@ -134,6 +137,69 @@ def check_oidc(url: str, expected: bool, timeout: float = 5.0) -> dict[str, Any]
     return result
 
 
+def _parse_last_check(value: Any, now: datetime.datetime) -> datetime.datetime | None:
+    """update.lastCheck（"YYYY-MM-DDTHH:MM"、ローカル時刻）を aware な datetime にする。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M")
+    except ValueError:
+        return None
+    if now.tzinfo is not None:
+        return parsed.replace(tzinfo=now.tzinfo)
+    return parsed
+
+
+def should_restart(update: Any, running: str, expected: str,
+                   now: datetime.datetime | None = None) -> tuple[bool, str]:
+    """自動更新が止まって版ずれが解けないとき、再起動すべきか判定する。
+
+    - `auto` が有効で、リポジトリの版と実行中の版が違う
+    - かつ lastCheck がチェック間隔より長く止まっている（チェックループが生きていない）
+
+    版ずれでも lastCheck が新しければ、次のチェックを待つ（60 分間隔の通常の遅れ）。
+    """
+    if not isinstance(update, dict) or not update.get("auto"):
+        return False, "自動更新が無効"
+    if not expected:
+        return False, "期待する版が分からない"
+    if running == expected:
+        return False, "最新"
+    try:
+        minutes = max(20, int(update.get("intervalMinutes") or 60) + 15)
+    except (TypeError, ValueError):
+        minutes = 75
+    now = now or datetime.datetime.now().astimezone()
+    last = _parse_last_check(update.get("lastCheck"), now)
+    if last is None:
+        return True, "最終チェック時刻が読めない"
+    elapsed = (now - last).total_seconds() / 60
+    if elapsed > minutes:
+        return True, f"最終チェックから {elapsed:.0f} 分経過（閾値 {minutes} 分）"
+    return False, f"次のチェック待ち（最終チェック {elapsed:.0f} 分前）"
+
+
+def restart_service(unit: str = UNIT) -> tuple[bool, str]:
+    """このユーザーの systemd で baton が動いているときだけ再起動する。"""
+    try:
+        probe = subprocess.run(["systemctl", "--user", "is-active", unit],
+                               capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f"systemctl を確認できません: {error}"
+    if probe.returncode != 0 or probe.stdout.strip() != b"active":
+        return False, "この環境では baton が動いていないため再起動しない"
+    try:
+        result = subprocess.run(["systemctl", "--user", "restart", unit],
+                                capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f"再起動に失敗: {error}"
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()[:200]
+        return False, f"再起動に失敗: {detail}"
+    return True, "再起動しました"
+
+
 def check(url: str, expected: str, timeout: float = 5.0,
           oidc_expected: bool | None = None) -> tuple[int, dict[str, Any]]:
     """1回の確認。戻り値は (終了コード, 表示用の結果)。"""
@@ -204,6 +270,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected", help="期待する版（既定: このリポジトリの VERSION）")
     parser.add_argument("--strict", action="store_true",
                         help="opencode に繋がらないときも失敗にする")
+    parser.add_argument("--no-restart", action="store_true",
+                        help="版ずれが解けないときの baton 自動再起動をしない")
     args = parser.parse_args(argv)
 
     config_path = Path(args.config) if args.config else default_config_path()
@@ -215,7 +283,25 @@ def main(argv: list[str] | None = None) -> int:
     expected = args.expected if args.expected is not None else repo_version()
     oidc_expected = config_oidc(config_path)
     code, result = check(url, expected, args.timeout, oidc_expected=oidc_expected)
+
+    # 自動更新が止まって版ずれが解けない（lastCheck が間隔より古い）ときは
+    # このホストの baton を再起動して回収する。タイマーから同じホストで動く前提。
+    update = result.get("update") if isinstance(result.get("update"), dict) else {}
+    running = str(result.get("version") or "")
+    want_restart = not args.no_restart and bool(running) and should_restart(
+        update, running, expected)[0]
+    restarted = False
+    if want_restart:
+        restarted, message = restart_service()
+        if restarted:
+            print(f"baton-health: 版ずれが解けないため baton を{message}"
+                  f"（{should_restart(update, running, expected)[1]}）")
+            code = 2
+        else:
+            print(f"baton-health: 自動再起動しない（{message}）", file=sys.stderr)
+
     if args.json:
+        result["restarted"] = restarted
         print(json.dumps(result, ensure_ascii=False))
     else:
         print(describe(result))

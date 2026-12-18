@@ -1,3 +1,4 @@
+import datetime
 import importlib.util
 import json
 import threading
@@ -211,6 +212,45 @@ class OidcHealthTest(unittest.TestCase):
             self.assertFalse(health.config_oidc(path))
             path.write_text("{", encoding="utf-8")
             self.assertFalse(health.config_oidc(path))
+
+
+class ShouldRestartTest(unittest.TestCase):
+    """自動更新のループが止まって版ずれが解けないときの再起動判定。"""
+
+    def now(self):
+        return datetime.datetime(2026, 12, 19, 3, 30,
+                                 tzinfo=datetime.timezone(datetime.timedelta(hours=9)))
+
+    def test_frozen_loop_restarts(self):
+        update = {"auto": True, "intervalMinutes": 60, "lastCheck": "2026-12-19T02:07"}
+        do, reason = health.should_restart(update, "0.10.422", "0.10.424", now=self.now())
+        self.assertTrue(do, reason)
+        self.assertIn("経過", reason)
+
+    def test_fresh_check_waits_for_next(self):
+        update = {"auto": True, "intervalMinutes": 60, "lastCheck": "2026-12-19T03:20"}
+        do, reason = health.should_restart(update, "0.10.422", "0.10.424", now=self.now())
+        self.assertFalse(do, reason)
+        self.assertIn("次のチェック待ち", reason)
+
+    def test_current_version_never_restarts(self):
+        update = {"auto": True, "intervalMinutes": 60, "lastCheck": "2026-12-19T02:07"}
+        do, reason = health.should_restart(update, "0.10.424", "0.10.424", now=self.now())
+        self.assertFalse(do, reason)
+
+    def test_auto_off_never_restarts(self):
+        update = {"auto": False, "intervalMinutes": 60, "lastCheck": "2026-12-19T02:07"}
+        do, reason = health.should_restart(update, "0.10.422", "0.10.424", now=self.now())
+        self.assertFalse(do, reason)
+
+    def test_unreadable_last_check_restarts(self):
+        update = {"auto": True, "intervalMinutes": 60, "lastCheck": "bogus"}
+        do, reason = health.should_restart(update, "0.10.422", "0.10.424", now=self.now())
+        self.assertTrue(do, reason)
+
+    def test_empty_update_never_restarts(self):
+        do, reason = health.should_restart({}, "0.10.422", "0.10.424", now=self.now())
+        self.assertFalse(do, reason)
 
 
 class VersionAndConfigTest(unittest.TestCase):
