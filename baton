@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.427"
+VERSION = "0.10.428"
 HOME = Path.home()
 
 
@@ -15509,9 +15509,6 @@ INDEX_HTML = r"""<!doctype html>
   .usagebadge:hover { color:var(--fg); }
   .usagebadge.limited { color:var(--danger); border-color:var(--danger); }
   .brand .online { color:var(--accent); }
-  .metaid { cursor:pointer; }
-  .metaid:hover { color:var(--fg); text-decoration:underline; }
-  .metaid:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:3px; }
   .brand .offline { color:var(--danger); }
   #health { cursor:pointer; }
   #health:hover { text-decoration:underline; }
@@ -16148,7 +16145,6 @@ INDEX_HTML = r"""<!doctype html>
             <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
             <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
-            <button id="copyid" class="secondary" disabled title="セッションID（ses_…）をコピー">IDをコピー</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
@@ -18466,7 +18462,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "move", "archive", "copyid", "model", "inbox", "remove", "send", "stop", "find-open"];
+  const buttons = ["rename", "move", "archive", "model", "inbox", "remove", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -18484,21 +18480,8 @@ function updateHeader() {
   // 実行中は経過時間も出す（ポーリングごとに更新される。一覧の行と同じ書式）。
   const elapsed = active && session.busy ? " " + fmtElapsed(Date.now() - session.busy) : "";
   $("meta").textContent = "";
-  // セッションIDはヘッダーから直接コピーできる（メニューを開かなくてよい）。
-  const idSpan = document.createElement("span");
-  idSpan.className = "metaid";
-  idSpan.textContent = session.id;
-  idSpan.title = "クリックでセッションIDをコピー（Enter でもコピー）";
-  idSpan.setAttribute("role", "button");
-  idSpan.setAttribute("tabindex", "0");
-  idSpan.onclick = () => $("copyid").click();
-  idSpan.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      $("copyid").click();
-    }
-  });
-  $("meta").appendChild(idSpan);
+  // セッションIDはメタに残す（クリックでのコピーは5.5日間0回のため削除、v0.10.428）。
+  $("meta").appendChild(document.createTextNode(session.id));
   $("meta").appendChild(document.createTextNode(
     " · " + (session.directory || "?") + (active ? " · 実行中" + elapsed : "")));
   $("meta").title = (elapsed ? "開始: " + new Date(session.busy).toLocaleString("ja-JP") + "\n" : "")
@@ -25736,12 +25719,6 @@ $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
 $("title").ondblclick = () => { if (state.current) renameSession(); };
-$("copyid").onclick = () => {
-  if (!state.current) return;
-  usageRecord(localStorage, "ui:copy-id");
-  usageRecordServer("ui:copy-id");
-  copyMessage(state.current.id, null);
-};
 // --- model switch ---
 let modelCache = null;
 let modelCacheAt = 0;
