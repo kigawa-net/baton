@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.397"
+VERSION = "0.10.398"
 HOME = Path.home()
 
 
@@ -4116,7 +4116,8 @@ def opencode_health():
         cfg = None
     default = cfg["default"] if cfg else "main"
     try:
-        data = oc_request("GET", "/api/info", timeout=5)
+        # 応答しない pod への待ちを短くする（/health は監視側の 5 秒に収める）。
+        data = oc_request("GET", "/api/info", timeout=2)
         return {"ok": True, "version": (data or {}).get("version")}
     except RelayError as error:
         if (coldstart_asleep(default) or coldstart_waking(default)
