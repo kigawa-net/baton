@@ -15,10 +15,10 @@ baton.ROUTING_PERSIST = False
 
 
 class CreateWakeTest(unittest.TestCase):
-    """セッション作成を起動待ちで2分固めない（132秒の実測、2026-12-18）。
+    """pod の起動は裏側（スレッド）で進める。リクエストは waking を即返す。
 
-    起動指示だけ出して waking を即返し、UI の自動再試行（10分上限）が
-    pod が上がった時点で作る。"""
+    UI の自動再試行（10分上限）と送信待ち（send-queue）が、pod が上がった
+    時点で作成・送信を進める。"""
 
     def setUp(self):
         with baton.COLDSTART["lock"]:
@@ -45,13 +45,12 @@ class CreateWakeTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_create_kicks_wake_with_short_wait(self):
-        # 作成時の起動待ち（COLDSTART_WAKE_WAIT=45秒）を1秒に短くする
-        waits = []
+    def test_create_kicks_async_wake(self):
+        # 作成の起動待ちも裏側で進める。リクエストは待たずに waking を返す。
+        kicks = []
 
-        def fake_wake(name, wait=None):
-            waits.append(wait)
-            raise baton.RelayError("起動中", 503, {"waking": True})
+        def fake_wake_async(name):
+            kicks.append(name)
 
         calls = []
         stack = [
@@ -69,7 +68,7 @@ class CreateWakeTest(unittest.TestCase):
             mock.patch.object(baton, "coldstart_begin_request", lambda n: None),
             mock.patch.object(baton, "coldstart_end_request", lambda n: None),
             mock.patch.object(baton, "coldstart_mark", lambda n: None),
-            mock.patch.object(baton, "coldstart_wake", fake_wake),
+            mock.patch.object(baton, "coldstart_wake_async", fake_wake_async),
             mock.patch.object(baton, "wake_mark_tried", lambda *a, **k: None),
         ]
         for p in stack:
@@ -78,7 +77,7 @@ class CreateWakeTest(unittest.TestCase):
         with self.assertRaises(baton.RelayError) as caught:
             baton.coldstart_request("main", {"url": "http://x"}, "POST",
                                     "/api/session", {"directory": "/tmp"}, 120)
-        self.assertEqual(waits, [1])
+        self.assertEqual(kicks, ["main"])
         self.assertTrue(caught.exception.extra.get("waking"))
 
     def test_window_short_circuits_create(self):
@@ -90,6 +89,7 @@ class CreateWakeTest(unittest.TestCase):
         stack = [
             mock.patch.object(baton, "coldstart_is_target", lambda n: True),
             mock.patch.object(baton, "coldstart_pod_up", lambda n, timeout=3: False),
+            mock.patch.object(baton, "coldstart_wake_async", lambda n: None),
         ]
         for p in stack:
             p.start()
@@ -132,7 +132,7 @@ class CreateWakeTest(unittest.TestCase):
         self.assertFalse(baton.coldstart_wake_window("main"))
 
     def test_wiring(self):
-        self.assertIn("coldstart_wake(name, wait=1)", SOURCE)
+        self.assertIn("coldstart_wake_async(name)", SOURCE)
         self.assertIn('"/api/session"', SOURCE)
 
 

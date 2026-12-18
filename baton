@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.434"
+VERSION = "0.10.435"
 HOME = Path.home()
 
 
@@ -2575,6 +2575,68 @@ def coldstart_wake(name, wait=None):
         lock.release()
 
 
+_WAKE_ASYNC = set()  # 裏側で起動を進めている backend（スレッドの単一飛行）
+
+
+def coldstart_wake_async(name):
+    """pod の起動を裏側（スレッド）で進める。呼び出し側のリクエストは待たせない。
+
+    起動の指示と待ち（最大 COLDSTART_WAKE_WINDOW 秒）をスレッドに任せる。
+    呼び出し側は waking を返して、UI の自動再試行と送信待ち（send-queue）に
+    pod が上がった時点の処理を任せる。同じ backend で裏側の起動が走っている
+    ときは何もしない（単一飛行）。戻り値は「裏側での起動を進めることにしたか」。
+    """
+    if not coldstart_is_target(name):
+        return False
+    key = str(name or "")
+    with COLDSTART["lock"]:
+        if key in _WAKE_ASYNC:
+            return True  # すでに裏で起動中（確認の通信も足さない）
+        _WAKE_ASYNC.add(key)
+        lock = COLDSTART["locks"].setdefault(key, threading.Lock())
+    if coldstart_pod_up(name, timeout=2):
+        with COLDSTART["lock"]:
+            _WAKE_ASYNC.discard(key)
+        coldstart_mark(name)
+        return False
+
+    def run():
+        try:
+            with lock:
+                with COLDSTART["lock"]:
+                    COLDSTART["waking"][key] = time.time()
+                    COLDSTART["wakeWindow"][key] = time.time()
+                if _coldstart_scale_up(name) is None:
+                    return
+                # 上がるまで窓（COLDSTART_WAKE_WINDOW）いっぱいまで待つ。
+                # 待っている間も表示系は waking を即返すので、他のリクエストは
+                # 固まらない。失敗しても窓は時間で切れる。
+                if not _wait_for(lambda: coldstart_pod_up(name, timeout=2),
+                                 COLDSTART_WAKE_WINDOW, COLDSTART_HTTP_POLL,
+                                 "coldstart-async " + key):
+                    print(f"baton coldstart: {key} は裏側の起動待ちで上がりませんでした",
+                          file=sys.stderr)
+                    return
+                coldstart_mark(name)
+                print(f"baton coldstart: {key} を裏側で起動しました", file=sys.stderr)
+        except Exception as error:  # noqa: BLE001 - 裏側の失敗で他を止めない
+            print(f"baton coldstart: {key} の裏側起動でエラー: {error}", file=sys.stderr)
+        finally:
+            with COLDSTART["lock"]:
+                COLDSTART["waking"].pop(key, None)
+                _WAKE_ASYNC.discard(key)
+
+    try:
+        threading.Thread(target=run, name="coldstart-wake-" + key, daemon=True).start()
+    except Exception as error:  # noqa: BLE001 - スレッドを増やせないときは単一飛行を残さない
+        with COLDSTART["lock"]:
+            _WAKE_ASYNC.discard(key)
+        print(f"baton coldstart: {key} の裏側起動スレッドを開始できません: {error}",
+              file=sys.stderr)
+        return False
+    return True
+
+
 POD_DEV_ROOT = "/home/kigawa/dev"
 _CLONE_TRIED = {}  # (backend, directory) -> 試した時刻。失敗を繰り返さない
 CLONE_RETRY_SECONDS = 300
@@ -2672,6 +2734,9 @@ def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=
         except Exception:  # noqa: BLE001 - 確認できないときは素通しせず waking
             up = False
         if not up:
+            # 窓があるのに裏側の起動が居ない（再起動やエラーで消えた）ときも
+            # ここで指示し直す。走っていれば何もしない。
+            coldstart_wake_async(name)
             raise _waking_error(name)
         coldstart_mark(name)
     coldstart_begin_request(name)
@@ -2683,21 +2748,15 @@ def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=
         except RelayError as error:
             if not wake or getattr(error, "status", 0) != 503 or not coldstart_is_target(name):
                 raise
-            # 同じリクエストの中で何度も待たない（GET の後に送信が続く場合など）。
+            # 同じリクエストの中で何度も指示を出さない（GET の後に送信が続く場合など）。
             if wake_tried(name):
                 raise _waking_error(name)
-            try:
-                if method == "POST" and str(path).split("?")[0] == "/api/session":
-                    # セッション作成を UI で2分固めない（132秒の実測）。起動指示だけ
-                    # 出して waking を返す。pod が上がった時点で UI の再試行が作る。
-                    coldstart_wake(name, wait=1)
-                else:
-                    coldstart_wake(name)
-            except RelayError:
-                wake_mark_tried(name, False)
-                raise
             wake_mark_tried(name, True)
-            return _oc_request_to(conn, method, path, body, timeout)
+            # 起動は裏側で進める。リクエストを待たせると表示が45秒固まり、送信も
+            # 同じだけ待たされた（実測）。waking を即返して、UI の自動再試行と
+            # 送信待ち（send-queue）が pod が上がった時点で処理を進める。
+            coldstart_wake_async(name)
+            raise _waking_error(name)
     finally:
         coldstart_end_request(name)
 
@@ -13797,7 +13856,9 @@ def execute_prompt(body, default_directory):
         if cfg and merged.get("sessionID"):
             coldstart_wake(backend_for_session(cfg, merged["sessionID"]),
                            wait=COLDSTART_WAKE_WAIT_LONG)
-        elif cfg and not merged.get("newSession"):
+        elif cfg:
+            # sessionID が無い（新規セッション宛の送信待ちなど）は directory で
+            # 割り当て先を起こす。
             coldstart_wake_directory(merged.get("directory") or default_directory)
     except RelayError as error:
         print(f"baton coldstart: 定期送信の起動待ち: {error}", file=sys.stderr)
@@ -13811,7 +13872,8 @@ SEND_QUEUE_TICK_LOCK = threading.Lock()
 SEND_QUEUE_INFLIGHT = set()
 SEND_QUEUE_TTL = 24 * 60 * 60
 SEND_QUEUE_FIELDS = ("sessionID", "text", "directory", "delivery", "pendingId",
-                     "resume", "metadata", "skills")
+                     "resume", "metadata", "skills", "newSession", "title",
+                     "agent", "model")
 
 
 def _load_send_queue():
@@ -13846,7 +13908,7 @@ def _find_queued_prompt(state, pending_id):
 
 
 def _send_queue_response(item):
-    return {"queued": True, "queueID": item["id"], "sessionID": item["sessionID"]}
+    return {"queued": True, "queueID": item["id"], "sessionID": item.get("sessionID")}
 
 
 def queued_prompt(pending_id):
@@ -13950,13 +14012,26 @@ def send_queue_tick(default_directory, now=None):
         blocked_sessions = set()
         # 追加順に進め、503 が出たセッションの後続は次回まで待つ。
         for item in queue:
-            session_id = item["sessionID"]
-            if session_id in blocked_sessions:
+            session_id = item.get("sessionID")
+            if session_id and session_id in blocked_sessions:
                 continue
-            name = backend_for_session(cfg, session_id) if cfg else None
+            if cfg:
+                if session_id:
+                    name = backend_for_session(cfg, session_id)
+                else:
+                    # 新規セッション宛の待ち。directory から割り当て先を決める。
+                    name = backend_for_directory(cfg, item.get("directory"))
+            else:
+                name = None
             if name not in up:
                 up[name] = coldstart_pod_up(name)
-            if not up[name] or not _send_queued_prompt(item["id"], default_directory):
+            if not up[name]:
+                # 待ちがある pod は裏側で起こす。baton の再起動で起動指示が
+                # 消えても、待ちが切り出して起動させられる。
+                coldstart_wake_async(name)
+                blocked_sessions.add(session_id)
+                continue
+            if not _send_queued_prompt(item["id"], default_directory):
                 blocked_sessions.add(session_id)
 
 
@@ -29170,8 +29245,14 @@ class Handler(BaseHTTPRequestHandler):
         # 返して終わる（タイムアウトのあとの送り直しで二重にならない）。
         pending_id = body.get("pendingId")
         target = body.get("sessionID")
-        can_queue = (queue_on_unavailable and isinstance(target, str) and SESSION_RE.fullmatch(target)
-                     and not any(body.get(key) for key in ("newSession", "files", "urls", "clipboard")))
+        # 送信先が止まっているときは baton の送信待ち（send-queue.json）に預けて、
+        # 復帰後に自動で送る。既存セッション宛のほか、新規セッション宛も預かる
+        # （復帰後に作ってから送る。directory は必ず決まっている）。添付は
+        # 一時ファイルの期限（24時間）と絡むため預けない。
+        can_queue = (queue_on_unavailable
+                     and not any(body.get(key) for key in ("files", "urls", "clipboard"))
+                     and ((isinstance(target, str) and SESSION_RE.fullmatch(target))
+                          or (body.get("newSession") and bool(directory))))
         entry = None
         if isinstance(pending_id, str) and PROMPT_ID_RE.match(pending_id):
             while True:
@@ -29246,8 +29327,16 @@ class Handler(BaseHTTPRequestHandler):
         except BaseException as error:
             if (can_queue and not delivered and isinstance(error, RelayError)
                     and error.status == 503):
+                queued_body = dict(body)
+                if new_session_id:
+                    # 作成だけ済んだセッションがある。宛先をそこに固定して
+                    # 預ける（復帰後の再作成で二重にしない）。
+                    queued_body.pop("newSession", None)
+                    queued_body["sessionID"] = new_session_id
+                elif not queued_body.get("sessionID"):
+                    queued_body.pop("sessionID", None)  # 新規セッション宛は無しで預ける
                 try:
-                    return enqueue_prompt(body, directory, original_text)
+                    return enqueue_prompt(queued_body, directory, original_text)
                 finally:
                     prompt_drop(pending_id, entry)
             # 失敗した送信は記録を残さない（時間をおいての送り直しを通す）。

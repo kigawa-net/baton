@@ -88,13 +88,16 @@ class SendQueueTest(unittest.TestCase):
         self.post("first", pendingId="pending-1", delivery="queue", id="msg_original")
         self.post("second", pendingId="pending-2")
         self.post("other", sessionID="ses_b")
-        cfg = {"backends": {"a": {}, "b": {}}}
+        cfg = {"backends": {"a": {}, "b": {}}, "order": ["a", "b"]}
         self.patch("load_backends", return_value=cfg)
         self.patch("backend_for_session", side_effect=lambda cfg, ses: ses[-1])
         self.probe.side_effect = lambda name: name == "a"
+        wake_async = self.patch("coldstart_wake_async", return_value=False)
         execute = self.patch("execute_prompt", return_value={})
         baton.send_queue_tick(self.directory)
         self.assertEqual(self.probe.call_args_list, [mock.call("a"), mock.call("b")])
+        # 上がっていない backend（ses_b の "b"）は裏側で起こして次回に回す
+        wake_async.assert_called_once_with("b")
         self.assertEqual([call.args[0]["text"] for call in execute.call_args_list],
                          ["first", "second"])
         body, directory = execute.call_args_list[0].args
@@ -161,12 +164,62 @@ class SendQueueTest(unittest.TestCase):
         resolve = self.patch("resolve_attachments", return_value=[])
         self.patch("clipboard_text", return_value="clipboard")
         self.patch("choose_session", return_value=("ses_a", "given"))
-        for fields in ({"newSession": True}, {"sessionID": None}, {"files": ["file"]},
+        for fields in ({"sessionID": None}, {"files": ["file"]},
                        {"urls": ["https://example.test/file"]}, {"clipboard": True}):
             with self.subTest(fields=fields):
                 self.assertEqual(self.post(**fields)[0], 503)
         resolve.assert_any_call(["file"], self.directory)
         self.assertFalse(self.file.exists())
+
+    def test_new_session_prompt_is_queued_and_replayed(self):
+        # 新規セッション宛の送信も預かる。復帰後に session を作ってから送る。
+        status, reply = self.post(sessionID=None, newSession=True, title="作業用")
+        self.assertEqual(status, 200)
+        self.assertEqual(reply, {"queued": True, "sessionID": None, "queueID": reply["queueID"]})
+        item, = baton.list_send_queue()["queue"]
+        self.assertNotIn("sessionID", item)
+        self.assertTrue(item["newSession"])
+        self.assertEqual(item["title"], "作業用")
+        self.assertEqual(item["directory"], self.directory)
+        # 復帰後: directory から割り当て先を決め、pod が上がっていれば送る。
+        cfg = {"backends": {"a": {}}, "order": ["a"]}
+        self.patch("load_backends", return_value=cfg)
+        self.patch("backend_for_directory", return_value="a")
+        self.probe.return_value = True
+        execute = self.patch("execute_prompt", return_value={})
+        baton.send_queue_tick(self.directory)
+        body, directory = execute.call_args.args
+        self.assertEqual(directory, self.directory)
+        self.assertTrue(body["newSession"])
+        self.assertEqual(body["directory"], self.directory)
+        self.assertEqual(body["title"], "作業用")
+        self.assertEqual(baton.list_send_queue()["queue"], [])
+
+    def test_created_session_is_retargeted(self):
+        # 作成だけ済んで送信が 503 のときは、そのセッションに宛先を固定する
+        # （復帰後の再作成で二重にしない）。
+        self.patch("choose_session", return_value=("ses_new", "new"))
+        status, reply = self.post(sessionID=None, newSession=True)
+        self.assertEqual(status, 200)
+        item, = baton.list_send_queue()["queue"]
+        self.assertEqual(item["sessionID"], "ses_new")
+        self.assertNotIn("newSession", item)
+        self.assertEqual(reply["sessionID"], "ses_new")
+
+    def test_tick_kicks_wake_for_down_backend(self):
+        # 待ちがある pod は、待ちが切り出して裏側で起こす（再起動で指示が
+        # 消えても送信が流れるように）。
+        self.post("hello", pendingId="pending-1")
+        cfg = {"backends": {"a": {}}, "order": ["a"]}
+        self.patch("load_backends", return_value=cfg)
+        self.patch("backend_for_session", return_value="a")
+        self.probe.return_value = False
+        wake_async = self.patch("coldstart_wake_async", return_value=True)
+        execute = self.patch("execute_prompt", return_value={})
+        baton.send_queue_tick(self.directory)
+        wake_async.assert_called_once_with("a")
+        execute.assert_not_called()
+        self.assertEqual(len(baton.list_send_queue()["queue"]), 1)
 
     def test_http_503_is_preserved(self):
         error = urllib.error.HTTPError("http://mock.invalid/api/info", 503, "down", {},
