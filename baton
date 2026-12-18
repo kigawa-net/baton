@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.413"
+VERSION = "0.10.414"
 HOME = Path.home()
 
 
@@ -15527,7 +15527,7 @@ INDEX_HTML = r"""<!doctype html>
     .actions .menuitems { min-width:min(220px, 80vw); }
     .filter { flex-wrap:wrap; }
     .filter input { flex:1 1 100%; }
-    /* 絞り込み（チェック4種＋すべて既読）は折りたたむ。常時出していると
+    /* 絞り込み（チェック6種＋すべて既読）は折りたたむ。常時出していると
        検索欄の下に2〜3行消費し、一覧そのものが見えなくなる。 */
     #filter-toggle { display:inline-block; min-height:36px; }
     #filter-opts { display:none; flex:1 1 100%; flex-wrap:wrap; gap:8px; align-items:center; }
@@ -15610,7 +15610,9 @@ INDEX_HTML = r"""<!doctype html>
         <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
         <label class="check"><input id="flat" type="checkbox"> フラット</label>
         <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
+        <label class="check" title="実行中のセッションを一覧から隠す（開いているセッションは残す）"><input id="hide-running" type="checkbox"> 実行中除く</label>
         <label class="check"><input id="unread" type="checkbox"> 未読</label>
+        <label class="check" title="並び順をひっくり返す（回答待ち・未読が下、更新が古いものが上）"><input id="reverse" type="checkbox"> 逆順</label>
         <button id="mark-read" class="secondary" title="未読をすべて既読にする（回答待ちは除く）">すべて既読</button>
       </div>
     </div>
@@ -16858,7 +16860,7 @@ function sessionRank(isPending, isUnread, isActive) {
   if (isActive) return 3;
   return isUnread ? 1 : 2;
 }
-function sortSessionsVisible(sessions, flagFn) {
+function sortSessionsVisible(sessions, flagFn, reverse) {
   // 安定ソート。同ランク内は元の順序（更新日時の新しい順）を保つ。
   const list = (sessions || []).slice();
   list.sort((a, b) => {
@@ -16867,6 +16869,8 @@ function sortSessionsVisible(sessions, flagFn) {
     return sessionRank(!!fa.pending, fa.unread, fa.active)
       - sessionRank(!!fb.pending, fb.unread, fb.active);
   });
+  // 逆順のときは並べた結果をひっくり返す（回答待ち・未読が下へ）。
+  if (reverse) list.reverse();
   return list;
 }
 // --- /session sort ---
@@ -16902,6 +16906,24 @@ function setUnreadOnly(on) {
   try {
     if (on) localStorage.setItem("baton-unread", "1");
     else localStorage.removeItem("baton-unread");
+  } catch (error) {}
+}
+function isHideRunning() {
+  try { return localStorage.getItem("baton-hide-running") === "1"; } catch (error) { return false; }
+}
+function setHideRunning(on) {
+  try {
+    if (on) localStorage.setItem("baton-hide-running", "1");
+    else localStorage.removeItem("baton-hide-running");
+  } catch (error) {}
+}
+function isReverseSort() {
+  try { return localStorage.getItem("baton-reverse") === "1"; } catch (error) { return false; }
+}
+function setReverseSort(on) {
+  try {
+    if (on) localStorage.setItem("baton-reverse", "1");
+    else localStorage.removeItem("baton-reverse");
   } catch (error) {}
 }
 function isArchivedView() {
@@ -17067,6 +17089,11 @@ async function showPeek(session, anchor) {
 function filterRunning(sessions, isActive) {
   return (sessions || []).filter((s) => isActive(s));
 }
+function filterHideRunning(sessions, isActive, keepId) {
+  // 実行中を一覧から除く。開いているセッションは実行中でも残す
+  // （送信中に見ている行が消えると迷子になるため）。
+  return (sessions || []).filter((s) => s.id === keepId || !isActive(s));
+}
 function fmtElapsed(ms) {
   const s = Math.max(0, Math.floor((ms || 0) / 1000));
   if (s < 60) return s + "秒";
@@ -17080,8 +17107,8 @@ function fmtElapsed(ms) {
 
 
 // --- render skip (shared, testable) ---
-function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, searching, unreadOnly) {
-  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", searching ? "1" : "0", unreadOnly ? "1" : "0"];
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, searching, unreadOnly, hideRunning, reverse) {
+  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", searching ? "1" : "0", unreadOnly ? "1" : "0", hideRunning ? "1" : "0", reverse ? "1" : "0"];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
   parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory,
@@ -17281,11 +17308,12 @@ function filterCountText(visible, total) {
   if (v === t) return t + "件";
   return v + "件 / 全" + t + "件";
 }
-function listEmptyKind(total, searching, runningOnly, unreadOnly) {
+function listEmptyKind(total, searching, runningOnly, unreadOnly, hideRunning) {
   if (!total) return "none";
   if (searching) return "search";
   if (unreadOnly) return "unread";
   if (runningOnly) return "running";
+  if (hideRunning) return "hide-running";
   return "none";
 }
 function listEmptyText(kind, query) {
@@ -17295,10 +17323,11 @@ function listEmptyText(kind, query) {
   }
   if (kind === "unread") return "未読のセッションはありません";
   if (kind === "running") return "実行中のセッションはありません";
+  if (kind === "hide-running") return "実行中以外のセッションはありません";
   return "セッションがありません";
 }
-function hasListFilter(searching, runningOnly, unreadOnly) {
-  return !!(searching || runningOnly || unreadOnly);
+function hasListFilter(searching, runningOnly, unreadOnly, hideRunning) {
+  return !!(searching || runningOnly || unreadOnly || hideRunning);
 }
 // 一覧の検索。タイトル・ディレクトリ・ID を空白区切りの語で絞る（すべて含む）。
 // サーバーへ問い合わせ直さず、取得済みの一覧をその場で絞る（入力に即応する）。
@@ -17400,9 +17429,11 @@ function renderSessions() {
   const currentId = state.current ? state.current.id : null;
   const flat = isFlatView();
   const runningOnly = isRunningOnly();
+  const hideRunning = isHideRunning();
+  const reverse = isReverseSort();
   const unreadOnly = isUnreadOnly();
   const searching = !!$("search").value.trim();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching, unreadOnly);
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching, unreadOnly, hideRunning, reverse);
   if (sig === state.sessionsSig) {
     if (state.revealOnRender) {
       const only = state.revealOnRender;
@@ -17437,10 +17468,11 @@ function renderSessions() {
   }
   box.textContent = "";
   let visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
+  if (hideRunning) visible = filterHideRunning(visible, isActiveNow, currentId);
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
   if (countEl) countEl.textContent = filterCountText(visible.length, totalCount);
   if (!visible.length) {
-    const kind = listEmptyKind(totalCount, searching, runningOnly, unreadOnly);
+    const kind = listEmptyKind(totalCount, searching, runningOnly, unreadOnly, hideRunning);
     const empty = document.createElement("div");
     empty.className = "empty";
     empty.textContent = listEmptyText(kind, $("search").value);
@@ -17459,7 +17491,7 @@ function renderSessions() {
       };
       box.appendChild(create);
     }
-    if (hasListFilter(searching, runningOnly, unreadOnly) && totalCount) {
+    if (hasListFilter(searching, runningOnly, unreadOnly, hideRunning) && totalCount) {
       const clear = document.createElement("button");
       clear.type = "button";
       clear.className = "secondary";
@@ -17477,9 +17509,9 @@ function renderSessions() {
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
   let groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat);
-  if (!flat && !searching && groups.length >= 2) {
+  if (!flat && !searching && !reverse && groups.length >= 2) {
     // グループ表示の先頭に「最新」（全体で更新が新しい順）を出し、どのプロジェクトが
-    // 動いたかはフラットへ切り替えなくても分かるようにする。
+    // 動いたかはフラットへ切り替えなくても分かるようにする。逆順のときは出さない。
     const recents = recentSessions(visible, RECENT_SESSIONS_MAX);
     if (recents.length >= 2) {
       groups = [{ id: "__recent", name: "最新", directory: "", sessions: recents }].concat(groups);
@@ -17488,7 +17520,7 @@ function renderSessions() {
   // 「最新」は更新の新しい順のまま（未読などを優先しない）。
   groups = groups.map((group) => ({ ...group, sessions: group.id === "__recent"
     ? group.sessions.slice()
-    : sortSessionsVisible(group.sessions, flagsOf) }));
+    : sortSessionsVisible(group.sessions, flagsOf, reverse) }));
   if (!flat) {
     const orphans = groups.filter((g) => g.id === "__other" || String(g.id || "").startsWith("d:"));
     if (orphans.length) {
@@ -18383,10 +18415,10 @@ window.addEventListener("popstate", () => {
 });
 // --- /mobile view ---
 // --- filter toggle (shared, testable) ---
-// スマホでは絞り込み（チェック4種＋すべて既読）を折りたたむ。
+// スマホでは絞り込み（チェック6種＋すべて既読）を折りたたむ。
 // 有効な絞り込みが隠れて分からなくならないよう、ボタンに件数と色を出す。
 function filterActiveCount(prefs) {
-  return ["archived", "flat", "running", "unread"].filter((key) => !!(prefs && prefs[key])).length;
+  return ["archived", "flat", "running", "hide-running", "unread", "reverse"].filter((key) => !!(prefs && prefs[key])).length;
 }
 function filterToggleLabel(count) {
   return count > 0 ? "絞り込み (" + count + ")" : "絞り込み";
@@ -22499,6 +22531,7 @@ const USAGE_LABELS = {
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
+  "ui:hide-running": "実行中除くフィルタ", "ui:reverse-sort": "逆順切替",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
@@ -26071,6 +26104,7 @@ function clearListFilters(focusSearch) {
   if (clearBtn && clearBtn.style) clearBtn.style.display = "none";
   try {
     if ($("running").checked) { $("running").checked = false; setRunningOnly(false); }
+    if ($("hide-running").checked) { $("hide-running").checked = false; setHideRunning(false); }
     if ($("unread").checked) { $("unread").checked = false; setUnreadOnly(false); }
   } catch (error) {}
   state.sessionsSig = null;
@@ -26118,6 +26152,22 @@ $("running").addEventListener("change", () => {
   setRunningOnly($("running").checked);
   usageRecord(localStorage, "ui:run-filter");
   usageRecordServer("ui:run-filter");
+  // 実行中のみ/実行中除くは同時に立たない。片方を選んだらもう片方を外す。
+  if ($("running").checked && $("hide-running").checked) {
+    $("hide-running").checked = false;
+    setHideRunning(false);
+  }
+  renderSessions();
+});
+$("hide-running").addEventListener("change", () => {
+  setHideRunning($("hide-running").checked);
+  usageRecord(localStorage, "ui:hide-running");
+  usageRecordServer("ui:hide-running");
+  // 実行中のみ/実行中除くは同時に立たない。片方を選んだらもう片方を外す。
+  if ($("hide-running").checked && $("running").checked) {
+    $("running").checked = false;
+    setRunningOnly(false);
+  }
   renderSessions();
 });
 $("unread").addEventListener("change", () => {
@@ -26127,13 +26177,19 @@ $("unread").addEventListener("change", () => {
   syncFilterToggle();
   renderSessions();
 });
+$("reverse").addEventListener("change", () => {
+  setReverseSort($("reverse").checked);
+  usageRecord(localStorage, "ui:reverse-sort");
+  usageRecordServer("ui:reverse-sort");
+  renderSessions();
+});
 // スマホでは折りたたんだ絞り込みのボタンに、有効件数と色を出す。
 // チェックは他の経路（初期化・URL 引数）でも変わるため change とは別に全再描画時に合わせる。
 function syncFilterToggle() {
   const btn = document.getElementById("filter-toggle");
   if (!btn) return;
   const prefs = {};
-  for (const id of ["archived", "flat", "running", "unread"]) {
+  for (const id of ["archived", "flat", "running", "hide-running", "unread", "reverse"]) {
     const el = document.getElementById(id);
     prefs[id] = !!(el && el.checked);
   }
@@ -26220,8 +26276,10 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });
+  await safe(async () => { $("hide-running").checked = isHideRunning(); });
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
   await safe(async () => { $("archived").checked = isArchivedView(); });
+  await safe(async () => { $("reverse").checked = isReverseSort(); });
   await safe(async () => { syncFilterToggle(); });
   await safe(async () => { $("delivery").value = loadDeliveryPref(localStorage); });
   await safe(loadHealth);
