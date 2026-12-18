@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.394"
+VERSION = "0.10.395"
 HOME = Path.home()
 
 
@@ -14523,9 +14523,6 @@ INDEX_HTML = r"""<!doctype html>
     dialog[open], #quick-list, #move-list, #new-list {
       overscroll-behavior: contain;
     }
-    /* 送信ボタンは親指で押しやすく */
-    .sendrow #send { min-height:44px; flex:1 1 100%; }
-    .sendrow #advance { min-height:44px; }
     /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
     input, textarea, select { font-size:16px; }
     /* スマホ幅では分割せず、従来どおりターミナルを全画面で開く。 */
@@ -14563,8 +14560,24 @@ INDEX_HTML = r"""<!doctype html>
     body { overflow-x:hidden; }
     /* ページ自体は動かさず、内側の一覧・会話だけをスクロールさせる（引っ張りリロードも抑止）。 */
     html, body { overflow:hidden; overscroll-behavior-y:none; }
+    /* 送信欄まわりは折り返すと1〜2行ずつ高さを消費し、会話の表示領域が
+       狭くなる。1行の横スクロールにして送信欄の高さを固定する（v0.10.395）。
+       先頭に送信系ボタン、後ろにモデル・送り方・添付。 */
+    .sendrow { flex-wrap:nowrap; overflow-x:auto; justify-content:flex-start; scrollbar-width:none; }
+    .sendrow::-webkit-scrollbar { display:none; }
+    .sendrow > * { flex:none; }
+    #status { flex:1 1 30%; min-width:0; }
+    .sendrow #send { min-height:44px; flex:1 0 auto; min-width:96px; }
+    .sendrow #advance, .sendrow #mergesend { order:-2; min-height:44px; }
+    .sendrow #mergelesssend { order:-3; min-height:44px; }
     .sendrow button, .sendrow select { min-height:38px; }
-    .sendrow select { max-width:none; flex:1 1 120px; min-width:0; }
+    .sendrow select { flex:none; max-width:170px; }
+    /* 最近の入力チップ・添付チップも折り返さず1行にする。 */
+    .composer .chips, .composer .attachtags { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }
+    .composer .chips::-webkit-scrollbar, .composer .attachtags::-webkit-scrollbar { display:none; }
+    .composer .chips button, .composer .attachtags .attachtag { flex:none; }
+    /* 入力欄の最低高も詰めて、キーボード表示時の会話領域を確保する。 */
+    .composer > textarea { min-height:44px; }
     /* 本文を画面幅いっぱいに使い、横長の表・コードは横スクロールで読む */
     .log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }
     .msg { padding:10px 12px; font-size:15px; }
@@ -14947,12 +14960,12 @@ INDEX_HTML = r"""<!doctype html>
         </select>
         <input id="picker" type="file" multiple style="display:none">
         <button id="attach" class="secondary" title="ファイルを選択して添付（チャット側へのドラッグ＆ドロップでも添付できます）">📎 添付</button>
-      </div>
-      <div class="sendrow">
-        <span id="status" class="muted" role="status" aria-live="polite"></span>
         <button id="advance" class="secondary" title="「進めて」と送信する（入力中の下書きは残ります）">進めて</button>
         <button id="mergelesssend" class="secondary" title="「マージせずに進めて」と送信する（入力中の下書きは残ります）">マージせずに進め</button>
         <button id="mergesend" class="secondary" title="「マージ」と送信する（入力中の下書きは残ります）">マージ</button>
+      </div>
+      <div class="sendrow">
+        <span id="status" class="muted" role="status" aria-live="polite"></span>
         <button id="send" class="primary">送信 ↵</button>
       </div>
       <div id="reservebox" style="display:none">

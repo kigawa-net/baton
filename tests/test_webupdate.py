@@ -81,7 +81,12 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn(".actions { flex:1 1 100%; justify-content:flex-end; gap:4px; }", head)
         # ボタンが増えた（ターミナル等）ため、折り返さず1行に収める。
         self.assertIn(".actions button { padding:7px 7px; font-size:13px; }", head)
-        self.assertIn(".sendrow select { max-width:none;", head)
+        self.assertIn(".sendrow select { flex:none; max-width:170px; }", head)
+        # 送信欄は折り返さず1行の横スクロールにして、会話の表示領域を保つ。
+        self.assertIn(".sendrow { flex-wrap:nowrap; overflow-x:auto; justify-content:flex-start; scrollbar-width:none; }", head)
+        self.assertIn(".composer .chips, .composer .attachtags { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }", head)
+        self.assertIn(".composer > textarea { min-height:44px; }", head)
+        self.assertIn(".sendrow #advance, .sendrow #mergesend { order:-2; min-height:44px; }", head)
         # 横長コンテンツとタッチ端末向けの調整
         self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", head)
         self.assertIn(".md pre { padding:10px 12px; font-size:12px; }", head)

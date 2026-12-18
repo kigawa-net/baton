@@ -140,7 +140,7 @@ class MobileLayoutTest(unittest.TestCase):
         self.assertIn("touch-action: manipulation;", source)
         self.assertIn("-webkit-tap-highlight-color: transparent;", source)
         self.assertIn("overscroll-behavior: contain;", source)
-        self.assertIn(".sendrow #send { min-height:44px; flex:1 1 100%; }", source)
+        self.assertIn(".sendrow #send { min-height:44px; flex:1 0 auto; min-width:96px; }", source)
         self.assertIn('<textarea id="text" enterkeyhint="send"', source)
 
 
