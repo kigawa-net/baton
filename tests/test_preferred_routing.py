@@ -235,18 +235,19 @@ class PreferredRoutingTest(unittest.TestCase):
 
 
 class SpreadRoutingTest(PreferredRoutingTest):
-    """routing.spread: 優先候補をセッションへ分散させる。
+    """routing.spread: 優先候補をセッションへ分散させる（優先度比例）。
 
     既定（無効）は従来どおり使える先頭の候補へ寄せる。有効なときは
-    セッションIDで決めた位置から順に使える候補を探す。同じセッションは
-    常に同じ位置から始まり、上限中の候補は飛ばして次へ行く。
+    スロットをプロバイダ単位で作り、セッションIDのハッシュで決めた
+    優先度比例（1/2, 1/4, 1/8...）の位置から順に使える候補を探す。
+    同じセッションは常に同じ位置から始まり、上限中の候補は飛ばす。
     """
 
     def prompt_session(self, sid):
         return self.handler.prompt({"sessionID": sid, "text": "hi"})
 
-    def slot(self, sid, preferred):
-        return preferred[baton._preferred_start(sid, len(preferred))]
+    def slot_of(self, sid, count):
+        return baton._spread_start(sid, count)
 
     def test_default_keeps_first_usable(self):
         self.settings([GLM, GO, MIMO])
@@ -254,33 +255,49 @@ class SpreadRoutingTest(PreferredRoutingTest):
 
     def test_spread_assigns_each_session_its_slot(self):
         self.settings([GLM, GO, MIMO], spread=True)
-        # スロットが重ならないセッションIDを決定的に選ぶ（ses_1=1, ses_4=0）。
-        sid_a, sid_b = "ses_1", "ses_4"
-        self.assertNotEqual(baton._preferred_start(sid_a, 3),
-                            baton._preferred_start(sid_b, 3))
-        self.sessions[sid_a] = MIMO
-        self.sessions[sid_b] = MIMO
-        out_a = self.prompt_session(sid_a)["modelSwitched"]
-        out_b = self.prompt_session(sid_b)["modelSwitched"]
-        self.assertEqual(out_a["to"], self.slot(sid_a, [GLM, GO, MIMO]))
-        self.assertEqual(out_b["to"], self.slot(sid_b, [GLM, GO, MIMO]))
-        self.assertNotEqual(out_a["to"], out_b["to"])
+        # 3プロバイダのスロット。ses_1=0, ses_6=1, ses_3=2（決定的）。
+        for sid, slot in (("ses_1", 0), ("ses_6", 1), ("ses_3", 2)):
+            self.assertEqual(self.slot_of(sid, 3), slot)
+            self.sessions[sid] = LOCAL  # preferred 外から始めて切り替えを確認
+        out1 = self.prompt_session("ses_1")["modelSwitched"]
+        out6 = self.prompt_session("ses_6")["modelSwitched"]
+        out3 = self.prompt_session("ses_3")["modelSwitched"]
+        self.assertEqual(out1["to"], GLM)
+        self.assertEqual(out6["to"], GO)
+        self.assertEqual(out3["to"], MIMO)
 
     def test_spread_is_stable_across_sends(self):
         self.settings([GLM, GO, MIMO], spread=True)
         first = self.prompt()["modelSwitched"]
-        self.assertEqual(first["to"], self.slot("ses_1", [GLM, GO, MIMO]))
+        self.assertEqual(first["to"], GLM)  # ses_1 はスロット0
         self.assertIsNone(self.prompt()["modelSwitched"])
 
     def test_spread_skips_limited_slot(self):
         self.settings([GLM, GO, MIMO], spread=True)
-        # preferred に含まれないモデルから開始する（既に候補上なら動かない）。
+        # ses_1 はスロット0（zai）。スロット0を上限にして次へ逃がす。
         self.sessions["ses_1"] = LOCAL
-        start = baton._preferred_start("ses_1", 3)
-        order = [GLM, GO, MIMO][start:] + [GLM, GO, MIMO][:start]
-        # 割り当てスロットだけ上限にする。解除時刻は遠い未来。
-        baton._limit_state["models"][order[0]] = int((NOW + 86400) * 1000)
-        self.assertEqual(self.prompt()["modelSwitched"]["to"], order[1])
+        baton._limit_state["providers"]["zai-coding-plan"] = int((NOW + 86400) * 1000)
+        self.assertEqual(self.prompt()["modelSwitched"]["to"], GO)
+
+    def test_spread_dedupes_same_provider(self):
+        # zai の glm-5.3 と glm-5.4 は同じ枠（1スロット）。zai のスロットは
+        # glm-5.3 が使えるなら glm-5.3 が先に選ばれ、glm-5.4 は代替。
+        self.settings([GLM, GLM_OTHER, GO], spread=True)
+        self.sessions["ses_1"] = MIMO
+        self.assertEqual(self.prompt()["modelSwitched"]["to"], GLM)
+        # ses_3 は2スロット時のスロット1 = opencode-go。
+        self.sessions["ses_3"] = MIMO
+        self.assertEqual(self.prompt_session("ses_3")["modelSwitched"]["to"], GO)
+
+    def test_spread_weights_prefer_head(self):
+        # セッションを増やすと先頭スロットほど多く割り当たる（1/2, 1/4, 1/8...）。
+        counts = {0: 0, 1: 0, 2: 0}
+        for i in range(2000):
+            counts[baton._spread_start(f"ses_{i}", 3)] += 1
+        total = sum(counts.values())
+        self.assertAlmostEqual(counts[0] / total, 4 / 7, delta=0.04)
+        self.assertAlmostEqual(counts[1] / total, 2 / 7, delta=0.04)
+        self.assertAlmostEqual(counts[2] / total, 1 / 7, delta=0.04)
 
     def test_spread_off_when_config_invalid(self):
         # spread の型が不正でも従来どおり動く（壊れた設定で送れないままにしない）。

@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.424"
+VERSION = "0.10.426"
 HOME = Path.home()
 
 
@@ -5166,17 +5166,44 @@ def routing_spread():
     return False
 
 
-def _preferred_start(session_id, count):
-    """セッションIDから決定的な開始位置を返す（routing.spread 用）。
+def _preferred_slots(preferred):
+    """preferred をプロバイダごとのスロットにまとめる（routing.spread 用）。
 
-    同じセッションは常に同じ位置から始めるので、送信ごとに行き先が
-    ふらつかない。セッションが違えば違う位置になりやすく、優先候補への
-    集中を散らせる。
+    同一プロバイダの複数モデル（例: zai の glm-5.3 と glm-5.4）は1つの
+    スロットにまとめ、モデル順に代替として試す。枠はプロバイダ単位で
+    数える（同一枠を2回数えて分散が歪むのを防ぐ）。
+    """
+    slots = []
+    index = {}
+    for key in preferred:
+        provider = str(key).partition("/")[0]
+        if provider in index:
+            slots[index[provider]]["models"].append(key)
+        else:
+            index[provider] = len(slots)
+            slots.append({"provider": provider, "models": [key]})
+    return slots
+
+
+def _spread_start(session_id, count):
+    """セッションごとの開始スロットを、優先度に比例した重みで決める。
+
+    先頭のスロットほど重い（1/2, 1/4, 1/8...、合計を1に正規化）。優先度
+    順を保ちながら全候補へ散らし、どのプロバイダの枠も同時に使う
+    （一方が上限になっても他が空いている）。同じセッションは常に同じ
+    位置から始まるので、送信ごとに行き先がふらつかない。
     """
     if count <= 0:
         return 0
     digest = hashlib.sha256(str(session_id).encode("utf-8", "ignore")).hexdigest()
-    return int(digest[:16], 16) % count
+    r = int(digest[:16], 16) / float(1 << 64)
+    total = 1.0 - (0.5 ** count)
+    cumulative = 0.0
+    for i in range(count):
+        cumulative += (0.5 ** (i + 1)) / total
+        if r < cumulative:
+            return i
+    return count - 1
 
 
 def switch_if_preferred(session_id):
@@ -5198,15 +5225,18 @@ def switch_if_preferred(session_id):
 def _switch_to_routing_preferred(session_id, preferred):
     """管理対象のセッションを、使える優先モデルへ寄せる。
 
-    routing.spread が有効なときは、セッションIDで決めた位置から順に
-    使える候補を探す（全セッションが先頭の候補に集中して、同じ
-    プロバイダの上限に一緒に当たるのを避ける）。無効なら従来どおり
-    先頭から。上限中・回避中の候補は飛ばす点は共通。
+    routing.spread が有効なときは、セッションIDで決めた優先度比例の
+    スロットから順に使える候補を探す（全セッションが先頭に集中して
+    同じプロバイダの上限に一緒に当たるのを避ける）。スロットは
+    プロバイダ単位で、同一プロバイダの複数モデルは順に代替として試す。
+    無効なら従来どおり先頭から。上限中・回避中の候補は飛ばす点は共通。
     """
     order = list(preferred)
     if routing_spread():
-        start = _preferred_start(session_id, len(order))
-        order = order[start:] + order[:start]
+        slots = _preferred_slots(order)
+        start = _spread_start(session_id, len(slots))
+        rotated = slots[start:] + slots[:start]
+        order = [key for slot in rotated for key in slot["models"]]
     with AUTO_RETURN_LOCK:
         entry = AUTO_RETURN.get(session_id)
     current = precheck_session_model(session_id).get("model") or {}
