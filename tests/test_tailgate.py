@@ -3,6 +3,7 @@ import importlib.util
 import json
 import pathlib
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -161,6 +162,75 @@ class PodUpCacheTest(unittest.TestCase):
         with mock.patch.object(baton, "coldstart_pod_up", return_value=True):
             self.assertTrue(baton.coldstart_pod_up_cached("b"))
             self.assertTrue(baton.coldstart_pod_up_cached("b"))
+
+
+class FullGateTest(TailGateBase):
+    def setUp(self):
+        super().setUp()
+        baton._MESSAGES_FULL_AT.clear()
+        self.addCleanup(baton._MESSAGES_FULL_AT.clear)
+
+    def test_waiter_shares_leader_result(self):
+        # 待っている間に別リクエストの取り直しが済んだら、その結果を使う
+        # （上流への重複をなくす）。
+        baton.message_cache_put("ses_1", MESSAGES)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def leader():
+            with baton.full_fetch_gate("ses_1"):
+                entered.set()
+                release.wait(5)
+                baton._MESSAGES_FULL_AT["ses_1"] = time.time()  # 取り直し完了
+
+        thread = threading.Thread(target=leader)
+        thread.start()
+        self.assertTrue(entered.wait(5))
+
+        def fail(method, path, body=None, timeout=120.0):
+            raise AssertionError("待ち人が上流へ行った")
+
+        with mock.patch.object(baton, "oc_request", side_effect=fail):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_1"], "limit": ["3000"]})
+        release.set()
+        thread.join(5)
+        self.assertEqual([m["id"] for m in out["messages"]], ["m1", "m2"])
+
+    def test_sequential_refetch_is_not_skipped(self):
+        # 順番に来た取り直しは従来どおり行う（前の結果を使い回さない）。
+        calls = []
+
+        def fake(method, path, body=None, timeout=120.0):
+            calls.append(path)
+            return {"data": list(MESSAGES), "cursor": {"next": None}}
+
+        with mock.patch.object(baton, "oc_request", side_effect=fake):
+            self.handler.list_messages({"sessionID": ["ses_1"], "limit": ["3000"]})
+            self.handler.list_messages({"sessionID": ["ses_1"], "limit": ["3000"]})
+        self.assertEqual(len(calls), 2)
+
+    def test_gate_serializes_waiters(self):
+        events = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def worker():
+            with baton.full_fetch_gate("ses_1"):
+                events.append("first-in")
+                entered.set()
+                release.wait(5)
+            events.append("first-out")
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        self.assertTrue(entered.wait(5))
+        with baton.full_fetch_gate("ses_1"):
+            events.append("second")
+        release.set()
+        thread.join(5)
+        # 2 件目は 1 件目が抜けるまで待つ（上流への重複をなくす）。
+        self.assertEqual(events, ["first-in", "first-out", "second"])
 
 
 if __name__ == "__main__":

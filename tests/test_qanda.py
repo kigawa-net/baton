@@ -119,6 +119,7 @@ class QuestionEntryTest(unittest.TestCase):
 
 class AnswerRouteTest(unittest.TestCase):
     def setUp(self):
+        baton._MESSAGES_FULL_AT.clear()
         self.tmp = tempfile.TemporaryDirectory()
         self.orig_oc = baton.oc_request
         self.calls = []

@@ -127,6 +127,7 @@ class ListErrorTest(unittest.TestCase):
 
 class ForkEmptyTest(unittest.TestCase):
     def setUp(self):
+        baton._MESSAGES_FULL_AT.clear()
         orig = baton.active_sessions
         baton.active_sessions = lambda: set()
         self.addCleanup(setattr, baton, "active_sessions", orig)

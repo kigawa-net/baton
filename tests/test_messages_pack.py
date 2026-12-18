@@ -33,6 +33,7 @@ def messages(count):
 
 class MessagesPackTest(unittest.TestCase):
     def setUp(self):
+        baton._MESSAGES_FULL_AT.clear()
         baton.MESSAGE_CACHE.clear()
         baton._MESSAGES_PACK.clear()
         self.original = baton.oc_request

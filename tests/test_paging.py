@@ -87,6 +87,7 @@ class SessionPagingTest(unittest.TestCase):
 class MessagePagingTest(unittest.TestCase):
     def setUp(self):
         baton.MESSAGE_CACHE.clear()
+        baton._MESSAGES_FULL_AT.clear()
 
     def handler(self):
         handler = object.__new__(baton.Handler)
@@ -136,6 +137,7 @@ class MessagePagingTest(unittest.TestCase):
 
 class MessageCacheTest(unittest.TestCase):
     def setUp(self):
+        baton._MESSAGES_FULL_AT.clear()
         baton.MESSAGE_CACHE.clear()
 
     def handler(self):

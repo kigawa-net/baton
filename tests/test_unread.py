@@ -30,6 +30,8 @@ class MessageTimeTest(unittest.TestCase):
 
 class ListMessagesTimeTest(unittest.TestCase):
     def _run(self, messages):
+        mod._MESSAGES_FULL_AT.clear()
+
         def fake_oc(method, path, body=None, timeout=120.0):
             return {"data": messages}
 

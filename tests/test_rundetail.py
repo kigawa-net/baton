@@ -182,6 +182,9 @@ class RecentStepsTest(unittest.TestCase):
 
 
 class ListMessagesRunTest(unittest.TestCase):
+    def setUp(self):
+        baton._MESSAGES_FULL_AT.clear()
+
     def handler(self):
         handler = object.__new__(baton.Handler)
         handler.server = SimpleNamespace(directory="/tmp")

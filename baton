@@ -6263,6 +6263,73 @@ MESSAGES_PACK_MAX = 8
 _MESSAGES_PACK = {}
 _MESSAGES_TAIL_INFLIGHT = {}
 _MESSAGES_TAIL_LOCK = threading.Lock()
+_MESSAGES_FULL_AT = {}
+_MESSAGES_FULL_LOCKS = {}
+_MESSAGES_FULL_LOCKS_GUARD = threading.Lock()
+
+
+class messages_tail_gate:
+    """同じ会話の tail 取り直しを 1 つにまとめる。
+
+    上流が遅いとき、1.5 秒おきのポーリングが取り直しの完了を待たずに
+    重なって待ち行列になる（5 秒 × 同時 4 件の実測）。2 件目以降は
+    保存済みの内容ですぐ返すので、リクエストが詰まらない。
+    """
+
+    def __init__(self, session_id):
+        self.session_id = session_id
+        self.leader = False
+
+    def __enter__(self):
+        with _MESSAGES_TAIL_LOCK:
+            if _MESSAGES_TAIL_INFLIGHT.get(self.session_id):
+                return False
+            _MESSAGES_TAIL_INFLIGHT[self.session_id] = True
+        self.leader = True
+        return True
+
+    def __exit__(self, *exc):
+        if self.leader:
+            with _MESSAGES_TAIL_LOCK:
+                _MESSAGES_TAIL_INFLIGHT.pop(self.session_id, None)
+        return False
+
+
+class full_fetch_gate:
+    """同じ会話の全件取得（limit=3000）を 1 つにまとめる。
+
+    会話を開くとき、複数の経路から同じ全件取得が同時に走ることがある
+    （9 秒 × 4 件の同時実行の実測）。2 件目以降は取り直しの完了を待ち、
+    待っている間に取り直しが済んでいればその結果をキャッシュから返す
+    （上流への重複をなくす。順番に来た取り直しは従来どおり行う）。
+    """
+
+    def __init__(self, session_id):
+        self.session_id = str(session_id)
+        self._lock = None
+        self.started_at = 0.0
+
+    def __enter__(self):
+        with _MESSAGES_FULL_LOCKS_GUARD:
+            lock = _MESSAGES_FULL_LOCKS.get(self.session_id)
+            if lock is None:
+                lock = threading.Lock()
+                _MESSAGES_FULL_LOCKS[self.session_id] = lock
+                if len(_MESSAGES_FULL_LOCKS) > 256:
+                    for key in list(_MESSAGES_FULL_LOCKS)[:-32]:
+                        if key != self.session_id:
+                            _MESSAGES_FULL_LOCKS.pop(key, None)
+        # 待ち開始時刻を先に取る（この後の取り直しだけ結果を共有する）。
+        self.started_at = time.time()
+        self._lock = lock
+        lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+        return False
+_MESSAGES_TAIL_INFLIGHT = {}
+_MESSAGES_TAIL_LOCK = threading.Lock()
 
 
 class messages_tail_gate:
@@ -27901,7 +27968,19 @@ class Handler(BaseHTTPRequestHandler):
                         messages = list(cached["messages"])[:MESSAGE_ALL_MAX]
             else:
                 # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
-                messages = fetch_session_messages(session_id, limit)
+                # 同時に開かれた全件取得は 1 つにまとめる（9秒 × 4件の実測）。
+                # 待っている間に別リクエストの取り直しが済んでいればその結果を
+                # 使う。順番に来た取り直しは従来どおり行う。
+                with full_fetch_gate(session_id) as gate:
+                    if _MESSAGES_FULL_AT.get(session_id, 0.0) >= gate.started_at:
+                        entry = message_cache_get(session_id)
+                        messages = list((entry or {}).get("messages") or [])
+                        if not messages:
+                            messages = fetch_session_messages(session_id, limit)
+                            _MESSAGES_FULL_AT[session_id] = time.time()
+                    else:
+                        messages = fetch_session_messages(session_id, limit)
+                        _MESSAGES_FULL_AT[session_id] = time.time()
         except RelayError as error:
             # 上流が止まっている・固まっている間は、保存してある会話を見せる
             # （固まったサーバーの500でチャットを壊すより、少し古い会話の方がいい。
