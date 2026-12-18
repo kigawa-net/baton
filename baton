@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.405"
+VERSION = "0.10.406"
 HOME = Path.home()
 
 
@@ -14681,13 +14681,8 @@ INDEX_HTML = r"""<!doctype html>
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .sessionrow { position:relative; }
   .sessionrow .session { padding-right:40px; }
-  .sessionmove, .sessionadvance, .sessionmerge { position:absolute; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; }
-  .sessionmove { right:6px; }
-  .sessionadvance { right:44px; }
-  .sessionmerge { right:92px; }
-  .sessionrow:hover .sessionmove, .sessionmove:focus, .sessionrow:focus-within .sessionmove,
-  .sessionrow:hover .sessionadvance, .sessionadvance:focus, .sessionrow:focus-within .sessionadvance,
-  .sessionrow:hover .sessionmerge, .sessionmerge:focus, .sessionrow:focus-within .sessionmerge { opacity:1; }
+  .sessionmove { position:absolute; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; right:6px; }
+  .sessionrow:hover .sessionmove, .sessionmove:focus, .sessionrow:focus-within .sessionmove { opacity:1; }
   .sessionmove:focus-visible { outline:2px solid var(--accent); outline-offset:-1px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
@@ -15024,7 +15019,7 @@ INDEX_HTML = r"""<!doctype html>
     main.term-open #termbox { border-top:0; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:40px; }
-    .msg .copybtn, .md pre .copybtn, .md .mermaidbox .copybtn, .inbox-item .m button, .sessionmove, .sessionadvance, .sessionmerge,
+    .msg .copybtn, .md pre .copybtn, .md .mermaidbox .copybtn, .inbox-item .m button, .sessionmove,
     .treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
@@ -15046,9 +15041,6 @@ INDEX_HTML = r"""<!doctype html>
     .session { padding:11px 10px; min-width:0; }
     .session .t { font-size:14px; }
     .sessionrow { min-width:0; }
-    /* 行の [マージ][進め][↔] はタッチでは常時表示。本文がボタンの下に入り込んで
-       開こうとしたタップで誤送信しないよう、ボタンがある行は右に余白を空ける。 */
-    .sessionrow.has-actions .session { padding-right:144px; }
     /* 長いコードや表はページごと横に広げず、ブロック内で横スクロールさせる */
     .md pre { overflow-x:auto; }
     body { overflow-x:hidden; }
@@ -15079,7 +15071,7 @@ INDEX_HTML = r"""<!doctype html>
     .md th, .md td { padding:5px 8px; }
     .md table { max-width:100%; }
     /* タッチ端末には hover が無いので、hover で出すボタンは常時表示にする */
-    .md pre .copybtn, .md .mermaidbox .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance, .sessionrow .sessionmerge { opacity:1; }
+    .md pre .copybtn, .md .mermaidbox .copybtn, .sessionrow .sessionmove { opacity:1; }
     /* キーボード表示時もモーダルが画面内に収まるようにする */
     dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
     /* ホームインジケータの下に送信欄が隠れないようにする */
@@ -17338,37 +17330,6 @@ function renderSessions() {
       item.addEventListener("mouseleave", hidePeek);
       item.addEventListener("focus", () => showPeek(session, item));
       item.addEventListener("blur", hidePeek);
-      // 実行中でないセッションには、行から直接「進めて」を送れるボタンを出す。
-      // 回答待ち（❓）の行には出さない（質問に答えず「進めて」を送るのを防ぐ）。
-      if (!flags.active && !flags.pending) {
-        // ボタンがある行はスマホで本文の右に余白を空ける（誤タップ防止）。
-        row.classList.add("has-actions");
-        const advBtn = document.createElement("button");
-        advBtn.type = "button";
-        advBtn.className = "sessionadvance secondary";
-        advBtn.textContent = "進め";
-        advBtn.title = "このセッションに「進めて」を送る（開かずに送れます）";
-        advBtn.setAttribute("aria-label", "「" + (session.title || session.id) + "」に進めてを送る");
-        advBtn.onclick = (event) => {
-          event.stopPropagation();
-          event.preventDefault();
-          advanceSessionRow(session, advBtn);
-        };
-        row.appendChild(advBtn);
-        // 「マージ」も行から送れる（worktree で作業したセッションに、開かずに merge を依頼する）。
-        const mgBtn = document.createElement("button");
-        mgBtn.type = "button";
-        mgBtn.className = "sessionmerge secondary";
-        mgBtn.textContent = "マージ";
-        mgBtn.title = "このセッションに「マージ」を送る（開かずに送れます）";
-        mgBtn.setAttribute("aria-label", "「" + (session.title || session.id) + "」にマージを送る");
-        mgBtn.onclick = (event) => {
-          event.stopPropagation();
-          event.preventDefault();
-          mergeSessionRow(session, mgBtn);
-        };
-        row.appendChild(mgBtn);
-      }
       const moveBtn = document.createElement("button");
       moveBtn.type = "button";
       moveBtn.className = "sessionmove secondary";
@@ -18840,68 +18801,6 @@ async function copyText(text) {
   }
 }
 
-// --- reply quote (shared, testable) ---
-// 長い発言をそのまま引用すると送信欄が埋まるため、先頭の数行だけ引用する。
-function quoteForReply(text, maxLines, maxChars) {
-  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
-  const keep = [];
-  const lineLimit = typeof maxLines === "number" && maxLines > 0 ? maxLines : 3;
-  const charLimit = typeof maxChars === "number" && maxChars > 0 ? maxChars : 300;
-  let used = 0;
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line && keep.length === 0) continue;
-    if (keep.length >= lineLimit) break;
-    let piece = line;
-    const room = charLimit - used;
-    if (piece.length > room) {
-      piece = piece.slice(0, Math.max(0, room)).trimEnd() + "…";
-      keep.push("> " + piece);
-      used = charLimit;
-      break;
-    }
-    keep.push("> " + piece);
-    used += piece.length + 1;
-    if (used >= charLimit) break;
-  }
-  const quoted = keep.join("\n");
-  return quoted ? quoted + "\n> \n" : "";
-}
-// 発言の全文を入力欄へ入れる（コピー→切替→貼り付けの代わり）。
-function insertIntoComposer(text, button) {
-  const body = String(text || "").trim();
-  if (!body) {
-    setStatus("入れる内容がありません");
-    return false;
-  }
-  const ta = $("text");
-  const cur = ta.value || "";
-  const next = (cur.trim() ? cur.replace(/\s+$/, "") + "\n\n" : "") + body;
-  ta.value = next;
-  try {
-    ta.focus({ preventScroll: true });
-    ta.selectionStart = ta.selectionEnd = next.length;
-    ta.dispatchEvent(new Event("input"));
-  } catch (error) {}
-  setStatus("全文を入力欄に入れました（編集して送れます）");
-  return true;
-}
-function insertQuote(text) {
-  const quote = quoteForReply(text);
-  if (!quote) return false;
-  const ta = $("text");
-  const cur = ta.value || "";
-  const next = (cur.trim() ? cur.replace(/\s+$/, "") + "\n\n" : "") + quote;
-  ta.value = next;
-  try {
-    ta.focus({ preventScroll: true });
-    ta.selectionStart = ta.selectionEnd = next.length;
-    ta.dispatchEvent(new Event("input"));
-  } catch (error) {}
-  setStatus("引用を入れました（続けて書けます）");
-  return true;
-}
-// --- /reply quote ---
 // --- message text (shared, testable) ---
 // 発言（質問グループなら全設問を結合）の全文。コピーと入力欄への挿入で共通。
 function messageTextOf(qgroup, message) {
@@ -19227,22 +19126,6 @@ async function forkSession() {
     fail(error);
   }
 }
-async function forkMessage(messageID, button) {
-  if (!state.current || !messageID) return;
-  if (!confirm("この発言から分岐しますか？")) return;
-  const wasActive = isActiveNow(state.current);
-  try {
-    if (button) button.disabled = true;
-    setStatus("フォーク中…");
-    const data = await api("/sessions/" + state.current.id + "/fork",
-      {method: "POST", body: JSON.stringify({before: messageID})});
-    await openFork(data, wasActive);
-  } catch (error) {
-    fail(error);
-  } finally {
-    if (button) button.disabled = false;
-  }
-}
 function markQuestionAnswered(callID, qindex) {
   // 送信成功を即座に反映する（サーバー側の反映待ちだと無反応に見えるため）。
   // 次のポーリングで本物の状態に置き換わる。
@@ -19560,38 +19443,6 @@ function renderMessages(messages, opts) {
     copy.title = "この発言をコピー";
     copy.onclick = () => copyMessage(fullText, copy);
     head.appendChild(copy);
-    // コピー→入力欄への貼り付けが最多ワークフロー（msg-copy の75%が60秒以内に送信）なので、
-    // 全文をそのまま入力欄へ入れる導線を隣に置く。
-    const insert = document.createElement("button");
-    insert.className = "copybtn";
-    insert.textContent = "入力へ";
-    insert.title = "この発言の全文を入力欄に入れる（コピー→貼り付けの代わり）";
-    insert.onclick = () => {
-      usageRecord(localStorage, "ui:msg-insert");
-      usageRecordServer("ui:msg-insert");
-      insertIntoComposer(fullText, insert);
-    };
-    head.appendChild(insert);
-    if (message.text && !qgroup) {
-      const quote = document.createElement("button");
-      quote.className = "copybtn";
-      quote.textContent = "引用";
-      quote.title = "この発言の先頭を引用して返信する";
-      quote.onclick = () => {
-        usageRecord(localStorage, "ui:quote");
-        usageRecordServer("ui:quote");
-        insertQuote(message.text);
-      };
-      head.appendChild(quote);
-    }
-    if ((message.role === "user" || message.role === "assistant") && message.id) {
-      const fork = document.createElement("button");
-      fork.className = "copybtn";
-      fork.textContent = "分岐";
-      fork.title = "この発言から分岐（フォーク）";
-      fork.onclick = () => forkMessage(message.id, fork);
-      head.appendChild(fork);
-    }
     div.appendChild(head);
     if (qgroup) {
       for (const q of qgroup) {
@@ -20988,47 +20839,6 @@ async function refreshAfterSendError() {
   syncComposerModel();
 }
 
-// --- row advance (shared, testable) ---
-// 一覧の行から「進めて」を送る。選択して開かなくてよいので、
-// 複数セッションを順送りに進めるときの負担が下がる（利用統計: 進めては1日27回）。
-function advancePayloadFor(session, delivery, text) {
-  const payload = { text: text || "進めて", sessionID: session.id };
-  const d = delivery || (isActiveNow(session) ? "queue" : "");
-  if (d) payload.delivery = d;
-  return payload;
-}
-async function sendSessionRow(session, button, text, base, usageKey) {
-  if (!session || !session.id) return;
-  usageRecord(localStorage, usageKey);
-  usageRecordServer(usageKey);
-  const payload = advancePayloadFor(session, ($("delivery") || {}).value || "", text);
-  const label = session.title || session.id;
-  if (button) { button.disabled = true; button.textContent = "…"; }
-  try {
-    const data = await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
-    if (data && data.queued) {
-      showQueuedPrompt();
-      if (button) { button.textContent = base; button.disabled = false; }
-      return;
-    }
-    if (button) {
-      button.textContent = "✓";
-      setTimeout(() => { button.textContent = base; button.disabled = false; }, 1200);
-    }
-    setStatus("「" + text + "」を送りました: " + label);
-    await loadSessions(true);
-  } catch (error) {
-    if (button) { button.textContent = base; button.disabled = false; }
-    fail(error);
-  }
-}
-async function advanceSessionRow(session, button) {
-  return sendSessionRow(session, button, "進めて", "進め", "ui:row-advance");
-}
-async function mergeSessionRow(session, button) {
-  return sendSessionRow(session, button, "マージ", "マージ", "ui:row-merge");
-}
-// --- /row advance ---
 
 // --- polling (shared, testable) ---
 const POLL_INTERVAL_MS = 1500; // 実行中の待機を短くする（返答の初出が最大1.5秒早くなる）
@@ -24878,7 +24688,7 @@ document.addEventListener("click", (event) => {
   else if (t.closest(".qfree")) key = "ui:q-free";
   else if (t.closest(".qsubmit")) key = "ui:q-answer";
   else if (t.classList.contains("copybtn")) {
-    key = t.textContent.trim() === "分岐" ? "ui:msg-fork" : "ui:msg-copy";
+    key = "ui:msg-copy";
   }
   if (key) {
     usageRecord(localStorage, key);

@@ -180,4 +180,4 @@ class CodeCopyStyleTest(unittest.TestCase):
         self.assertIn(".md pre:hover .copybtn, .md pre:focus-within .copybtn,", SOURCE)
         self.assertIn(".md .mermaidbox:hover .copybtn, .md .mermaidbox:focus-within .copybtn { opacity:1; }", SOURCE)
         # タッチ端末は常時表示のまま。
-        self.assertIn(".md pre .copybtn, .md .mermaidbox .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance, .sessionrow .sessionmerge { opacity:1; }", SOURCE)
+        self.assertIn(".md pre .copybtn, .md .mermaidbox .copybtn, .sessionrow .sessionmove { opacity:1; }", SOURCE)

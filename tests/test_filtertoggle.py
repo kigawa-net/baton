@@ -66,17 +66,6 @@ class FilterToggleLayoutTest(unittest.TestCase):
         self.assertIn('"ui:filter-toggle": "絞り込み開閉"', SOURCE)
 
 
-class RowActionsSpaceTest(unittest.TestCase):
-    def test_row_buttons_do_not_overlap_title(self):
-        # 行の [マージ][進め][↔] はタッチ端末では常時表示。
-        # 本文の右余白が従来の 40px のままだと、開こうとしたタップで
-        # 「進めて / マージ」を誤送信するため、ボタンがある行は余白を空ける。
-        self.assertIn(".sessionrow.has-actions .session { padding-right:144px; }", SOURCE)
-        idx = SOURCE.index('row.classList.add("has-actions")')
-        block = SOURCE[idx - 400:idx + 400]
-        self.assertIn('!flags.active && !flags.pending', block)
-        self.assertIn('mgBtn.className = "sessionmerge secondary"', SOURCE[idx:idx + 2000])
-
 
 if __name__ == "__main__":
     unittest.main()
