@@ -14,6 +14,7 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
 - プロジェクトごとの pod は、使っていないときに自動で止まり（`replicas=0`）、アクセスすると自動で起動する（v0.10.285。下記「コールドスタート」）
 - 自分自身の API をリモート MCP として公開する（`POST /mcp`。OpenCode などから baton の操作をツールとして使える。v0.10.412）
+- main backend（ホスト直結の接続先）を段階的に廃止する。新規セッションは pod に作られ、UI では main に「非推奨」を表示する（v0.10.419。下記「main backend の段階的な廃止」）
 
 OpenCode の共有サービス（`$XDG_STATE_HOME/opencode/service.json`、未設定時は
 `~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
@@ -796,8 +797,8 @@ models.json / projects-order.json / history.json / usage.json / routing.json）�
 }
 ```
 
-- `url` を省いたエントリは、従来どおり `service.json` / `OPENCODE_URL` を使います。
-- 新規セッションは、`directories` の最長一致のバックエンドに作ります(どれにも一致しなければ `default`)。
+- `url` を省いたエントリは、従来どおり `service.json` / `OPENCODE_URL` を使います。ホスト直結のこの接続先（`main`）は廃止予定です（下記「main backend の段階的な廃止」）。
+- 新規セッションは、`directories` の最長一致のバックエンドに作ります(どれにも一致しなければ `default`)。振り先がホスト直結（url 無し）のときは、pod（url 付きバックエンド）があれば最初の pod に作ります（v0.10.419。`directories` で main に明示割り当てしたディレクトリは尊重します。pod が無い構成は従来どおり main）。従来動作に戻すときは `baton.json` の `{"mainDeprecation": {"newSessionsToPods": false}}`。
 - `/api/session/<id>/...` は、そのセッションを持つバックエンドへ送ります(初回は各バックエンドに問い合わせて覚えます)。
 - セッション一覧と実行中一覧は、全バックエンドを合成します。1 つが落ちていても、残りは返します。
 - それ以外(設定・モデル・認証など)は `default` に送ります。
@@ -809,6 +810,26 @@ models.json / projects-order.json / history.json / usage.json / routing.json）�
 - 新規セッション・新規プロジェクトのダイアログでも接続先を選べます。明示指定すると、そのディレクトリの割り当ても付け替えます。
 - 設定の「接続先」で、URL・`password_file`・対象ディレクトリの編集、既定の変更、追加・削除ができます。
 - API: `GET /backends`、`POST /backends`（`name`, `url?`, `password_file?`, `password?`, `directories?`）、`PATCH /backends`（`default`）、`PATCH /backends/{name}`（`newName?`, `url?`, `password_file?`, `password?`, `directories?`, `makeDefault?`）、`DELETE /backends/{name}`、`POST /backends/assign`（`directory`, `backend` 空で自動に戻す）、`POST /sessions` の `backend` 指定。
+
+### main backend（ホスト直結）の段階的な廃止（v0.10.419〜）
+
+`url` 無しの接続先（`main` = baton ホストの `service.json` 直結）を段階的に廃止し、
+すべてのセッションを pod（`opencode-backend-<名前>`）で動かす計画です。
+
+- 現段階（v0.10.419）: 新規セッションは pod に作られます（前節のとおり）。UI の
+  接続先の選択肢と「接続先」パネルでは main に「非推奨」を付けます。既存の main の
+  セッションは従来どおり読み書きできます。`baton.json` の
+  `{"mainDeprecation": {"newSessionsToPods": false}}` で新規の pod 寄せを止められます
+- API: `GET /backends` はホスト直結の接続先に `deprecated: true` を付け、
+  全体設定として `newSessionsToPods` を返します
+- 次の段階（運用移行。手順）:
+  1. pod を作る（設定「接続先」→「Pod」。複製元は既定 `baton`）
+  2. pod 内で必要なリポジトリを clone する（pod の workspace は空の RBD。手動 clone）
+  3. プロジェクトの割り当てを main から pod へ付け替える（設定「プロジェクト」か `POST /backends/assign`）
+  4. 既定を pod へ変える（設定「接続先」→「既定にする」か `PATCH /backends`）
+  5. 動作を確認して `backends.json` から `{"name": "main"}` を削除する（「接続先」→「削除」）。シークレットは接続先ごとの保存なので、main に置いていた値は pod 側に登録し直す
+  6. `service.json` を見る接続先が無くなるので、ホスト上の opencode は止めてよい（baton 自身・MariaDB・キャッシュ DB は pod 運用でも使う）
+- その後（コード削除）: url 無しエントリの特殊扱い（`read_service()` へのフォールバック、main のターミナル・シークレットのホストパス、pod 作成の複製元候補など）を段階的に削除する。backends.json が無い単一接続モード（テスト・開発用）は残す
 
 ### Podの作成・起動/停止・削除（GUI）
 
@@ -849,7 +870,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 - DB の内容は `session_backend` / `sessions` / `projects` / `messages` テーブル。会話の書き込みは 60 秒間隔で間引き（最新のやり取りは保留に置き、60 秒ごと・停止直前に確定）、会話は 1 セッション 80 件/約500KB・最近見た 100 セッションまで。baton の再起動後も、起こす相手と一覧・会話を引き継ぎます。旧 JSON キャッシュ（`session-cache.json` など）と旧 SQLite は初回に DB へ移して消します
 - 停止は `kubectl --context prod scale` で行います。ArgoCD 管理の3つの pod（`opencode-backend` / `-baton` / `-infra`）は、同期時に git の `replicas: 1` が適用されると一度起きます（放置すればまた止まります）
 - スクリプトから API を直接叩く場合、停止中の pod 宛ては `503` と `{"waking": true}` が返ります。`POST /pods/{name}/start` で起こすか、少し待って再試行してください（UI は自動で再試行します）
-- API: `GET /backends` の各項目に `coldStart`（対象か）/ `asleep`（停止中か）/ `waking`（起動中か）が付きます
+- API: `GET /backends` の各項目に `coldStart`（対象か）/ `asleep`（停止中か）/ `waking`（起動中か）/ `deprecated`（ホスト直結・廃止予定）が付き、全体設定として `newSessionsToPods`（新規セッションの pod 寄せが有効か）を返します
 
 ### アカウント(認証情報)のまとめてログイン
 

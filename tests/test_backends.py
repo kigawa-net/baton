@@ -71,6 +71,7 @@ class BackendsTest(unittest.TestCase):
             mock.patch.object(baton, "BACKENDS_FILE", self.f),
             mock.patch.object(baton, "_oc_request_to", side_effect=fake),
             mock.patch.object(baton, "read_service", return_value=("http://main", "u", "p")),
+            mock.patch.object(baton, "load_config", return_value={}),
         ]
         for p in self.patches:
             p.start()
@@ -87,10 +88,13 @@ class BackendsTest(unittest.TestCase):
         self.assertEqual(self.calls, [("http://main", "GET", "/api/info")])
 
     def test_new_session_longest_prefix(self):
+        # 割り当ての無いディレクトリは、main（url 無し・廃止予定）ではなく
+        # 最初の pod へ寄せられる（v0.10.418。test_main_deprecation も参照）。
         for dire, want in (("/dev/proj-b/x", "http://b:1"), ("/dev/proj-b/sub/y", "http://c:1"),
-                           ("/dev/other", "http://main")):
+                           ("/dev/other", "http://b:1"), ("", "http://b:1")):
             self.calls.clear()
-            baton.oc_request("POST", "/api/session", {"location": {"directory": dire}})
+            baton.oc_request("POST", "/api/session",
+                             {"location": {"directory": dire}} if dire else {})
             self.assertEqual(self.calls[0][0], want)
 
     def test_session_routed_by_owner_and_cached(self):

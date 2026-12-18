@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.418"
+VERSION = "0.10.419"
 HOME = Path.home()
 
 
@@ -4125,6 +4125,48 @@ def backend_for_directory(cfg, directory):
     return best
 
 
+def new_sessions_to_pods_enabled():
+    """新規セッションを pod（url 付き接続先）へ寄せるか。既定は有効。
+
+    main backend（url 無し = ホスト直結）を段階的に廃止するため（v0.10.419）。
+    baton.json の {"mainDeprecation": {"newSessionsToPods": false}} で従来動作に戻せる。
+    """
+    try:
+        raw = load_config()
+    except RelayError:
+        raw = None
+    section = raw.get("mainDeprecation") if isinstance(raw, dict) else None
+    if isinstance(section, dict) and section.get("newSessionsToPods") is False:
+        return False
+    return True
+
+
+def backend_for_new(cfg, directory):
+    """新規セッションの接続先。
+
+    directory の最長一致 -> その接続先。どれにも一致しなければ default。
+    振り先が url 無しの接続先（main = ホスト直結。廃止予定）のときは、pod
+    （url 付き接続先）があれば最初の pod へ寄せる（v0.10.419）。directories
+    への明示的な割り当て（main 自身に一致したとき）は尊重して寄せない。
+    pod が無い構成では従来どおり main。
+    """
+    target = (directory or "").rstrip("/")
+    best, best_len, matched = cfg["default"], -1, False
+    for name in cfg["order"]:
+        for d in cfg["backends"][name].get("directories") or []:
+            d = d.rstrip("/")
+            if target and (target == d or target.startswith(d + "/")) and len(d) > best_len:
+                best, best_len, matched = name, len(d), True
+    if matched or not new_sessions_to_pods_enabled():
+        return best
+    if str(cfg["backends"][best].get("url") or "").strip():
+        return best
+    for cand in cfg["order"]:
+        if str(cfg["backends"][cand].get("url") or "").strip():
+            return cand
+    return best
+
+
 def backend_for_session(cfg, session_id):
     """セッション ID の持ち主。未知なら各バックエンドに問い合わせて覚える。"""
     name = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id)
@@ -4457,7 +4499,7 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
         if hinted and hinted in cfg["backends"]:
             name = hinted
         else:
-            name = backend_for_directory(
+            name = backend_for_new(
                 cfg, ((body or {}).get("location") or {}).get("directory") or (body or {}).get("directory"))
         send_body = dict(body) if isinstance(body, dict) else body
         if isinstance(send_body, dict):
@@ -4556,8 +4598,11 @@ def backends_status():
         targets = {}
     out = []
     for name, backend in entries:
+        # url 無しの接続先（main = ホスト直結）は廃止予定。新規セッションは
+        # pod（url 付き）へ寄せられる（v0.10.419）。UI は deprecated で示す。
         item = {"name": name, "default": name == default,
                 "directories": list(backend.get("directories") or []), "url": "", "ok": False,
+                "deprecated": not str(backend.get("url") or "").strip(),
                 "configUrl": str(backend.get("url") or ""),
                 "passwordFile": str(backend.get("password_file") or ""),
                 "hasPassword": bool(backend.get("password")),
@@ -4576,7 +4621,8 @@ def backends_status():
         except RelayError as error:
             item["error"] = str(error)[:200]
         out.append(item)
-    return {"backends": out, "default": default, "managed": cfg is not None}
+    return {"backends": out, "default": default, "managed": cfg is not None,
+            "newSessionsToPods": new_sessions_to_pods_enabled()}
 
 
 # OpenCode の集計 API は重い（10秒前後）。取得中は同じ OpenCode への別
@@ -20435,12 +20481,29 @@ function backendForDirectory(dir, backends, defaultName) {
   }
   return best;
 }
+// 新規セッションの振り先。サーバーの backend_for_new と同じ規則:
+// directory 最長一致 -> 既定。既定がホスト直結（deprecated・main 廃止予定）で
+// pod があれば最初の pod へ寄せる。
+function backendForNew(dir, backends, defaultName) {
+  const name = backendForDirectory(dir, backends, defaultName);
+  if (state.newSessionsToPods === false) return name;
+  const hit = (backends || []).find((b) => b.name === name);
+  if (hit && !hit.deprecated) return name;
+  const pod = (backends || []).find((b) => !b.deprecated);
+  return pod ? pod.name : name;
+}
+// 接続先の選択肢ラベル。ホスト直結（url 無し）は廃止予定であることを添える。
+function backendOptionLabel(b) {
+  return b.name + (b.default ? "（既定）" : "") + (b.deprecated ? "（このホスト・非推奨）" : "");
+}
 async function refreshBackends() {
   try {
     const data = await api("/backends");
     state.backends = data.backends || (data.status && data.status.backends) || [];
-    // backends_status は {backends, default, managed} を返す。
+    // backends_status は {backends, default, managed, newSessionsToPods} を返す。
     state.backendDefault = data.default || (data.status && data.status.default) || "";
+    state.newSessionsToPods = (data.newSessionsToPods !== false)
+      && ((data.status || {}).newSessionsToPods !== false);
     if (!state.backendDefault) {
       const def = (state.backends || []).find((b) => b.default);
       state.backendDefault = def ? def.name : ((state.backends[0] || {}).name || "");
@@ -20565,7 +20628,7 @@ function syncPanelBackendOptions() {
     for (const b of backends) {
       const opt = document.createElement("option");
       opt.value = b.name;
-      opt.textContent = b.name + (b.default ? "（既定）" : "");
+      opt.textContent = backendOptionLabel(b);
       sel.appendChild(opt);
     }
     // 自動表示と明示指定を区別する。割り当て済みならその backend を選ぶ。
@@ -20593,7 +20656,7 @@ function syncPanelBackendOptions() {
     for (const b of state.backends || []) {
       const opt = document.createElement("option");
       opt.value = b.name;
-      opt.textContent = b.name + (b.default ? "（既定）" : "");
+      opt.textContent = backendOptionLabel(b);
       panelSel.appendChild(opt);
     }
     if ([...panelSel.options].some((o) => o.value === prev)) panelSel.value = prev;
@@ -20751,14 +20814,14 @@ function syncNewBackendOptions() {
   const auto = document.createElement("option");
   auto.value = "";
   const autoName = (state.backends || []).length
-    ? backendForDirectory(dir, state.backends, state.backendDefault) || state.backendDefault || "既定"
+    ? backendForNew(dir, state.backends, state.backendDefault) || state.backendDefault || "既定"
     : "単一接続";
   auto.textContent = "自動 (" + autoName + ")";
   sel.appendChild(auto);
   for (const b of state.backends || []) {
     const opt = document.createElement("option");
     opt.value = b.name;
-    opt.textContent = b.name + (b.default ? "（既定）" : "");
+    opt.textContent = backendOptionLabel(b);
     sel.appendChild(opt);
   }
   if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
@@ -20774,7 +20837,7 @@ function updateNewBackendNote() {
     note.textContent = "";
     return;
   }
-  const autoName = backendForDirectory(dir, state.backends, state.backendDefault) || state.backendDefault;
+  const autoName = backendForNew(dir, state.backends, state.backendDefault) || state.backendDefault;
   if (sel.value) {
     note.textContent = "このセッションは " + sel.value + " に作成し、" + (dir || "このディレクトリ") + " の割り当ても " + sel.value + " に付け替えます。";
   } else if (dir) {
@@ -24146,6 +24209,7 @@ async function loadBackends() {
     const backends = data.backends || [];
     state.backends = backends;
     state.backendDefault = data.default || "";
+    state.newSessionsToPods = data.newSessionsToPods !== false;
     box.textContent = "";
     box.className = "";
     if (!backends.length) {
@@ -24163,7 +24227,8 @@ async function loadBackends() {
       const card = document.createElement("div");
       card.className = "cfgsec";
       const head = document.createElement("div");
-      head.textContent = (b.ok ? "● " : "○ ") + b.name + (b.default ? "（既定）" : "");
+      head.textContent = (b.ok ? "● " : "○ ") + b.name + (b.default ? "（既定）" : "")
+        + (b.deprecated ? "（このホスト・非推奨）" : "");
       head.style.color = b.ok ? "var(--accent)" : "var(--danger)";
       const info = document.createElement("div");
       info.className = "muted";
@@ -24171,6 +24236,12 @@ async function loadBackends() {
         ? `${b.url} ・ v${b.version || "?"}${b.host ? " ・ " + b.host : ""}`
         : `${b.url || b.configUrl || "(接続先未設定)"} ・ 接続できません: ${b.error || ""}`;
       card.append(head, info);
+      if (b.deprecated && data.managed) {
+        const dep = document.createElement("div");
+        dep.className = "muted";
+        dep.textContent = "ホスト直結の接続先は廃止予定です。pod を作ってディレクトリを割り当ててください（README「main backend の段階的な廃止」）。";
+        card.append(dep);
+      }
       if ((b.directories || []).length) {
         const dirs = document.createElement("div");
         dirs.className = "muted";
@@ -24592,7 +24663,7 @@ function renderSecretsPanel() {
   for (const name of cfgSecrets.backends || []) {
     const opt = document.createElement("option");
     opt.value = name;
-    opt.textContent = name + (name === "main" ? "（このホスト）" : "");
+    opt.textContent = name + (name === "main" ? "（このホスト・非推奨）" : "");
     sel.appendChild(opt);
   }
   sel.value = cfgSecrets.backend || "";
