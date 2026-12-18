@@ -3141,41 +3141,46 @@ class MariaDBCache:
         self.conn = None
         self.failed_until = 0.0
         self.schema_done = False
+        # pymysql の接続はスレッドセーフではない。共有の1本を複数スレッドで
+        # 並列に使うと応答が混線して接続が壊れる（Packet sequence wrong / TLS
+        # 破損 / 両側 abort が30秒おきに再発していた）。接続の張り直しと
+        # 実行をまとめて直列化する（読み書きは DB への往復なので待ちは短い）。
+        self.lock = threading.RLock()
 
     def _connect(self):
-        if self.conn is not None:
-            return self.conn
-        now = time.time()
-        if now < self.failed_until:
-            return None
-        try:
-            import pymysql  # 同梱のクライアント
-        except ImportError:
-            self.failed_until = now + 3600
-            return None
-        try:
-            conn = pymysql.connect(
-                host=self.dsn["host"], port=int(self.dsn["port"]),
-                user=self.dsn["user"], password=self.dsn["password"],
-                database=self.dsn["database"], charset="utf8mb4",
-                connect_timeout=5, read_timeout=30, write_timeout=30,
-                autocommit=False)
-            if not self.schema_done:
-                with conn.cursor() as cursor:
-                    for statement in _MARIADB_SCHEMA.split(";"):
-                        if statement.strip():
-                            cursor.execute(statement)
-                conn.commit()
-                self.schema_done = True
+        with self.lock:
+            if self.conn is not None:
+                return self.conn
+            now = time.time()
+            if now < self.failed_until:
+                return None
+            try:
+                import pymysql  # 同梱のクライアント
+            except ImportError:
+                self.failed_until = now + 3600
+                return None
+            try:
+                conn = pymysql.connect(
+                    host=self.dsn["host"], port=int(self.dsn["port"]),
+                    user=self.dsn["user"], password=self.dsn["password"],
+                    database=self.dsn["database"], charset="utf8mb4",
+                    connect_timeout=5, read_timeout=30, write_timeout=30,
+                    autocommit=False)
+                if not self.schema_done:
+                    with conn.cursor() as cursor:
+                        for statement in _MARIADB_SCHEMA.split(";"):
+                            if statement.strip():
+                                cursor.execute(statement)
+                    conn.commit()
+                    self.schema_done = True
+                    self.conn = conn
+                    _sqlite_to_mariadb(self)
                 self.conn = conn
-                _sqlite_to_mariadb(self)
-            self.conn = conn
-            return conn
-        except Exception as error:  # noqa: BLE001 - 接続不能は無視して次に任せる
-            self.failed_until = now + 30
-            _cache_db_log(f"MariaDB に接続できません: {error}")
-            return None
-
+                return conn
+            except Exception as error:  # noqa: BLE001 - 接続不能は無視して次に任せる
+                self.failed_until = now + 30
+                _cache_db_log(f"MariaDB に接続できません: {error}")
+                return None
     def _run(self, statements, reads=False):
         """statement を1トランザクションで実行する。statements は (sql, params) のリスト。
 
@@ -3183,33 +3188,33 @@ class MariaDBCache:
         複数行を渡すとプレースホルダの数が合うときだけ動いて、それ以外は例外に
         なる。実際、一覧・会話の保存が全部失敗していた）。
         """
-        conn = self._connect()
-        if conn is None:
-            return None
-        try:
-            with conn.cursor() as cursor:
-                result = None
-                for sql, params in statements:
-                    if isinstance(params, list):
-                        if params:
-                            cursor.executemany(sql, params)
-                    else:
-                        cursor.execute(sql, params or ())
-                    if reads:
-                        result = cursor.fetchall()
-                if not reads:
-                    conn.commit()
-            return result if reads else True
-        except Exception as error:  # noqa: BLE001
+        with self.lock:
+            conn = self._connect()
+            if conn is None:
+                return None
             try:
-                conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-            _cache_db_log(f"MariaDB: {error}")
-            self.failed_until = time.time() + 30
-            self.conn = None
-            return None
-
+                with conn.cursor() as cursor:
+                    result = None
+                    for sql, params in statements:
+                        if isinstance(params, list):
+                            if params:
+                                cursor.executemany(sql, params)
+                        else:
+                            cursor.execute(sql, params or ())
+                        if reads:
+                            result = cursor.fetchall()
+                    if not reads:
+                        conn.commit()
+                return result if reads else True
+            except Exception as error:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                _cache_db_log(f"MariaDB: {error}")
+                self.failed_until = time.time() + 30
+                self.conn = None
+                return None
     # --- セッション ID -> backend ---
     def session_backend_load(self):
         rows = self._run([("SELECT `session_id`, `backend` FROM `session_backend`", None)], reads=True)
