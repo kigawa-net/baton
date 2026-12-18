@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.391"
+VERSION = "0.10.392"
 HOME = Path.home()
 
 
@@ -1840,6 +1840,7 @@ def pod_set_running(short, running):
 # - baton の再起動直後は、観測した時点を起点に数える（一斉に止めない）。
 COLDSTART_TICK = 60             # 秒。アイドル判定の間隔
 COLDSTART_WAKE_WAIT = 45        # 秒。1回のリクエストで起動を待つ上限
+COLDSTART_WAKE_WINDOW = 240     # 秒。起動指示後、pod が上がるまでの waking 窓（表示・作成を即返しにする）
 COLDSTART_WAKE_WAIT_LONG = 110  # 秒。定期送信など、待てる呼び出しの上限
 COLDSTART_HTTP_POLL = 2         # 秒。起動待ちの問い合わせ間隔
 COLDSTART_SESSION_CACHE_MAX = 200   # backend ごとに残すセッション数
@@ -1859,6 +1860,7 @@ COLDSTART = {
     "last": {},       # backend -> 最後に利用した epoch 秒
     "inflight": {},   # backend -> 処理中のリクエスト数
     "waking": {},     # backend -> 起動を始めた epoch 秒
+    "wakeWindow": {}, # backend -> 最後に起動指示を出した epoch 秒（上がるまで表示/作成を即 waking にする）
 }
 _COLDSTART_CONF = {"at": 0.0, "value": None}
 _WAKE_LOCAL = threading.local()
@@ -1936,11 +1938,12 @@ def coldstart_note(name, replicas):
 
 
 def coldstart_mark(name):
-    """「いま使った」ことを記録する。"""
+    """「いま使った」ことを記録する。pod が上がったことが確認できたので窓も消す。"""
     if not name:
         return
     with COLDSTART["lock"]:
         COLDSTART["last"][str(name)] = time.time()
+        COLDSTART["wakeWindow"].pop(str(name), None)
 
 
 def coldstart_asleep(name):
@@ -1952,6 +1955,16 @@ def coldstart_asleep(name):
 def coldstart_waking(name):
     with COLDSTART["lock"]:
         return str(name or "") in COLDSTART["waking"]
+
+def coldstart_wake_window(name):
+    """起動指示を出してから pod が上がるまでの期間か（waking の対象）。
+
+    waking フラグは待ちが終わると消えるが、pod が上がるまで表示や作成を
+    接続に行かせない（起動中の TCP に飲まれて2分固まる実測がある）。"""
+    with COLDSTART["lock"]:
+        started = COLDSTART["wakeWindow"].get(str(name or "")) or 0
+    return bool(started) and (time.time() - started < COLDSTART_WAKE_WINDOW)
+
 
 
 def coldstart_begin_request(name):
@@ -2084,6 +2097,7 @@ def coldstart_wake(name, wait=None):
             return False
         with COLDSTART["lock"]:
             COLDSTART["waking"][str(name)] = time.time()
+            COLDSTART["wakeWindow"][str(name)] = time.time()
         if _coldstart_scale_up(name) is None:
             return False
         if not _wait_for(lambda: coldstart_pod_up(name, timeout=2),
@@ -2183,12 +2197,19 @@ def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=
     即座に 503（接続できない）になるので、そこで起こして再試行する。
     """
     user = method != "GET" or wake_wanted()
-    if method == "GET" and coldstart_is_target(name) and coldstart_waking(name):
-        # 別リクエストが起動を進めている最中。接続しに行くと TCP が飲まれて
-        # 表示取得が数十秒固まる（2026-12-17 23:48、表示取得が95秒の実測）。
-        # 起動中表示（waking）を即返して、UI に再試行させる。
-        # 送信は起動を待ちたいので従来どおり（ waking でも待ってから送る）。
-        raise _waking_error(name)
+    if coldstart_is_target(name) and (
+            coldstart_waking(name) or coldstart_wake_window(name)):
+        # 起動が進行中（指示から pod 確認まで）。接続しに行くと TCP が飲まれて
+        # 表示取得が数十秒・作成が2分固まる（2026-12-17/18 の実測）。
+        # waking を即返して UI の自動再試行（10分上限）に任せる。pod が上がった
+        # ことが確認できたらそのまま処理を続ける。
+        try:
+            up = coldstart_pod_up(name, timeout=2)
+        except Exception:  # noqa: BLE001 - 確認できないときは素通しせず waking
+            up = False
+        if not up:
+            raise _waking_error(name)
+        coldstart_mark(name)
     coldstart_begin_request(name)
     try:
         if user:
@@ -2202,7 +2223,12 @@ def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=
             if wake_tried(name):
                 raise _waking_error(name)
             try:
-                coldstart_wake(name)
+                if method == "POST" and str(path).split("?")[0] == "/api/session":
+                    # セッション作成を UI で2分固めない（132秒の実測）。起動指示だけ
+                    # 出して waking を返す。pod が上がった時点で UI の再試行が作る。
+                    coldstart_wake(name, wait=1)
+                else:
+                    coldstart_wake(name)
             except RelayError:
                 wake_mark_tried(name, False)
                 raise
