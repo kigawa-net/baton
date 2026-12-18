@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.423"
+VERSION = "0.10.424"
 HOME = Path.home()
 
 
@@ -15829,15 +15829,15 @@ INDEX_HTML = r"""<!doctype html>
   /* ターミナルはチャットに被せず、上下に分割して並べる。 */
   main.term-open #log { flex:1 1 40%; min-height:100px; }
   main.term-open #termbox { flex:1 1 40%; min-height:160px; border-top:1px solid var(--line); }
+  /* 会話とパネル（ターミナル/ファイル）を包む行。縦並びが既定で、分割のとき row にする。
+     wrap にしない（単一行）のが要点: wrap だと行の高さが会話の内容高になり、
+     #log がビューいっぱいに伸びずページ全体が縦長に伸びてしまう（v0.10.424）。 */
+  #panelrow { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }
   /* 分割表示: 会話（左）とターミナル/ファイル（右）を並べる（v0.10.409）。
-     全幅の帯は上に、会話とパネルが1行に並ぶ。狭幅では使わない（JS が付けない）。 */
-  main.split { flex-direction:row; flex-wrap:wrap; align-items:stretch; }
-  main.split > header, main.split > #err-banner, main.split > #offline-bar,
-  main.split > #findbar, main.split > #chat-loadbar, main.split > #sched-detail,
-  main.split > #update-banner { flex:0 0 100%; }
-  main.split #log { flex:1 1 55%; min-height:0; }
-  main.split #termbox, main.split #filebox { flex:1 1 45%; min-width:0; border-top:0; border-left:1px solid var(--line); }
-  main.split > #composerbox, main.split > #dropzone { flex:0 0 100%; }
+     高さは #panelrow が決めるので会話は内側でスクロールする。狭幅では使わない（JS が付けない）。 */
+  #panelrow.split { flex-direction:row; align-items:stretch; }
+  #panelrow.split #log { flex:1 1 55%; min-height:0; }
+  #panelrow.split #termbox, #panelrow.split #filebox { flex:1 1 45%; min-width:0; border-top:0; border-left:1px solid var(--line); }
   .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .termbar #file-jump { flex:1 1 160px; min-width:120px; font-size:12px; padding:4px 8px; }
   .termbar #term-status { margin-right:auto; }
@@ -16061,6 +16061,7 @@ INDEX_HTML = r"""<!doctype html>
       <button id="find-close" class="secondary" title="閉じる" aria-label="会話内検索を閉じる">×</button>
     </div>
     <div id="chat-loadbar" role="status" aria-live="polite" style="display:none"><span class="spin"></span><span>会話を読み込み中…</span></div>
+    <div id="panelrow">
     <div id="log" class="log" role="region" aria-label="会話" tabindex="0"><div class="empty chat-empty"><div>セッションを選んでください</div><button type="button" class="primary empty-create">＋ セッションを作成</button></div></div>
     <div id="termbox" style="display:none">
       <div class="termbar">
@@ -16094,6 +16095,7 @@ INDEX_HTML = r"""<!doctype html>
       <div id="filepreview" style="display:none"></div>
       <textarea id="filetext" placeholder="ファイルを選ぶと内容が表示されます"></textarea>
       <div id="file-status" class="muted" role="status" aria-live="polite"></div>
+    </div>
     </div>
 
     <div id="update-banner" style="display:none">
@@ -23425,7 +23427,7 @@ function panelOpen() { return termOpen() || fileOpen(); }
 function syncChatVisibility() {
   // 分割クラスの付け替え。狭幅では常に排他切替（従来動作）。
   const on = splitActive(splitPref, isNarrowScreen(), panelOpen());
-  $("mainbox").classList.toggle("split", on);
+  $("panelrow").classList.toggle("split", on);
   // ファイルパネルでは、分割しないときだけ会話を隠す（従来動作）。
   const exclusiveFile = fileOpen() && !on;
   $("log").style.display = exclusiveFile ? "none" : "";

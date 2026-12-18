@@ -56,7 +56,7 @@ console.log("splitview OK");
 
 class SplitViewWiringTest(unittest.TestCase):
     def test_wiring(self):
-        self.assertIn("main.split", SOURCE)
+        self.assertIn("panelrow.split", SOURCE)
         self.assertIn('id="term-split"', SOURCE)
         self.assertIn('id="file-split"', SOURCE)
         self.assertIn("function syncChatVisibility", SOURCE)
@@ -71,12 +71,28 @@ class SplitViewWiringTest(unittest.TestCase):
         self.assertNotIn('$("log").style.display = show ? "none" : "";', SOURCE)
 
     def test_css(self):
-        # 広い画面では左右分割。全幅の帯は上に、会話とパネルが1行に並ぶ。
-        self.assertIn("main.split { flex-direction:row; flex-wrap:wrap; align-items:stretch; }", SOURCE)
-        self.assertIn("main.split #log { flex:1 1 55%; min-height:0; }", SOURCE)
-        self.assertIn("main.split #termbox, main.split #filebox { flex:1 1 45%; min-width:0; border-top:0; border-left:1px solid var(--line); }", SOURCE)
+        # 広い画面では左右分割。会話とパネルを包む #panelrow が単一行の row になり、
+        # 高さは #panelrow が決める（wrap の multi-line flex だと行の高さが会話の内容高に
+        # なってページ全体が縦長に伸びるため、v0.10.424 で #panelrow 化した）。
+        self.assertIn("#panelrow { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }", SOURCE)
+        self.assertIn("#panelrow.split { flex-direction:row; align-items:stretch; }", SOURCE)
+        self.assertIn("#panelrow.split #log { flex:1 1 55%; min-height:0; }", SOURCE)
+        self.assertIn("#panelrow.split #termbox, #panelrow.split #filebox { flex:1 1 45%; min-width:0; border-top:0; border-left:1px solid var(--line); }", SOURCE)
+        # wrap に戻さない（会話の内容高が行の高さになり、ページが縦長に伸びる）。
+        self.assertNotIn("main.split", SOURCE)
         # 狭幅ではボタンを出さない（排他切替のまま）。
         self.assertIn("#term-split, #file-split { display:none; }", SOURCE)
+
+    def test_panelrow_wraps_panels(self):
+        # #log・#termbox・#filebox は #panelrow の中にある（main 直下ではない）。
+        idx = SOURCE.index('<div id="panelrow">')
+        end = SOURCE.index('<div id="update-banner"', idx)
+        block = SOURCE[idx:end]
+        for fragment in ('<div id="log"', '<div id="termbox"', '<div id="filebox"', "</div>\n"):
+            self.assertIn(fragment, block)
+        # 分割クラスは #panelrow に付く（main に付けると wrap 前の幅優先に戻る）。
+        self.assertIn('$("panelrow").classList.toggle("split", on);', SOURCE)
+        self.assertNotIn('$("mainbox").classList.toggle("split", on);', SOURCE)
 
     def test_panel_toggles_use_sync(self):
         # パネルの開閉は syncChatVisibility に寄せる（分割の有無で会話の扱いが変わる）。
