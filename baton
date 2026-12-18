@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.428"
+VERSION = "0.10.429"
 HOME = Path.home()
 
 
@@ -16174,7 +16174,6 @@ INDEX_HTML = r"""<!doctype html>
       <div class="termbar">
         <span id="term-status" class="muted" role="status" aria-live="polite">未接続</span>
         <span id="term-cwd" class="muted"></span>
-        <button id="term-conn" class="secondary">接続</button>
         <button id="term-split" class="secondary" title="会話と並べて表示／縦に並べるに戻す">◫ 分割</button>
         <button id="term-close" class="secondary">閉じる</button>
       </div>
@@ -23569,7 +23568,6 @@ function renderTermBar() {
   if (!entry) return;
   $("term-status").textContent = entry.status || "未接続";
   $("term-cwd").textContent = termCwdLabel(entry);
-  $("term-conn").textContent = termWsAlive(entry) ? "切断" : "接続";
 }
 function termStatus(text) {
   const entry = activeTerm();
@@ -25537,7 +25535,7 @@ for (const id of ["attach", "reserve-toggle", "reserve-save", "stop",
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
     "file-save", "file-new", "file-rename", "file-del",
-    "config-save", "model-save", "term-conn", "upd-check",
+    "config-save", "model-save", "upd-check",
     "sched-preset", "reserve-preset"]) {
   const el = document.getElementById(id);
   if (el) el.addEventListener("click", () => {
@@ -26207,10 +26205,6 @@ $("terminal").onclick = toggleTerminal;
 $("backlist").onclick = backToList;
 $("term-split").onclick = toggleSplitPref;
 $("file-split").onclick = toggleSplitPref;
-$("term-conn").onclick = () => {
-  if (termConnected()) disconnectTerm();
-  else if (activeTerm()) { connectTerm(); activeTerm().term.focus(); }
-};
 $("files").onclick = toggleFiles;
 $("file-jump").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
