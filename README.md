@@ -809,7 +809,7 @@ models.json / projects-order.json / history.json / usage.json / routing.json）�
 - 設定の「プロジェクト」で、プロジェクトごとに接続先（pod）を選べます（自動／各バックエンド）。選ぶと `backends.json` の `directories` に保存します。
 - 新規セッション・新規プロジェクトのダイアログでも接続先を選べます。明示指定すると、そのディレクトリの割り当ても付け替えます。
 - 設定の「接続先」で、URL・`password_file`・対象ディレクトリの編集、既定の変更、追加・削除ができます。
-- API: `GET /backends`、`POST /backends`（`name`, `url?`, `password_file?`, `password?`, `directories?`）、`PATCH /backends`（`default`）、`PATCH /backends/{name}`（`newName?`, `url?`, `password_file?`, `password?`, `directories?`, `makeDefault?`）、`DELETE /backends/{name}`、`POST /backends/assign`（`directory`, `backend` 空で自動に戻す）、`POST /sessions` の `backend` 指定。
+- API: `GET /backends`、`POST /backends`（`name`, `url?`, `password_file?`, `password?`, `directories?`）、`PATCH /backends`（`default`）、`PATCH /backends/{name}`（`newName?`, `url?`, `password_file?`, `password?`, `directories?`, `makeDefault?`）、`DELETE /backends/{name}`、`POST /backends/assign`（`directory`, `backend` 空で自動に戻す）、`POST /backends/migrate-main`（`target`, `makeDefault?` 既定 true, `removeMain?` 既定 false。main の役割を pod へ移す。下記「main backend の段階的な廃止」）、`POST /sessions` の `backend` 指定。
 
 ### main backend（ホスト直結）の段階的な廃止（v0.10.419〜）
 
@@ -829,6 +829,10 @@ models.json / projects-order.json / history.json / usage.json / routing.json）�
   4. 既定を pod へ変える（設定「接続先」→「既定にする」か `PATCH /backends`）
   5. 動作を確認して `backends.json` から `{"name": "main"}` を削除する（「接続先」→「削除」）。シークレットは接続先ごとの保存なので、main に置いていた値は pod 側に登録し直す
   6. `service.json` を見る接続先が無くなるので、ホスト上の opencode は止めてよい（baton 自身・MariaDB・キャッシュ DB は pod 運用でも使う）
+- 手順 3〜5 は一発でできる: 設定「接続先」の main カードにある「main から pod へ移行」
+  （移行先 pod・既定も変える・main を削除する を選んで実行。`POST /backends/migrate-main` と同じ）。
+  main を削除すると main のセッションは一覧から消える（履歴はホストに残る）ので、
+  削除は古いセッションが要らなくなってからにする
 - その後（コード削除）: url 無しエントリの特殊扱い（`read_service()` へのフォールバック、main のターミナル・シークレットのホストパス、pod 作成の複製元候補など）を段階的に削除する。backends.json が無い単一接続モード（テスト・開発用）は残す
 
 ### Podの作成・起動/停止・削除（GUI）

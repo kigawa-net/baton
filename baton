@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.419"
+VERSION = "0.10.420"
 HOME = Path.home()
 
 
@@ -455,6 +455,57 @@ def delete_backend_entry(name):
         if bname == name:
             SESSION_BACKEND.pop(sid, None)
     return write_backends_file(raw)
+
+
+def migrate_main_backend(target, make_default=True, remove_main=False):
+    """廃止予定の main（url 無し = ホスト直結）の役割を pod（target）へ移す。
+
+    - main に割り当てた directories を target へ付け替える
+    - make_default なら既定も target へ変える（割り当ての無いディレクトリの
+      新規セッションが target に作られる）
+    - remove_main なら backends.json から main を削除する。main のセッションは
+      一覧から消える（履歴はホスト側に残る。target には出ない）
+
+    戻り値は移行内容の報告（moved / default / removed と移行後の status）。
+    """
+    raw = read_backends_raw()
+    if not raw or not (raw.get("backends") or []):
+        raise RelayError("backends.json がありません。", 404)
+    entries = raw["backends"]
+    names = [b.get("name") for b in entries if isinstance(b, dict) and b.get("name")]
+    main_name = "main"
+    if main_name not in names:
+        raise RelayError("backends.json に main がありません。移行は済んでいます。", 404)
+    target = str(target or "")
+    if target == main_name:
+        raise RelayError("移行先は pod（url 付きの接続先）を指定してください。", 400)
+    if target not in names:
+        raise RelayError(f"backend がありません: {target}", 404)
+    target_entry = next(b for b in entries
+                        if isinstance(b, dict) and b.get("name") == target)
+    if not str(target_entry.get("url") or "").strip():
+        raise RelayError(f"移行先は pod（url 付きの接続先）を指定してください: {target}", 400)
+    moved = []
+    for b in entries:
+        if not isinstance(b, dict) or b.get("name") != main_name:
+            continue
+        moved.extend(b.get("directories") or [])
+        b.pop("directories", None)
+    if moved:
+        for b in entries:
+            if isinstance(b, dict) and b.get("name") == target:
+                dirs = list(b.get("directories") or [])
+                dirs.extend(d for d in moved if d not in dirs)
+                b["directories"] = dirs
+    if make_default:
+        raw["default"] = target
+    write_backends_file(raw)
+    if remove_main:
+        delete_backend_entry(main_name)
+    return {"moved": moved,
+            "default": (target if make_default else raw.get("default")),
+            "removed": bool(remove_main),
+            "status": backends_status()}
 
 
 def assign_directory_backend(directory, backend):
@@ -24241,6 +24292,59 @@ async function loadBackends() {
         dep.className = "muted";
         dep.textContent = "ホスト直結の接続先は廃止予定です。pod を作ってディレクトリを割り当ててください（README「main backend の段階的な廃止」）。";
         card.append(dep);
+        // 移行フォーム: main の割り当てと既定を pod へ移す（v0.10.420）。
+        const pods = backends.filter((x) => !x.deprecated);
+        if (pods.length) {
+          const form = document.createElement("div");
+          form.className = "backend-edit";
+          const lab = document.createElement("label");
+          lab.textContent = "main から pod へ移行";
+          const sel = document.createElement("select");
+          for (const p of pods) {
+            const o = document.createElement("option");
+            o.value = p.name;
+            o.textContent = backendOptionLabel(p);
+            sel.appendChild(o);
+          }
+          const defChk = document.createElement("label");
+          defChk.className = "muted";
+          const defIn = document.createElement("input");
+          defIn.type = "checkbox";
+          defIn.checked = true;
+          defChk.append(defIn, " 既定も移行先へ変える");
+          const rmChk = document.createElement("label");
+          rmChk.className = "muted";
+          const rmIn = document.createElement("input");
+          rmIn.type = "checkbox";
+          rmChk.append(rmIn, " main を backends.json から削除する（main のセッションは一覧から消える。履歴はホストに残る）");
+          const go = document.createElement("button");
+          go.type = "button";
+          go.className = "secondary";
+          go.textContent = "移行を実行";
+          go.onclick = async () => {
+            const t = sel.value;
+            if (!t) return;
+            const msg = "main の割り当てを「" + t + "」へ移します。よろしいですか？"
+              + (rmIn.checked ? "\nmain は backends.json から削除され、main のセッションは一覧から消えます（履歴はホストに残ります）。" : "");
+            if (!confirm(msg)) return;
+            const unlock = lockButton(go, "移行中…");
+            if (!unlock) return;
+            try {
+              backendsStatus("移行中…");
+              await api("/backends/migrate-main", {method: "POST",
+                body: JSON.stringify({target: t, makeDefault: defIn.checked, removeMain: rmIn.checked})});
+              backendsStatus("移行しました");
+              await loadBackends();
+              await refreshBackends();
+            } catch (error) {
+              backendsStatus("失敗: " + (error.message || error));
+            } finally {
+              unlock();
+            }
+          };
+          form.append(lab, sel, defChk, rmChk, go);
+          card.append(form);
+        }
       }
       if ((b.directories || []).length) {
         const dirs = document.createElement("div");
@@ -26928,6 +27032,16 @@ def _post_backend_assign(self, body):
                             "status": backends_status()})
 
 
+def _post_backend_migrate_main(self, body):
+    body = body or {}
+    make_default = body.get("makeDefault")
+    res = migrate_main_backend(
+        (body or {}).get("target"),
+        make_default=True if make_default is None else bool(make_default),
+        remove_main=bool(body.get("removeMain")))
+    self.send_payload(200, {"ok": True, **res})
+
+
 def _post_pods(self, body):
     self.send_payload(200, {"ok": True,
                             "pod": pod_create(
@@ -26983,6 +27097,7 @@ POST_ROUTES = {
     "/git/project": lambda self, body: self.send_payload(200, upsert_git_project(body or {})),
     "/backends": _post_backends,
     "/backends/assign": _post_backend_assign,
+    "/backends/migrate-main": _post_backend_migrate_main,
     "/pods": _post_pods,
     "/secrets": lambda self, body: self.send_payload(200, create_secret(body or {})),
     "/secret-requests": lambda self, body: self.send_payload(200, create_secret_request(body or {})),

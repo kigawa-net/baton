@@ -167,5 +167,78 @@ class MainDeprecationUiTest(unittest.TestCase):
         self.assertIn("new_sessions_to_pods_enabled", src)
 
 
+class MigrateMainTest(MainDeprecationTest):
+    """POST /backends/migrate-main: main の役割を pod へ移す。"""
+
+    def _names(self):
+        raw = json.loads(self.f.read_text(encoding="utf-8"))
+        return raw, [b.get("name") for b in raw["backends"]]
+
+    def test_migrate_moves_dirs_and_default(self):
+        raw = json.loads(self.f.read_text(encoding="utf-8"))
+        raw["backends"][0]["directories"] = ["/dev/host-proj", "/dev/shared"]
+        self.f.write_text(json.dumps(raw), encoding="utf-8")
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+        res = baton.migrate_main_backend("b")
+        self.assertEqual(res["moved"], ["/dev/host-proj", "/dev/shared"])
+        self.assertEqual(res["default"], "b")
+        self.assertFalse(res["removed"])
+        raw, names = self._names()
+        self.assertIn("main", names)
+        self.assertEqual(raw["default"], "b")
+        by = {b.get("name"): b for b in raw["backends"]}
+        self.assertEqual(by["b"]["directories"], ["/dev/proj-b", "/dev/host-proj", "/dev/shared"])
+        self.assertNotIn("directories", by["main"])
+
+    def test_migrate_keep_default(self):
+        raw = json.loads(self.f.read_text(encoding="utf-8"))
+        raw["backends"][0]["directories"] = ["/dev/host-proj"]
+        self.f.write_text(json.dumps(raw), encoding="utf-8")
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+        res = baton.migrate_main_backend("b", make_default=False)
+        self.assertEqual(res["default"], "main")
+        raw, _ = self._names()
+        self.assertEqual(raw["default"], "main")
+
+    def test_migrate_remove_main_cleans_session_map(self):
+        baton.SESSION_BACKEND["ses_host"] = "main"
+        res = baton.migrate_main_backend("b", remove_main=True)
+        self.assertTrue(res["removed"])
+        _, names = self._names()
+        self.assertNotIn("main", names)
+        self.assertNotIn("ses_host", baton.SESSION_BACKEND)
+        # 削除後の default は残った最初の接続先（delete_backend_entry の規則）。
+        raw, _ = self._names()
+        self.assertEqual(raw["default"], "b")
+
+    def test_migrate_rejects_main_as_target(self):
+        with self.assertRaises(baton.RelayError) as cm:
+            baton.migrate_main_backend("main")
+        self.assertEqual(cm.exception.status, 400)
+
+    def test_migrate_rejects_unknown_target(self):
+        with self.assertRaises(baton.RelayError) as cm:
+            baton.migrate_main_backend("zzz")
+        self.assertEqual(cm.exception.status, 404)
+
+    def test_migrate_requires_backends_file(self):
+        self.f.unlink()
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+        with self.assertRaises(baton.RelayError) as cm:
+            baton.migrate_main_backend("b")
+        self.assertEqual(cm.exception.status, 404)
+
+    def test_migrate_already_done(self):
+        self.f.write_text(json.dumps(MAINLESS), encoding="utf-8")
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+        with self.assertRaises(baton.RelayError) as cm:
+            baton.migrate_main_backend("c")
+        self.assertEqual(cm.exception.status, 404)
+
+    def test_ui_has_migrate_form(self):
+        self.assertIn("/backends/migrate-main", baton.INDEX_HTML)
+        self.assertIn("main から pod へ移行", baton.INDEX_HTML)
+
+
 if __name__ == "__main__":
     unittest.main()

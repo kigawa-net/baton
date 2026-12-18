@@ -52,8 +52,9 @@ class DoubleSubmitWiringTest(unittest.TestCase):
         # 接続先の保存・Pod作成ボタンも同じガードを使う（2 + 2）。
         # シークレットの取得・削除・保存・追加も同じガードを使う（+ 4）。
         # 登録リクエストの承認・却下も同じガードを使う（+ 2。チャット上部の分も + 2）。
+        # main から pod への移行ボタンも同じガードを使う（+ 1。v0.10.420）。
         # 巻き戻し（rewind-fork/commit）の2つは UI 削除で除かれた（v0.10.411）。
-        self.assertEqual(code_lines.count("if (!unlock) return;"), 12)
+        self.assertEqual(code_lines.count("if (!unlock) return;"), 13)
 
 
 if __name__ == "__main__":
