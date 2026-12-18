@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""baton — baton サーバーの API を MCP ツールとして使えるようにする stdio サーバー（stdlib のみ）。
+
+OpenCode の `mcp.servers` から `command` で起動される stdio サーバー。
+JSON-RPC 2.0（1行1メッセージ）で `initialize` / `tools/list` / `tools/call` に応答し、
+動いている baton（HTTP サーバー）に REST で問い合わせる。baton 本体には依存しない。
+
+提供ツール:
+  - baton_status: 稼働状況と OpenCode への接続状態（GET /health）
+  - baton_sessions: セッションの一覧（GET /sessions）
+  - baton_session_create: セッションを作る（POST /sessions）
+  - baton_session_update: 名前変更・アーカイブ／復元（PATCH /sessions/{id}）
+  - baton_session_delete: セッションを削除（DELETE /sessions/{id}。子も消える）
+  - baton_send: プロンプトを送る（POST /prompt。ショートカット展開・添付対応）
+  - baton_messages: 会話の抜粋を読む（GET /messages）
+  - baton_peek: 最新1件だけ読む（GET /peek）
+  - baton_interrupt: 実行中の操作を止める（POST /sessions/{id}/interrupt）
+  - baton_shortcuts: ショートカット一覧（GET /shortcuts）
+
+接続先の決め方（上から順に採用）:
+  1. 環境変数 BATON_URL（例: http://127.0.0.1:8788）
+  2. baton と同じ設定ファイル（~/.config/baton/baton.json）の host / port（既定 127.0.0.1:8788）
+トークンは BATON_TOKEN、無ければ設定ファイルの token。X-Prompt-Token ヘッダーで送る。
+
+使い方（opencode.json）:
+  {
+    "mcp": {
+      "servers": {
+        "baton": {
+          "type": "local",
+          "command": ["python3", "/home/kigawa/dev/kigawa-net/baton/mcp-baton"]
+        }
+      }
+    }
+  }
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.1.0"
+SERVER_NAME = "baton"
+
+# baton 本体（baton）と同じセッションIDの形。パス注入を弾くためにも使う。
+SESSION_RE = re.compile(r"^ses[0-9A-Za-z_-]+$")
+DEFAULT_TIMEOUT = 30
+SEND_TIMEOUT_DEFAULT = 180
+SEND_TIMEOUT_MAX = 600
+OUTPUT_LIMIT = 12000
+TEXT_LIMIT = 2000  # 会話の1発言を丸める長さ
+
+GET = "GET"
+POST = "POST"
+PATCH = "PATCH"
+DELETE = "DELETE"
+
+
+class BatonError(Exception):
+    """baton への要求が失敗した。message は表示用。"""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+def _err(message: str) -> dict:
+    return {"content": [{"type": "text", "text": f"エラー: {message}"}], "isError": True}
+
+
+def _ok(text: str) -> dict:
+    return {"content": [{"type": "text", "text": text}], "isError": False}
+
+
+def _config_file() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME", "").strip() or (Path.home() / ".config")
+    return Path(base) / "baton" / "baton.json"
+
+
+def load_baton_config() -> dict:
+    """baton 本体と同じ規則の設定ファイルを読む。無ければ空。"""
+    path = _config_file()
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def server_base() -> tuple[str, str, str]:
+    """(起点URL, トークン, 出所) を返す。BATON_URL > baton.json の host/port。"""
+    url = os.environ.get("BATON_URL", "").strip().rstrip("/")
+    if url:
+        return url, os.environ.get("BATON_TOKEN", "").strip(), "BATON_URL"
+    cfg = load_baton_config()
+    host = str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+    try:
+        port = int(cfg.get("port") or 8788)
+    except (TypeError, ValueError):
+        port = 8788
+    token = os.environ.get("BATON_TOKEN", "").strip() or str(cfg.get("token") or "").strip()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}", token, _config_file().name
+
+
+def _request(method: str, path: str, body=None, timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """baton に JSON で問い合わせ、応答の dict を返す。失敗は BatonError。"""
+    base, token, _ = server_base()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["X-Prompt-Token"] = token
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=max(1, int(timeout))) as res:
+            raw = res.read()
+    except urllib.error.HTTPError as error:
+        detail = ""
+        try:
+            detail = error.read().decode("utf-8", "replace")[:400]
+        except OSError:
+            pass
+        raise BatonError(f"baton が {error.code} を返しました: {detail or error.reason}",
+                         status=error.code) from error
+    except (urllib.error.URLError, OSError) as error:
+        raise BatonError(
+            f"baton に接続できません（{base}）: {error}。"
+            "baton が起動しているか確認してください。接続先は BATON_URL か baton.json で変えられます。") from error
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except ValueError as error:
+        raise BatonError(f"baton の応答が JSON ではありません: {raw[:200]!r}") from error
+    if not isinstance(payload, dict):
+        return {"data": payload}
+    return payload
+
+
+def _dump(payload: dict, limit: int = OUTPUT_LIMIT) -> str:
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if len(text) > limit:
+        text = text[:limit] + f"\n…（以降 {len(text) - limit} 文字を省略）"
+    return text
+
+
+def _fmt_ts(ms) -> str:
+    try:
+        value = int(ms or 0)
+    except (TypeError, ValueError):
+        return "-"
+    if not value:
+        return "-"
+    try:
+        return datetime.datetime.fromtimestamp(value / 1000).strftime("%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return str(ms)
+
+
+def _short(text, limit: int = TEXT_LIMIT) -> str:
+    text = str(text or "").replace("\r", "")
+    if len(text) > limit:
+        return text[:limit] + f"…（残り {len(text) - limit} 文字）"
+    return text
+
+
+def _session_id(value) -> str:
+    sid = str(value or "").strip()
+    if not SESSION_RE.match(sid):
+        raise ValueError(f"sessionID が不正です: {sid or '(空)'}")
+    return sid
+
+
+def _query(params: dict) -> str:
+    clean = {k: str(v) for k, v in params.items() if v not in (None, "")}
+    return "?" + urllib.parse.urlencode(clean) if clean else ""
+
+
+# ---------------------------------------------------------------- handlers
+
+def do_status(arguments: dict) -> dict:
+    try:
+        return _ok(_dump(_request(GET, "/health")))
+    except BatonError as error:
+        return _err(str(error))
+
+
+def do_sessions(arguments: dict) -> dict:
+    params = {
+        "limit": arguments.get("limit", 20),
+        "directory": arguments.get("directory"),
+        "project": arguments.get("project"),
+        "search": arguments.get("search"),
+        "archived": arguments.get("archived"),
+    }
+    try:
+        limit = int(params["limit"])
+    except (TypeError, ValueError):
+        return _err("limit は整数で指定してください。")
+    if not 1 <= limit <= 50:
+        return _err("limit は 1〜50 で指定してください（baton の上限は50）。")
+    params["limit"] = limit
+    if params["archived"] not in (None, "", "true", "false", "all"):
+        return _err("archived は true / false / all で指定してください。")
+    try:
+        data = _request(GET, "/sessions" + _query(params))
+    except BatonError as error:
+        return _err(str(error))
+    sessions = data.get("sessions") if isinstance(data.get("sessions"), list) else []
+    if not sessions:
+        return _ok("セッションは見つかりませんでした。")
+    lines = []
+    for item in sessions:
+        if not isinstance(item, dict):
+            continue
+        flag = "▶" if item.get("active") else ("⏸" if item.get("offline") else " ")
+        title = _short(item.get("title"), 60)
+        directory = item.get("directory") or "-"
+        updated = _fmt_ts(item.get("updated"))
+        marks = "".join(m for m, on in (("❓", item.get("question")), ("arch", item.get("archived"))) if on)
+        lines.append(f"{flag}{marks} {item.get('id')}  {title}  ({directory})  {updated}")
+    header = f"{len(sessions)} 件（新しい順）"
+    if data.get("partial"):
+        header += "（一部。上流が遅く残りは未取得）"
+    return _ok(header + "\n" + "\n".join(lines))
+
+
+def do_session_create(arguments: dict) -> dict:
+    body = {}
+    for key in ("title", "directory", "agent", "model"):
+        value = arguments.get(key)
+        if value not in (None, ""):
+            body[key] = str(value)
+    if not body:
+        return _err("title か directory は指定してください。")
+    try:
+        return _ok(_dump(_request(POST, "/sessions", body)))
+    except BatonError as error:
+        return _err(str(error))
+
+
+def do_session_update(arguments: dict) -> dict:
+    try:
+        sid = _session_id(arguments.get("sessionID"))
+    except ValueError as error:
+        return _err(str(error))
+    body = {}
+    if arguments.get("title") not in (None, ""):
+        body["title"] = str(arguments.get("title"))
+    if isinstance(arguments.get("archived"), bool):
+        body["archived"] = arguments.get("archived")
+    if not body:
+        return _err("title か archived（true/false）は指定してください。")
+    try:
+        return _ok(_dump(_request(PATCH, f"/sessions/{sid}", body)))
+    except BatonError as error:
+        return _err(str(error))
+
+
+def do_session_delete(arguments: dict) -> dict:
+    try:
+        sid = _session_id(arguments.get("sessionID"))
+    except ValueError as error:
+        return _err(str(error))
+    try:
+        return _ok(_dump(_request(DELETE, f"/sessions/{sid}")))
+    except BatonError as error:
+        return _err(str(error))
+
+
+def do_send(arguments: dict) -> dict:
+    text = arguments.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return _err("text は必須です。")
+    body: dict = {"text": text}
+    for key in ("directory", "sessionID", "title", "model", "agent", "pendingId"):
+        value = arguments.get(key)
+        if value not in (None, ""):
+            body[key] = str(value)
+    if arguments.get("newSession") is not None:
+        body["newSession"] = bool(arguments.get("newSession"))
+    if arguments.get("clipboard") is not None:
+        body["clipboard"] = bool(arguments.get("clipboard"))
+    if arguments.get("resume") is not None:
+        body["resume"] = bool(arguments.get("resume"))
+    delivery = arguments.get("delivery")
+    if delivery not in (None, "", "steer", "queue"):
+        return _err("delivery は steer / queue で指定してください。")
+    if delivery:
+        body["delivery"] = delivery
+    for key in ("files", "urls"):
+        value = arguments.get(key)
+        if value in (None, ""):
+            continue
+        if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+            return _err(f"{key} は文字列の配列で指定してください。")
+        body[key] = value
+    try:
+        timeout = int(arguments.get("timeout", SEND_TIMEOUT_DEFAULT))
+    except (TypeError, ValueError):
+        return _err("timeout は整数秒で指定してください。")
+    timeout = min(max(timeout, 1), SEND_TIMEOUT_MAX)
+    try:
+        data = _request(POST, "/prompt", body, timeout=timeout)
+    except BatonError as error:
+        return _err(str(error))
+    if isinstance(data.get("queued"), dict):
+        queued = data["queued"]
+        return _ok("送信待ちに積みました（baton が OpenCode に接続できていない間の保留）。\n"
+                   f"id: {queued.get('id')}\n{_short(queued.get('text'), 300)}")
+    lines = ["送りました。"]
+    if data.get("sessionID"):
+        lines.append(f"sessionID: {data['sessionID']}")
+    if data.get("how"):
+        lines.append(f"how: {data['how']}" + ("（既存セッションへ割り込み）" if data.get("steered") else ""))
+    if data.get("expanded"):
+        lines.append("ショートカットを展開しました。")
+    if data.get("files"):
+        lines.append(f"添付: {data['files']} 件")
+    if data.get("itemID"):
+        lines.append(f"itemID: {data['itemID']}")
+    switched = data.get("modelSwitched")
+    if isinstance(switched, dict):
+        lines.append(f"モデルを切替: {switched.get('from')} → {switched.get('to')}")
+    if data.get("duplicate"):
+        lines.append("（同じ pendingId の送り直しです。二重には送っていません）")
+    return _ok("\n".join(lines))
+
+
+def do_messages(arguments: dict) -> dict:
+    try:
+        sid = _session_id(arguments.get("sessionID"))
+    except ValueError as error:
+        return _err(str(error))
+    try:
+        limit = int(arguments.get("limit", 20))
+    except (TypeError, ValueError):
+        return _err("limit は整数で指定してください。")
+    if not 1 <= limit <= 200:
+        return _err("limit は 1〜200 で指定してください。")
+    try:
+        data = _request(GET, "/messages" + _query({"sessionID": sid, "limit": limit}), timeout=60)
+    except BatonError as error:
+        return _err(str(error))
+    messages = data.get("messages") if isinstance(data.get("messages"), list) else []
+    if not messages:
+        return _ok("会話はまだありません。")
+    lines = [f"実行中: {'はい' if data.get('running') else 'いいえ'}"
+             + (f"（回答待ち {data['inbox']} 件）" if isinstance(data.get("inbox"), int) and data["inbox"] else "")]
+    if data.get("offline"):
+        lines.append("※ baton の接続先（pod）が止まっているため保存済みの会話を返しています。")
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role") or "?"
+        lines.append(f"[{role} {_fmt_ts(item.get('time'))}] {_short(item.get('text'), TEXT_LIMIT)}")
+    return _ok("\n\n".join(lines))
+
+
+def do_peek(arguments: dict) -> dict:
+    try:
+        sid = _session_id(arguments.get("sessionID"))
+    except ValueError as error:
+        return _err(str(error))
+    try:
+        return _ok(_dump(_request(GET, "/peek" + _query({"sessionID": sid}))))
+    except BatonError as error:
+        return _err(str(error))
+
+
+def do_interrupt(arguments: dict) -> dict:
+    try:
+        sid = _session_id(arguments.get("sessionID"))
+    except ValueError as error:
+        return _err(str(error))
+    try:
+        return _ok(_dump(_request(POST, f"/sessions/{sid}/interrupt", {}, timeout=60)))
+    except BatonError as error:
+        return _err(str(error))
+
+
+def do_shortcuts(arguments: dict) -> dict:
+    try:
+        data = _request(GET, "/shortcuts")
+    except BatonError as error:
+        return _err(str(error))
+    shortcuts = data.get("shortcuts")
+    if isinstance(shortcuts, list) and shortcuts and all(isinstance(s, dict) for s in shortcuts):
+        lines = [f"{s.get('name')}: {_short(s.get('text') or s.get('prompt'), 120)}"
+                 for s in shortcuts]
+        return _ok("\n".join(lines))
+    return _ok(_dump(data))
+
+
+TOOLS = [
+    {
+        "name": "baton_status",
+        "description": "baton サーバーの稼働状況と OpenCode への接続状態を返す（GET /health）。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "baton_sessions",
+        "description": "baton が扱う OpenCode セッションの一覧を返す（新しい順）。実行中は ▶ を付ける。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "最大件数（1-50、既定20）", "default": 20},
+                "directory": {"type": "string", "description": "この作業ディレクトリのセッションに絞る（絶対パス）"},
+                "project": {"type": "string", "description": "プロジェクトIDで絞る"},
+                "search": {"type": "string", "description": "タイトル・ディレクトリ・ID の検索語（空白区切りでAND）"},
+                "archived": {"type": "string", "description": "true / false / all（既定 false）"},
+            },
+        },
+    },
+    {
+        "name": "baton_session_create",
+        "description": "新しい OpenCode セッションを作る（POST /sessions）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "セッション名"},
+                "directory": {"type": "string", "description": "作業ディレクトリ（絶対パス。省略時は baton の既定）"},
+                "agent": {"type": "string", "description": "エージェント名"},
+                "model": {"type": "string", "description": "provider/model 形式"},
+            },
+        },
+    },
+    {
+        "name": "baton_session_update",
+        "description": "セッションの名前変更やアーカイブ／復元をする（PATCH /sessions/{id}）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionID": {"type": "string", "description": "セッションID（ses_…）"},
+                "title": {"type": "string", "description": "新しい名前"},
+                "archived": {"type": "boolean", "description": "true でアーカイブ、false で復元"},
+            },
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_session_delete",
+        "description": "セッションを削除する（DELETE /sessions/{id}。子セッションも消える。取り消せない）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_send",
+        "description": ("OpenCode のセッションにプロンプトを送る（POST /prompt）。"
+                        "sessionID 省略時はそのディレクトリの最新セッションへ。"
+                        "newSession=true で新規。先頭が /名前 のショートカットは展開される。"
+                        "実行中のセッションへの既定は割り込み（steer）。"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "送る本文（必須）"},
+                "sessionID": {"type": "string", "description": "送り先セッションID（ses_…）"},
+                "directory": {"type": "string", "description": "送り先の作業ディレクトリ（絶対パス）"},
+                "newSession": {"type": "boolean", "description": "true で新しいセッションを作って送る"},
+                "title": {"type": "string", "description": "新規セッションの名前"},
+                "files": {"type": "array", "items": {"type": "string"},
+                          "description": "添付するローカルパス・file:/data:/media: URI の配列"},
+                "urls": {"type": "array", "items": {"type": "string"},
+                         "description": "内容を取得して添付する http(s) URL の配列"},
+                "clipboard": {"type": "boolean", "description": "true でサーバーのクリップボードを本文末尾に添える"},
+                "delivery": {"type": "string", "description": "steer（割り込み・既定）か queue（次のターンで実行）"},
+                "resume": {"type": "boolean", "description": "false でエージェントを起動せず受信箱に入れる"},
+                "model": {"type": "string", "description": "provider/model 形式（新規セッション時）"},
+                "agent": {"type": "string", "description": "エージェント名（新規セッション時）"},
+                "timeout": {"type": "integer", "description": "待ち時間の上限秒（既定180、最大600）"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "baton_messages",
+        "description": "セッションの会話の抜粋（user / assistant の本文）を返す（GET /messages）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionID": {"type": "string", "description": "セッションID（ses_…）"},
+                "limit": {"type": "integer", "description": "最新N件（1-200、既定20）", "default": 20},
+            },
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_peek",
+        "description": "セッションの最新発言1件だけを返す（GET /peek）。開かずに状況を見る用。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_interrupt",
+        "description": "実行中のセッションの操作を止める（POST /sessions/{id}/interrupt）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_shortcuts",
+        "description": "baton のショートカット（/名前 で展開される定型プロンプト）の一覧を返す。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def handle_request(msg: dict):
+    """1件の JSON-RPC メッセージを処理する。通知なら None を返す。"""
+    if not isinstance(msg, dict):
+        return None
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "initialize":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": SERVER_NAME, "version": VERSION},
+        }}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        handler = {
+            "baton_status": do_status,
+            "baton_sessions": do_sessions,
+            "baton_session_create": do_session_create,
+            "baton_session_update": do_session_update,
+            "baton_session_delete": do_session_delete,
+            "baton_send": do_send,
+            "baton_messages": do_messages,
+            "baton_peek": do_peek,
+            "baton_interrupt": do_interrupt,
+            "baton_shortcuts": do_shortcuts,
+        }.get(str(name))
+        if handler is None:
+            return {"jsonrpc": "2.0", "id": msg_id,
+                    "error": {"code": -32602, "message": f"未知のツール: {name}"}}
+        try:
+            result = handler(arguments)
+        except Exception as error:  # noqa: BLE001 - ツールの失敗は isError で返す
+            result = _err(f"{type(error).__name__}: {error}")
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+    if method and method.startswith("notifications/"):
+        return None
+    if "id" not in msg:
+        return None
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"未対応: {method}"}}
+
+
+def serve() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        try:
+            resp = handle_request(msg)
+        except Exception as error:  # noqa: BLE001 - プロトコルを壊さない
+            print(f"mcp-baton error: {error}", file=sys.stderr)
+            if isinstance(msg, dict) and "id" in msg:
+                resp = {"jsonrpc": "2.0", "id": msg.get("id"),
+                        "error": {"code": -32603, "message": str(error)[:200]}}
+            else:
+                resp = None
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+def main(argv: list[str]) -> int:
+    if "--version" in argv or "-V" in argv:
+        print(f"{SERVER_NAME} {VERSION}")
+        return 0
+    if "--list" in argv:
+        print(json.dumps({"tools": TOOLS}, ensure_ascii=False, indent=2))
+        return 0
+    if "--selftest" in argv:
+        # プロトコルの疎通と接続先の判定だけ確認する（baton には接続しない）。
+        for m in [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        ]:
+            print(json.dumps(handle_request(m), ensure_ascii=False))
+        base, token, source = server_base()
+        print(f"target: {base} (token={'あり' if token else 'なし'}, source={source})",
+              file=sys.stderr)
+        return 0
+    serve()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

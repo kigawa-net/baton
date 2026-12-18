@@ -397,6 +397,15 @@ API: `GET /git`（現在値）、`PATCH /git`（`{"name", "email"}`・全体）�
 - 再起動時再実行: `add_bootstrap` / `list_bootstrap` / `remove_bootstrap` / `run_bootstrap`。`run_shell` の `persist=true` でも登録。保存先はHOME配下 `~/.config/baton/bootstrap.json` でpod再作成をまたぎ、MCP起動時に裏で毎回実行（`PACKAGE_INSTALL_NO_BOOTSTRAP=1` で抑止）。手動実行は `python3 mcp-package-install --bootstrap-run`
 - 確認: `python3 mcp-package-install --selftest`、テスト: `python3 -m unittest tests.test_mcp_install -v`
 
+### batonMCP（`mcp-baton`）
+
+動いている baton の API を MCP ツールとして出す stdio MCP（stdlib のみ）。baton 本体には依存しない。
+
+- ツール: `baton_status`（/health）、`baton_sessions`（一覧・検索）、`baton_send`（/prompt 送信。ショートカット展開・添付対応）、`baton_messages` / `baton_peek`（会話を読む）、`baton_session_create` / `baton_session_update` / `baton_session_delete`（セッション管理）、`baton_interrupt`（停止）、`baton_shortcuts`（ショートカット一覧）
+- 接続先は環境変数 `BATON_URL`、無ければ baton と同じ `~/.config/baton/baton.json` の `host` / `port`（既定 127.0.0.1:8788）。トークンは `BATON_TOKEN`、無ければ設定ファイルの `token` を `X-Prompt-Token` で送る
+- 確認: `python3 mcp-baton --selftest`（プロトコルと接続先の判定。baton には接続しない）、テスト: `python3 -m unittest tests.test_mcp_baton -v`
+- このリポジトリの `opencode.json` に登録済み。どのプロジェクトからでも使うときは、グローバルの `~/.config/opencode/opencode.json` に絶対パスで登録する
+
 ### プロジェクト（v0.10.209）
 
 設定画面の「プロジェクト」で、プロジェクトの一覧・並び替え・新規作成ができる。
