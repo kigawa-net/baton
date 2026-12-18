@@ -15326,15 +15326,18 @@ function showErrBanner(error) {
   setListStatus(text, 0, true);
 }
 function showWakingBanner(text) {
-  // 停止中の pod を起こしている間の案内。エラーではないので赤くしない。
+  // pod 起動待ちは裏側で自動再試行する。帯は出さず、ステータス行の静かな
+  // 表示だけに留める（画面の内容はキャッシュ表示が担い、起動完了は
+  // 自動で反映される。利用者に起動を意識させないため）。
   if (state.errDismissed) return;
-  const el = $("err-banner");
-  if (!el) return;
-  const message = "💤 " + (text || "pod を起動しています…（起動したら自動で表示します）");
-  const label = $("err-banner-text");
-  if (label) label.textContent = message;
-  else el.textContent = message;
-  el.style.display = "";
+  state.wakingStatus = "💤 " + (text || "pod を起動しています…（起動したら自動で表示します）");
+  setStatus(state.wakingStatus);
+}
+function hideWakingStatus() {
+  // 起動待ちの静かな表示を消す（自分で出したものだけ。ほかの表示は壊さない）。
+  if (!state.wakingStatus) return;
+  state.wakingStatus = null;
+  setStatus("");
 }
 function hideErrBanner() {
   $("err-banner").style.display = "none";
@@ -15353,9 +15356,15 @@ function showOfflineBar(data) {
   if (label) {
     // cachedAt は epoch 秒（サーバー側）。JS の Date はミリ秒なので直す。
     const at = data.cachedAt ? new Date(data.cachedAt * 1000).toLocaleString("ja-JP") : "";
-    label.textContent = at
-      ? "💤 停止中: " + at + " 時点の保存した会話を表示しています（送信すると起動します）"
-      : "💤 停止中: この会話はまだ保存していません（「起動して読み込む」で読めます）";
+    if (data.waking) {
+      // 起動待ちの間も保存した会話を見せている。起動を促さない（もう起動中）。
+      // 起動完了はポーリングで自動反映される。
+      label.textContent = "💤 保存した会話を表示しています（起動後に自動で更新します）";
+    } else {
+      label.textContent = at
+        ? "💤 停止中: " + at + " 時点の保存した会話を表示しています（送信すると起動します）"
+        : "💤 停止中: この会話はまだ保存していません（「起動して読み込む」で読めます）";
+    }
   }
   bar.style.display = "";
 }
@@ -15445,6 +15454,7 @@ async function apiOnce(path, options, timeoutMs) {
     state.apiFails = 0;
     state.errDismissed = false;
     hideErrBanner();
+    hideWakingStatus();
     return data;
   } catch (error) {
     if (!(error && error.waking)) {
