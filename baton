@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.388"
+VERSION = "0.10.389"
 HOME = Path.home()
 
 
@@ -5785,6 +5785,7 @@ SESSION_MAX_PAGES = 10
 SESSION_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial（一覧は次のポーリングで取り直す）
 MESSAGE_MAX_PAGES = 30
 MESSAGE_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial 保存（次回の開きで全件再取得）
+TAIL_TIMEOUT = 12.0  # 秒。tail ポーリングの上流待ち（表示は失敗時に古いままで再試行）
 MESSAGE_ALL_MAX = 3000
 # OpenCode の 1 ページあたりの上限。これを超えると 400 になる
 # （opencode 2.3.0 で limit=200 は 200、201 以上は
@@ -24641,9 +24642,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if tail:
                 # 回答待ち検知用。最新 limit 件だけを1ページで取る。
+                # ポーリング用なので上流停滞時の塞がりを短めに（朝の窓で30秒超92件の
+                # 実測。通常時は1〜5秒）。失敗したら表示は古いままで再試行になる。
                 params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
                 data = oc_request(
-                    "GET", f"/api/session/{session_id}/message?" + params, timeout=30
+                    "GET", f"/api/session/{session_id}/message?" + params,
+                    timeout=TAIL_TIMEOUT
                 )
                 messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
                 message_cache_disk_put(session_id, messages)
