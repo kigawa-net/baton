@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.406"
+VERSION = "0.10.407"
 HOME = Path.home()
 
 
@@ -15152,7 +15152,6 @@ INDEX_HTML = r"""<!doctype html>
           <div class="menuitems">
             <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
-            <button id="pin" class="secondary" disabled title="このセッションをプロジェクトの先頭に固定する">先頭に固定</button>
             <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
             <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
             <button id="copyall" class="secondary" disabled>会話をコピー</button>
@@ -15616,7 +15615,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pinned: [] };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -16373,21 +16372,8 @@ function recentSessions(sessions, n) {
 }
 // --- /recent sessions ---
 // --- session sort (shared, testable) ---
-function isPinned(id) {
-  return !!(id && (state.pinned || []).includes(id));
-}
-function togglePinned(id) {
-  if (!id) return;
-  state.pinned = pinToggle(state.pinned, id);
-  try { localStorage.setItem("baton-pinned", JSON.stringify(state.pinned)); } catch (error) {}
-  state.sessionsSig = null;
-  renderSessions();
-  updateHeader();
-  setStatus(isPinned(id) ? "先頭に固定しました" : "固定を解除しました");
-}
-function sessionRank(isPending, isUnread, isActive, pinned) {
-  // 固定 → 選択肢（未回答の質問）→ 未読 → 既読 → 実行中の順。
-  if (pinned) return -1;
+function sessionRank(isPending, isUnread, isActive) {
+  // 選択肢（未回答の質問）→ 未読 → 既読 → 実行中の順。
   if (isPending) return 0;
   if (isActive) return 3;
   return isUnread ? 1 : 2;
@@ -16398,24 +16384,9 @@ function sortSessionsVisible(sessions, flagFn) {
   list.sort((a, b) => {
     const fa = flagFn(a);
     const fb = flagFn(b);
-    return sessionRank(!!fa.pending, fa.unread, fa.active, !!fa.pinned)
-      - sessionRank(!!fb.pending, fb.unread, fb.active, !!fb.pinned);
+    return sessionRank(!!fa.pending, fa.unread, fa.active)
+      - sessionRank(!!fb.pending, fb.unread, fb.active);
   });
-  return list;
-}
-// セッションの固定（プロジェクト内の先頭に置く）。端末内に記憶する。
-function loadPinnedIds(storage) {
-  try {
-    const raw = storage.getItem("baton-pinned");
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string" && id) : [];
-  } catch (error) { return []; }
-}
-function pinToggle(ids, id) {
-  const list = Array.isArray(ids) ? ids.slice() : [];
-  const at = list.indexOf(id);
-  if (at >= 0) list.splice(at, 1);
-  else if (id) list.push(id);
   return list;
 }
 // --- /session sort ---
@@ -16479,7 +16450,7 @@ function saveDeliveryPref(storage, value) {
 }
 // --- /send prefs ---
 // --- quick session switch (shared, testable) ---
-function quickFilter(sessions, query, limit, pinned) {
+function quickFilter(sessions, query, limit) {
   const q = (query || "").trim().toLowerCase();
   const parts = q ? q.split(/\s+/) : [];
   const out = (sessions || []).filter((s) => {
@@ -16487,14 +16458,7 @@ function quickFilter(sessions, query, limit, pinned) {
     const hay = ((s.title || "") + " " + (s.id || "") + " " + (s.directory || "")).toLowerCase();
     return parts.every((part) => hay.includes(part));
   });
-  const pinList = Array.isArray(pinned) ? pinned : (pinned instanceof Set ? Array.from(pinned) : []);
-  // 固定したセッションは更新日時に関係なく先頭に出す（一覧と同じ優先度）。
-  out.sort((a, b) => {
-    const pa = pinList.indexOf(a.id) >= 0 ? 0 : 1;
-    const pb = pinList.indexOf(b.id) >= 0 ? 0 : 1;
-    if (pa !== pb) return pa - pb;
-    return (b.updated || 0) - (a.updated || 0);
-  });
+  out.sort((a, b) => (b.updated || 0) - (a.updated || 0));
   return typeof limit === "number" && limit >= 0 ? out.slice(0, limit) : out;
 }
 function setAllCollapsed(collapsed) {
@@ -17031,7 +16995,7 @@ function renderSessions() {
   let pendingTotal = 0;
   let unreadTotal = 0;
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
-  const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id), pinned: isPinned(s.id) });
+  const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
   let groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat);
   if (!flat && !searching && groups.length >= 2) {
     // グループ表示の先頭に「最新」（全体で更新が新しい順）を出し、どのプロジェクトが
@@ -17239,7 +17203,7 @@ function renderSessions() {
     for (const session of group.sessions) {
       const unread = isUnread(session, readState[session.id], state.current && state.current.id === session.id);
       if (unread) hasUnread = true;
-      const flags = { unread, active: isActiveNow(session), pending: isPendingQ(session.id), pinned: isPinned(session.id) };
+      const flags = { unread, active: isActiveNow(session), pending: isPendingQ(session.id) };
       const item = document.createElement("button");
       item.className = "session"
         + (state.current && state.current.id === session.id ? " selected" : "")
@@ -17249,7 +17213,7 @@ function renderSessions() {
       if (state.current && state.current.id === session.id) item.setAttribute("aria-current", "true");
       const title = document.createElement("div");
       title.className = "t";
-      fillHighlight(title, (flags.pinned ? "📌 " : "") + (flags.pending ? "❓ " : "") + (unread ? "● " : "")
+      fillHighlight(title, (flags.pending ? "❓ " : "") + (unread ? "● " : "")
         + (flags.active ? "▶ " : "") + (session.title || session.id), $("search").value);
       if (isScheduledNow(session)) {
         const badge = document.createElement("span");
@@ -17551,10 +17515,6 @@ function updateHeader() {
   $("archive").title = session.archived
     ? "アーカイブを解除して一覧に戻す"
     : "アーカイブして一覧から隠す（「アーカイブ含む」で表示できます）";
-  $("pin").textContent = isPinned(session.id) ? "固定を解除" : "先頭に固定";
-  $("pin").title = isPinned(session.id)
-    ? "プロジェクト内の先頭に固定するのをやめる"
-    : "このセッションをプロジェクトの先頭に固定する";
 }
 
 // --- background notify (browser) ---
@@ -24822,13 +24782,6 @@ $("log").addEventListener("scroll", () => {
 });
 window.addEventListener("resize", updateLogBottomBtn);
 $("rename").onclick = renameSession;
-$("pin").onclick = () => {
-  if (!state.current) return;
-  usageRecord(localStorage, "ui:pin");
-  usageRecordServer("ui:pin");
-  togglePinned(state.current.id);
-  document.getElementById("moremenu").open = false;
-};
 $("archive").onclick = toggleArchive;
 $("link").onclick = copyLink;
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
@@ -25131,7 +25084,7 @@ function openQuickSwitch() {
 function renderQuickList() {
   const list = $("quick-list");
   list.textContent = "";
-  quickItems = quickFilter(state.allSessions.length ? state.allSessions : state.sessions, $("quick-input").value, 60, state.pinned);
+  quickItems = quickFilter(state.allSessions.length ? state.allSessions : state.sessions, $("quick-input").value, 60);
   const countEl = $("quick-count");
   if (countEl) {
     const total = (state.allSessions.length ? state.allSessions : state.sessions || []).length;
@@ -25158,7 +25111,7 @@ function renderQuickList() {
     const title = document.createElement("div");
     title.className = "t";
     // 一覧と同じく、固定 📌・回答待ち ❓・実行中 ▶・未読 ● を先頭に出す。
-    title.textContent = (isPinned(session.id) ? "📌 " : "") + (isPendingQ(session.id) ? "❓ " : "")
+    title.textContent = (isPendingQ(session.id) ? "❓ " : "")
       + (isActiveNow(session) ? "▶ " : "") + (unread ? "● " : "") + (session.title || session.id);
     const meta = document.createElement("div");
     meta.className = "d";
@@ -25916,7 +25869,6 @@ $("text").addEventListener("keydown", (event) => {
   await safe(registerServiceWorker);
   await safe(async () => { watchAppHeight(window); });
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
-  await safe(async () => { state.pinned = loadPinnedIds(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
