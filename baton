@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.415"
+VERSION = "0.10.416"
 HOME = Path.home()
 
 
@@ -15694,8 +15694,6 @@ INDEX_HTML = r"""<!doctype html>
             <div class="menusec">表示・ツール</div>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
             <button id="notify" class="secondary" title="バックグラウンド通知: オフ">通知: オフ</button>
-            <button id="collapse-all" class="secondary" title="サイドバーの全プロジェクトを閉じる">全プロジェクトを閉じる</button>
-            <button id="expand-all" class="secondary" title="サイドバーの全プロジェクトを開く">全プロジェクトを開く</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
             <div class="menusec danger">危険</div>
             <button id="remove" class="secondary danger" disabled>削除</button>
@@ -15970,7 +15968,6 @@ INDEX_HTML = r"""<!doctype html>
       </details>
       <div class="sendrow tools">
         <select id="model-sel" title="使うモデル" aria-label="使うモデル"><option>モデル</option></select>
-        <button id="model-pin" class="secondary" title="選んだモデルを新規セッションの既定にする">既定にする</button>
         <select id="delivery" title="実行中のセッションへの送り方" aria-label="実行中のセッションへの送り方">
           <option value="">自動</option>
           <option value="queue">キュー</option>
@@ -16998,17 +16995,6 @@ function quickFilter(sessions, query, limit) {
   });
   out.sort((a, b) => (b.updated || 0) - (a.updated || 0));
   return typeof limit === "number" && limit >= 0 ? out.slice(0, limit) : out;
-}
-function setAllCollapsed(collapsed) {
-  const next = {};
-  if (collapsed) {
-    for (const p of state.projects || []) {
-      if (p && p.id) next[p.id] = true;
-    }
-  }
-  state.treeCollapsed = next;
-  try { localStorage.setItem("baton-tree", JSON.stringify(next)); } catch (error) {}
-  renderSessions();
 }
 function kbMoveIndex(ids, at, delta) {
   // 一覧のキーボード移動。行の id 配列と現在の添字から次を返す（端で止める）。
@@ -25628,22 +25614,6 @@ async function clearLimitRecords() {
     fail(error);
   }
 }
-async function saveDefaultModel() {
-  const value = $("model-sel").value || "";
-  const slash = value.indexOf("/");
-  if (slash < 0) {
-    fail(new Error("モデルを選んでください"));
-    return;
-  }
-  try {
-    setStatus("既定モデルを保存中…");
-    await api("/config", { method: "PATCH", body: JSON.stringify({ default_model: value }) });
-    setStatus("既定モデルに設定しました（新規セッション用）");
-  } catch (error) {
-    fail(error);
-  }
-}
-
 $("stop").onclick = stopSession;
 $("remove").onclick = removeSession;
 $("sched-save").onclick = saveSchedule;
@@ -25847,18 +25817,6 @@ $("find-input").addEventListener("keydown", (event) => {
     moveFind(event.key === "ArrowDown" ? 1 : -1);
   }
 });
-$("collapse-all").onclick = () => {
-  setAllCollapsed(true);
-  usageRecord(localStorage, "ui:collapse-all");
-  usageRecordServer("ui:collapse-all");
-  $("moremenu").open = false;
-};
-$("expand-all").onclick = () => {
-  setAllCollapsed(false);
-  usageRecord(localStorage, "ui:expand-all");
-  usageRecordServer("ui:expand-all");
-  $("moremenu").open = false;
-};
 function paintKbActive(box) {
   // 再描画で行が作り直されてもキーボード位置を見失わない。
   const root = box || document.getElementById("sessions");
@@ -25977,7 +25935,6 @@ document.getElementById("inbox-dialog").addEventListener("click", (event) => {
 $("model-cancel").onclick = () => document.getElementById("model-dialog").close();
 $("model-save").onclick = saveModel;
 $("model-clear-limit").onclick = clearLimitRecords;
-$("model-pin").onclick = saveDefaultModel;
 document.getElementById("model-dialog").addEventListener("click", (event) => {
   if (event.target.id === "model-dialog") event.target.close();
 });

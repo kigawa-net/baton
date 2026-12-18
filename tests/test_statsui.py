@@ -65,7 +65,7 @@ console.log("usagepercent OK");
 class StatsUiWiringTest(unittest.TestCase):
     def test_elements_present(self):
         for marker in ('id="quick-open"', 'id="quick-dialog"', 'id="quick-input"',
-                       'id="quick-list"', 'id="collapse-all"', 'id="expand-all"',
+                       'id="quick-list"',
                        'id="search"', 'kbMoveIndex', 'paintKbActive',
                        'moveKbSelection', 'activateKbSelection', 'ui:listkey',
                        '.sessionrow.kb-active', '"kb-active"',
@@ -74,7 +74,8 @@ class StatsUiWiringTest(unittest.TestCase):
         self.assertIn('"ui:listkey": "一覧のキー操作"', SOURCE)
         self.assertIn("usagerow", SOURCE)
         self.assertIn("openQuickSwitch", SOURCE)
-        self.assertIn("setAllCollapsed", SOURCE)
+        # collapse-all/expand-all（全プロジェクト閉じる/開く）と setAllCollapsed は
+        # 5日間で未使用のため削除済み（v0.10.416）。見出しクリックの開閉は残る。
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")

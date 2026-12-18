@@ -47,7 +47,7 @@ class WebUpdateTest(unittest.TestCase):
             "reserve-preset", "reserve-cron", "reserve-save", "reserve-status",
             "upd-ver", "upd-check", "upd-status",
             "model-dialog", "model-current", "model-select", "model-cancel", "model-save",
-            "model-sel", "model-pin",
+            "model-sel",
             "move-dialog", "move-target", "move-dir", "move-picker", "move-up",
             "move-browse", "move-list", "move-run", "move-cancel", "move-session",
         ]:
