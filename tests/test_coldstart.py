@@ -504,6 +504,19 @@ class HealthTest(ColdBase):
             health = baton.opencode_health()
         self.assertFalse(health["ok"])
 
+    def test_unreachable_pod_backend_is_sleeping(self):
+        # pod backend（コールドスタート対象）は止まっている・上がりかけの間も
+        # 休止として正常扱い（アクセスで起動する。起動状態を出さない）。
+        baton.coldstart_note("main", 1)  # 止めた覚えが無くても
+        with mock.patch.object(baton, "coldstart_targets",
+                               return_value={"main": "opencode-backend-main"}), \
+                mock.patch.object(baton, "oc_request",
+                                  side_effect=baton.RelayError(
+                                      "OpenCode に接続できません（…）: timed out", 503)):
+            health = baton.opencode_health()
+        self.assertTrue(health["ok"])
+        self.assertTrue(health["sleeping"])
+
 
 class OfflineSessionTest(ColdBase):
     def test_simplify_session_marks_offline(self):

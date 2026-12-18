@@ -4104,7 +4104,12 @@ def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120
 
 
 def opencode_health():
-    """既定の接続先の状態。コールドスタートで止めている間は「休止中」として正常扱い。"""
+    """既定の接続先の状態。pod backend が止まっている間は「休止中」として正常扱い。
+
+    pod はアクセスで自動で起動し、起動の間も UI は保存した会話を返し、送信は
+    送信待ちに入る。起動の過程（止まっている・上がりかけ）を異常として出さない。
+    baton の再起動で「止めていたこと」を忘れても、pod backend なら同じ扱いにする。
+    """
     try:
         cfg = load_backends()
     except RelayError:
@@ -4114,7 +4119,8 @@ def opencode_health():
         data = oc_request("GET", "/api/info", timeout=5)
         return {"ok": True, "version": (data or {}).get("version")}
     except RelayError as error:
-        if coldstart_asleep(default) or coldstart_waking(default):
+        if (coldstart_asleep(default) or coldstart_waking(default)
+                or coldstart_is_target(default)):
             # 意図して止めている pod。health の --strict を失敗させない。
             return {"ok": True, "sleeping": True,
                     "note": "pod はコールドスタートで停止中（アクセスで起動します）"}
