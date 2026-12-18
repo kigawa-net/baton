@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.409"
+VERSION = "0.10.410"
 HOME = Path.home()
 
 
@@ -26522,7 +26522,7 @@ def _post_restart(self, body):
 POST_ROUTES = {
     "/prompt": lambda self, body: self.send_payload(200, self.prompt(body, queue_on_unavailable=True)),
     "/send-queue/cancel": lambda self, body: self.send_payload(200, cancel_send_queue(body.get("id"))),
-    "/question/answer": lambda self, body: self.send_payload(200, self.answer_question_route(b or {})),
+    "/question/answer": lambda self, body: self.send_payload(200, self.answer_question_route(body or {})),
     "/sessions": lambda self, body: self.send_payload(200, self.create_session_route(body)),
     "/sessions/repair": lambda self, body: self.send_payload(200, self.repair_orphan_sessions(body or {})),
     "/schedules": lambda self, body: self.send_payload(200, self.create_schedule(body)),
