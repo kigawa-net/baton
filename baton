@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.420"
+VERSION = "0.10.421"
 HOME = Path.home()
 
 
@@ -15827,9 +15827,6 @@ INDEX_HTML = r"""<!doctype html>
         <span id="term-cwd" class="muted"></span>
         <button id="term-conn" class="secondary">接続</button>
         <button id="term-split" class="secondary" title="会話と並べて表示／縦に並べるに戻す">◫ 分割</button>
-        <button id="term-font-down" class="secondary" title="文字サイズを小さく（端末内に記憶します）">A−</button>
-        <button id="term-font-up" class="secondary" title="文字サイズを大きく（端末内に記憶します）">A＋</button>
-        <button id="term-clear" class="secondary" title="表示を消す（シェルは続行します）">クリア</button>
         <button id="term-close" class="secondary">閉じる</button>
       </div>
       <div id="term"></div>
@@ -23315,9 +23312,6 @@ function termFontSize(narrow, stored) {
 function readTermFontPref() {
   try { return localStorage.getItem("baton-term-font") || ""; } catch (error) { return ""; }
 }
-function setTermFontPref(size) {
-  try { localStorage.setItem("baton-term-font", String(size)); } catch (error) {}
-}
 // --- /terminal font ---
 function disposeTermEntry(key) {
   const entry = termEntry(key);
@@ -26235,35 +26229,6 @@ $("filetext").addEventListener("input", () => {
 });
 $("file-close").onclick = closeFiles;
 $("term-close").onclick = closeTerminal;
-// 画面の出力が長くなったときに見通しを良くする（シェル自体は止めない）。
-// 文字サイズは端末内に記憶し、開き直したときも同じサイズに戻す。
-function applyTermFont(entry) {
-  if (!entry || !entry.term) return;
-  const want = termFontSize(isNarrowScreen());
-  if (entry.term.options && entry.term.options.fontSize !== want) {
-    entry.term.options.fontSize = want;
-  }
-  if (entry.fit) entry.fit.fit();
-  sendTermResize(entry);
-}
-function shiftTermFont(delta) {
-  const current = Number(readTermFontPref()) || termFontSize(isNarrowScreen());
-  const next = Math.min(TERM_FONT_MAX, Math.max(TERM_FONT_MIN, current + delta));
-  setTermFontPref(next);
-  applyTermFont(activeTerm());
-  usageRecord(localStorage, "ui:term-font");
-  usageRecordServer("ui:term-font");
-  setStatus("ターミナルの文字サイズ: " + next + "px");
-}
-$("term-font-down").onclick = () => shiftTermFont(-1);
-$("term-font-up").onclick = () => shiftTermFont(1);
-$("term-clear").onclick = () => {
-  const entry = activeTerm();
-  if (!entry || !entry.term) return;
-  try { entry.term.clear(); } catch (error) {}
-  usageRecord(localStorage, "ui:term-clear");
-  usageRecordServer("ui:term-clear");
-};
 $("search").addEventListener("input", () => {
   clearTimeout(state.searchTimer);
   const clearBtn = $("search-clear");
