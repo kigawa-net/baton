@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
@@ -505,12 +506,70 @@ class PodSyncImageTest(unittest.TestCase):
         self.assertEqual(args[3], "opencode=img:2")
 
     def test_noop_when_base_missing(self):
+        # 従来の base（opencode-backend）が無ければ、複製元既定 pod
+        # （opencode-backend-baton、CI がタグ更新）にフォールバックする。
+        # main pod 廃止後も image の追従が動くことの確認（v0.10.405）。
         proj = self._deploy("opencode-backend-docs", "img:1")
-        with mock.patch.object(baton, "kubectl_get",
-                               side_effect=[proj, None]), \
+        ref = self._deploy("opencode-backend-baton", "img:2")
+        with mock.patch.object(baton, "POD_REF_DEFAULT", "baton"), \
+             mock.patch.object(baton, "kubectl_get",
+                               side_effect=[proj, None, ref]), \
+             mock.patch.object(baton, "kubectl_run") as run:
+            note = baton.pod_sync_image("docs")
+        self.assertIn("img:1 -> img:2", note)
+        run.assert_called_once()
+
+    def test_noop_when_no_base_anywhere(self):
+        # どこにも追従先が無いときは何もしない（既存 image のまま起動）。
+        proj = self._deploy("opencode-backend-docs", "img:1")
+        with mock.patch.object(baton, "POD_REF_DEFAULT", "baton"), \
+             mock.patch.object(baton, "kubectl_get",
+                               side_effect=[proj, None, None]), \
              mock.patch.object(baton, "kubectl_run") as run:
             self.assertIsNone(baton.pod_sync_image("docs"))
         run.assert_not_called()
+
+    def test_config_image_wins(self):
+        # baton.json の {"pod": {"image": ...}} が live 参照より優先。
+        proj = self._deploy("opencode-backend-docs", "img:1")
+        base = self._deploy("opencode-backend", "img:2")
+        with mock.patch.object(baton, "load_config",
+                               return_value={"pod": {"image": "img:cfg"}}), \
+             mock.patch.object(baton, "kubectl_get",
+                               side_effect=[proj, base]) as get, \
+             mock.patch.object(baton, "kubectl_run") as run:
+            note = baton.pod_sync_image("docs")
+        self.assertIn("img:1 -> img:cfg", note)
+        # base の live 参照は行わない
+        self.assertEqual(get.call_count, 1)
+
+    def test_env_image_wins_over_config(self):
+        # BATON_POD_IMAGE は baton.json より優先。
+        proj = self._deploy("opencode-backend-docs", "img:1")
+        with mock.patch.dict(os.environ, {"BATON_POD_IMAGE": "img:env"}), \
+             mock.patch.object(baton, "load_config",
+                               return_value={"pod": {"image": "img:cfg"}}), \
+             mock.patch.object(baton, "kubectl_get",
+                               side_effect=[proj]) as get, \
+             mock.patch.object(baton, "kubectl_run") as run:
+            note = baton.pod_sync_image("docs")
+        self.assertIn("img:1 -> img:env", note)
+        self.assertEqual(get.call_count, 1)
+
+    def test_base_image_prefers_main_then_ref(self):
+        # pod_base_image の解決順: 従来 base（main）> 複製元既定 pod。
+        main = self._deploy("opencode-backend", "img:main")
+        ref = self._deploy("opencode-backend-baton", "img:ref")
+        with mock.patch.object(baton, "POD_REF_DEFAULT", "baton"), \
+             mock.patch.object(baton, "kubectl_get",
+                               side_effect=[main, ref]) as get:
+            self.assertEqual(baton.pod_base_image(), "img:main")
+        self.assertEqual(get.call_count, 1)
+        with mock.patch.object(baton, "POD_REF_DEFAULT", "baton"), \
+             mock.patch.object(baton, "kubectl_get",
+                               side_effect=[None, ref]) as get:
+            self.assertEqual(baton.pod_base_image(), "img:ref")
+        self.assertEqual(get.call_count, 2)
 
     def test_main_is_skipped(self):
         with mock.patch.object(baton, "kubectl_get") as get, \

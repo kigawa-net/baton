@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.404"
+VERSION = "0.10.405"
 HOME = Path.home()
 
 
@@ -1687,14 +1687,53 @@ def kubectl_scale(deploy, replicas):
                         f"--replicas={int(replicas)}"], timeout=60).strip()
 
 
+def pod_base_image():
+    """project pod が追従する image。設定 > 従来の base pod > 複製元既定 pod。
+
+    main pod（opencode-backend Deployment）を段階的に廃止するため、追従先を
+    順に解決する:
+    1. baton.json の {"pod": {"image": "..."}}（環境変数 BATON_POD_IMAGE で上書き）。
+       明示指定。CI のタグ更新を待らず特定 image で揃えたいときに使う。
+    2. 従来の base（opencode-backend、CI が deployment.yaml のタグを更新）の
+       live image。main pod の Deployment が無ければ自動で 3 へ落ちる。
+    3. 複製元既定 pod（POD_REF_DEFAULT、git 管理で CI がタグ更新）の live image。
+       main pod 廃止後の正規の追従先。
+    どこにも無ければ None（image の追従をしない。既存 image のまま起動する）。
+    """
+    env = (os.environ.get("BATON_POD_IMAGE") or "").strip()
+    if env:
+        return env
+    try:
+        raw = load_config()
+    except Exception:  # noqa: BLE001 - 設定が壊れていても追従だけ諦める
+        raw = None
+    section = raw.get("pod") if isinstance(raw, dict) else None
+    if isinstance(section, dict):
+        image = str(section.get("image") or "").strip()
+        if image:
+            return image
+    names = list(dict.fromkeys(
+        [POD_MAIN_NAME, pod_full_of(POD_REF_DEFAULT)]))
+    for full in names:
+        deploy = kubectl_get("deploy", full)
+        spec = (((deploy or {}).get("spec") or {}).get("template")
+                or {}).get("spec") or {}
+        containers = spec.get("containers") or []
+        if containers and isinstance(containers[0], dict):
+            image = containers[0].get("image")
+            if image:
+                return image
+    return None
+
+
 def pod_sync_image(short):
-    """project 別 deployment の image を、base（opencode-backend）に追従させる。
+    """project 別 deployment の image を、base（pod_base_image）に追従させる。
 
     project の deployment は baton が cluster に直接作る（git 外・ArgoCD は
-    Prune=false）。そのため CI が base deployment.yaml のタグだけ更新しても、
+    Prune=false）。そのため CI が git 管理 deployment.yaml のタグだけ更新しても、
     project 側は古い image のまま残る（2026-12-16 に 14 deployment が
     取り残された）。コールドスタートの起動時に呼んで、pod が止まっている
-    うちに新 image へ乗り換える。base が無い・同値なら何もしない。
+    うちに新 image へ乗り換える。追従先が無い・同値なら何もしない。
     戻り値は users への説明文（追従しなかった場合は None）。
     """
     full = pod_full_of(short)
@@ -1708,12 +1747,7 @@ def pod_sync_image(short):
     if not containers or not isinstance(containers[0], dict):
         return None
     cur = containers[0].get("image")
-    base = kubectl_get("deploy", POD_MAIN_NAME)
-    base_spec = (((base or {}).get("spec") or {}).get("template")
-                 or {}).get("spec") or {}
-    base_containers = base_spec.get("containers") or []
-    new = (base_containers[0].get("image")
-           if base_containers and isinstance(base_containers[0], dict) else None)
+    new = pod_base_image()
     if not new or not cur or new == cur:
         return None
     name = containers[0].get("name") or "opencode"
