@@ -360,7 +360,7 @@ class PodGuiWiringTest(unittest.TestCase):
             self.assertIn(needle, SOURCE, needle)
 
     def test_routes(self):
-        self.assertIn('if path == "/pods":', SOURCE)
+        self.assertIn('"/pods": _get_pods,', SOURCE)
         self.assertIn('parts[0] == "pods" and parts[2] in ("start", "stop")', SOURCE)
         self.assertIn('parts[0] == "pods"', SOURCE)
 
