@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.420"
+VERSION = "0.10.421"
 HOME = Path.home()
 
 
@@ -4841,6 +4841,18 @@ _limit_state = {"providers": {}, "models": {}}
 _limit_checked_at = 0.0
 LIMIT_LOCK = threading.Lock()
 
+# モデルの廃止（410）。プロバイダがモデルを廃止すると、そのモデルへの送信は
+# 「Model X has been deprecated. Use Y instead.」で失敗する。上限と違って
+# 解除されないため、廃止を記録したモデルは一覧と代替候補から外し、送信前に
+# 自動で逃がす。文面に代替の指定（Use Y instead）があれば、そのモデルを
+# 優先して使う。
+DEPRECATED_RE = re.compile(
+    r"model\s+(\S+)\s+has\s+been\s+deprecated[^.]*\.?\s*use\s+(\S+)\s+instead",
+    re.IGNORECASE)
+DEPRECATED_TEXT_MARKER = "has been deprecated"
+_deprecated_models = {}  # "provider/id" -> 代替モデルの id（文面から読めなければ ""）
+DEPRECATED_LOCK = threading.Lock()
+
 
 def _parse_reset_ms(text, base_ms=None, provider_id=None):
     """失敗文面の解除時刻を epoch ms に変換する。読めなければ 0。
@@ -5400,13 +5412,86 @@ def is_avoided(provider_id, model_id=None):
         return bool(until)
 
 
-def note_limit_error(message):
-    """失敗メッセージから利用制限を記録する。"""
+def looks_like_deprecated(text):
+    """モデルの廃止（410）による失敗なら True。解除されないため記録して候補から外す。"""
+    return DEPRECATED_TEXT_MARKER in str(text or "").lower()
+
+
+def deprecated_successor_id(text):
+    """廃止文面に代替の指定があれば、そのモデルの id を返す。無ければ None。
+
+    "Model X has been deprecated. Use Y instead." の Y。
+    """
+    match = DEPRECATED_RE.search(str(text or ""))
+    return match.group(2) if match else None
+
+
+def note_deprecated_model(provider_id, model_id, successor_id=None):
+    """廃止モデルを記録する。一覧と代替候補から外れ、送信前に自動で逃がす。
+
+    successor_id は文面に指定があった代替モデルの id。戻り値は新規に
+    記録した（または代替を差し替えた）とき True。
+    """
+    if not provider_id or not model_id:
+        return False
+    key = f"{provider_id}/{model_id}"
+    value = successor_id or ""
+    with DEPRECATED_LOCK:
+        if _deprecated_models.get(key) == value:
+            return False
+        _deprecated_models[key] = value
+    save_routing_state()
+    return True
+
+
+def is_model_deprecated(provider_id, model_id=None):
+    """廃止を記録したモデルなら True。"""
+    if not provider_id:
+        return False
+    with DEPRECATED_LOCK:
+        if model_id:
+            return f"{provider_id}/{model_id}" in _deprecated_models
+        return any(key.split("/", 1)[0] == provider_id
+                   for key in _deprecated_models)
+
+
+def note_deprecated_text(text, provider_id, model_id=None):
+    """廃止の失敗文面を記録する。廃止系だと分かれば True。
+
+    model_id は文面からも読める（"Model X has been deprecated" の X）ため、
+    メッセージに model 無しでも provider_id が分かれば記録できる。
+    """
+    if not provider_id or not looks_like_deprecated(text):
+        return False
+    match = DEPRECATED_RE.search(str(text or ""))
+    failed = model_id or (match.group(1) if match else None)
+    successor = match.group(2) if match else None
+    return note_deprecated_model(provider_id, failed, successor)
+
+
+def note_deprecated_error(message):
+    """失敗メッセージからモデルの廃止を記録する。廃止系だと分かれば True。"""
     if not isinstance(message, dict):
         return False
     err = message.get("error")
     if not isinstance(err, dict):
         return False
+    text = str(err.get("message") or "")
+    if not looks_like_deprecated(text):
+        return False
+    model = message.get("model") if isinstance(message.get("model"), dict) else {}
+    return note_deprecated_text(text, model.get("providerID"), model.get("id"))
+
+
+def note_limit_error(message):
+    """失敗メッセージから利用制限を記録する。廃止（410）は廃止の記録へ。"""
+    if not isinstance(message, dict):
+        return False
+    err = message.get("error")
+    if not isinstance(err, dict):
+        return False
+    if note_deprecated_error(message):
+        return True
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
     observed = (message.get("time") or {}).get("created") \
         if isinstance(message.get("time"), dict) else None
@@ -5518,8 +5603,17 @@ def async_watch_tick(now_ms=None):
             if (err.get("type") or "") == "aborted" or "interrupt" in text.lower():
                 drop_async_watch(session_id)
                 continue
+            if looks_like_deprecated(text):
+                # 廃止は上限と違い解除されない。記録して代替へ替え、送り直す。
+                if entry["attempts"] >= ASYNC_RESEND_MAX:
+                    note_deprecated_error(newest)
+                    drop_async_watch(session_id)
+                    continue
+                if resend_after_deprecated(session_id, entry, newest):
+                    resent += 1
+                continue
             if not looks_like_limit(text, for_routing=True):
-                drop_async_watch(session_id)  # 上限以外の失敗は従来どおり
+                drop_async_watch(session_id)  # 上限・廃止以外の失敗は従来どおり
                 continue
             if entry["attempts"] >= ASYNC_RESEND_MAX:
                 note_limit_error(newest)
@@ -5589,6 +5683,102 @@ def resend_after_limit(session_id, entry, message):
         return False
     print(f"baton auto-resend: session={session_id} {current_key} -> {alt_key}",
           file=sys.stderr)
+    with ASYNC_WATCH_LOCK:
+        ASYNC_WATCH[session_id] = {"at": int(time.time() * 1000),
+                                   "payload": payload,
+                                   "attempts": entry["attempts"] + 1}
+    return True
+
+
+def resolve_successor_model(successor_id, provider_id, exclude_key=None):
+    """廃止文面の代替モデル id を、実際に使えるモデルとして解決する。
+
+    同じ id のモデルを同じプロバイダから優先して探す。上限中・回避中・
+    許可リスト外のものは飛ばす。見つからなければ None。
+    """
+    if not successor_id:
+        return None
+    try:
+        models = list_models(all_models=True).get("models") or []
+    except RelayError:
+        return None
+    same = [m for m in models
+            if m.get("id") == successor_id and m.get("providerID") == provider_id]
+    other = [m for m in models
+             if m.get("id") == successor_id and m.get("providerID") != provider_id]
+    for m in same + other:
+        key = f"{m['providerID']}/{m['id']}"
+        if key == exclude_key:
+            continue
+        if not model_selectable(key):
+            continue
+        if is_model_limited(m["providerID"], m["id"]):
+            continue
+        if is_avoided(m["providerID"], m["id"]):
+            continue
+        return m
+    return None
+
+
+def deprecated_record_successor(key):
+    """廃止記録に代替があれば、それを使えるモデルとして解決して返す。"""
+    with DEPRECATED_LOCK:
+        successor_id = _deprecated_models.get(key) or ""
+    if not successor_id:
+        return None
+    provider_id, _, _ = key.partition("/")
+    return resolve_successor_model(successor_id, provider_id, exclude_key=key)
+
+
+def resend_after_deprecated(session_id, entry, message):
+    """廃止エラーを受けたセッションを代替モデルへ切り替え、同じ内容を送り直す。
+
+    廃止は解除されないため自動復帰（AUTO_RETURN）は記録しない。文面に
+    代替の指定（Use Y instead）があれば、そのモデルを優先して使う。
+    """
+    note_deprecated_error(message)
+    try:
+        current = precheck_session_model(session_id).get("model") or {}
+    except RelayError:
+        drop_async_watch(session_id)
+        return False
+    if not current.get("id"):
+        drop_async_watch(session_id)
+        return False
+    current_key = f"{current['providerID']}/{current['id']}"
+    err_model = message.get("model") if isinstance(message.get("model"), dict) else {}
+    err_key = (f"{err_model.get('providerID')}/{err_model.get('id')}"
+               if err_model.get("id") else None)
+    if err_key and err_key != current_key:
+        # 利用者が既にモデルを変えている。触らない。
+        drop_async_watch(session_id)
+        return False
+    err = message.get("error") if isinstance(message.get("error"), dict) else {}
+    alt = resolve_successor_model(deprecated_successor_id(err.get("message")),
+                                  current["providerID"], exclude_key=current_key)
+    if not alt:
+        alt = fallback_model(exclude=current_key)
+    if not alt:
+        drop_async_watch(session_id)
+        return False
+    alt_key = f"{alt['providerID']}/{alt['id']}"
+    try:
+        switch_session_model(session_id, alt["providerID"], alt["id"])
+    except RelayError:
+        drop_async_watch(session_id)
+        return False
+    payload = dict(entry["payload"])
+    payload["metadata"] = {"autoResend": {"from": current_key, "to": alt_key,
+                                          "reason": "deprecated",
+                                          "at": int(time.time() * 1000)}}
+    try:
+        oc_request("POST", f"/api/session/{session_id}/prompt", payload)
+    except RelayError as error:
+        print(f"baton auto-resend failed: {session_id}: {error}", file=sys.stderr)
+        drop_async_watch(session_id)
+        return False
+    print(f"baton auto-resend (deprecated): session={session_id} "
+          f"{current_key} -> {alt_key}", file=sys.stderr)
     with ASYNC_WATCH_LOCK:
         ASYNC_WATCH[session_id] = {"at": int(time.time() * 1000),
                                    "payload": payload,
@@ -7168,6 +7358,8 @@ BLOCKING_HINTS = (
 def error_hint(text, status):
     """再送で解決しうる失敗かどうかと、その案内を返す。"""
     lowered = str(text or "").lower()
+    if looks_like_deprecated(lowered):
+        return False, "このモデルは廃止されています。baton が代替モデルへ切り替えます"
     for needle, hint in BLOCKING_HINTS:
         if needle in lowered:
             return False, hint
@@ -8449,8 +8641,9 @@ def list_models(all_models=False):
     並びはコスパ順（価格の安い順、無料を含む）。同額のときは許可リストの
     順、それ以外は OpenCode が返した順（安定ソートで維持）。
 
-    無効化したモデル（enabled=false / status=deprecated / 設定で disabled）は
-    選択肢に出さない。models.json に allow があればそれだけに絞る。
+    無効化したモデル（enabled=false / status=deprecated / 設定で disabled）と、
+    baton が廃止を記録したモデル（410 の失敗文面。解除されないため候補から外す）
+    は選択肢に出さない。models.json に allow があればそれだけに絞る。
     all_models=True なら絞らず、代わりに allowed / disabled を各項目に付ける
     （設定画面で許可リストを編集するための全件一覧）。
     """
@@ -8464,6 +8657,8 @@ def list_models(all_models=False):
         if not isinstance(m, dict) or not m.get("id") or not m.get("providerID"):
             continue
         if m.get("enabled") is False or m.get("status") == "deprecated":
+            continue
+        if is_model_deprecated(m.get("providerID"), m.get("id")):
             continue
         key = f"{m.get('providerID')}/{m.get('id')}"
         is_disabled = (m.get("providerID"), m.get("id")) in disabled
@@ -8571,6 +8766,8 @@ def session_model(session_id):
     if is_model_limited(out["providerID"], out["id"]):
         out["limited"] = True
         out["limitedUntil"] = limit_until(out["providerID"], out["id"])
+    if is_model_deprecated(out["providerID"], out["id"]):
+        out["deprecated"] = True
     return {"sessionID": session_id, "agent": info.get("agent"), "model": out}
 
 
@@ -8845,9 +9042,12 @@ def save_routing_state():
             auto_return = {sid: dict(value) for sid, value in AUTO_RETURN.items()}
         with AVOID_LOCK:
             avoid = dict(_avoid_until)
+        with DEPRECATED_LOCK:
+            deprecated = dict(_deprecated_models)
         raw = json.dumps({"version": 1, "providers": providers, "models": models,
                           "strikes": strikes,
                           "auto_return": auto_return, "avoid": avoid,
+                          "deprecated": deprecated,
                           "limits_cache": cache}, ensure_ascii=False)
     except (TypeError, ValueError) as error:
         print(f"baton routing save: {error}", file=sys.stderr)
@@ -8931,6 +9131,11 @@ def load_routing_state():
             for key, value in (data.get("avoid") or {}).items():
                 if isinstance(value, (int, float)) and value > now_ms:
                     _avoid_until[key] = int(value)
+        with DEPRECATED_LOCK:
+            for key, value in (data.get("deprecated") or {}).items():
+                # 廃止は解除されないため期限は見ない。文字列だけ受け入れる。
+                if isinstance(key, str) and "/" in key:
+                    _deprecated_models[key] = str(value or "")
     except (TypeError, ValueError, AttributeError):
         return
 
@@ -8972,6 +9177,39 @@ def switch_if_limited(session_id):
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
             "retryAfterMs": max(0, until - now) if until else 0,
             "retryAt": until}
+
+
+def switch_if_deprecated(session_id):
+    """セッションのモデルが廃止を記録したモデルなら、代替へ切り替える。
+
+    廃止は解除されないため自動復帰は記録しない。代替は失敗文面から覚えた
+    推奨先（Use Y instead の Y）を優先し、無ければ許可リストから通常の
+    候補を選ぶ。戻り値は {"from": "p/m", "to": "p/m", "reason": "deprecated",
+    "retryAt": 0, "retryAfterMs": 0} か None。
+    """
+    with DEPRECATED_LOCK:
+        if not _deprecated_models:
+            return None  # 廃止の記録が無ければ何も見ない（API 呼び出しを省く）
+    try:
+        current = precheck_session_model(session_id).get("model")
+    except RelayError:
+        return None
+    if not current or not current.get("id"):
+        return None
+    current_key = f"{current['providerID']}/{current['id']}"
+    if not is_model_deprecated(current["providerID"], current["id"]):
+        return None
+    alt = deprecated_record_successor(current_key)
+    if not alt:
+        alt = fallback_model(exclude=current_key)
+    if not alt:
+        return None
+    try:
+        switch_session_model(session_id, alt["providerID"], alt["id"])
+    except RelayError:
+        return None
+    return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+            "reason": "deprecated", "retryAt": 0, "retryAfterMs": 0}
 
 
 def attachment_meta(f, index):
@@ -17118,6 +17356,9 @@ function switchedMessage(switched) {
   if (switched.reason === "restored") {
     return "制限が解除されたので " + switched.to + " に戻しました。";
   }
+  if (switched.reason === "deprecated") {
+    return "このモデルは廃止されているため " + switched.to + " に切り替えました。";
+  }
   if (switched.reason === "blocked") {
     return "プロバイダのブロックのため " + switched.to + " に切り替えました。";
   }
@@ -19946,11 +20187,13 @@ function renderMessages(messages, opts) {
     div.appendChild(body);
     renderAttachments(div, message);
     if (message.role === "user" && message.autoResend) {
-      // 上限の自動再送で積まれた発言。同じ本文が続いて見えるので理由を出す。
+      // 自動再送で積まれた発言。同じ本文が続いて見えるので理由を出す。
       const note = document.createElement("div");
       note.className = "muted autoresend-note";
       const to = (message.autoResend.to || "").trim();
-      note.textContent = "上限のため、この内容を " + (to || "別のモデル") + " で自動再送しました";
+      note.textContent = (message.autoResend.reason === "deprecated"
+        ? "廃止のため、この内容を " : "上限のため、この内容を ")
+        + (to || "別のモデル") + " で自動再送しました";
       div.appendChild(note);
     }
     if (message.role === "question") appendQuestionUI(div, message);
@@ -25754,7 +25997,8 @@ async function openModelDialog() {
     const [models, current] = await Promise.all([loadModels(true), api("/sessions/" + state.current.id + "/model")]);
     const cur = current.model || {};
     $("model-current").textContent = cur.id
-      ? ("現在: " + cur.providerID + "/" + cur.id + (cur.limited ? "（上限中）" : ""))
+      ? ("現在: " + cur.providerID + "/" + cur.id
+         + (cur.deprecated ? "（廃止）" : (cur.limited ? "（上限中）" : "")))
       : "現在: 不明";
     fillModelSelect($("model-select"), models, cur);
     $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
@@ -27321,13 +27565,19 @@ def _prompt_prepare(body, directory):
 
 
 def _preset_model_switch(session_id):
-    # 送信前にモデルを寄せる。上限・ブロック・解除期限・優先モデルの順に試し、
-    # どれかで替えられたらその結果（替らなければ None）を返す。
+    # 送信前にモデルを寄せる。廃止・上限・ブロック・解除期限・優先モデルの順に
+    # 試し、どれかで替えられたらその結果（替らなければ None）を返す。
     switched = None
     try:
-        switched = switch_if_limited(session_id)
+        # 廃止を記録したモデルは解除されないため、最優先で逃がす。
+        switched = switch_if_deprecated(session_id)
     except RelayError:
         switched = None
+    if switched is None:
+        try:
+            switched = switch_if_limited(session_id)
+        except RelayError:
+            switched = None
     if switched is None:
         # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
         try:
@@ -29089,19 +29339,58 @@ class Handler(BaseHTTPRequestHandler):
             clear_limit(current.get("providerID"), current.get("id"))
 
     def prompt_with_fallback(self, session_id, payload, switched):
-        """プロンプトを送る。利用上限・ブロックで失敗したら替えて1回だけ再送する。
+        """プロンプトを送る。廃止・上限・ブロックで失敗したら替えて1回だけ再送する。
 
         戻り値は (応答, 切り替え情報)。切替えたときは modelSwitched を更新する。
         """
         try:
             return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
         except RelayError as error:
+            if looks_like_deprecated(str(error)):
+                # 廃止は解除されないため、替えた直後でもさらに逃がす。
+                return self.prompt_retry_deprecated(session_id, payload, error)
             if looks_like_limit(str(error), for_routing=True):
                 # 優先順があるときは、送信前に替えた先の上限でも次へ逃がす。
                 if not switched or routing_preferred():
                     return self.prompt_retry_limited(session_id, payload, error)
             if not switched and looks_like_block(str(error)):
                 return self.prompt_retry_blocked(session_id, payload, error)
+            raise
+
+    def prompt_retry_deprecated(self, session_id, payload, error):
+        """送信時にモデル廃止（410）へ当たった。記録して代替へ替え、1回だけ再送する。
+
+        廃止は解除されないため自動復帰の記録はしない。文面に代替の指定
+        （Use Y instead）があれば、そのモデルを優先して使う。
+        """
+        try:
+            current = precheck_session_model(session_id).get("model") or {}
+        except RelayError:
+            raise error
+        current_key = (f"{current['providerID']}/{current['id']}"
+                       if current.get("id") else None)
+        if current.get("id"):
+            note_deprecated_text(str(error), current["providerID"], current["id"])
+        alt = (resolve_successor_model(deprecated_successor_id(str(error)),
+                                       current["providerID"],
+                                       exclude_key=current_key)
+               if current.get("id") else None)
+        if not alt:
+            alt = fallback_model(exclude=current_key)
+        if not alt:
+            raise error
+        try:
+            switch_session_model(session_id, alt["providerID"], alt["id"])
+        except RelayError:
+            raise error
+        switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+                    "reason": "deprecated", "retryAt": 0, "retryAfterMs": 0}
+        try:
+            return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+        except RelayError:
+            # 逃がし先でも失敗した。モデルを替えたままにしない（勝手に替わって見える）。
+            # 廃止の記録は残す（次の送信の事前切り替えに使う）。
+            self.restore_session_model(session_id, current_key, switched["to"])
             raise
 
     def prompt_retry_limited(self, session_id, payload, error):
