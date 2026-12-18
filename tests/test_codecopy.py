@@ -176,7 +176,8 @@ class CodeCopyStyleTest(unittest.TestCase):
     def test_button_visible_without_hover(self):
         # コードのコピーボタンは hover しなくても見える（発言コピーは最多クラスの操作）。
         self.assertIn("cursor:pointer; opacity:.3; transition:opacity .15s; }", SOURCE)
-        # hover で濃くなる。
-        self.assertIn(".md pre:hover .copybtn, .md pre:focus-within .copybtn { opacity:1; }", SOURCE)
+        # hover で濃くなる（mermaid の図にも同じボタンを出す）。
+        self.assertIn(".md pre:hover .copybtn, .md pre:focus-within .copybtn,", SOURCE)
+        self.assertIn(".md .mermaidbox:hover .copybtn, .md .mermaidbox:focus-within .copybtn { opacity:1; }", SOURCE)
         # タッチ端末は常時表示のまま。
-        self.assertIn(".md pre .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance, .sessionrow .sessionmerge { opacity:1; }", SOURCE)
+        self.assertIn(".md pre .copybtn, .md .mermaidbox .copybtn, .sessionrow .sessionmove, .sessionrow .sessionadvance, .sessionrow .sessionmerge { opacity:1; }", SOURCE)
