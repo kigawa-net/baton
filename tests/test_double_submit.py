@@ -46,15 +46,14 @@ console.log("lockbutton OK");
 class DoubleSubmitWiringTest(unittest.TestCase):
     def test_wiring(self):
         self.assertIn('lockButton($("create"), "作成中…")', SOURCE)
-        self.assertIn('lockButton($("rewind-fork"), "フォーク中…")', SOURCE)
-        self.assertIn('lockButton($("rewind-commit"), "巻き戻し中…")', SOURCE)
         self.assertIn('lockButton($("cfg-newproject-create"), "作成中…")', SOURCE)
         # ガードに弾かれたら何もしない（コメント行を除く完全一致で数える）。
         code_lines = [line.strip() for line in SOURCE.splitlines()]
-        # 接続先の保存・Pod作成ボタンも同じガードを使う（4 + 2）。
+        # 接続先の保存・Pod作成ボタンも同じガードを使う（2 + 2）。
         # シークレットの取得・削除・保存・追加も同じガードを使う（+ 4）。
         # 登録リクエストの承認・却下も同じガードを使う（+ 2。チャット上部の分も + 2）。
-        self.assertEqual(code_lines.count("if (!unlock) return;"), 14)
+        # 巻き戻し（rewind-fork/commit）の2つは UI 削除で除かれた（v0.10.411）。
+        self.assertEqual(code_lines.count("if (!unlock) return;"), 12)
 
 
 if __name__ == "__main__":

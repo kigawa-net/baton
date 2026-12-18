@@ -8,6 +8,10 @@
       "secrets": {
         "type": "local",
         "command": ["python3", "mcp-secrets"]
+      },
+      "baton": {
+        "type": "local",
+        "command": ["python3", "mcp-baton"]
       }
     }
   }

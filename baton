@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.408"
+VERSION = "0.10.413"
 HOME = Path.home()
 
 
@@ -1954,21 +1954,9 @@ def ensure_service_account(deploy, name=None):
     return deploy
 
 
-def pod_create(short, from_short=None, image=None, start=True, node_port=None,
-               wait_ready_s=120, wait_password_s=120):
-    """pod 一式を作成し backends.json に登録する。
-
-    - from_short の Deployment/Service/PVC を複製する（無ければ内蔵テンプレート）。
-    - Service の nodePort は自動採番（node_port 指定があればそれを使う）。
-    - 待ち（起動・パスワード）は期限切れでも作成自体は残し、warnings で返す。
-    """
-    short = str(short or "")
-    if not BACKEND_NAME_RE.match(short) or short == "main":
-        raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
-    full = pod_full_of(short)
-    from_short = str(from_short or POD_REF_DEFAULT or "baton")
-    if kubectl_get("deploy", full) is not None:
-        raise RelayError(f"同名の pod があります: {full}", 409)
+def _pod_build_manifests(short, from_short, image, node_port):
+    # 複製元の deploy/svc を取り込んで新しい pod の分に仕立てる。
+    # 複製元が無ければ内蔵テンプレート。戻り値は (deploy, svc, warnings, used_template)。
     ref_deploy = kubectl_get("deploy", pod_full_of(from_short))
     ref_svc = kubectl_get("svc", pod_full_of(from_short))
     warnings = []
@@ -2004,7 +1992,13 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
         for port in ((svc.get("spec") or {}).get("ports") or []):
             if isinstance(port, dict):
                 port["nodePort"] = node_port
-    pvc_name = None
+    return ref_deploy, svc, warnings, used_template
+
+
+def _pod_create_pvcs(short, full, from_short, ref_deploy, used_template):
+    # pod に必要な PVC を揃えて apply する。作れない分は警告に積んで続行する。
+    # 戻り値は (pvc_names, warnings)。
+    warnings = []
     pvc_names = []
     if used_template:
         try:
@@ -2047,13 +2041,51 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
             pvc_names.append(claim)
         except RelayError as error:
             warnings.append(f"PVC {claim} を作成できません: {error}")
-    if pvc_names:
-        pvc_name = ", ".join(pvc_names)
     # gh 認証の共有 PVC（全 pod で1つ。既存なら apply は無変更で通る）。
     try:
         kubectl_apply(_pod_template_gh_pvc())
     except RelayError as error:
         warnings.append(f"gh共有PVC の確保に失敗: {error}")
+    return pvc_names, warnings
+
+
+def _pod_register_backend(short, url, password_file):
+    # backends.json へ自動登録（既存エントリがあれば URL 等を更新）。
+    # 失敗しても作成は続行する（警告文を返す）。
+    try:
+        raw = read_backends_raw()
+        names = [b["name"] for b in (raw.get("backends") or [])] if raw else []
+        if short in names:
+            update_backend_entry(short, {"url": url, "password_file": password_file})
+        else:
+            create_backend_entry({"name": short, "url": url,
+                                  "password_file": password_file})
+        return None
+    except RelayError as error:
+        return f"backends.json 登録に失敗: {error}"
+
+
+def pod_create(short, from_short=None, image=None, start=True, node_port=None,
+               wait_ready_s=120, wait_password_s=120):
+    """pod 一式を作成し backends.json に登録する。
+
+    - from_short の Deployment/Service/PVC を複製する（無ければ内蔵テンプレート）。
+    - Service の nodePort は自動採番（node_port 指定があればそれを使う）。
+    - 待ち（起動・パスワード）は期限切れでも作成自体は残し、warnings で返す。
+    """
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
+    full = pod_full_of(short)
+    from_short = str(from_short or POD_REF_DEFAULT or "baton")
+    if kubectl_get("deploy", full) is not None:
+        raise RelayError(f"同名の pod があります: {full}", 409)
+    ref_deploy, svc, warnings, used_template = _pod_build_manifests(
+        short, from_short, image, node_port)
+    pvc_names, more = _pod_create_pvcs(short, full, from_short, ref_deploy,
+                                       used_template)
+    warnings.extend(more)
+    pvc_name = ", ".join(pvc_names) if pvc_names else None
     ref_deploy = ensure_service_account(ref_deploy)
     kubectl_apply(ref_deploy)
     kubectl_apply(svc)
@@ -2068,17 +2100,9 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
         ensure_pod_password(short)
     except RelayError as error:
         warnings.append(str(error))
-    # backends.json へ自動登録（既存エントリがあれば URL 等を更新）。
-    try:
-        raw = read_backends_raw()
-        names = [b["name"] for b in (raw.get("backends") or [])] if raw else []
-        if short in names:
-            update_backend_entry(short, {"url": url, "password_file": password_file})
-        else:
-            create_backend_entry({"name": short, "url": url,
-                                  "password_file": password_file})
-    except RelayError as error:
-        warnings.append(f"backends.json 登録に失敗: {error}")
+    warning = _pod_register_backend(short, url, password_file)
+    if warning:
+        warnings.append(warning)
     result = {"name": full, "short": short, "nodePort": got_port, "url": url,
               "passwordFile": password_file, "pvc": pvc_name, "started": False,
               "warnings": warnings}
@@ -2815,6 +2839,11 @@ def coldstart_idle_tick(now=None):
         replicas = 1 if replicas is None else int(replicas)
         coldstart_note(name, replicas)
         if replicas == 0:
+            continue
+        if not int((deploy.get("status") or {}).get("readyReplicas") or 0):
+            # 起動途中（ContainerCreating 等）の pod は止めない。止めると、
+            # 遅い volume のマウントが毎回最初からになり、起動し切れない。
+            coldstart_mark(name)
             continue
         if coldstart_inflight(name) or coldstart_waking(name):
             continue
@@ -7896,6 +7925,403 @@ def mcp_connect(name, connect=True):
     except RelayError:
         pass
     return {"ok": True, "name": name, "action": action}
+
+
+# ---------------------------------------------------------------------------
+# リモート MCP（POST /mcp）。baton 自身の API を MCP ツールとして出す
+# （Streamable HTTP、応答は JSON。SSE は使わないので GET は 405）。
+# ツールは同梱の mcp-baton（stdio 版）と同じ 10 個で、tools/call は
+# baton 内部の処理を直接呼ぶ。認証は他の API と同じく authorized()。
+# 旧 /mcp の管理 API（MCPサーバーの一覧・追加など）は /mcps に移した。
+
+MCP_PROTOCOL_DEFAULT = "2024-11-05"
+MCP_SEND_TIMEOUT_DEFAULT = 180
+MCP_SEND_TIMEOUT_MAX = 600
+MCP_TEXT_LIMIT = 2000
+
+MCP_TOOLS = [
+    {
+        "name": "baton_status",
+        "description": "baton サーバーの稼働状況と OpenCode への接続状態を返す。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "baton_sessions",
+        "description": "baton が扱う OpenCode セッションの一覧を返す（新しい順）。実行中は ▶ を付ける。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "最大件数（1-50、既定20）", "default": 20},
+                "directory": {"type": "string", "description": "この作業ディレクトリのセッションに絞る（絶対パス）"},
+                "project": {"type": "string", "description": "プロジェクトIDで絞る"},
+                "search": {"type": "string", "description": "タイトル・ディレクトリ・ID の検索語（空白区切りでAND）"},
+                "archived": {"type": "string", "description": "true / false / all（既定 false）"},
+            },
+        },
+    },
+    {
+        "name": "baton_session_create",
+        "description": "新しい OpenCode セッションを作る。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "セッション名"},
+                "directory": {"type": "string", "description": "作業ディレクトリ（絶対パス。省略時は baton の既定）"},
+                "agent": {"type": "string", "description": "エージェント名"},
+                "model": {"type": "string", "description": "provider/model 形式"},
+            },
+        },
+    },
+    {
+        "name": "baton_session_update",
+        "description": "セッションの名前変更やアーカイブ／復元をする。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionID": {"type": "string", "description": "セッションID（ses_…）"},
+                "title": {"type": "string", "description": "新しい名前"},
+                "archived": {"type": "boolean", "description": "true でアーカイブ、false で復元"},
+            },
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_session_delete",
+        "description": "セッションを削除する（子セッションも消える。取り消せない）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_send",
+        "description": ("OpenCode のセッションにプロンプトを送る。"
+                        "sessionID 省略時はそのディレクトリの最新セッションへ。"
+                        "newSession=true で新規。先頭が /名前 のショートカットは展開される。"
+                        "実行中のセッションへの既定は割り込み（steer）。"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "送る本文（必須）"},
+                "sessionID": {"type": "string", "description": "送り先セッションID（ses_…）"},
+                "directory": {"type": "string", "description": "送り先の作業ディレクトリ（絶対パス）"},
+                "newSession": {"type": "boolean", "description": "true で新しいセッションを作って送る"},
+                "title": {"type": "string", "description": "新規セッションの名前"},
+                "files": {"type": "array", "items": {"type": "string"},
+                          "description": "添付するローカルパス・file:/data:/media: URI の配列"},
+                "urls": {"type": "array", "items": {"type": "string"},
+                         "description": "内容を取得して添付する http(s) URL の配列"},
+                "clipboard": {"type": "boolean", "description": "true でサーバーのクリップボードを本文末尾に添える"},
+                "delivery": {"type": "string", "description": "steer（割り込み・既定）か queue（次のターンで実行）"},
+                "resume": {"type": "boolean", "description": "false でエージェントを起動せず受信箱に入れる"},
+                "model": {"type": "string", "description": "provider/model 形式（新規セッション時）"},
+                "agent": {"type": "string", "description": "エージェント名（新規セッション時）"},
+                "timeout": {"type": "integer", "description": "待ち時間の上限秒（既定180、最大600）"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "baton_messages",
+        "description": "セッションの会話の抜粋（user / assistant の本文）を返す。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionID": {"type": "string", "description": "セッションID（ses_…）"},
+                "limit": {"type": "integer", "description": "最新N件（1-200、既定20）", "default": 20},
+            },
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_peek",
+        "description": "セッションの最新発言1件だけを返す。開かずに状況を見る用。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_interrupt",
+        "description": "実行中のセッションの操作を止める。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_shortcuts",
+        "description": "ショートカット（/名前 で展開される定型プロンプト）の一覧を返す。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def _mcp_text(text, is_error=False):
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def _mcp_dump(payload, limit=12000):
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if len(text) > limit:
+        text = text[:limit] + f"\n…（以降 {len(text) - limit} 文字を省略）"
+    return _mcp_text(text)
+
+
+def _mcp_short(value, limit=MCP_TEXT_LIMIT):
+    text = str(value or "").replace("\r", "")
+    if len(text) > limit:
+        return text[:limit] + f"…（残り {len(text) - limit} 文字）"
+    return text
+
+
+def _mcp_ts(value):
+    try:
+        ms = int(value or 0)
+    except (TypeError, ValueError):
+        return "-"
+    if not ms:
+        return "-"
+    try:
+        return datetime.datetime.fromtimestamp(ms / 1000).strftime("%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return str(ms)
+
+
+def _mcp_sid(value):
+    sid = str(value or "").strip()
+    if not SESSION_RE.match(sid):
+        raise RelayError(f"sessionID が不正です: {sid or '(空)'}", 400)
+    return sid
+
+
+def _mcp_format_sessions(data):
+    sessions = data.get("sessions") if isinstance(data.get("sessions"), list) else []
+    if not sessions:
+        return "セッションは見つかりませんでした。"
+    lines = []
+    for item in sessions:
+        if not isinstance(item, dict):
+            continue
+        flag = "▶" if item.get("active") else ("⏸" if item.get("offline") else " ")
+        marks = "".join(m for m, on in (("❓", item.get("question")), ("arch", item.get("archived"))) if on)
+        lines.append(f"{flag}{marks} {item.get('id')}  {_mcp_short(item.get('title'), 60)}"
+                     f"  ({item.get('directory') or '-'})  {_mcp_ts(item.get('updated'))}")
+    return f"{len(sessions)} 件（新しい順）\n" + "\n".join(lines)
+
+
+def _mcp_format_messages(payload):
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    if not messages:
+        return "会話はまだありません。"
+    inbox = payload.get("inbox")
+    lines = [f"実行中: {'はい' if payload.get('running') else 'いいえ'}"
+             + (f"（回答待ち {inbox} 件）" if isinstance(inbox, int) and inbox else "")]
+    if payload.get("offline"):
+        lines.append("※ 接続先（pod）が止まっているため保存済みの会話を返しています。")
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        lines.append(f"[{item.get('role') or '?'} {_mcp_ts(item.get('time'))}] {_mcp_short(item.get('text'))}")
+    return "\n\n".join(lines)
+
+
+def _mcp_format_prompt(data):
+    if isinstance(data.get("queued"), dict):
+        queued = data["queued"]
+        return ("送信待ちに積みました（baton が OpenCode に接続できていない間の保留）。\n"
+                f"id: {queued.get('id')}\n{_mcp_short(queued.get('text'), 300)}")
+    lines = ["送りました。"]
+    if data.get("sessionID"):
+        lines.append(f"sessionID: {data['sessionID']}")
+    if data.get("how"):
+        lines.append(f"how: {data['how']}" + ("（既存セッションへ割り込み）" if data.get("steered") else ""))
+    if data.get("expanded"):
+        lines.append("ショートカットを展開しました。")
+    if data.get("files"):
+        lines.append(f"添付: {data['files']} 件")
+    if data.get("itemID"):
+        lines.append(f"itemID: {data['itemID']}")
+    switched = data.get("modelSwitched")
+    if isinstance(switched, dict):
+        lines.append(f"モデルを切替: {switched.get('from')} → {switched.get('to')}")
+    if data.get("duplicate"):
+        lines.append("（同じ pendingId の送り直しです。二重には送っていません）")
+    return "\n".join(lines)
+
+
+def _mcp_status(arguments, handler):
+    return _mcp_dump({
+        "ok": True,
+        "version": VERSION,
+        "directory": handler.server.directory,
+        "opencode": opencode_health(),
+        "update": update_status(),
+    })
+
+
+def _mcp_sessions(arguments, handler):
+    limit = arguments.get("limit", 20)
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        raise RelayError("limit は整数で指定してください。", 400)
+    if not 1 <= limit <= 50:
+        raise RelayError("limit は 1〜50 で指定してください。", 400)
+    archived = str(arguments.get("archived") or "false")
+    if archived not in ("true", "false", "all"):
+        raise RelayError("archived は true / false / all で指定してください。", 400)
+    query = {"limit": [str(limit)]}
+    for key in ("directory", "project", "search"):
+        value = arguments.get(key)
+        if value not in (None, ""):
+            query[key] = [str(value)]
+    if archived in ("true", "false"):
+        query["archived"] = [archived]
+    # all は OpenCode 側に無いので絞り込みなし（最近のもの）に寄せる。
+    return _mcp_text(_mcp_format_sessions(handler.list_sessions(query)))
+
+
+def _mcp_session_create(arguments, handler):
+    body = {}
+    for key in ("title", "directory", "agent", "model"):
+        value = arguments.get(key)
+        if value not in (None, ""):
+            body[key] = str(value)
+    if not body:
+        raise RelayError("title か directory は指定してください。", 400)
+    return _mcp_dump(handler.create_session_route(body))
+
+
+def _mcp_session_update(arguments, handler):
+    sid = _mcp_sid(arguments.get("sessionID"))
+    body = {}
+    if arguments.get("title") not in (None, ""):
+        body["title"] = str(arguments.get("title"))
+    if isinstance(arguments.get("archived"), bool):
+        body["archived"] = arguments.get("archived")
+    if not body:
+        raise RelayError("title か archived（true/false）は指定してください。", 400)
+    return _mcp_dump(handler.update_session(sid, body))
+
+
+def _mcp_session_delete(arguments, handler):
+    return _mcp_dump(handler.delete_session(_mcp_sid(arguments.get("sessionID"))))
+
+
+def _mcp_send(arguments, handler):
+    text = arguments.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise RelayError("text は必須です。", 400)
+    body: dict = {"text": text}
+    for key in ("directory", "sessionID", "title", "model", "agent", "pendingId"):
+        value = arguments.get(key)
+        if value not in (None, ""):
+            body[key] = str(value)
+    for key in ("newSession", "clipboard", "resume"):
+        if arguments.get(key) is not None:
+            body[key] = bool(arguments.get(key))
+    delivery = arguments.get("delivery")
+    if delivery not in (None, "", "steer", "queue"):
+        raise RelayError("delivery は steer / queue で指定してください。", 400)
+    if delivery:
+        body["delivery"] = delivery
+    for key in ("files", "urls"):
+        value = arguments.get(key)
+        if value in (None, ""):
+            continue
+        if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+            raise RelayError(f"{key} は文字列の配列で指定してください。", 400)
+        body[key] = value
+    return _mcp_text(_mcp_format_prompt(handler.prompt(body, queue_on_unavailable=True)))
+
+
+def _mcp_messages(arguments, handler):
+    sid = _mcp_sid(arguments.get("sessionID"))
+    limit = arguments.get("limit", 20)
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        raise RelayError("limit は整数で指定してください。", 400)
+    if not 1 <= limit <= 200:
+        raise RelayError("limit は 1〜200 で指定してください。", 400)
+    payload, _pack = handler.messages_view({"sessionID": [sid], "limit": [str(limit)]})
+    return _mcp_text(_mcp_format_messages(payload))
+
+
+def _mcp_peek(arguments, handler):
+    return _mcp_dump(session_peek(_mcp_sid(arguments.get("sessionID"))))
+
+
+def _mcp_interrupt(arguments, handler):
+    return _mcp_dump(handler.interrupt_session(_mcp_sid(arguments.get("sessionID"))))
+
+
+def _mcp_shortcuts(arguments, handler):
+    shortcuts = load_shortcuts()
+    if isinstance(shortcuts, dict) and shortcuts:
+        lines = [f"/{name}: {_mcp_short(item.get('text') if isinstance(item, dict) else item, 120)}"
+                 for name, item in sorted(shortcuts.items())]
+        return _mcp_text("\n".join(lines))
+    return _mcp_dump({"shortcuts": shortcuts})
+
+
+MCP_TOOL_HANDLERS = {
+    "baton_status": _mcp_status,
+    "baton_sessions": _mcp_sessions,
+    "baton_session_create": _mcp_session_create,
+    "baton_session_update": _mcp_session_update,
+    "baton_session_delete": _mcp_session_delete,
+    "baton_send": _mcp_send,
+    "baton_messages": _mcp_messages,
+    "baton_peek": _mcp_peek,
+    "baton_interrupt": _mcp_interrupt,
+    "baton_shortcuts": _mcp_shortcuts,
+}
+
+
+def mcp_handle(msg, handler):
+    """1件の JSON-RPC メッセージを処理する。通知なら None を返す。"""
+    if not isinstance(msg, dict):
+        return None
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if method == "initialize":
+        # クライアントが要求した版をそのまま返す（未知の形だけ既定に落とす）。
+        requested = str(params.get("protocolVersion") or "")
+        version = requested if re.match(r"^\d{4}-\d{2}-\d{2}$", requested) else MCP_PROTOCOL_DEFAULT
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {
+            "protocolVersion": version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "baton", "version": VERSION},
+        }}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": MCP_TOOLS}}
+    if method == "tools/call":
+        name = str(params.get("name") or "")
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        handler_fn = MCP_TOOL_HANDLERS.get(name)
+        if handler_fn is None:
+            return {"jsonrpc": "2.0", "id": msg_id,
+                    "error": {"code": -32602, "message": f"未知のツール: {name or '(空)'}"}}
+        try:
+            result = handler_fn(arguments, handler)
+        except RelayError as error:
+            result = _mcp_text(f"エラー: {error}", is_error=True)
+        except Exception as error:  # noqa: BLE001 - ツールの失敗は isError で返す
+            result = _mcp_text(f"エラー: {type(error).__name__}: {error}", is_error=True)
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+    if method and method.startswith("notifications/"):
+        return None
+    if "id" not in msg:
+        return None
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"未対応: {method}"}}
 
 
 def model_price(model):
@@ -14676,14 +15102,7 @@ INDEX_HTML = r"""<!doctype html>
   dialog#inbox-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   dialog#inbox-dialog .muted { font-size:12px; }
   #inbox-list { display:grid; gap:8px; max-height:50vh; overflow:auto; }
-  dialog#rewind-dialog:not([open]) { display:none; }
-  dialog#rewind-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
-  dialog#rewind-dialog::backdrop { background:rgba(0,0,0,.5); }
-  dialog#rewind-dialog h3 { margin:0; font-size:14px; }
-  #rewind-list { display:grid; gap:6px; max-height:50vh; overflow:auto; }
-  .rewind-item { display:flex; gap:8px; align-items:flex-start; text-align:left; background:transparent; border:1px solid var(--line); border-radius:6px; padding:8px 10px; color:var(--fg); cursor:pointer; font-size:12px; }
-  .rewind-item:hover { background:var(--input); }
-  .rewind-item .t { white-space:pre-wrap; word-break:break-word; }  .inbox-item { border:1px solid var(--line); border-radius:6px; padding:8px 10px; display:grid; gap:4px; }
+  .inbox-item { border:1px solid var(--line); border-radius:6px; padding:8px 10px; display:grid; gap:4px; }
   .inbox-item .t { font-size:12px; white-space:pre-wrap; word-break:break-word; max-height:12em; overflow:auto; background:var(--input); padding:6px 8px; border-radius:4px; }
   .inbox-item .m { font-size:11px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .inbox-item .m button { width:auto; font-size:11px; padding:2px 8px; }
@@ -15025,6 +15444,15 @@ INDEX_HTML = r"""<!doctype html>
   /* ターミナルはチャットに被せず、上下に分割して並べる。 */
   main.term-open #log { flex:1 1 40%; min-height:100px; }
   main.term-open #termbox { flex:1 1 40%; min-height:160px; border-top:1px solid var(--line); }
+  /* 分割表示: 会話（左）とターミナル/ファイル（右）を並べる（v0.10.409）。
+     全幅の帯は上に、会話とパネルが1行に並ぶ。狭幅では使わない（JS が付けない）。 */
+  main.split { flex-direction:row; flex-wrap:wrap; align-items:stretch; }
+  main.split > header, main.split > #err-banner, main.split > #offline-bar,
+  main.split > #findbar, main.split > #chat-loadbar, main.split > #sched-detail,
+  main.split > #update-banner { flex:0 0 100%; }
+  main.split #log { flex:1 1 55%; min-height:0; }
+  main.split #termbox, main.split #filebox { flex:1 1 45%; min-width:0; border-top:0; border-left:1px solid var(--line); }
+  main.split > #composerbox, main.split > #dropzone { flex:0 0 100%; }
   .termbar { display:flex; gap:8px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
   .termbar #file-jump { flex:1 1 160px; min-width:120px; font-size:12px; padding:4px 8px; }
   .termbar #term-status { margin-right:auto; }
@@ -15152,8 +15580,10 @@ INDEX_HTML = r"""<!doctype html>
     #filebox .termbar #file-jump { flex:1 0 150px; min-width:150px; }
     /* 12px指定が残っている入力欄もスマホでは16pxにする（iOSの自動ズーム対策） */
     .qfree input, .termbar #file-jump { font-size:16px; }
+    /* 狭幅では分割表示を使わない（排他切替のまま）。 */
+    #term-split, #file-split { display:none; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
-    dialog#move-dialog[open], dialog#inbox-dialog[open], dialog#rewind-dialog[open],
+    dialog#move-dialog[open], dialog#inbox-dialog[open],
     dialog#quick-dialog[open], dialog#config-detail[open] {
       width:min(520px, 94vw); padding:16px;
     }
@@ -15220,12 +15650,8 @@ INDEX_HTML = r"""<!doctype html>
             <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
             <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
-            <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
-            <button id="copyall" class="secondary" disabled>会話をコピー</button>
-            <button id="link" class="secondary" disabled>リンクをコピー</button>
             <button id="copyid" class="secondary" disabled title="セッションID（ses_…）をコピー">IDをコピー</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
-            <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
@@ -15256,6 +15682,7 @@ INDEX_HTML = r"""<!doctype html>
         <span id="term-status" class="muted" role="status" aria-live="polite">未接続</span>
         <span id="term-cwd" class="muted"></span>
         <button id="term-conn" class="secondary">接続</button>
+        <button id="term-split" class="secondary" title="会話と並べて表示／縦に並べるに戻す">◫ 分割</button>
         <button id="term-font-down" class="secondary" title="文字サイズを小さく（端末内に記憶します）">A−</button>
         <button id="term-font-up" class="secondary" title="文字サイズを大きく（端末内に記憶します）">A＋</button>
         <button id="term-clear" class="secondary" title="表示を消す（シェルは続行します）">クリア</button>
@@ -15277,6 +15704,7 @@ INDEX_HTML = r"""<!doctype html>
         <button id="file-reload" class="secondary" title="ツリーと、いま開いているファイル（未保存でなければ）を再読込">再読込</button>
         <button id="file-preview-toggle" class="secondary" disabled title="プレビューできるのは HTML・Markdown・メディアのファイルです">プレビュー</button>
         <button id="file-save" class="secondary" disabled title="未保存の変更はありません">保存</button>
+        <button id="file-split" class="secondary" title="会話と並べて表示／会話を隠すに戻す">◫ 分割</button>
         <button id="file-attach" class="secondary" title="いま開いているファイルを送信欄の添付に追加">添付に追加</button>
         <button id="file-close" class="secondary">閉じる</button>
       </div>
@@ -15655,21 +16083,6 @@ INDEX_HTML = r"""<!doctype html>
       <option value="steer">割り込む</option>
     </select>
     <button id="inbox-close" class="secondary">閉じる</button>
-  </div>
-</dialog>
-<dialog id="rewind-dialog">
-  <h3>巻き戻し・分岐先の選択</h3>
-  <div id="rewind-list"></div>
-  <div id="rewind-confirm" style="display:none">
-    <div id="rewind-files" class="muted"></div>
-    <div class="schedrow">
-      <button id="rewind-cancel" class="secondary">やめる</button>
-      <button id="rewind-fork" class="secondary" title="この発言から先を別セッションに分岐">ここから分岐</button>
-      <button id="rewind-commit" class="secondary danger">ここまで戻す</button>
-    </div>
-  </div>
-  <div class="schedrow">
-    <button id="rewind-close" class="secondary">閉じる</button>
   </div>
 </dialog>
 <div id="peek" class="peek"></div>
@@ -17537,7 +17950,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "pin", "move", "archive", "link", "copyid", "copyall", "fork", "model", "inbox", "remove", "send", "stop", "find-open"];
+  const buttons = ["rename", "move", "archive", "copyid", "model", "inbox", "remove", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -18209,67 +18622,6 @@ async function openInbox() {
     fail(error);
   }
 }
-let rewindStaged = null;
-let rewindSelected = null;
-async function openRewind() {
-  if (!state.current) return;
-  // 実行中に巻き戻すと、進行中のターンと競合する。停止してから行う。
-  if (isActiveNow(state.current)) {
-    setStatus("実行中は巻き戻せません。停止してから行ってください");
-    return;
-  }
-  try {
-    rewindStaged = null;
-    rewindSelected = null;
-    $("rewind-confirm").style.display = "none";
-    const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=3000&wake=1");
-    const box = $("rewind-list");
-    box.textContent = "";
-    const users = (data.messages || []).filter((m) => m.role === "user");
-    if (!users.length) {
-      const empty = document.createElement("div");
-      empty.className = "empty";
-      empty.textContent = "巻き戻せる発言がありません";
-      box.appendChild(empty);
-    }
-    for (const m of users) {
-      const row = document.createElement("button");
-      row.className = "rewind-item";
-      const radio = document.createElement("input");
-      radio.type = "radio";
-      radio.name = "rewind-target";
-      radio.value = m.id;
-      const label = document.createElement("span");
-      label.className = "t";
-      label.textContent = "ここまで戻す: " + (m.text || "").slice(0, 80);
-      label.title = m.text || "";
-      row.appendChild(radio);
-      row.appendChild(label);
-      row.onclick = () => { radio.checked = true; rewindSelected = m.id; stageRewind(m.id); };
-      box.appendChild(row);
-    }
-    document.getElementById("rewind-dialog").showModal();
-  } catch (error) {
-    fail(error);
-  }
-}
-async function stageRewind(messageID) {
-  if (!state.current) return;
-  try {
-    setStatus("巻き戻し内容を確認中…");
-    const data = await api("/sessions/" + state.current.id + "/revert/stage",
-      { method: "POST", body: JSON.stringify({ messageID }) });
-    rewindStaged = data;
-    const files = data.files || [];
-    $("rewind-files").textContent = files.length
-      ? "ファイル " + files.length + "件も戻ります: " + files.map((f) => f.path).join(", ")
-      : "ファイルの変更はありません";
-    $("rewind-confirm").style.display = "";
-    setStatus("");
-  } catch (error) {
-    fail(error);
-  }
-}
 // --- double-submit guard (shared, testable) ---
 function lockButton(button, busyLabel) {
   // 二重実行防止のため、処理中はボタンを無効化して表示を変える。
@@ -18285,52 +18637,6 @@ function lockButton(button, busyLabel) {
   };
 }
 // --- /double-submit guard ---
-async function forkFromHere() {
-  if (!state.current || !rewindSelected) return;
-  const unlock = lockButton($("rewind-fork"), "フォーク中…");
-  if (!unlock) return;
-  const wasActive = isActiveNow(state.current);
-  try {
-    await cancelRewind();
-    setStatus("フォーク中…");
-    const data = await api("/sessions/" + state.current.id + "/fork",
-      { method: "POST", body: JSON.stringify({ before: rewindSelected }) });
-    document.getElementById("rewind-dialog").close();
-    rewindSelected = null;
-    await openFork(data, wasActive);
-  } catch (error) {
-    fail(error);
-  } finally {
-    unlock();
-  }
-}
-async function commitRewind() {
-  if (!state.current || !rewindStaged) return;
-  const unlock = lockButton($("rewind-commit"), "巻き戻し中…");
-  if (!unlock) return;
-  try {
-    setStatus("巻き戻し中…");
-    await api("/sessions/" + state.current.id + "/revert/commit", { method: "POST", body: "{}" });
-    document.getElementById("rewind-dialog").close();
-    rewindStaged = null;
-    setStatus("巻き戻しました");
-    await loadMessages();
-    await loadSessions(true);
-  } catch (error) {
-    fail(error);
-  } finally {
-    unlock();
-  }
-}
-async function cancelRewind() {
-  if (state.current && rewindStaged) {
-    try {
-      await api("/sessions/" + state.current.id + "/revert", { method: "DELETE" });
-    } catch (error) {}
-    rewindStaged = null;
-  }
-  $("rewind-confirm").style.display = "none";
-}
 async function cancelInboxItem(itemID, button) {
   if (!state.current) return;
   if (!confirm("この送信待ちを取り消しますか？")) return;
@@ -18802,13 +19108,6 @@ function useRecent(text) {
 }
 // --- /input history ---
 
-// --- conversation copy (shared, testable) ---
-function formatConversation(messages) {
-  return (messages || [])
-    .map((m) => "## " + (m.role === "user" ? "あなた" : "OpenCode") + "\n\n" + (m.text || ""))
-    .join("\n\n---\n\n");
-}
-// --- /conversation copy ---
 
 async function copyText(text) {
   try {
@@ -19128,31 +19427,6 @@ async function mermaidRenderPending() {
 }
 // --- /mermaid render ---
 
-function forkStatusText(data, wasActive) {
-  let text = "フォークしました";
-  if (data && data.fresh) text = "空だったため新規セッションを作成しました";
-  else if (data && data.trimmed) text = "実行中のため、完了済みの地点までをフォークしました";
-  return text + (wasActive ? "（元のセッションは実行中です）" : "");
-}
-// フォークを開く。一覧が追いつかず開けなかったときは、元の会話を残したまま黙らずに知らせる。
-async function openFork(data, wasActive) {
-  await loadSessions(true);
-  const opened = await selectSession(data.sessionID);
-  const text = forkStatusText(data, wasActive);
-  setStatus(opened ? text : text + "が、開けませんでした（一覧を更新してください）");
-  return opened;
-}
-async function forkSession() {
-  if (!state.current) return;
-  const wasActive = isActiveNow(state.current);
-  try {
-    setStatus("フォーク中…");
-    const data = await api("/sessions/" + state.current.id + "/fork", {method: "POST", body: "{}"});
-    await openFork(data, wasActive);
-  } catch (error) {
-    fail(error);
-  }
-}
 function markQuestionAnswered(callID, qindex) {
   // 送信成功を即座に反映する（サーバー側の反映待ちだと無反応に見えるため）。
   // 次のポーリングで本物の状態に置き換わる。
@@ -19228,14 +19502,6 @@ async function runCommand(text) {
     $("send").disabled = false;
   }
 }
-async function copyAllMessages() {
-  if (!state.lastMessages || !state.lastMessages.length) {
-    setStatus("コピーする会話がありません");
-    return;
-  }
-  await copyMessage(formatConversation(state.lastMessages), null);
-}
-
 // --- question multi (shared, testable) ---
 function collectSelectedLabels(opts) {
   if (!opts || !opts.querySelectorAll) return [];
@@ -21005,17 +21271,6 @@ async function checkClientVersion() {
     }
   } catch (error) {}
 }
-async function copyLink() {
-  if (!state.current) return;
-  const url = location.origin + "/?session=" + encodeURIComponent(state.current.id);
-  try {
-    await navigator.clipboard.writeText(url);
-    setStatus("リンクをコピーしました: " + url);
-  } catch (error) {
-    prompt("この URL をコピーしてください", url);
-  }
-}
-
 // --- schedules (GUI) ---
 const schedState = { items: [], editing: null, saved: null };
 function schedStatus(text) { $("sched-status").textContent = text || ""; }
@@ -21944,7 +22199,7 @@ async function loadMcpPanel() {
   const box = $("cfg-mcp");
   if (!cfgMcp) box.textContent = "読込中…";
   try {
-    const data = await api("/mcp");
+    const data = await api("/mcps");
     cfgMcp = data;
     mcpEditing = null;
     renderMcpPanel();
@@ -22146,12 +22401,12 @@ function mcpForm(server) {
       if (disabledInput.checked) config.disabled = true;
       save.disabled = true;
       if (isNew) {
-        await api("/mcp", { method: "POST", body: JSON.stringify({ name, config }) });
+        await api("/mcps", { method: "POST", body: JSON.stringify({ name, config }) });
         configStatus("MCPサーバーを追加しました: " + name);
       } else {
         const body = { config };
         if (name !== server.name) body.newName = name;
-        await api("/mcp/" + encodeURIComponent(server.name), { method: "PATCH", body: JSON.stringify(body) });
+        await api("/mcps/" + encodeURIComponent(server.name), { method: "PATCH", body: JSON.stringify(body) });
         configStatus("MCPサーバーを保存しました: " + name);
       }
       usageRecordServer("ui:mcp-save");
@@ -22195,7 +22450,7 @@ async function mcpToggle(server, button) {
     const config = Object.assign({}, server.config || {});
     if (server.disabled) delete config.disabled;
     else config.disabled = true;
-    await api("/mcp/" + encodeURIComponent(server.name), { method: "PATCH", body: JSON.stringify({ config }) });
+    await api("/mcps/" + encodeURIComponent(server.name), { method: "PATCH", body: JSON.stringify({ config }) });
     configStatus(server.name + (server.disabled ? " を有効にしました" : " を無効にしました"));
     usageRecordServer("ui:mcp-toggle");
     await loadMcpPanel();
@@ -22207,7 +22462,7 @@ async function mcpToggle(server, button) {
 async function mcpConnect(server, connect, button) {
   button.disabled = true;
   try {
-    await api("/mcp/" + encodeURIComponent(server.name) + (connect ? "/connect" : "/disconnect"), { method: "POST", body: "{}" });
+    await api("/mcps/" + encodeURIComponent(server.name) + (connect ? "/connect" : "/disconnect"), { method: "POST", body: "{}" });
     configStatus(server.name + (connect ? " を接続しました" : " を切断しました"));
     usageRecordServer("ui:mcp-connect");
     await loadMcpPanel();
@@ -22221,7 +22476,7 @@ function mcpDelete(server, button) {
   button.disabled = true;
   (async () => {
     try {
-      await api("/mcp/" + encodeURIComponent(server.name), { method: "DELETE" });
+      await api("/mcps/" + encodeURIComponent(server.name), { method: "DELETE" });
       usageRecordServer("ui:mcp-del");
       await loadMcpPanel();
       configStatus(server.name + " を削除しました");
@@ -22234,8 +22489,8 @@ function mcpDelete(server, button) {
 const USAGE_LABELS = {
   "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
   "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "待機一覧", "ui:model": "モデル変更",
-  "ui:rename": "名前変更", "ui:move": "移動", "ui:fork": "フォーク", "ui:copyall": "会話コピー",
-  "ui:link": "リンク", "ui:copy-id": "IDコピー", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
+  "ui:rename": "名前変更", "ui:move": "移動",
+  "ui:copy-id": "IDコピー", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
   "ui:notify": "通知切替", "ui:settings": "設定", "ui:remove": "削除",
   "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
@@ -22725,6 +22980,43 @@ async function ensureTermLibs() {
   termUI.libs = true;
 }
 function termOpen() { return $("termbox").style.display !== "none"; }
+// --- split view (shared, testable) ---
+function loadSplitPref(storage) {
+  // 既定は分割表示する。明示的に切ったときだけ "0" を覚える。
+  try { return (storage.getItem("baton-split") || "1") !== "0"; } catch (error) { return true; }
+}
+function saveSplitPref(storage, on) {
+  try {
+    if (on) storage.removeItem("baton-split");
+    else storage.setItem("baton-split", "0");
+  } catch (error) {}
+}
+function splitActive(pref, narrow, anyPanelOpen) {
+  // 狭幅では常に排他切替。パネルが閉じていれば分割クラスも付けない。
+  return !!pref && !narrow && !!anyPanelOpen;
+}
+// --- /split view ---
+let splitPref = loadSplitPref(localStorage);
+function fileOpen() { return $("filebox").style.display !== "none"; }
+function panelOpen() { return termOpen() || fileOpen(); }
+function syncChatVisibility() {
+  // 分割クラスの付け替え。狭幅では常に排他切替（従来動作）。
+  const on = splitActive(splitPref, isNarrowScreen(), panelOpen());
+  $("mainbox").classList.toggle("split", on);
+  // ファイルパネルでは、分割しないときだけ会話を隠す（従来動作）。
+  const exclusiveFile = fileOpen() && !on;
+  $("log").style.display = exclusiveFile ? "none" : "";
+  $("composerbox").style.display = exclusiveFile ? "none" : "";
+}
+function toggleSplitPref() {
+  splitPref = !splitPref;
+  saveSplitPref(localStorage, splitPref);
+  usageRecord(localStorage, "ui:split");
+  usageRecordServer("ui:split");
+  syncChatVisibility();
+  // ターミナルの幅が変わるので再フィット。
+  refitTerminal();
+}
 function termKey() { return termEntryKey(state.current && state.current.id); }
 function termEntry(key) { return termEntries.get(String(key == null ? "" : key)) || null; }
 function activeTerm() { return termActiveKey == null ? null : termEntry(termActiveKey); }
@@ -22933,15 +23225,14 @@ async function syncTermSession() {
 async function toggleTerminal() {
   const show = !termOpen();
   if (show) saveLogScroll();
-  // ターミナルはチャットに被せず、上下に分割して並べる（スマホ幅は全画面）。
+  // ターミナルはチャットに被せず並べる。広い画面では左右分割も選べる（スマホ幅は全画面）。
   $("mainbox").classList.toggle("term-open", show);
   $("termbox").style.display = show ? "" : "none";
-  if (show && $("filebox").style.display !== "none") {
-    // ファイルパネルが開いていたら閉じてチャットを戻す（排他）。
+  if (show && fileOpen()) {
+    // ファイルパネルが開いていたら閉じる（排他）。
     $("filebox").style.display = "none";
-    $("log").style.display = "";
-    $("composerbox").style.display = "";
   }
+  syncChatVisibility();
   if (!show) applyPendingLogScroll();
   if (show) {
     try {
@@ -22960,6 +23251,7 @@ function closeTerminal() {
   if (entry) { entry.pane.hidden = true; termActiveKey = null; }
   $("mainbox").classList.remove("term-open");
   $("termbox").style.display = "none";
+  syncChatVisibility();
   applyPendingLogScroll();
   focusComposer();
 }
@@ -23271,10 +23563,9 @@ async function openChatPath(path, opts) {
   if ($("filebox").style.display === "none") {
     saveLogScroll();
     $("filebox").style.display = "";
-    $("log").style.display = "none";
-    $("composerbox").style.display = "none";
     $("mainbox").classList.remove("term-open");
     $("termbox").style.display = "none";
+    syncChatVisibility();
   }
   usageRecordServer("ui:path-open");
   $("file-jump").value = abs;
@@ -23663,10 +23954,9 @@ async function toggleFiles() {
   const show = $("filebox").style.display === "none";
   if (show) saveLogScroll();
   $("filebox").style.display = show ? "" : "none";
-  $("log").style.display = show ? "none" : "";
-  $("composerbox").style.display = show ? "none" : "";
   $("mainbox").classList.remove("term-open");
   $("termbox").style.display = "none";
+  syncChatVisibility();
   if (show) {
     fileUI.root = state.current && state.current.directory ? state.current.directory : "";
     fileUI.expanded = {};
@@ -23680,8 +23970,7 @@ async function toggleFiles() {
 }
 function closeFiles(opts) {
   $("filebox").style.display = "none";
-  $("log").style.display = "";
-  $("composerbox").style.display = "";
+  syncChatVisibility();
   fileStatus("");
   applyPendingLogScroll();
   // セッション切替の途中など、フォーカスを動かしたくない場合は focus:false。
@@ -24666,8 +24955,8 @@ $("files").addEventListener("input", renderAttachTags);
 $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
 // 操作の利用率を端末内に記録する（レイアウト判断の材料）。
-for (const id of ["attach", "rewind", "reserve-toggle", "reserve-save", "stop",
-    "inbox", "model", "rename", "move", "fork", "copyall", "link", "archive",
+for (const id of ["attach", "reserve-toggle", "reserve-save", "stop",
+    "inbox", "model", "rename", "move", "archive",
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
     "file-save", "file-new", "file-rename", "file-del",
@@ -24848,9 +25137,9 @@ $("log").addEventListener("scroll", () => {
   scheduleAutoOlder();
 });
 window.addEventListener("resize", updateLogBottomBtn);
+window.addEventListener("resize", syncChatVisibility);
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
-$("link").onclick = copyLink;
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
 $("title").ondblclick = () => { if (state.current) renameSession(); };
 $("copyid").onclick = () => {
@@ -25285,8 +25574,7 @@ async function saveDefaultModel() {
     fail(error);
   }
 }
-$("fork").onclick = forkSession;
-$("copyall").onclick = copyAllMessages;
+
 $("stop").onclick = stopSession;
 $("remove").onclick = removeSession;
 $("sched-save").onclick = saveSchedule;
@@ -25361,6 +25649,8 @@ $("reservebox").addEventListener("keydown", (event) => {
 });
 $("terminal").onclick = toggleTerminal;
 $("backlist").onclick = backToList;
+$("term-split").onclick = toggleSplitPref;
+$("file-split").onclick = toggleSplitPref;
 $("term-conn").onclick = () => {
   if (termConnected()) disconnectTerm();
   else if (activeTerm()) { connectTerm(); activeTerm().term.focus(); }
@@ -25611,14 +25901,6 @@ document.addEventListener("keydown", (event) => {
 });
 document.addEventListener("scroll", hidePeek, true);
 window.addEventListener("resize", hidePeek);
-$("rewind").onclick = openRewind;
-$("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
-$("rewind-cancel").onclick = cancelRewind;
-$("rewind-commit").onclick = commitRewind;
-$("rewind-fork").onclick = forkFromHere;
-document.getElementById("rewind-dialog").addEventListener("click", (event) => {
-  if (event.target.id === "rewind-dialog") { cancelRewind(); event.target.close(); }
-});
 $("inbox-close").onclick = () => document.getElementById("inbox-dialog").close();
 document.getElementById("inbox-dialog").addEventListener("click", (event) => {
   if (event.target.id === "inbox-dialog") event.target.close();
@@ -26430,7 +26712,7 @@ GET_ROUTES = {
     "/models/config": lambda self, q: self.send_payload(200, {"config": load_models_file()}),
     "/git": lambda self, q: self.send_payload(200, git_status()),
     "/accounts": lambda self, q: self.send_payload(200, list_accounts()),
-    "/mcp": lambda self, q: self.send_payload(200, list_mcp()),
+    "/mcps": lambda self, q: self.send_payload(200, list_mcp()),
     "/projects": lambda self, q: self.send_payload(200, self.list_projects_route()),
     "/history": _get_history,
     "/usage": lambda self, q: self.send_payload(200, {"usage": usage_stats()}),
@@ -26552,7 +26834,7 @@ def _post_restart(self, body):
 POST_ROUTES = {
     "/prompt": lambda self, body: self.send_payload(200, self.prompt(body, queue_on_unavailable=True)),
     "/send-queue/cancel": lambda self, body: self.send_payload(200, cancel_send_queue(body.get("id"))),
-    "/question/answer": lambda self, body: self.send_payload(200, self.answer_question_route(b or {})),
+    "/question/answer": lambda self, body: self.send_payload(200, self.answer_question_route(body or {})),
     "/sessions": lambda self, body: self.send_payload(200, self.create_session_route(body)),
     "/sessions/repair": lambda self, body: self.send_payload(200, self.repair_orphan_sessions(body or {})),
     "/schedules": lambda self, body: self.send_payload(200, self.create_schedule(body)),
@@ -26564,7 +26846,7 @@ POST_ROUTES = {
     "/file/mkdir": _post_file_mkdir,
     "/exec": _post_exec,
     "/accounts": lambda self, body: self.send_payload(200, create_account(body)),
-    "/mcp": lambda self, body: self.send_payload(200, create_mcp(body or {})),
+    "/mcps": lambda self, body: self.send_payload(200, create_mcp(body or {})),
     "/git/project": lambda self, body: self.send_payload(200, upsert_git_project(body or {})),
     "/backends": _post_backends,
     "/backends/assign": _post_backend_assign,
@@ -26618,6 +26900,234 @@ DELETE_ROUTES = {
     "/usage": _delete_usage,
     "/git/project": _delete_git_project,
 }
+
+
+def _fetch_conversation(session_id, limit, tail):
+    # 会話の取り直し。tail は回答待ち検知用の1ページ、それ以外は先頭ページだけ
+    # 取り直して古い分はキャッシュから引く。上流が止まっている間は保存してある
+    # 会話に落とす。戻り値は (messages, offline, waking_now, cached_at)。
+    offline = False
+    waking_now = False
+    cached_at = None
+    try:
+        if tail:
+            # 回答待ち検知用。最新 limit 件だけを1ページで取る。
+            # ポーリング用なので上流停滞時の塞がりを短めに（朝の窓で30秒超92件の
+            # 実測。通常時は1〜5秒）。失敗したら表示は古いままで再試行になる。
+            # 同じ会話の取り直しは 1 つにまとめる（上流が遅いときポーリングが
+            # 同時多発して待ち行列になるのを防ぐ）。
+            cached = message_cache_disk_get(session_id)
+            with messages_tail_gate(session_id) as leader:
+                if leader or cached is None:
+                    params = urllib.parse.urlencode(
+                        {"limit": str(limit), "order": "desc"})
+                    data = oc_request(
+                        "GET", f"/api/session/{session_id}/message?" + params,
+                        timeout=TAIL_TIMEOUT
+                    )
+                    messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
+                    message_cache_disk_put(session_id, messages)
+                else:
+                    # 別リクエストが取り直し中。保存済みで応答する（完了後の
+                    # 次のポーリングが差分を取る）。
+                    messages = list(cached["messages"])[:MESSAGE_ALL_MAX]
+        else:
+            # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
+            # 同時に開かれた全件取得は 1 つにまとめる（9秒 × 4件の実測）。
+            # 待っている間に別リクエストの取り直しが済んでいればその結果を
+            # 使う。順番に来た取り直しは従来どおり行う。
+            with full_fetch_gate(session_id) as gate:
+                if _MESSAGES_FULL_AT.get(session_id, 0.0) >= gate.started_at:
+                    entry = message_cache_get(session_id)
+                    messages = list((entry or {}).get("messages") or [])
+                    if not messages:
+                        messages = fetch_session_messages(session_id, limit)
+                        _MESSAGES_FULL_AT[session_id] = time.time()
+                else:
+                    messages = fetch_session_messages(session_id, limit)
+                    _MESSAGES_FULL_AT[session_id] = time.time()
+    except RelayError as error:
+        # 上流が止まっている・固まっている間は、保存してある会話を見せる
+        # （固まったサーバーの500でチャットを壊すより、少し古い会話の方がいい。
+        # 2026-12-17、/messages の500が14時以降41回の実測）。
+        # 起動待ち（waking）はそのまま返して、UI に再試行させる。
+        backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
+        entry = message_cache_disk_get(session_id)
+        waking = error.extra.get("waking")
+        stopping = (getattr(error, "status", 0) == 503
+                    and not waking
+                    and coldstart_is_target(backend))
+        # 保存した会話があれば、起動待ちでも見せる（起動できない・遅いときに
+        # 画面が 503 で空になるのを避ける）。保存が無い会話だけは起動待ちを
+        # そのまま返して、UI に再試行させる（起動中表示を壊さない）。
+        if entry is None and (waking or not stopping):
+            raise
+        # まだ保存していない会話は、空のまま「停止中」と伝える（怒らない）。
+        messages = list(entry["messages"]) if entry else []
+        cached_at = (entry or {}).get("at") or 0
+        offline = True
+        waking_now = bool(waking)
+    return messages, offline, waking_now, cached_at
+
+
+def _render_conversation(messages):
+    # OpenCode のメッセージ列を表示用に組み立てる。質問より後にユーザーの発言が
+    # あれば、その質問はもう有効でない（回答・割込・別件送信のいずれかで会話が
+    # 進んでいる）。
+    later_user = [False] * len(messages)
+    seen_user = False
+    for i in range(len(messages) - 1, -1, -1):
+        later_user[i] = seen_user
+        m = messages[i]
+        if isinstance(m, dict) and m.get("type") == "user":
+            seen_user = True
+    result = []
+    for index, message in enumerate(messages):
+        kind = message.get("type")
+        created = message_time(message)
+        if kind == "user":
+            # OpenCode 2.x は本文を message.text に置く（payload.text ではない）。旧形式も受ける。
+            payload = message.get("payload") or {}
+            files = message.get("files")
+            if files is None:
+                files = payload.get("files") or []
+            text = message.get("text")
+            if text is None:
+                text = payload.get("text") or ""
+            # 上限の自動再送で積まれた発言。見た目が二重に見えるので、
+            # UI が理由を出せるように注記の元を添える。
+            meta = message.get("metadata")
+            if not isinstance(meta, dict):
+                meta = payload.get("metadata")
+            auto = None
+            if isinstance(meta, dict) and isinstance(meta.get("autoResend"), dict):
+                auto = meta["autoResend"]
+            result.append({
+                "role": "user",
+                "id": message.get("id"),
+                "text": text,
+                "time": created,
+                "files": len(files),
+                "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
+                "autoResend": auto,
+            })
+        elif kind == "assistant":
+            text = "\n".join(
+                part.get("text") or ""
+                for part in message.get("content") or []
+                if part.get("type") == "text"
+            )
+            if text.strip():
+                result.append({"role": "assistant", "id": message.get("id"), "text": text, "time": created})
+            for part in message.get("content") or []:
+                for entry in question_entries(part, superseded=later_user[index]):
+                    entry["time"] = created
+                    result.append(entry)
+            entry = error_entry(message)
+            if entry is not None:
+                note_limit_error(message)
+                entry["time"] = created
+                result.append(entry)
+        elif kind == "idle":
+            # 直前が同じ失敗の表示なら重複表示しない（detail で判定）。
+            entry = error_entry(message)
+            if entry is not None:
+                note_limit_error(message)
+            if entry is not None and not (
+                    result and result[-1].get("role") == "error"
+                    and result[-1].get("detail") == entry.get("detail")):
+                entry["time"] = created
+                result.append(entry)
+    return result
+
+
+def _prompt_prepare(body, directory):
+    # 送信内容の下準備。text/prompt の受け、クリップボードの足し合わせ、
+    # ショートカット展開、添付の解決まで。戻り値は (text, original_text, expanded, files)。
+    text = body.get("text") or body.get("prompt") or ""
+    if not isinstance(text, str):
+        raise RelayError("text は文字列で指定してください。", 400)
+
+    if body.get("clipboard"):
+        clip = clipboard_text()
+        text = (text.rstrip() + "\n\n" + clip).strip() if text.strip() else clip
+    if not text.strip() and not (body.get("files") or body.get("urls")):
+        raise RelayError("text か files/urls のどれかを指定してください。", 400)
+
+    original_text = text
+    text, expanded = expand_shortcut(text, directory or str(Path.cwd()))
+
+    items = []
+    if body.get("files"):
+        if not isinstance(body["files"], list):
+            raise RelayError("files は配列で指定してください。", 400)
+        items.extend(body["files"])
+    if body.get("urls"):
+        if not isinstance(body["urls"], list):
+            raise RelayError("urls は配列で指定してください。", 400)
+        items.extend(body["urls"])
+    files = resolve_attachments(items, directory or str(Path.cwd()))
+    if not text.strip() and files:
+        text = "添付ファイルを確認してください。"
+    return text, original_text, expanded, files
+
+
+def _preset_model_switch(session_id):
+    # 送信前にモデルを寄せる。上限・ブロック・解除期限・優先モデルの順に試し、
+    # どれかで替えられたらその結果（替らなければ None）を返す。
+    switched = None
+    try:
+        switched = switch_if_limited(session_id)
+    except RelayError:
+        switched = None
+    if switched is None:
+        # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
+        try:
+            switched = switch_if_blocked(session_id)
+        except RelayError:
+            switched = None
+    if switched is None:
+        # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
+        # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
+        try:
+            switched = maybe_return_model(session_id)
+        except RelayError:
+            switched = None
+    if switched is None:
+        # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
+        # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
+        try:
+            switched = switch_if_preferred(session_id)
+        except RelayError:
+            switched = None
+    return switched
+
+
+def _prompt_payload(session_id, body, text, files, how):
+    # OpenCode へ渡す payload を組み立てる。実行中への steer は inbox に溜まる
+    # だけで割り込まないため、先に割り込んでから通常送信する（再送と同じ手順）。
+    # 戻り値は (payload, steered)。
+    payload = {"text": text}
+    if files:
+        payload["files"] = files
+    if body.get("id"):
+        payload["id"] = body["id"]
+    steered = False
+    if body.get("delivery") == "steer" and how != "new" and session_id in active_sessions():
+        try:
+            oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
+            steered = True
+        except RelayError:
+            pass
+    if body.get("delivery") in ("steer", "queue") and not steered:
+        payload["delivery"] = body["delivery"]
+    if body.get("resume") is not None:
+        payload["resume"] = bool(body["resume"])
+    if isinstance(body.get("metadata"), dict):
+        payload["metadata"] = body["metadata"]
+    if isinstance(body.get("skills"), list):
+        payload["skills"] = body["skills"]
+    return payload, steered
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -27093,6 +27603,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
                 return
+            if path == "/mcp":
+                # MCP の Streamable HTTP は POST だけ。SSE（GET）は未対応の合図。
+                self.send_payload(405, {"error": "MCP endpoint は POST だけを受け付けます。"})
+                return
             if path == "/preview" or path.startswith("/preview/"):
                 self.preview_route(parsed.path, query)
                 return
@@ -27109,6 +27623,53 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
 
+    def mcp_endpoint(self):
+        """POST /mcp — リモート MCP（Streamable HTTP、応答は JSON）。
+
+        通知だけのバッチは 202、それ以外は JSON-RPC の応答を返す。
+        サーバー発の通知（SSE）は使わない。tools/call の baton_send は
+        利用者の送信なので停止中の pod を起こす。
+        """
+        try:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY_BYTES:
+                self.send_payload(413, {"error": "リクエストが大きすぎます（2MB まで）。"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            messages = json.loads(raw.decode("utf-8")) if raw else []
+        except (ValueError, UnicodeDecodeError):
+            self.send_payload(400, {"error": "JSON が不正です。"})
+            return
+        if isinstance(messages, dict):
+            messages = [messages]
+        if not isinstance(messages, list) or not messages:
+            self.send_payload(400, {"error": "JSON-RPC のオブジェクトか配列を送ってください。"})
+            return
+        responses = []
+        for msg in messages:
+            params = msg.get("params") if isinstance(msg, dict) and isinstance(msg.get("params"), dict) else {}
+            if msg.get("method") == "tools/call" and params.get("name") == "baton_send":
+                wake_context(True)
+            try:
+                resp = mcp_handle(msg, self)
+            except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
+                print(f"baton mcp error: {error}", file=sys.stderr)
+                if isinstance(msg, dict) and "id" in msg:
+                    resp = {"jsonrpc": "2.0", "id": msg.get("id"),
+                            "error": {"code": -32603, "message": str(error)[:200]}}
+                else:
+                    resp = None
+            if resp is not None:
+                responses.append(resp)
+        if not responses:
+            self.send_response(202)
+            self.end_headers()
+            return
+        self.send_payload(200, responses[0] if len(responses) == 1 else responses)
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
@@ -27119,6 +27680,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/upload":
                 self.upload_route()
+                return
+            if path == "/mcp":
+                self.mcp_endpoint()
                 return
             body = self.read_body()
             # 発言・セッション作成・停止・複製など、利用者の操作は停止中の pod を起こす。
@@ -27161,6 +27725,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
+                return
+            if path == "/mcp":
+                self.send_payload(405, {"error": "MCP のセッション管理は未対応です。"})
                 return
             handler = DELETE_ROUTES.get(path)
             if handler is not None:
@@ -27268,7 +27835,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "activate":
             self.send_payload(200, activate_account(parts[1]))
             return True
-        if len(parts) == 3 and parts[0] == "mcp" and parts[2] in ("connect", "disconnect"):
+        if len(parts) == 3 and parts[0] == "mcps" and parts[2] in ("connect", "disconnect"):
             self.send_payload(200, mcp_connect(parts[1], parts[2] == "connect"))
             return True
         return False
@@ -27276,7 +27843,7 @@ class Handler(BaseHTTPRequestHandler):
     def patch_param_route(self, path):
         # PATCH の /a/<id> 形式。処理したら True。
         parts = path.strip("/").split("/")
-        if len(parts) == 2 and parts[0] == "mcp":
+        if len(parts) == 2 and parts[0] == "mcps":
             self.send_payload(200, update_mcp(parts[1], self.read_body() or {}))
             return True
         if len(parts) == 2 and parts[0] == "secrets":
@@ -27295,7 +27862,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 2 and parts[0] == "accounts":
             self.send_payload(200, delete_account(parts[1]))
             return True
-        if len(parts) == 2 and parts[0] == "mcp":
+        if len(parts) == 2 and parts[0] == "mcps":
             self.send_payload(200, delete_mcp(parts[1]))
             return True
         if len(parts) == 2 and parts[0] == "secrets":
@@ -27996,67 +28563,8 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("sessionID が不正です。", 400)
         limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
-        offline = False
-        waking_now = False
-        cached_at = None
-        try:
-            if tail:
-                # 回答待ち検知用。最新 limit 件だけを1ページで取る。
-                # ポーリング用なので上流停滞時の塞がりを短めに（朝の窓で30秒超92件の
-                # 実測。通常時は1〜5秒）。失敗したら表示は古いままで再試行になる。
-                # 同じ会話の取り直しは 1 つにまとめる（上流が遅いときポーリングが
-                # 同時多発して待ち行列になるのを防ぐ）。
-                cached = message_cache_disk_get(session_id)
-                with messages_tail_gate(session_id) as leader:
-                    if leader or cached is None:
-                        params = urllib.parse.urlencode(
-                            {"limit": str(limit), "order": "desc"})
-                        data = oc_request(
-                            "GET", f"/api/session/{session_id}/message?" + params,
-                            timeout=TAIL_TIMEOUT
-                        )
-                        messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
-                        message_cache_disk_put(session_id, messages)
-                    else:
-                        # 別リクエストが取り直し中。保存済みで応答する（完了後の
-                        # 次のポーリングが差分を取る）。
-                        messages = list(cached["messages"])[:MESSAGE_ALL_MAX]
-            else:
-                # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
-                # 同時に開かれた全件取得は 1 つにまとめる（9秒 × 4件の実測）。
-                # 待っている間に別リクエストの取り直しが済んでいればその結果を
-                # 使う。順番に来た取り直しは従来どおり行う。
-                with full_fetch_gate(session_id) as gate:
-                    if _MESSAGES_FULL_AT.get(session_id, 0.0) >= gate.started_at:
-                        entry = message_cache_get(session_id)
-                        messages = list((entry or {}).get("messages") or [])
-                        if not messages:
-                            messages = fetch_session_messages(session_id, limit)
-                            _MESSAGES_FULL_AT[session_id] = time.time()
-                    else:
-                        messages = fetch_session_messages(session_id, limit)
-                        _MESSAGES_FULL_AT[session_id] = time.time()
-        except RelayError as error:
-            # 上流が止まっている・固まっている間は、保存してある会話を見せる
-            # （固まったサーバーの500でチャットを壊すより、少し古い会話の方がいい。
-            # 2026-12-17、/messages の500が14時以降41回の実測）。
-            # 起動待ち（waking）はそのまま返して、UI に再試行させる。
-            backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
-            entry = message_cache_disk_get(session_id)
-            waking = error.extra.get("waking")
-            stopping = (getattr(error, "status", 0) == 503
-                        and not waking
-                        and coldstart_is_target(backend))
-            # 保存した会話があれば、起動待ちでも見せる（起動できない・遅いときに
-            # 画面が 503 で空になるのを避ける）。保存が無い会話だけは起動待ちを
-            # そのまま返して、UI に再試行させる（起動中表示を壊さない）。
-            if entry is None and (waking or not stopping):
-                raise
-            # まだ保存していない会話は、空のまま「停止中」と伝える（怒らない）。
-            messages = list(entry["messages"]) if entry else []
-            cached_at = (entry or {}).get("at") or 0
-            offline = True
-            waking_now = bool(waking)
+        messages, offline, waking_now, cached_at = _fetch_conversation(
+            session_id, limit, tail)
         seen = set()
         unique = []
         for m in messages:
@@ -28089,72 +28597,7 @@ class Handler(BaseHTTPRequestHandler):
         # 実行が終わっても裏側の動作を確認できるように、停止中も直近のターンの
         # 記録を返す（表示側で薄く出す。run は実行中のときだけ出す）。
         steps = recent_tool_steps(messages)
-        # 質問より後にユーザーの発言があれば、その質問はもう有効でない
-        # （回答・割込・別件送信のいずれかで会話が進んでいる）。
-        later_user = [False] * len(messages)
-        seen_user = False
-        for i in range(len(messages) - 1, -1, -1):
-            later_user[i] = seen_user
-            m = messages[i]
-            if isinstance(m, dict) and m.get("type") == "user":
-                seen_user = True
-        result = []
-        for index, message in enumerate(messages):
-            kind = message.get("type")
-            created = message_time(message)
-            if kind == "user":
-                # OpenCode 2.x は本文を message.text に置く（payload.text ではない）。旧形式も受ける。
-                payload = message.get("payload") or {}
-                files = message.get("files")
-                if files is None:
-                    files = payload.get("files") or []
-                text = message.get("text")
-                if text is None:
-                    text = payload.get("text") or ""
-                # 上限の自動再送で積まれた発言。見た目が二重に見えるので、
-                # UI が理由を出せるように注記の元を添える。
-                meta = message.get("metadata")
-                if not isinstance(meta, dict):
-                    meta = payload.get("metadata")
-                auto = None
-                if isinstance(meta, dict) and isinstance(meta.get("autoResend"), dict):
-                    auto = meta["autoResend"]
-                result.append({
-                    "role": "user",
-                    "id": message.get("id"),
-                    "text": text,
-                    "time": created,
-                    "files": len(files),
-                    "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
-                    "autoResend": auto,
-                })
-            elif kind == "assistant":
-                text = "\n".join(
-                    part.get("text") or ""
-                    for part in message.get("content") or []
-                    if part.get("type") == "text"
-                )
-                if text.strip():
-                    result.append({"role": "assistant", "id": message.get("id"), "text": text, "time": created})
-                for part in message.get("content") or []:
-                    for entry in question_entries(part, superseded=later_user[index]):
-                        entry["time"] = created
-                        result.append(entry)
-                entry = error_entry(message)
-                if entry is not None:
-                    note_limit_error(message)
-                    entry["time"] = created
-                    result.append(entry)
-            elif kind == "idle":
-                # 直前が同じ失敗の表示なら重複表示しない（detail で判定）。
-                entry = error_entry(message)
-                if entry is not None:
-                    note_limit_error(message)
-                if entry is not None and not (
-                        result and result[-1].get("role") == "error"
-                        and result[-1].get("detail") == entry.get("detail")):
-                    entry["time"] = created
-                    result.append(entry)
+        result = _render_conversation(messages)
         payload = {"sessionID": session_id, "messages": result, "running": running,
                    "run": run, "steps": steps, "inbox": inbox_count}
         if offline:
@@ -28178,31 +28621,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def prompt(self, body, *, queue_on_unavailable=False):
         directory = validate_directory(body.get("directory") or self.server.directory)
-        text = body.get("text") or body.get("prompt") or ""
-        if not isinstance(text, str):
-            raise RelayError("text は文字列で指定してください。", 400)
-
-        if body.get("clipboard"):
-            clip = clipboard_text()
-            text = (text.rstrip() + "\n\n" + clip).strip() if text.strip() else clip
-        if not text.strip() and not (body.get("files") or body.get("urls")):
-            raise RelayError("text か files/urls のどれかを指定してください。", 400)
-
-        original_text = text
-        text, expanded = expand_shortcut(text, directory or str(Path.cwd()))
-
-        items = []
-        if body.get("files"):
-            if not isinstance(body["files"], list):
-                raise RelayError("files は配列で指定してください。", 400)
-            items.extend(body["files"])
-        if body.get("urls"):
-            if not isinstance(body["urls"], list):
-                raise RelayError("urls は配列で指定してください。", 400)
-            items.extend(body["urls"])
-        files = resolve_attachments(items, directory or str(Path.cwd()))
-        if not text.strip() and files:
-            text = "添付ファイルを確認してください。"
+        text, original_text, expanded, files = _prompt_prepare(body, directory)
 
         # 同じ送信の二重を防ぐ。同じ pendingId が受理済みなら、その結果を
         # 返して終わる（タイムアウトのあとの送り直しで二重にならない）。
@@ -28253,54 +28672,8 @@ class Handler(BaseHTTPRequestHandler):
             restore_fork_notice(session_id)
 
             # サブスク上限に当たったモデルなら、送信前に許可リストの別モデルへ替える。
-            switched = None
-            try:
-                switched = switch_if_limited(session_id)
-            except RelayError:
-                switched = None
-            if switched is None:
-                # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
-                try:
-                    switched = switch_if_blocked(session_id)
-                except RelayError:
-                    switched = None
-            if switched is None:
-                # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
-                # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
-                try:
-                    switched = maybe_return_model(session_id)
-                except RelayError:
-                    switched = None
-            if switched is None:
-                # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
-                # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
-                try:
-                    switched = switch_if_preferred(session_id)
-                except RelayError:
-                    switched = None
-
-            payload = {"text": text}
-            if files:
-                payload["files"] = files
-            if body.get("id"):
-                payload["id"] = body["id"]
-            steered = False
-            if body.get("delivery") == "steer" and how != "new" and session_id in active_sessions():
-                # 実行中への steer は inbox に溜まるだけで割り込まないため、
-                # 先に割り込んでから通常送信する（再送と同じ手順）。
-                try:
-                    oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
-                    steered = True
-                except RelayError:
-                    pass
-            if body.get("delivery") in ("steer", "queue") and not steered:
-                payload["delivery"] = body["delivery"]
-            if body.get("resume") is not None:
-                payload["resume"] = bool(body["resume"])
-            if isinstance(body.get("metadata"), dict):
-                payload["metadata"] = body["metadata"]
-            if isinstance(body.get("skills"), list):
-                payload["skills"] = body["skills"]
+            switched = _preset_model_switch(session_id)
+            payload, steered = _prompt_payload(session_id, body, text, files, how)
 
             try:
                 data, switched = self.prompt_with_fallback(session_id, payload, switched)

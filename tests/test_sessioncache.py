@@ -67,12 +67,6 @@ class SwitchWithoutCacheTest(unittest.TestCase):
         self.assertIn("state.messagesFor = null;", SOURCE)
         self.assertIn("sessionID: sid,", SOURCE)
 
-    def test_fork_surfaces_missing_session(self):
-        # フォークが一覧に載る前に開こうとしても、黙って元の会話を残さない。
-        self.assertIn("async function openFork(data, wasActive)", SOURCE)
-        self.assertIn("if (!session) return false;", SOURCE)
-        self.assertIn("開けませんでした", SOURCE)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - 実行中の操作の停止（ヘッダーの「停止」ボタン。セッション選択中は常に押せる。実行中と判定できないときは確認してから送る。v0.10.111）。実行中の表示バーにも「停止」ボタンを出す。実行中のまま進捗（メッセージの更新）が30分無いときは「応答なし」を添えて出す（v0.10.378。固まった run が `/active` に残り続けると実行中表示が数時間続くため）
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
 - プロジェクトごとの pod は、使っていないときに自動で止まり（`replicas=0`）、アクセスすると自動で起動する（v0.10.285。下記「コールドスタート」）
+- 自分自身の API をリモート MCP として公開する（`POST /mcp`。OpenCode などから baton の操作をツールとして使える。v0.10.412）
 
 OpenCode の共有サービス（`$XDG_STATE_HOME/opencode/service.json`、未設定時は
 `~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
@@ -174,12 +175,13 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `DELETE` | `/sessions/{id}` | セッション削除 |
 | `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
 | `GET` | `/terminal/ws` | WebSocket で PTY を中継（`dir`, `cols`, `rows`, `session`, `backend`）。pod のセッションは同じ pod 内で起動 |
-| `GET` | `/mcp` | MCPサーバーの一覧（設定＋稼働状態） |
-| `POST` | `/mcp` | MCPサーバーの追加（`name`, `config`） |
-| `PATCH` | `/mcp/{name}` | MCPサーバーの更新（`config`, `newName`） |
-| `DELETE` | `/mcp/{name}` | MCPサーバーの削除 |
-| `POST` | `/mcp/{name}/connect` | MCPサーバーの接続（ランタイム＋有効化） |
-| `POST` | `/mcp/{name}/disconnect` | MCPサーバーの切断（ランタイム＋無効化） |
+| `GET` | `/mcps` | MCPサーバーの一覧（設定＋稼働状態） |
+| `POST` | `/mcps` | MCPサーバーの追加（`name`, `config`） |
+| `PATCH` | `/mcps/{name}` | MCPサーバーの更新（`config`, `newName`） |
+| `DELETE` | `/mcps/{name}` | MCPサーバーの削除 |
+| `POST` | `/mcps/{name}/connect` | MCPサーバーの接続（ランタイム＋有効化） |
+| `POST` | `/mcps/{name}/disconnect` | MCPサーバーの切断（ランタイム＋無効化） |
+| `POST` | `/mcp` | リモートMCPのエンドポイント（Streamable HTTP。baton 自身のツールを tools/call で出す。v0.10.412） |
 | `GET` | `/git` | Git の識別情報の現在値（全体・ホスト・プロジェクト別） |
 | `PATCH` | `/git` | 全体の Git 識別情報を保存して全環境に反映（`name`, `email`） |
 | `POST` | `/git/project` | プロジェクト別の Git 識別情報（`directory`, `name`, `email`。両方空なら削除） |
@@ -221,6 +223,8 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 - 検索欄の横の「フラット」にチェックを入れるとプロジェクトのグルーピングを外して一覧表示にする（v0.10.20。設定は記憶される）
 - グループ表示のときは一覧の先頭に「🕐 最新」（全体で更新が新しい順・最大5件）を出す。どのプロジェクトが動いたかはフラットに切り替えなくても分かる。クリックで折りたためる（折りたたみは記憶）。検索中とフラット表示では出ない（v0.10.339）
 - 一覧の行には、開いたことがあるセッションの最終発言の要点（40字）も出す（v0.10.367。クライアントの会話キャッシュから。追加の通信なし。開かずに状況が分かる）
+- ︙メニューの「巻き戻し」ダイアログも5.5日間で1回も使われていないため削除（v0.10.411。巻き戻し・ここから分岐・開閉の配線とCSSをまとめて撤去。forkStatusText/openFork は巻き戻しが唯一の呼び出し元だったため一緒に削除）
+- メニューの「フォーク」「会話をコピー」「リンクをコピー」も5日間で1回も使われていないため削除（v0.10.408。巻き戻しダイアログの「ここから分岐」は残る。発言コピー（40回）とIDコピーも残す）
 - 「📌 先頭に固定」も5日間で1回も使われていないため削除（v0.10.407。ソートの固定ランク・LocalStorage保存・メニューのボタンをまとめて撤去。ソートは回答待ち→未読→既読→実行中のまま）
 - 5日間の利用統計で1回も使われなかった操作を削る（v0.10.406）。行の「進め」「マージ」ボタン（357で追加したが未採用。composer からの送信が定着）、発言の「入力へ」「引用」「分岐」ボタン（発言コピーは40回と最多なので残す）。設定画面の集計では過去の記録も引き続き表示できる
 - セッションのモデル情報は select のたびに取り直さず覚える（成功5分・失敗1分のTTL。変更時は無効化。v0.10.393。pod停止中のセッションで selectのたびに503になり1時間245回の実測）
@@ -369,7 +373,7 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - 「再接続／切断」はランタイム操作（切断すると `disabled: true` として保存）
 - 新規追加・編集・削除・リネーム（編集時の名前変更）に対応。`local` は `command`（1行1引数）・`cwd`・`environment`（`KEY=VALUE`）、`remote` は `url`・`headers`（`KEY=VALUE`）を編集。`oauth` は保持のみ（OpenCode 側で設定）
 - 保存前に既存ファイルは `.bak` に退避。JSONC のコメントは除去されて JSON として保存される
-- API: `GET /mcp`、`POST /mcp`（`{name, config}`）、`PATCH /mcp/{name}`（`{config, newName}`）、`DELETE /mcp/{name}`、`POST /mcp/{name}/connect`、`POST /mcp/{name}/disconnect`
+- API: `GET /mcps`、`POST /mcps`（`{name, config}`）、`PATCH /mcps/{name}`（`{config, newName}`）、`DELETE /mcps/{name}`、`POST /mcps/{name}/connect`、`POST /mcps/{name}/disconnect`（v0.10.412 で `/mcp` から `/mcps` に移した。`/mcp` は下記のリモートMCPエンドポイント）
 
 ### Git の識別情報（v0.10.362）
 
@@ -394,6 +398,42 @@ API: `GET /git`（現在値）、`PATCH /git`（`{"name", "email"}`・全体）�
 - `run_shell`: 任意のシェルを実行（apt等の単発用。podでは再起動で消える。永続化はDockerfile等に書く）
 - 再起動時再実行: `add_bootstrap` / `list_bootstrap` / `remove_bootstrap` / `run_bootstrap`。`run_shell` の `persist=true` でも登録。保存先はHOME配下 `~/.config/baton/bootstrap.json` でpod再作成をまたぎ、MCP起動時に裏で毎回実行（`PACKAGE_INSTALL_NO_BOOTSTRAP=1` で抑止）。手動実行は `python3 mcp-package-install --bootstrap-run`
 - 確認: `python3 mcp-package-install --selftest`、テスト: `python3 -m unittest tests.test_mcp_install -v`
+
+### batonMCP（`mcp-baton`）
+
+動いている baton の API を MCP ツールとして出す stdio MCP（stdlib のみ）。baton 本体には依存しない。
+
+- ツール: `baton_status`（/health）、`baton_sessions`（一覧・検索）、`baton_send`（/prompt 送信。ショートカット展開・添付対応）、`baton_messages` / `baton_peek`（会話を読む）、`baton_session_create` / `baton_session_update` / `baton_session_delete`（セッション管理）、`baton_interrupt`（停止）、`baton_shortcuts`（ショートカット一覧）
+- 接続先は環境変数 `BATON_URL`、無ければ baton と同じ `~/.config/baton/baton.json` の `host` / `port`（既定 127.0.0.1:8788）。トークンは `BATON_TOKEN`、無ければ設定ファイルの `token` を `X-Prompt-Token` で送る
+- 確認: `python3 mcp-baton --selftest`（プロトコルと接続先の判定。baton には接続しない）、テスト: `python3 -m unittest tests.test_mcp_baton -v`
+- このリポジトリの `opencode.json` に登録済み。どのプロジェクトからでも使うときは、グローバルの `~/.config/opencode/opencode.json` に絶対パスで登録する
+- 同じ 10 ツールは baton 本体のリモートMCP（`POST /mcp`）でも使える（下記）
+
+### リモートMCP（`POST /mcp`、v0.10.412）
+
+baton 自身の API をリモート MCP（Streamable HTTP、応答は JSON）として出す。
+OpenCode の `mcp.servers` に remote で登録すれば、baton と同じホストでなくても baton の操作をツールとして使える。
+
+- ツールは `mcp-baton`（stdio 版）と同じ 10 個。tools/call は baton 内部の処理を直接呼ぶ
+- 認証は他の API と同じ。`token` を設定しているなら `X-Prompt-Token`（`Authorization: Bearer` も可）で送る
+- 通知だけの要求は 202 を返す。SSE（サーバー発の通知。`GET /mcp`）は未対応で 405
+- 旧 `/mcp` の管理 API は `/mcps` に移した
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "baton": {
+        "type": "remote",
+        "url": "https://baton.kigawa.net/mcp",
+        "headers": { "X-Prompt-Token": "{env:BATON_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+- 確認: `python3 -m unittest tests.test_mcp_http -v`
 
 ### プロジェクト（v0.10.209）
 
@@ -539,7 +579,7 @@ OpenCode のサブスクが週次上限に達すると 429 が出て送信が止
 ## Web ターミナル（v0.10.18）
 
 - ヘッダーの「ターミナル」でサーバー上のシェルを開く（xterm.js 同梱、外部依存なし）。ヘッダー直置きは v0.10.342（それまでは ︙メニュー内。利用統計でメニュー最多だったため）。Esc で閉じる（入力欄にフォーカスが無いとき。v0.10.249）。A−／A＋ で文字サイズを変えられ、端末内に記憶する（v0.10.338）
-- チャットに被せず、上下に分割して並べる（v0.10.217。スマホ幅は従来どおり全画面切替）
+- チャットに被せず、上下に分割して並べる（v0.10.217。スマホ幅は従来どおり全画面切替）。ツールバーの「◫ 分割」で会話（左）とターミナル（右）の左右分割に切り替えられる（v0.10.409。広い画面のみ。既定は左右分割、切り返すと縦並びに戻る。選択は端末ごとに記憶）
 - 開いているセッションのディレクトリで起動する（v0.10.33。未選択時は既定ディレクトリ）。`?dir=` で指定
 - セッションごとに別のターミナル（別 PTY）を持つ（v0.10.219）。セッションを切り替えると、そのセッションのシェルに切り替わる。スクロールバックとシェルの状態（`cd` や実行中のプロセス）は保持され、戻ると続きから使える。保持は最大4セッション（サーバーの同時接続上限に合わせ、使っていないものから切断・破棄）。「閉じる」はパネルを隠すだけで接続は残る（`term-conn` で明示的に切断）。「クリア」で表示だけを消せる（シェルは続行。v0.10.266）
 - セッションが pod（複数バックエンド）上のものなら、その pod の中でシェルを開く（v0.10.222）。`kubectl exec -it deploy/opencode-backend-<name>` を使うため、pod に入っているツール・環境変数・マウントがそのまま使える。main のセッションは従来どおり main ホストのシェル。接続先はセッションの backend から自動で決まり、`?backend=` / `?session=` でも指定できる
@@ -553,7 +593,7 @@ OpenCode のサブスクが週次上限に達すると 429 が出て送信が止
 
 ## ファイル編集（v0.10.19）
 
-- ヘッダーの「ファイル」で既定ディレクトリ配下を一覧・編集・保存（`../` での脱出は拒否）。編集すると「未保存」を表示し、Ctrl/⌘+S で保存、未保存のまま別ファイルを開くときは確認する（v0.10.218）。保存ボタンは未保存の変更があるときだけ押せ、変更なしで Ctrl/⌘+S しても書き込まない（v0.10.265）
+- ヘッダーの「ファイル」で既定ディレクトリ配下を一覧・編集・保存（`../` での脱出は拒否）。編集すると「未保存」を表示し、Ctrl/⌘+S で保存、未保存のまま別ファイルを開くときは確認する（v0.10.218）。保存ボタンは未保存の変更があるときだけ押せ、変更なしで Ctrl/⌘+S しても書き込まない（v0.10.265）。ツールバーの「◫ 分割」で会話（左）とファイル（右）の左右分割に切り替えられる（v0.10.409。広い画面のみ。ターミナルと同じ記憶）
 - テキストは編集可（50MBまで。NUL バイト入り・大きすぎるファイルはプレビュー表示）。動画・画像・音声は再生プレビュー＋ダウンロード可（v0.10.65）。50MB超の動画も範囲取得（206）でプレビュー・シークできる（v0.10.88）。親ディレクトリは自動作成
 - HTML は開くとプレビュー表示になる（v0.10.154）。プレビュー切替ボタンは HTML・Markdown・メディアのときだけ押せる（v0.10.303）。AI が生成した HTML をそのまま確認でき、相対 CSS・画像・JS も効く。ツールバーの「編集」でソース表示、プレビュー中は「↗ 別タブで開く」「⬇ ダウンロード」も使える。プレビューは sandbox で分離し、生成物から Baton の API を叩けない（配信時も `Content-Security-Policy: sandbox`）。API: `GET /preview/<絶対パス>`
 - チャットに表示されたファイルパスはクリックできる（v0.10.155）。`src/a.ts` のような相対パスはセッションのディレクトリ基準で解決し、`src/a.ts:12` の行番号は無視してファイルを開く。対象はインラインコードと本文中のパスで、URL・バージョン番号（`v0.10.154`）・分数・ホスト名（`example.com:8080`）は対象外。本文では `windows/unix` のような普通の言葉を拾わないよう、拡張子・末尾 `/`・隠しディレクトリ（`.github/...`）だけを対象にする（v0.10.158）

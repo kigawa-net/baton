@@ -9,7 +9,7 @@ class CopyIdTest(unittest.TestCase):
     def test_menu_button(self):
         # スクリプトやリンクに使うセッションIDをメニューからコピーできる。
         self.assertIn('id="copyid" class="secondary" disabled', SOURCE)
-        self.assertIn('"link", "copyid", "copyall"', SOURCE)
+        self.assertIn('"rename", "move", "archive", "copyid"', SOURCE)
         self.assertIn('$("copyid").onclick', SOURCE)
         self.assertIn("copyMessage(state.current.id, null);", SOURCE)
         self.assertIn('"ui:copy-id"', SOURCE)
