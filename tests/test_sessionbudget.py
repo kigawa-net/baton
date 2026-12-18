@@ -54,7 +54,8 @@ class SessionBudgetTest(unittest.TestCase):
 
     def test_wiring(self):
         self.assertIn("SESSION_PAGING_BUDGET = 15.0", SOURCE)
-        self.assertEqual(SOURCE.count("if time.time() - paging_started > SESSION_PAGING_BUDGET:"), 2)
+        # 頁送りは fetch_all_sessions にまとまっている（一覧と修復の共通経路）。
+        self.assertEqual(SOURCE.count("if time.time() - paging_started > SESSION_PAGING_BUDGET:"), 1)
 
 
 if __name__ == "__main__":

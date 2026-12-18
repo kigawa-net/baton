@@ -6561,6 +6561,31 @@ MESSAGE_PAGE_FLOOR = 100
 _MESSAGE_PAGE_LIMIT = {"value": MESSAGE_PAGE_MAX}
 
 
+def fetch_all_sessions(params):
+    """セッション一覧をカーソルで全件取る（頁数と合計時間に上限あり）。
+
+    50件で切ると古い履歴が見えないため、カーソルを辿って全件取る。
+    上流が遅いとき頁ごとに20秒ずつ積み上がる（35秒の開きの実測）ため、
+    合計の予算を超えたら partial で返す。一覧は次のポーリングで取り直すので印は不要。
+    """
+    data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
+    sessions = list((data or {}).get("data") or [])
+    cursor = (data.get("cursor") or {}).get("next")
+    paging_started = time.time()
+    for _ in range(SESSION_MAX_PAGES):
+        if not cursor:
+            break
+        if time.time() - paging_started > SESSION_PAGING_BUDGET:
+            break
+        params["cursor"] = cursor
+        data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
+        sessions.extend((data or {}).get("data") or [])
+        cursor = (data.get("cursor") or {}).get("next")
+    return sessions
+
+
+
+
 def message_page_max():
     """いま使ってよい 1 ページあたりの件数。"""
     return _MESSAGE_PAGE_LIMIT["value"]
@@ -28542,22 +28567,7 @@ class Handler(BaseHTTPRequestHandler):
         if archived in ("true", "false"):
             params["archived"] = archived
 
-        data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-        sessions = list((data or {}).get("data") or [])
-        # 50件で切ると古い履歴が見えないため、カーソルを辿って全件取る（上限あり）。
-        cursor = (data.get("cursor") or {}).get("next")
-        paging_started = time.time()
-        for _ in range(SESSION_MAX_PAGES):
-            if not cursor:
-                break
-            if time.time() - paging_started > SESSION_PAGING_BUDGET:
-                # 上流が遅いとき頁ごとに20秒ずつ積み上がる（35秒の開きの実測）。
-                # partial で返す。一覧は次のポーリングで取り直すので印は不要。
-                break
-            params["cursor"] = cursor
-            data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-            sessions.extend((data or {}).get("data") or [])
-            cursor = (data.get("cursor") or {}).get("next")
+        sessions = fetch_all_sessions(params)
         active = active_session_ids()
         now_ms = int(time.time() * 1000)
         with SCHED_LOCK:
@@ -28806,21 +28816,7 @@ class Handler(BaseHTTPRequestHandler):
                 dir_to_pid[directory] = pid
         params = {"limit": "50", "order": "desc",
                   "archived": "all" if include_archived else "false"}
-        first = oc_request(
-            "GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-        sessions = list((first or {}).get("data") or [])
-        cursor = (first.get("cursor") or {}).get("next")
-        paging_started = time.time()
-        for _ in range(SESSION_MAX_PAGES):
-            if not cursor:
-                break
-            if time.time() - paging_started > SESSION_PAGING_BUDGET:
-                break
-            params["cursor"] = cursor
-            chunk = oc_request(
-                "GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-            sessions.extend((chunk or {}).get("data") or [])
-            cursor = (chunk.get("cursor") or {}).get("next")
+        sessions = fetch_all_sessions(params)
         active = active_session_ids()
         repaired = []
         unrepairable = []
