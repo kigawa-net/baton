@@ -113,9 +113,9 @@ class MermaidTest(unittest.TestCase):
         """mermaid 本体が同梱され、/vendor/mermaid.js で配信される。"""
         self.assertIn('MERMAID_JS = r"""', SOURCE)
         self.assertIn('globalThis["mermaid"]', SOURCE)
-        self.assertIn('if path == "/vendor/mermaid.js":', SOURCE)
-        self.assertIn('send_vendor(MERMAID_JS, "application/javascript; charset=utf-8")',
+        self.assertIn('"/vendor/mermaid.js": (MERMAID_JS, "application/javascript; charset=utf-8"),',
                       SOURCE)
+        self.assertIn('send_vendor(*vendor)', SOURCE)
         self.assertIn('loadScriptOnce("/vendor/mermaid.js")', SOURCE)
         self.assertIn('codeBlockLanguage(code) === "mermaid"', SOURCE)
 

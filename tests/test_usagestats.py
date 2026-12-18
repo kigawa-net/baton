@@ -72,7 +72,8 @@ console.log("format OK");
 
 class UsageStatsWiringTest(unittest.TestCase):
     def test_endpoints_and_elements(self):
-        for marker in ('path == "/stats"', 'path == "/usage/limits"',
+        # ルートは GET_ROUTES の表で持つ（キーの一致で配線を確認する）。
+        for marker in ('"/stats": lambda', '"/usage/limits": _get_usage_limits,',
                        'id="usage-badge"', 'id="cfg-ostats"'):
             self.assertIn(marker, SOURCE)
         self.assertIn("def opencode_stats", SOURCE)

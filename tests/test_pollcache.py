@@ -155,7 +155,10 @@ class PollCacheWiringTest(unittest.TestCase):
 
     def test_inbox_endpoint_stays_live(self):
         # 送信待ちの開封（/inbox）は取消し直後に古い一覧を見ないよう素のまま。
-        self.assertIn("self.send_payload(200, session_inbox(parts[1]))", SOURCE)
+        # （表示経路とは別に、GET のルートでは cached でない方を使う）
+        self.assertIn('view = session_model if parts[2] == "model" else session_inbox',
+                      SOURCE)
+        self.assertNotIn("session_inbox_cached(parts[1])", SOURCE)
 
 
 if __name__ == "__main__":

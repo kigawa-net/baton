@@ -211,7 +211,7 @@ class SecretRequestTest(unittest.TestCase):
         self.assertEqual(reqs["B"]["directory"], "")
 
     def test_routes_wired(self):
-        self.assertIn('if path == "/secret-requests":', SOURCE)
+        self.assertIn('"/secret-requests": lambda', SOURCE)
         self.assertIn("list_secret_requests(", SOURCE)
         self.assertIn("create_secret_request(body or {})", SOURCE)
         self.assertIn('parts[2] == "approve"', SOURCE)
@@ -253,7 +253,7 @@ class SecretRequestTest(unittest.TestCase):
 
 class SecretsRouteTest(unittest.TestCase):
     def test_routes_wired(self):
-        self.assertIn('if path == "/secrets":', SOURCE)
+        self.assertIn('"/secrets": _get_secrets,', SOURCE)
         self.assertIn("list_secrets(", SOURCE)
         self.assertIn("create_secret(body or {})", SOURCE)
         self.assertIn("update_secret(parts[1], self.read_body() or {})", SOURCE)

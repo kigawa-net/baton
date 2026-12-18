@@ -26226,6 +26226,333 @@ SLOW_REQUEST_SECONDS = 1.0
 QUESTION_LOOKUP_TAIL = 50
 
 
+# ------------------------------------------------------------- ルート表
+# do_GET / do_POST などの if/elif の並びを辞書に置き換えたもの。
+# 各値は (self, ...) を受け取る関数で、長い処理は個別の関数に抜いている。
+# 検索は一致した時点で終わりなので、if/elif の当時の並びと同一の結果になる。
+
+def _get_models(self, query):
+    all_models = (query.get("all") or [""])[0] in ("1", "true", "yes")
+    self.send_payload(200, list_models_resilient(all_models=all_models))
+
+
+def _get_history(self, query):
+    sid = (query.get("sessionID") or [""])[0]
+    self.send_payload(200, {"history": history_get(sid)})
+
+
+def _get_usage_limits(self, query):
+    limits = opencode_usage_limits()
+    note_usage_limits(limits)
+    self.send_payload(200, {"limits": limits})
+
+
+def _get_messages(self, query):
+    # セッションを開いて読む（wake=1）のは利用者の操作。停止中の pod なら起こす。
+    # 回答待ちの裏検査などは wake を付けないので、勝手に起こさない。
+    wake_context((query.get("wake") or [""])[0] in ("1", "true", "yes"))
+    payload, pack = self.messages_view(query, packed=True)
+    if pack is None:
+        # 保存した会話を返している（停止中）ときは作り直しの対象外。
+        self.send_payload(200, payload)
+    else:
+        # no-cache にして ETag を効かせる。会話が変わっていなければ
+        # If-None-Match で 304 になり、ポーリング中の転送をほぼゼロにする
+        # （no-store だとブラウザが保持しないため、毎回まるごと送る）。
+        self.send_static(pack, "application/json; charset=utf-8", "no-cache")
+
+
+def _get_attachment(self, query):
+    raw, mime, name = attachment_content(
+        (query.get("sessionID") or [""])[0],
+        (query.get("messageID") or [""])[0],
+        (query.get("index") or ["0"])[0])
+    if (not mime or mime == "application/octet-stream"):
+        guessed, _ = mimetypes.guess_type(name or "")
+        if guessed:
+            mime = guessed
+    download = bool((query.get("download") or [""])[0])
+    try:
+        asked = parse_range(self.headers.get("Range"), len(raw))
+    except RelayError:
+        self.send_file_range_error(len(raw))
+        return
+    if asked is None:
+        self.send_file_bytes(raw, mime, name, len(raw), download=download)
+    else:
+        start, end = asked
+        if end - start + 1 > RANGE_MAX_BYTES:
+            end = start + RANGE_MAX_BYTES - 1
+        self.send_file_bytes(raw[start:end + 1], mime, name, len(raw),
+                             content_range=(start, end), download=download)
+
+
+def _get_locate(self, query):
+    rel = (query.get("path") or [""])[0]
+    session = (query.get("dir") or [""])[0]
+    self.send_payload(200, locate_path(session, rel, self.server.directory))
+
+
+def _get_files(self, query):
+    rel = (query.get("path") or [""])[0]
+    root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
+    result = list_files(root, rel)
+    result["root"] = root
+    self.send_payload(200, result)
+
+
+def _get_file(self, query):
+    rel = (query.get("path") or [""])[0]
+    root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
+    result = read_text_file(root, rel)
+    result["root"] = root
+    self.send_payload(200, result)
+
+
+def _get_raw(self, query):
+    rel = (query.get("path") or [""])[0]
+    root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
+    download = bool((query.get("download") or [""])[0])
+    # Range 指定時は必要な部分だけを読み、50MB 上限を超える
+    # ファイルのプレビュー・シークにも対応する。
+    asked = None
+    if self.headers.get("Range"):
+        target, _ = resolve_subpath(root, rel)
+        if not target.is_file():
+            raise RelayError("ファイルではありません。", 400)
+        try:
+            total = target.stat().st_size
+        except OSError as error:
+            raise RelayError(f"読み込めません: {error}", 500)
+        try:
+            asked = parse_range(self.headers.get("Range"), total)
+        except RelayError:
+            self.send_file_range_error(total)
+            return
+    if asked is None:
+        raw, mime, name = read_raw_file(root, rel)
+        self.send_file_bytes(raw, mime, name, len(raw), download=download)
+        return
+    start, end = asked
+    if end - start + 1 > RANGE_MAX_BYTES:
+        end = start + RANGE_MAX_BYTES - 1
+    data, total, mime, name = read_raw_slice(root, rel, start, end)
+    self.send_file_bytes(data, mime, name, total,
+                         content_range=(start, end), download=download)
+
+
+def _get_pods(self, query):
+    self.send_payload(200, pods_list(refresh=bool(
+        (query.get("refresh") or [""])[0] in ("1", "true", "yes"))))
+
+
+def _get_secrets(self, query):
+    self.send_payload(200, list_secrets((query.get("backend") or [""])[0] or None))
+
+
+def _get_secret_requests(self, query):
+    self.send_payload(200, list_secret_requests(
+        (query.get("backend") or [""])[0] or None))
+
+
+GET_ROUTES = {
+    "/shortcuts": lambda self, q: self.send_payload(200, {"shortcuts": load_shortcuts()}),
+    "/send-queue": lambda self, q: self.send_payload(200, list_send_queue()),
+    "/sessions": lambda self, q: self.send_payload(200, self.list_sessions(q)),
+    "/models": _get_models,
+    "/models/config": lambda self, q: self.send_payload(200, {"config": load_models_file()}),
+    "/git": lambda self, q: self.send_payload(200, git_status()),
+    "/accounts": lambda self, q: self.send_payload(200, list_accounts()),
+    "/mcp": lambda self, q: self.send_payload(200, list_mcp()),
+    "/projects": lambda self, q: self.send_payload(200, self.list_projects_route()),
+    "/history": _get_history,
+    "/usage": lambda self, q: self.send_payload(200, {"usage": usage_stats()}),
+    "/usage/limits": _get_usage_limits,
+    "/stats": lambda self, q: self.send_payload(200, {"stats": opencode_stats()}),
+    "/messages": _get_messages,
+    "/peek": lambda self, q: self.send_payload(200, session_peek((q.get("sessionID") or [""])[0])),
+    "/attachment": _get_attachment,
+    "/locate": _get_locate,
+    "/files": _get_files,
+    "/file": _get_file,
+    "/raw": _get_raw,
+    "/schedules": lambda self, q: self.send_payload(200, self.list_schedules_route()),
+    "/config": lambda self, q: self.send_payload(200, self.get_config_route()),
+    "/backends": lambda self, q: self.send_payload(200, backends_status()),
+    "/pods": _get_pods,
+    "/secrets": _get_secrets,
+    "/secret-requests": _get_secret_requests,
+}
+
+# GET の /vendor/*。中身は定数で、送り方だけ共通なので表で持つ。
+VENDOR_ROUTES = {
+    "/vendor/xterm.js": (XTERM_JS, "application/javascript; charset=utf-8"),
+    "/vendor/xterm.css": (XTERM_CSS, "text/css; charset=utf-8"),
+    "/vendor/fit.js": (FIT_JS, "application/javascript; charset=utf-8"),
+    "/vendor/mermaid.js": (MERMAID_JS, "application/javascript; charset=utf-8"),
+}
+
+
+def _post_history(self, body):
+    texts = body.get("entries") if isinstance(body.get("entries"), list) else body.get("text")
+    self.send_payload(200, {"history": history_append(body.get("sessionID"), texts)})
+
+
+def _post_usage(self, body):
+    if isinstance((body or {}).get("events"), list):
+        total = usage_record_batch((body or {}).get("events"))
+    else:
+        total = usage_record((body or {}).get("key"), (body or {}).get("t"))
+    self.send_payload(200, {"ok": True, "total": total})
+
+
+def _post_file(self, body):
+    root = validate_directory((body or {}).get("dir")) or self.server.directory
+    result = write_text_file(root, body.get("path"), body.get("text"))
+    result["root"] = root
+    self.send_payload(200, result)
+
+
+def _post_file_move(self, body):
+    root = validate_directory((body or {}).get("dir")) or self.server.directory
+    result = move_path(root, (body or {}).get("from"), (body or {}).get("to"))
+    result["root"] = root
+    self.send_payload(200, result)
+
+
+def _post_file_mkdir(self, body):
+    root = validate_directory((body or {}).get("dir")) or self.server.directory
+    result = make_dirs(root, (body or {}).get("path"))
+    result["root"] = root
+    self.send_payload(200, result)
+
+
+def _post_exec(self, body):
+    directory = (body or {}).get("directory") or (body or {}).get("dir")
+    self.send_payload(200, run_command(
+        directory or self.server.directory, (body or {}).get("command")))
+
+
+def _post_backends(self, body):
+    payload = create_backend_entry(body or {})
+    self.send_payload(200, {"ok": True, "backends": payload,
+                            "status": backends_status()})
+
+
+def _post_backend_assign(self, body):
+    payload = assign_directory_backend((body or {}).get("directory"),
+                                       (body or {}).get("backend"))
+    self.send_payload(200, {"ok": True, "backends": payload,
+                            "status": backends_status()})
+
+
+def _post_pods(self, body):
+    self.send_payload(200, {"ok": True,
+                            "pod": pod_create(
+                                (body or {}).get("name"),
+                                from_short=(body or {}).get("from"),
+                                image=(body or {}).get("image"),
+                                start=bool((body or {}).get("start", True)),
+                                node_port=(body or {}).get("nodePort"),
+                                wait_ready_s=int((body or {}).get("waitReadyS", 120) or 0),
+                                wait_password_s=int((body or {}).get("waitPasswordS", 120) or 0)),
+                            "pods": pods_list(refresh=True)})
+
+
+def _post_update_check(self, body):
+    restart = True
+    if isinstance(body, dict) and "restart" in body:
+        restart = bool(body["restart"])
+    res = run_update_check(reason="manual")
+    print(f"baton manual update: {res.get('result')}", file=sys.stderr)
+    if res.get("updated") and restart:
+        res["restarting"] = True
+        graceful_restart(2)
+    self.send_payload(200, res)
+
+
+def _post_limits_clear(self, body):
+    body = body or {}
+    self.send_payload(200, clear_limits(body.get("providerID") or "",
+                                        body.get("id") or ""))
+
+
+def _post_restart(self, body):
+    graceful_restart(2)
+    self.send_payload(200, {"ok": True, "restarting": True})
+
+
+POST_ROUTES = {
+    "/prompt": lambda self, body: self.send_payload(200, self.prompt(body, queue_on_unavailable=True)),
+    "/send-queue/cancel": lambda self, body: self.send_payload(200, cancel_send_queue(body.get("id"))),
+    "/question/answer": lambda self, body: self.send_payload(200, self.answer_question_route(b or {})),
+    "/sessions": lambda self, body: self.send_payload(200, self.create_session_route(body)),
+    "/sessions/repair": lambda self, body: self.send_payload(200, self.repair_orphan_sessions(body or {})),
+    "/schedules": lambda self, body: self.send_payload(200, self.create_schedule(body)),
+    "/projects/order": lambda self, body: self.send_payload(200, self.set_project_order(body)),
+    "/history": _post_history,
+    "/usage": _post_usage,
+    "/file": _post_file,
+    "/file/move": _post_file_move,
+    "/file/mkdir": _post_file_mkdir,
+    "/exec": _post_exec,
+    "/accounts": lambda self, body: self.send_payload(200, create_account(body)),
+    "/mcp": lambda self, body: self.send_payload(200, create_mcp(body or {})),
+    "/git/project": lambda self, body: self.send_payload(200, upsert_git_project(body or {})),
+    "/backends": _post_backends,
+    "/backends/assign": _post_backend_assign,
+    "/pods": _post_pods,
+    "/secrets": lambda self, body: self.send_payload(200, create_secret(body or {})),
+    "/secret-requests": lambda self, body: self.send_payload(200, create_secret_request(body or {})),
+    "/limits/clear": _post_limits_clear,
+    "/update/check": _post_update_check,
+    "/restart": _post_restart,
+}
+
+
+def _patch_backends(self):
+    body = self.read_body() or {}
+    if "default" in body:
+        payload = set_default_backend(str(body.get("default") or ""))
+    else:
+        raise RelayError("default を指定してください。", 400)
+    self.send_payload(200, {"ok": True, "backends": payload,
+                            "status": backends_status()})
+
+
+PATCH_ROUTES = {
+    "/config": lambda self: self.send_payload(200, self.update_config(self.read_body())),
+    "/git": lambda self: self.send_payload(200, update_git_global(self.read_body())),
+    "/models/config": lambda self: self.send_payload(200, update_models_config(self.read_body())),
+    "/backends": _patch_backends,
+}
+
+
+def _delete_file(self, query):
+    root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
+    result = delete_path(root, (query.get("path") or [""])[0])
+    result["root"] = root
+    self.send_payload(200, result)
+
+
+def _delete_usage(self, query):
+    with USAGE_LOCK:
+        save_usage_log([])
+    self.send_payload(200, {"ok": True, "total": 0})
+
+
+def _delete_git_project(self, query):
+    self.send_payload(200, delete_git_project(
+        (query.get("directory") or [""])[0]))
+
+
+DELETE_ROUTES = {
+    "/file": _delete_file,
+    "/usage": _delete_usage,
+    "/git/project": _delete_git_project,
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"baton/{VERSION}"
 
@@ -26671,6 +26998,8 @@ class Handler(BaseHTTPRequestHandler):
                     "update": update_status(),
                 })
                 return
+            # ここより下の manifest / icon / sw.js は認証チェックの前に置く
+            # （インストール時に必須。tests/test_pwa.py も並びを見ている）。
             if path == "/favicon.ico":
                 self.send_static_bytes(pwa_icon_png(192), "image/png")
                 return
@@ -26690,207 +27019,24 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/apple-touch-icon.png":
                 self.send_static_bytes(pwa_icon_png(180), "image/png")
                 return
-            if path == "/vendor/xterm.js":
-                self.send_vendor(XTERM_JS, "application/javascript; charset=utf-8")
-                return
-            if path == "/vendor/xterm.css":
-                self.send_vendor(XTERM_CSS, "text/css; charset=utf-8")
-                return
-            if path == "/vendor/fit.js":
-                self.send_vendor(FIT_JS, "application/javascript; charset=utf-8")
-                return
-            if path == "/vendor/mermaid.js":
-                self.send_vendor(MERMAID_JS, "application/javascript; charset=utf-8")
+            vendor = VENDOR_ROUTES.get(path)
+            if vendor is not None:
+                self.send_vendor(*vendor)
                 return
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
                 return
             if path == "/preview" or path.startswith("/preview/"):
-                # ファイル閲覧のプレビュー。URL パスがそのまま実パスになるため、
-                # HTML 内の相対 CSS・画像・JS も自然に解決する。
-                rel = preview_rel(parsed.path)
-                raw, mime, name = read_raw_file(self.server.directory, rel)
-                if mime.startswith("text/html") and (query.get("inject") or [""])[0] == "1":
-                    raw = inject_preview_links(raw)
-                self.send_file_bytes(raw, mime, name, len(raw))
-                return
-
-            if path == "/shortcuts":
-                self.send_payload(200, {"shortcuts": load_shortcuts()})
-                return
-            if path == "/send-queue":
-                self.send_payload(200, list_send_queue())
-                return
-            if path == "/sessions":
-                self.send_payload(200, self.list_sessions(query))
-                return
-            if path == "/models":
-                all_models = (query.get("all") or [""])[0] in ("1", "true", "yes")
-                self.send_payload(200, list_models_resilient(all_models=all_models))
-                return
-            if path == "/models/config":
-                self.send_payload(200, {"config": load_models_file()})
-                return
-            if path == "/git":
-                self.send_payload(200, git_status())
-                return
-            if path == "/accounts":
-                self.send_payload(200, list_accounts())
-                return
-            if path == "/mcp":
-                self.send_payload(200, list_mcp())
-                return
-            if path == "/projects":
-                self.send_payload(200, self.list_projects_route())
-                return
-            if path == "/history":
-                sid = (query.get("sessionID") or [""])[0]
-                self.send_payload(200, {"history": history_get(sid)})
-                return
-            if path == "/usage":
-                self.send_payload(200, {"usage": usage_stats()})
-                return
-            if path == "/usage/limits":
-                limits = opencode_usage_limits()
-                note_usage_limits(limits)
-                self.send_payload(200, {"limits": limits})
-                return
-            if path == "/stats":
-                self.send_payload(200, {"stats": opencode_stats()})
-                return
-            if path == "/messages":
-                # セッションを開いて読む（wake=1）のは利用者の操作。停止中の pod なら起こす。
-                # 回答待ちの裏検査などは wake を付けないので、勝手に起こさない。
-                wake_context((query.get("wake") or [""])[0] in ("1", "true", "yes"))
-                payload, pack = self.messages_view(query, packed=True)
-                if pack is None:
-                    # 保存した会話を返している（停止中）ときは作り直しの対象外。
-                    self.send_payload(200, payload)
-                else:
-                    # no-cache にして ETag を効かせる。会話が変わっていなければ
-                    # If-None-Match で 304 になり、ポーリング中の転送をほぼゼロにする
-                    # （no-store だとブラウザが保持しないため、毎回まるごと送る）。
-                    self.send_static(pack, "application/json; charset=utf-8", "no-cache")
-                return
-            if path == "/peek":
-                self.send_payload(200, session_peek((query.get("sessionID") or [""])[0]))
-                return
-            if path == "/attachment":
-                raw, mime, name = attachment_content(
-                    (query.get("sessionID") or [""])[0],
-                    (query.get("messageID") or [""])[0],
-                    (query.get("index") or ["0"])[0])
-                if (not mime or mime == "application/octet-stream"):
-                    guessed, _ = mimetypes.guess_type(name or "")
-                    if guessed:
-                        mime = guessed
-                download = bool((query.get("download") or [""])[0])
-                try:
-                    asked = parse_range(self.headers.get("Range"), len(raw))
-                except RelayError:
-                    self.send_file_range_error(len(raw))
-                    return
-                if asked is None:
-                    self.send_file_bytes(raw, mime, name, len(raw), download=download)
-                else:
-                    start, end = asked
-                    if end - start + 1 > RANGE_MAX_BYTES:
-                        end = start + RANGE_MAX_BYTES - 1
-                    self.send_file_bytes(raw[start:end + 1], mime, name, len(raw),
-                                         content_range=(start, end), download=download)
-                return
-            if path == "/locate":
-                rel = (query.get("path") or [""])[0]
-                session = (query.get("dir") or [""])[0]
-                self.send_payload(200, locate_path(session, rel, self.server.directory))
-                return
-            if path == "/files":
-                rel = (query.get("path") or [""])[0]
-                root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
-                result = list_files(root, rel)
-                result["root"] = root
-                self.send_payload(200, result)
-                return
-            if path == "/file" and self.command == "GET":
-                rel = (query.get("path") or [""])[0]
-                root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
-                result = read_text_file(root, rel)
-                result["root"] = root
-                self.send_payload(200, result)
-                return
-            if path == "/raw":
-                rel = (query.get("path") or [""])[0]
-                root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
-                download = bool((query.get("download") or [""])[0])
-                # Range 指定時は必要な部分だけを読み、50MB 上限を超える
-                # ファイルのプレビュー・シークにも対応する。
-                asked = None
-                if self.headers.get("Range"):
-                    target, _ = resolve_subpath(root, rel)
-                    if not target.is_file():
-                        raise RelayError("ファイルではありません。", 400)
-                    try:
-                        total = target.stat().st_size
-                    except OSError as error:
-                        raise RelayError(f"読み込めません: {error}", 500)
-                    try:
-                        asked = parse_range(self.headers.get("Range"), total)
-                    except RelayError:
-                        self.send_file_range_error(total)
-                        return
-                if asked is None:
-                    raw, mime, name = read_raw_file(root, rel)
-                    self.send_file_bytes(raw, mime, name, len(raw), download=download)
-                    return
-                start, end = asked
-                if end - start + 1 > RANGE_MAX_BYTES:
-                    end = start + RANGE_MAX_BYTES - 1
-                data, total, mime, name = read_raw_slice(root, rel, start, end)
-                self.send_file_bytes(data, mime, name, total,
-                                     content_range=(start, end), download=download)
+                self.preview_route(parsed.path, query)
                 return
             if path == "/terminal/ws":
                 self.terminal_ws_route(parsed.query)
                 return
-            if path == "/schedules":
-                self.send_payload(200, self.list_schedules_route())
+            handler = GET_ROUTES.get(path)
+            if handler is not None:
+                handler(self, query)
                 return
-            if path == "/config":
-                self.send_payload(200, self.get_config_route())
-                return
-            if path == "/backends":
-                self.send_payload(200, backends_status())
-                return
-            if path == "/pods":
-                self.send_payload(200, pods_list(refresh=bool(
-                    (query.get("refresh") or [""])[0] in ("1", "true", "yes"))))
-                return
-            if path == "/secrets":
-                self.send_payload(200, list_secrets(
-                    (query.get("backend") or [""])[0] or None))
-                return
-            if path == "/secret-requests":
-                self.send_payload(200, list_secret_requests(
-                    (query.get("backend") or [""])[0] or None))
-                return
-            parts = path.strip("/").split("/")
-            if len(parts) == 2 and parts[0] == "secrets":
-                self.send_payload(200, get_secret(
-                    (query.get("backend") or [""])[0] or None, parts[1]))
-                return
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                wake_context(True)
-                self.send_payload(200, session_model(parts[1]))
-                return
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "inbox":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                wake_context(True)
-                self.send_payload(200, session_inbox(parts[1]))
+            if self.get_param_route(path, query):
                 return
             self.send_payload(404, {"error": f"not found: {path}"})
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
@@ -26905,196 +27051,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_unauthorized()
                 return
             if path == "/upload":
-                ctype = self.headers.get("Content-Type") or ""
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                except ValueError:
-                    raise RelayError("Content-Length が不正です。", 400)
-                if length > UPLOAD_MAX_BYTES + 65536:
-                    raise RelayError("大きすぎます（50MBまで）。", 413)
-                raw = self.rfile.read(length) if length else b""
-                files = parse_multipart(raw, ctype)
-                self.send_payload(200, {"files": save_uploads(files)})
+                self.upload_route()
                 return
             body = self.read_body()
             # 発言・セッション作成・停止・複製など、利用者の操作は停止中の pod を起こす。
             wake_context(_wake_for_post(path))
-            if path == "/prompt":
-                self.send_payload(200, self.prompt(body, queue_on_unavailable=True))
+            handler = POST_ROUTES.get(path)
+            if handler is not None:
+                handler(self, body)
                 return
-            if path == "/send-queue/cancel":
-                self.send_payload(200, cancel_send_queue(body.get("id")))
-                return
-            if path == "/question/answer":
-                self.send_payload(200, self.answer_question_route(body or {}))
-                return
-            if path == "/sessions":
-                self.send_payload(200, self.create_session_route(body))
-                return
-            if path == "/sessions/repair":
-                self.send_payload(200, self.repair_orphan_sessions(body or {}))
-                return
-            if path == "/schedules":
-                self.send_payload(200, self.create_schedule(body))
-                return
-            if path == "/projects/order":
-                self.send_payload(200, self.set_project_order(body))
-                return
-            if path == "/history":
-                texts = body.get("entries") if isinstance(body.get("entries"), list) else body.get("text")
-                self.send_payload(200, {"history": history_append(body.get("sessionID"), texts)})
-                return
-            if path == "/usage":
-                if isinstance((body or {}).get("events"), list):
-                    total = usage_record_batch((body or {}).get("events"))
-                else:
-                    total = usage_record((body or {}).get("key"), (body or {}).get("t"))
-                self.send_payload(200, {"ok": True, "total": total})
-                return
-            if path == "/file":
-                root = validate_directory((body or {}).get("dir")) or self.server.directory
-                result = write_text_file(
-                    root, body.get("path"), body.get("text"))
-                result["root"] = root
-                self.send_payload(200, result)
-                return
-            if path == "/file/move":
-                root = validate_directory((body or {}).get("dir")) or self.server.directory
-                result = move_path(root, (body or {}).get("from"), (body or {}).get("to"))
-                result["root"] = root
-                self.send_payload(200, result)
-                return
-            if path == "/file/mkdir":
-                root = validate_directory((body or {}).get("dir")) or self.server.directory
-                result = make_dirs(root, (body or {}).get("path"))
-                result["root"] = root
-                self.send_payload(200, result)
-                return
-            if path == "/exec":
-                directory = (body or {}).get("directory") or (body or {}).get("dir")
-                self.send_payload(200, run_command(
-                    directory or self.server.directory, (body or {}).get("command")))
-                return
-            parts = path.strip("/").split("/")
-            if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
-                self.send_payload(200, self.run_schedule(parts[1]))
-                return
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "interrupt":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                self.send_payload(200, self.interrupt_session(parts[1]))
-                return
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "fork":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                self.send_payload(200, self.fork_session(parts[1], (body or {}).get("before")))
-                return
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "model":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                self.send_payload(200, self.switch_session_model(parts[1], body or {}))
-                return
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "move":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                self.send_payload(200, self.move_session(parts[1], (body or {}).get("directory")))
-                return
-            if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "inbox" and parts[3] == "resend":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                self.send_payload(200, self.resend_inbox_item(
-                    parts[1], (body or {}).get("itemID"), (body or {}).get("delivery")))
-                return
-            if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "revert" and parts[3] in ("stage", "commit"):
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                if parts[3] == "stage":
-                    self.send_payload(200, self.revert_stage(parts[1], (body or {}).get("messageID")))
-                else:
-                    self.send_payload(200, self.revert_commit(parts[1]))
-                return
-            if path == "/accounts":
-                self.send_payload(200, create_account(body))
-                return
-            if path == "/mcp":
-                self.send_payload(200, create_mcp(body or {}))
-                return
-            if path == "/git/project":
-                self.send_payload(200, upsert_git_project(body or {}))
-                return
-            if path == "/backends":
-                payload = create_backend_entry(body or {})
-                self.send_payload(200, {"ok": True, "backends": payload,
-                                        "status": backends_status()})
-                return
-            if path == "/backends/assign":
-                payload = assign_directory_backend((body or {}).get("directory"),
-                                                   (body or {}).get("backend"))
-                self.send_payload(200, {"ok": True, "backends": payload,
-                                        "status": backends_status()})
-                return
-            if path == "/pods":
-                self.send_payload(200, {"ok": True,
-                                        "pod": pod_create(
-                                            (body or {}).get("name"),
-                                            from_short=(body or {}).get("from"),
-                                            image=(body or {}).get("image"),
-                                            start=bool((body or {}).get("start", True)),
-                                            node_port=(body or {}).get("nodePort"),
-                                            wait_ready_s=int((body or {}).get("waitReadyS", 120) or 0),
-                                            wait_password_s=int((body or {}).get("waitPasswordS", 120) or 0)),
-                                        "pods": pods_list(refresh=True)})
-                return
-            if path == "/secrets":
-                self.send_payload(200, create_secret(body or {}))
-                return
-            if path == "/secret-requests":
-                self.send_payload(200, create_secret_request(body or {}))
-                return
-            parts = path.strip("/").split("/")
-            if len(parts) == 3 and parts[0] == "secret-requests" and parts[2] == "approve":
-                self.send_payload(200, approve_secret_request(parts[1], body or {}))
-                return
-            if len(parts) == 3 and parts[0] == "pods" and parts[2] in ("start", "stop"):
-                self.send_payload(200, {"ok": True,
-                                        "pod": pod_set_running(parts[1],
-                                                               parts[2] == "start"),
-                                        "pods": pods_list(refresh=True)})
-                return
-            if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "activate":
-                self.send_payload(200, activate_account(parts[1]))
-                return
-            if len(parts) == 3 and parts[0] == "mcp" and parts[2] in ("connect", "disconnect"):
-                self.send_payload(200, mcp_connect(parts[1], parts[2] == "connect"))
-                return
-            if path == "/limits/clear":
-                body = body or {}
-                self.send_payload(200, clear_limits(body.get("providerID") or "",
-                                                    body.get("id") or ""))
-                return
-            if path == "/update/check":
-                restart = True
-                if isinstance(body, dict) and "restart" in body:
-                    restart = bool(body["restart"])
-                res = run_update_check(reason="manual")
-                print(f"baton manual update: {res.get('result')}", file=sys.stderr)
-                if res.get("updated") and restart:
-                    res["restarting"] = True
-                    graceful_restart(2)
-                self.send_payload(200, res)
-                return
-            if path == "/restart":
-                graceful_restart(2)
-                self.send_payload(200, {"ok": True, "restarting": True})
+            if self.post_param_route(path, body):
                 return
             self.send_payload(404, {"error": f"not found: {path}"})
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
 
     def do_PATCH(self):
@@ -27105,37 +27074,13 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
                 return
-            if path == "/config":
-                self.send_payload(200, self.update_config(self.read_body()))
+            handler = PATCH_ROUTES.get(path)
+            if handler is not None:
+                handler(self)
                 return
-            if path == "/git":
-                self.send_payload(200, update_git_global(self.read_body()))
+            if self.patch_param_route(path):
                 return
-            if path == "/models/config":
-                self.send_payload(200, update_models_config(self.read_body()))
-                return
-            if path == "/backends":
-                body = self.read_body() or {}
-                if "default" in body:
-                    payload = set_default_backend(str(body.get("default") or ""))
-                else:
-                    raise RelayError("default を指定してください。", 400)
-                self.send_payload(200, {"ok": True, "backends": payload,
-                                        "status": backends_status()})
-                return
-            parts = path.strip("/").split("/")
-            if len(parts) == 2 and parts[0] == "mcp":
-                self.send_payload(200, update_mcp(parts[1], self.read_body() or {}))
-                return
-            if len(parts) == 2 and parts[0] == "secrets":
-                self.send_payload(200, update_secret(parts[1], self.read_body() or {}))
-                return
-            if len(parts) == 2 and parts[0] == "backends":
-                payload = update_backend_entry(parts[1], self.read_body() or {})
-                self.send_payload(200, {"ok": True, "backends": payload,
-                                        "status": backends_status()})
-                return
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
             return
         wake_context(True)
@@ -27150,66 +27095,176 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
                 return
-            if path == "/file":
-                root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
-                result = delete_path(root, (query.get("path") or [""])[0])
-                result["root"] = root
-                self.send_payload(200, result)
+            handler = DELETE_ROUTES.get(path)
+            if handler is not None:
+                handler(self, query)
                 return
-            if path == "/usage":
-                with USAGE_LOCK:
-                    save_usage_log([])
-                self.send_payload(200, {"ok": True, "total": 0})
-                return
-            parts = path.strip("/").split("/")
-            if len(parts) == 2 and parts[0] == "git" and parts[1] == "project":
-                self.send_payload(200, delete_git_project(
-                    (query.get("directory") or [""])[0]))
-                return
-            if len(parts) == 2 and parts[0] == "accounts":
-                self.send_payload(200, delete_account(parts[1]))
-                return
-            if len(parts) == 2 and parts[0] == "mcp":
-                self.send_payload(200, delete_mcp(parts[1]))
-                return
-            if len(parts) == 2 and parts[0] == "secrets":
-                self.send_payload(200, delete_secret(
-                    parts[1], (query.get("backend") or [""])[0] or None))
-                return
-            if len(parts) == 2 and parts[0] == "secret-requests":
-                self.send_payload(200, delete_secret_request(
-                    parts[1], (query.get("backend") or [""])[0] or None))
-                return
-            if len(parts) == 2 and parts[0] == "backends":
-                payload = delete_backend_entry(parts[1])
-                self.send_payload(200, {"ok": True, "backends": payload,
-                                        "status": backends_status()})
-                return
-            if len(parts) == 2 and parts[0] == "pods":
-                keep = (query.get("keepPvc") or ["1"])[0] not in ("0", "false", "no")
-                unreg = (query.get("keepBackend") or ["0"])[0] not in ("1", "true", "yes")
-                self.send_payload(200, {"ok": True,
-                                        "pod": pod_delete(parts[1], keep_pvc=keep,
-                                                          unregister=unreg),
-                                        "pods": pods_list(refresh=True)})
-                return
-            if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "inbox":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                self.send_payload(200, delete_inbox_item(parts[1], parts[3]))
-                return
-            if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "revert":
-                if not SESSION_RE.match(parts[1]):
-                    self.send_payload(404, {"error": f"not found: {path}"})
-                    return
-                self.send_payload(200, self.revert_clear(parts[1]))
+            if self.delete_param_route(path, query):
                 return
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
             return
         wake_context(True)
         self.mutate_session("DELETE")
+
+    # ----------------------------------------------------- 個別パスのルート
+
+    def upload_route(self):
+        ctype = self.headers.get("Content-Type") or ""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise RelayError("Content-Length が不正です。", 400)
+        if length > UPLOAD_MAX_BYTES + 65536:
+            raise RelayError("大きすぎます（50MBまで）。", 413)
+        raw = self.rfile.read(length) if length else b""
+        files = parse_multipart(raw, ctype)
+        self.send_payload(200, {"files": save_uploads(files)})
+
+    def preview_route(self, raw_path, query):
+        # ファイル閲覧のプレビュー。URL パスがそのまま実パスになるため、
+        # HTML 内の相対 CSS・画像・JS も自然に解決する。
+        rel = preview_rel(raw_path)
+        raw, mime, name = read_raw_file(self.server.directory, rel)
+        if mime.startswith("text/html") and (query.get("inject") or [""])[0] == "1":
+            raw = inject_preview_links(raw)
+        self.send_file_bytes(raw, mime, name, len(raw))
+
+    def _session_id_of(self, parts, path):
+        # parts[1] がセッションIDの形のときだけ返す。違えば 404 を送って None。
+        if not SESSION_RE.match(parts[1]):
+            self.send_payload(404, {"error": f"not found: {path}"})
+            return None
+        return parts[1]
+
+    def get_param_route(self, path, query):
+        # GET の /a/<id> 形式。処理したら True。
+        parts = path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "secrets":
+            self.send_payload(200, get_secret(
+                (query.get("backend") or [""])[0] or None, parts[1]))
+            return True
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] in ("model", "inbox"):
+            if self._session_id_of(parts, path) is None:
+                return True
+            wake_context(True)
+            view = session_model if parts[2] == "model" else session_inbox
+            self.send_payload(200, view(parts[1]))
+            return True
+        return False
+
+    def post_param_route(self, path, body):
+        # POST の /a/<id>/<操作> 形式。処理したら True。
+        parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
+            self.send_payload(200, self.run_schedule(parts[1]))
+            return True
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] in (
+                "interrupt", "fork", "model", "move"):
+            sid = self._session_id_of(parts, path)
+            if sid is None:
+                return True
+            if parts[2] == "interrupt":
+                self.send_payload(200, self.interrupt_session(sid))
+            elif parts[2] == "fork":
+                self.send_payload(200, self.fork_session(sid, (body or {}).get("before")))
+            elif parts[2] == "model":
+                self.send_payload(200, self.switch_session_model(sid, body or {}))
+            else:
+                self.send_payload(200, self.move_session(sid, (body or {}).get("directory")))
+            return True
+        if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "inbox" and parts[3] == "resend":
+            sid = self._session_id_of(parts, path)
+            if sid is None:
+                return True
+            self.send_payload(200, self.resend_inbox_item(
+                sid, (body or {}).get("itemID"), (body or {}).get("delivery")))
+            return True
+        if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "revert" and parts[3] in ("stage", "commit"):
+            sid = self._session_id_of(parts, path)
+            if sid is None:
+                return True
+            if parts[3] == "stage":
+                self.send_payload(200, self.revert_stage(sid, (body or {}).get("messageID")))
+            else:
+                self.send_payload(200, self.revert_commit(sid))
+            return True
+        if len(parts) == 3 and parts[0] == "secret-requests" and parts[2] == "approve":
+            self.send_payload(200, approve_secret_request(parts[1], body or {}))
+            return True
+        if len(parts) == 3 and parts[0] == "pods" and parts[2] in ("start", "stop"):
+            self.send_payload(200, {"ok": True,
+                                    "pod": pod_set_running(parts[1],
+                                                           parts[2] == "start"),
+                                    "pods": pods_list(refresh=True)})
+            return True
+        if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "activate":
+            self.send_payload(200, activate_account(parts[1]))
+            return True
+        if len(parts) == 3 and parts[0] == "mcp" and parts[2] in ("connect", "disconnect"):
+            self.send_payload(200, mcp_connect(parts[1], parts[2] == "connect"))
+            return True
+        return False
+
+    def patch_param_route(self, path):
+        # PATCH の /a/<id> 形式。処理したら True。
+        parts = path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "mcp":
+            self.send_payload(200, update_mcp(parts[1], self.read_body() or {}))
+            return True
+        if len(parts) == 2 and parts[0] == "secrets":
+            self.send_payload(200, update_secret(parts[1], self.read_body() or {}))
+            return True
+        if len(parts) == 2 and parts[0] == "backends":
+            payload = update_backend_entry(parts[1], self.read_body() or {})
+            self.send_payload(200, {"ok": True, "backends": payload,
+                                    "status": backends_status()})
+            return True
+        return False
+
+    def delete_param_route(self, path, query):
+        # DELETE の /a/<id> 形式。処理したら True。
+        parts = path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "accounts":
+            self.send_payload(200, delete_account(parts[1]))
+            return True
+        if len(parts) == 2 and parts[0] == "mcp":
+            self.send_payload(200, delete_mcp(parts[1]))
+            return True
+        if len(parts) == 2 and parts[0] == "secrets":
+            self.send_payload(200, delete_secret(
+                parts[1], (query.get("backend") or [""])[0] or None))
+            return True
+        if len(parts) == 2 and parts[0] == "secret-requests":
+            self.send_payload(200, delete_secret_request(
+                parts[1], (query.get("backend") or [""])[0] or None))
+            return True
+        if len(parts) == 2 and parts[0] == "backends":
+            payload = delete_backend_entry(parts[1])
+            self.send_payload(200, {"ok": True, "backends": payload,
+                                    "status": backends_status()})
+            return True
+        if len(parts) == 2 and parts[0] == "pods":
+            keep = (query.get("keepPvc") or ["1"])[0] not in ("0", "false", "no")
+            unreg = (query.get("keepBackend") or ["0"])[0] not in ("1", "true", "yes")
+            self.send_payload(200, {"ok": True,
+                                    "pod": pod_delete(parts[1], keep_pvc=keep,
+                                                      unregister=unreg),
+                                    "pods": pods_list(refresh=True)})
+            return True
+        if len(parts) == 4 and parts[0] == "sessions" and parts[2] == "inbox":
+            sid = self._session_id_of(parts, path)
+            if sid is None:
+                return True
+            self.send_payload(200, delete_inbox_item(sid, parts[3]))
+            return True
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "revert":
+            sid = self._session_id_of(parts, path)
+            if sid is None:
+                return True
+            self.send_payload(200, self.revert_clear(sid))
+            return True
+        return False
 
     def mutate_session(self, method):
         parsed = urllib.parse.urlparse(self.path)

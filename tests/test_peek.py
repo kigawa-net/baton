@@ -45,7 +45,7 @@ class PeekTextTest(unittest.TestCase):
 
 class PeekWiringTest(unittest.TestCase):
     def test_route_and_ui(self):
-        self.assertIn('path == "/peek"', SOURCE)
+        self.assertIn('"/peek": lambda', SOURCE)
         self.assertIn("def session_peek", SOURCE)
         self.assertIn("def message_peek_text", SOURCE)
         self.assertIn('id="peek"', SOURCE)
