@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.389"
+VERSION = "0.10.390"
 HOME = Path.home()
 
 
@@ -12527,14 +12527,24 @@ function sendPendingId(quick) {
 }
 // --- /api timeout ---
 
+// --- waking retry (shared, testable) ---
+// pod起動の実測は2〜4分（2026-12-17 の rpgcore は157秒後に503）。回数上限
+// （60回×2.5秒＝150秒）だと起動が完成する前に諦めてしまうので、時間上限にする。
+const WAKE_RETRY_MS = 10 * 60 * 1000;
+function wakingRetryAllowed(startedAt, nowMs) {
+  return nowMs - startedAt < WAKE_RETRY_MS;
+}
+// --- /waking retry ---
+
 async function api(path, options, timeoutMs) {
   // 停止中の pod は、最初のアクセスで baton が起こす。その間は 503(waking) が
   // 返るので、起きるまで自動で再試行する（利用者に操作をやり直させない）。
+  const wakingStartedAt = Date.now();
   for (let tries = 0; ; tries++) {
     try {
       return await apiOnce(path, options, timeoutMs);
     } catch (error) {
-      if (error && error.waking && tries < 60) {
+      if (error && error.waking && wakingRetryAllowed(wakingStartedAt, Date.now())) {
         showWakingBanner(error.message);
         await new Promise((resolve) => setTimeout(resolve, 2500));
         continue;
