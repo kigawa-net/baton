@@ -1244,21 +1244,37 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
     def test_monthly_repeats_escalate_the_block(self):
         # 解除後すぐ再発するたびに長く避ける（1時間 → 6時間）。
         now = int(time.time() * 1000)
-        self.assertTrue(baton.note_limit_error(self._message(self.MONTHLY, now - 120_000)))
+        self.assertTrue(baton.note_limit_error(self._message(self.MONTHLY,
+                                                             now - 15 * 60_000)))
         self.assertLess(self._remaining("opencode-go", "muse-spark-1.3-contributor"),
                         61 * 60 * 1000)
-        self.assertTrue(baton.note_limit_error(self._message(self.MONTHLY, now - 60_000)))
+        self.assertTrue(baton.note_limit_error(self._message(self.MONTHLY,
+                                                             now - 5 * 60_000)))
         remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
         self.assertGreater(remaining, 5 * 3600 * 1000)
         self.assertLess(remaining, 6 * 3600 * 1000)
 
     def test_monthly_third_hit_caps_at_a_day(self):
         now = int(time.time() * 1000)
-        for offset in (180_000, 120_000, 60_000):
+        for offset in (30 * 60_000, 20 * 60_000, 10 * 60_000):
             baton.note_limit_error(self._message(self.MONTHLY, now - offset))
         remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
         self.assertGreater(remaining, 23 * 3600 * 1000)
         self.assertLessEqual(remaining, 24 * 3600 * 1000)
+
+    def test_live_failure_then_scan_is_one_hit(self):
+        # 送信時の失敗（観測時刻なし）の直後に、同じ失敗が履歴走査で
+        # 読み返される。同じ出来事を2回数えると、1回の失敗で6時間に
+        # 延んでしまう。
+        now = int(time.time() * 1000)
+        self.assertTrue(baton.note_limit_text(self.MONTHLY, "opencode-go",
+                                              "muse-spark-1.3-contributor"))
+        first = baton.limit_until("opencode-go", "muse-spark-1.3-contributor")
+        msg = self._message(self.MONTHLY, now)
+        self.assertTrue(baton.note_limit_error(msg))
+        self.assertEqual(baton.limit_until("opencode-go", "muse-spark-1.3-contributor"),
+                         first)
+        self.assertEqual(baton._limit_state["strikes"]["opencode-go"]["n"], 1)
 
     def test_clear_resets_escalation(self):
         now = int(time.time() * 1000)

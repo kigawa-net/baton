@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.397"
+VERSION = "0.10.398"
 HOME = Path.home()
 
 
@@ -4253,6 +4253,7 @@ LIMIT_MONTHLY_LADDER_MS = (1 * 3600 * 1000, 6 * 3600 * 1000, 24 * 3600 * 1000)
 LIMIT_MONTHLY_GUESS_MS = LIMIT_MONTHLY_LADDER_MS[0]
 LIMIT_MONTHLY_MARKERS = ("monthly", "extra usage")
 LIMIT_STRIKE_WINDOW_MS = 24 * 3600 * 1000  # これ以内の再発は同じ制限とみなす
+LIMIT_STRIKE_SAME_MS = 5 * 60 * 1000  # これ以内の再記録は同じ1回の失敗
 LIMIT_RESET_RE = re.compile(
     r"resets? at (\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)", re.IGNORECASE)
 # Z.ai の実際の文面は未確認。ここでは 'will reset at YYYY-MM-DD HH:MM:SS'
@@ -4820,16 +4821,22 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
             strikes = _limit_state.setdefault("strikes", {})
             previous = strikes.get(provider_id) or {}
             previous_at = int(previous.get("at") or 0)
-            # 同じ文面を走査し直しただけ（base が同じ）では数えない。
-            repeated = bool(previous_at) and base > previous_at \
-                and base - previous_at <= LIMIT_STRIKE_WINDOW_MS
             if not explicit:
-                count = int(previous.get("n") or 0) if repeated else 0
+                delta = base - previous_at
+                if delta <= 0 or delta > LIMIT_STRIKE_WINDOW_MS:
+                    count = 0  # 初回か、窓の外での再発
+                elif delta <= LIMIT_STRIKE_SAME_MS:
+                    # 同じ出来事の再記録（live の失敗と直後の履歴走査など）。
+                    # そのまま数えると1回の失敗で2段階延んでしまう。
+                    count = max(0, int(previous.get("n") or 0) - 1)
+                else:
+                    count = int(previous.get("n") or 0)
                 until = base + limit_guess_ms(text, count)
-                strikes[provider_id] = {"n": count + 1, "at": base}
             if until > _limit_state["providers"].get(provider_id, 0):
                 _limit_state["providers"][provider_id] = until
                 if not explicit:
+                    # 実際に避ける期間を延ばせたときだけ再発として数える。
+                    strikes[provider_id] = {"n": count + 1, "at": base}
                     # 推測の既定値で止めた記録。解除時刻が読めなかった文面の
                     # 診断用（phantom limit の出所特定）。通常は稀。
                     print(f"baton limit: providers[{provider_id}] until default "
