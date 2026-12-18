@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.411"
+VERSION = "0.10.412"
 HOME = Path.home()
 
 
@@ -7858,6 +7858,403 @@ def mcp_connect(name, connect=True):
     except RelayError:
         pass
     return {"ok": True, "name": name, "action": action}
+
+
+# ---------------------------------------------------------------------------
+# リモート MCP（POST /mcp）。baton 自身の API を MCP ツールとして出す
+# （Streamable HTTP、応答は JSON。SSE は使わないので GET は 405）。
+# ツールは同梱の mcp-baton（stdio 版）と同じ 10 個で、tools/call は
+# baton 内部の処理を直接呼ぶ。認証は他の API と同じく authorized()。
+# 旧 /mcp の管理 API（MCPサーバーの一覧・追加など）は /mcps に移した。
+
+MCP_PROTOCOL_DEFAULT = "2024-11-05"
+MCP_SEND_TIMEOUT_DEFAULT = 180
+MCP_SEND_TIMEOUT_MAX = 600
+MCP_TEXT_LIMIT = 2000
+
+MCP_TOOLS = [
+    {
+        "name": "baton_status",
+        "description": "baton サーバーの稼働状況と OpenCode への接続状態を返す。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "baton_sessions",
+        "description": "baton が扱う OpenCode セッションの一覧を返す（新しい順）。実行中は ▶ を付ける。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "最大件数（1-50、既定20）", "default": 20},
+                "directory": {"type": "string", "description": "この作業ディレクトリのセッションに絞る（絶対パス）"},
+                "project": {"type": "string", "description": "プロジェクトIDで絞る"},
+                "search": {"type": "string", "description": "タイトル・ディレクトリ・ID の検索語（空白区切りでAND）"},
+                "archived": {"type": "string", "description": "true / false / all（既定 false）"},
+            },
+        },
+    },
+    {
+        "name": "baton_session_create",
+        "description": "新しい OpenCode セッションを作る。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "セッション名"},
+                "directory": {"type": "string", "description": "作業ディレクトリ（絶対パス。省略時は baton の既定）"},
+                "agent": {"type": "string", "description": "エージェント名"},
+                "model": {"type": "string", "description": "provider/model 形式"},
+            },
+        },
+    },
+    {
+        "name": "baton_session_update",
+        "description": "セッションの名前変更やアーカイブ／復元をする。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionID": {"type": "string", "description": "セッションID（ses_…）"},
+                "title": {"type": "string", "description": "新しい名前"},
+                "archived": {"type": "boolean", "description": "true でアーカイブ、false で復元"},
+            },
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_session_delete",
+        "description": "セッションを削除する（子セッションも消える。取り消せない）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_send",
+        "description": ("OpenCode のセッションにプロンプトを送る。"
+                        "sessionID 省略時はそのディレクトリの最新セッションへ。"
+                        "newSession=true で新規。先頭が /名前 のショートカットは展開される。"
+                        "実行中のセッションへの既定は割り込み（steer）。"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "送る本文（必須）"},
+                "sessionID": {"type": "string", "description": "送り先セッションID（ses_…）"},
+                "directory": {"type": "string", "description": "送り先の作業ディレクトリ（絶対パス）"},
+                "newSession": {"type": "boolean", "description": "true で新しいセッションを作って送る"},
+                "title": {"type": "string", "description": "新規セッションの名前"},
+                "files": {"type": "array", "items": {"type": "string"},
+                          "description": "添付するローカルパス・file:/data:/media: URI の配列"},
+                "urls": {"type": "array", "items": {"type": "string"},
+                         "description": "内容を取得して添付する http(s) URL の配列"},
+                "clipboard": {"type": "boolean", "description": "true でサーバーのクリップボードを本文末尾に添える"},
+                "delivery": {"type": "string", "description": "steer（割り込み・既定）か queue（次のターンで実行）"},
+                "resume": {"type": "boolean", "description": "false でエージェントを起動せず受信箱に入れる"},
+                "model": {"type": "string", "description": "provider/model 形式（新規セッション時）"},
+                "agent": {"type": "string", "description": "エージェント名（新規セッション時）"},
+                "timeout": {"type": "integer", "description": "待ち時間の上限秒（既定180、最大600）"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "baton_messages",
+        "description": "セッションの会話の抜粋（user / assistant の本文）を返す。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionID": {"type": "string", "description": "セッションID（ses_…）"},
+                "limit": {"type": "integer", "description": "最新N件（1-200、既定20）", "default": 20},
+            },
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_peek",
+        "description": "セッションの最新発言1件だけを返す。開かずに状況を見る用。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_interrupt",
+        "description": "実行中のセッションの操作を止める。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"sessionID": {"type": "string", "description": "セッションID（ses_…）"}},
+            "required": ["sessionID"],
+        },
+    },
+    {
+        "name": "baton_shortcuts",
+        "description": "ショートカット（/名前 で展開される定型プロンプト）の一覧を返す。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def _mcp_text(text, is_error=False):
+    return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def _mcp_dump(payload, limit=12000):
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if len(text) > limit:
+        text = text[:limit] + f"\n…（以降 {len(text) - limit} 文字を省略）"
+    return _mcp_text(text)
+
+
+def _mcp_short(value, limit=MCP_TEXT_LIMIT):
+    text = str(value or "").replace("\r", "")
+    if len(text) > limit:
+        return text[:limit] + f"…（残り {len(text) - limit} 文字）"
+    return text
+
+
+def _mcp_ts(value):
+    try:
+        ms = int(value or 0)
+    except (TypeError, ValueError):
+        return "-"
+    if not ms:
+        return "-"
+    try:
+        return datetime.datetime.fromtimestamp(ms / 1000).strftime("%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return str(ms)
+
+
+def _mcp_sid(value):
+    sid = str(value or "").strip()
+    if not SESSION_RE.match(sid):
+        raise RelayError(f"sessionID が不正です: {sid or '(空)'}", 400)
+    return sid
+
+
+def _mcp_format_sessions(data):
+    sessions = data.get("sessions") if isinstance(data.get("sessions"), list) else []
+    if not sessions:
+        return "セッションは見つかりませんでした。"
+    lines = []
+    for item in sessions:
+        if not isinstance(item, dict):
+            continue
+        flag = "▶" if item.get("active") else ("⏸" if item.get("offline") else " ")
+        marks = "".join(m for m, on in (("❓", item.get("question")), ("arch", item.get("archived"))) if on)
+        lines.append(f"{flag}{marks} {item.get('id')}  {_mcp_short(item.get('title'), 60)}"
+                     f"  ({item.get('directory') or '-'})  {_mcp_ts(item.get('updated'))}")
+    return f"{len(sessions)} 件（新しい順）\n" + "\n".join(lines)
+
+
+def _mcp_format_messages(payload):
+    messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+    if not messages:
+        return "会話はまだありません。"
+    inbox = payload.get("inbox")
+    lines = [f"実行中: {'はい' if payload.get('running') else 'いいえ'}"
+             + (f"（回答待ち {inbox} 件）" if isinstance(inbox, int) and inbox else "")]
+    if payload.get("offline"):
+        lines.append("※ 接続先（pod）が止まっているため保存済みの会話を返しています。")
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        lines.append(f"[{item.get('role') or '?'} {_mcp_ts(item.get('time'))}] {_mcp_short(item.get('text'))}")
+    return "\n\n".join(lines)
+
+
+def _mcp_format_prompt(data):
+    if isinstance(data.get("queued"), dict):
+        queued = data["queued"]
+        return ("送信待ちに積みました（baton が OpenCode に接続できていない間の保留）。\n"
+                f"id: {queued.get('id')}\n{_mcp_short(queued.get('text'), 300)}")
+    lines = ["送りました。"]
+    if data.get("sessionID"):
+        lines.append(f"sessionID: {data['sessionID']}")
+    if data.get("how"):
+        lines.append(f"how: {data['how']}" + ("（既存セッションへ割り込み）" if data.get("steered") else ""))
+    if data.get("expanded"):
+        lines.append("ショートカットを展開しました。")
+    if data.get("files"):
+        lines.append(f"添付: {data['files']} 件")
+    if data.get("itemID"):
+        lines.append(f"itemID: {data['itemID']}")
+    switched = data.get("modelSwitched")
+    if isinstance(switched, dict):
+        lines.append(f"モデルを切替: {switched.get('from')} → {switched.get('to')}")
+    if data.get("duplicate"):
+        lines.append("（同じ pendingId の送り直しです。二重には送っていません）")
+    return "\n".join(lines)
+
+
+def _mcp_status(arguments, handler):
+    return _mcp_dump({
+        "ok": True,
+        "version": VERSION,
+        "directory": handler.server.directory,
+        "opencode": opencode_health(),
+        "update": update_status(),
+    })
+
+
+def _mcp_sessions(arguments, handler):
+    limit = arguments.get("limit", 20)
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        raise RelayError("limit は整数で指定してください。", 400)
+    if not 1 <= limit <= 50:
+        raise RelayError("limit は 1〜50 で指定してください。", 400)
+    archived = str(arguments.get("archived") or "false")
+    if archived not in ("true", "false", "all"):
+        raise RelayError("archived は true / false / all で指定してください。", 400)
+    query = {"limit": [str(limit)]}
+    for key in ("directory", "project", "search"):
+        value = arguments.get(key)
+        if value not in (None, ""):
+            query[key] = [str(value)]
+    if archived in ("true", "false"):
+        query["archived"] = [archived]
+    # all は OpenCode 側に無いので絞り込みなし（最近のもの）に寄せる。
+    return _mcp_text(_mcp_format_sessions(handler.list_sessions(query)))
+
+
+def _mcp_session_create(arguments, handler):
+    body = {}
+    for key in ("title", "directory", "agent", "model"):
+        value = arguments.get(key)
+        if value not in (None, ""):
+            body[key] = str(value)
+    if not body:
+        raise RelayError("title か directory は指定してください。", 400)
+    return _mcp_dump(handler.create_session_route(body))
+
+
+def _mcp_session_update(arguments, handler):
+    sid = _mcp_sid(arguments.get("sessionID"))
+    body = {}
+    if arguments.get("title") not in (None, ""):
+        body["title"] = str(arguments.get("title"))
+    if isinstance(arguments.get("archived"), bool):
+        body["archived"] = arguments.get("archived")
+    if not body:
+        raise RelayError("title か archived（true/false）は指定してください。", 400)
+    return _mcp_dump(handler.update_session(sid, body))
+
+
+def _mcp_session_delete(arguments, handler):
+    return _mcp_dump(handler.delete_session(_mcp_sid(arguments.get("sessionID"))))
+
+
+def _mcp_send(arguments, handler):
+    text = arguments.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise RelayError("text は必須です。", 400)
+    body: dict = {"text": text}
+    for key in ("directory", "sessionID", "title", "model", "agent", "pendingId"):
+        value = arguments.get(key)
+        if value not in (None, ""):
+            body[key] = str(value)
+    for key in ("newSession", "clipboard", "resume"):
+        if arguments.get(key) is not None:
+            body[key] = bool(arguments.get(key))
+    delivery = arguments.get("delivery")
+    if delivery not in (None, "", "steer", "queue"):
+        raise RelayError("delivery は steer / queue で指定してください。", 400)
+    if delivery:
+        body["delivery"] = delivery
+    for key in ("files", "urls"):
+        value = arguments.get(key)
+        if value in (None, ""):
+            continue
+        if not isinstance(value, list) or any(not isinstance(v, str) for v in value):
+            raise RelayError(f"{key} は文字列の配列で指定してください。", 400)
+        body[key] = value
+    return _mcp_text(_mcp_format_prompt(handler.prompt(body, queue_on_unavailable=True)))
+
+
+def _mcp_messages(arguments, handler):
+    sid = _mcp_sid(arguments.get("sessionID"))
+    limit = arguments.get("limit", 20)
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        raise RelayError("limit は整数で指定してください。", 400)
+    if not 1 <= limit <= 200:
+        raise RelayError("limit は 1〜200 で指定してください。", 400)
+    payload, _pack = handler.messages_view({"sessionID": [sid], "limit": [str(limit)]})
+    return _mcp_text(_mcp_format_messages(payload))
+
+
+def _mcp_peek(arguments, handler):
+    return _mcp_dump(session_peek(_mcp_sid(arguments.get("sessionID"))))
+
+
+def _mcp_interrupt(arguments, handler):
+    return _mcp_dump(handler.interrupt_session(_mcp_sid(arguments.get("sessionID"))))
+
+
+def _mcp_shortcuts(arguments, handler):
+    shortcuts = load_shortcuts()
+    if isinstance(shortcuts, dict) and shortcuts:
+        lines = [f"/{name}: {_mcp_short(item.get('text') if isinstance(item, dict) else item, 120)}"
+                 for name, item in sorted(shortcuts.items())]
+        return _mcp_text("\n".join(lines))
+    return _mcp_dump({"shortcuts": shortcuts})
+
+
+MCP_TOOL_HANDLERS = {
+    "baton_status": _mcp_status,
+    "baton_sessions": _mcp_sessions,
+    "baton_session_create": _mcp_session_create,
+    "baton_session_update": _mcp_session_update,
+    "baton_session_delete": _mcp_session_delete,
+    "baton_send": _mcp_send,
+    "baton_messages": _mcp_messages,
+    "baton_peek": _mcp_peek,
+    "baton_interrupt": _mcp_interrupt,
+    "baton_shortcuts": _mcp_shortcuts,
+}
+
+
+def mcp_handle(msg, handler):
+    """1件の JSON-RPC メッセージを処理する。通知なら None を返す。"""
+    if not isinstance(msg, dict):
+        return None
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    if method == "initialize":
+        # クライアントが要求した版をそのまま返す（未知の形だけ既定に落とす）。
+        requested = str(params.get("protocolVersion") or "")
+        version = requested if re.match(r"^\d{4}-\d{2}-\d{2}$", requested) else MCP_PROTOCOL_DEFAULT
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {
+            "protocolVersion": version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "baton", "version": VERSION},
+        }}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": MCP_TOOLS}}
+    if method == "tools/call":
+        name = str(params.get("name") or "")
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        handler_fn = MCP_TOOL_HANDLERS.get(name)
+        if handler_fn is None:
+            return {"jsonrpc": "2.0", "id": msg_id,
+                    "error": {"code": -32602, "message": f"未知のツール: {name or '(空)'}"}}
+        try:
+            result = handler_fn(arguments, handler)
+        except RelayError as error:
+            result = _mcp_text(f"エラー: {error}", is_error=True)
+        except Exception as error:  # noqa: BLE001 - ツールの失敗は isError で返す
+            result = _mcp_text(f"エラー: {type(error).__name__}: {error}", is_error=True)
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+    if method and method.startswith("notifications/"):
+        return None
+    if "id" not in msg:
+        return None
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"未対応: {method}"}}
 
 
 def model_price(model):
@@ -21735,7 +22132,7 @@ async function loadMcpPanel() {
   const box = $("cfg-mcp");
   if (!cfgMcp) box.textContent = "読込中…";
   try {
-    const data = await api("/mcp");
+    const data = await api("/mcps");
     cfgMcp = data;
     mcpEditing = null;
     renderMcpPanel();
@@ -21937,12 +22334,12 @@ function mcpForm(server) {
       if (disabledInput.checked) config.disabled = true;
       save.disabled = true;
       if (isNew) {
-        await api("/mcp", { method: "POST", body: JSON.stringify({ name, config }) });
+        await api("/mcps", { method: "POST", body: JSON.stringify({ name, config }) });
         configStatus("MCPサーバーを追加しました: " + name);
       } else {
         const body = { config };
         if (name !== server.name) body.newName = name;
-        await api("/mcp/" + encodeURIComponent(server.name), { method: "PATCH", body: JSON.stringify(body) });
+        await api("/mcps/" + encodeURIComponent(server.name), { method: "PATCH", body: JSON.stringify(body) });
         configStatus("MCPサーバーを保存しました: " + name);
       }
       usageRecordServer("ui:mcp-save");
@@ -21986,7 +22383,7 @@ async function mcpToggle(server, button) {
     const config = Object.assign({}, server.config || {});
     if (server.disabled) delete config.disabled;
     else config.disabled = true;
-    await api("/mcp/" + encodeURIComponent(server.name), { method: "PATCH", body: JSON.stringify({ config }) });
+    await api("/mcps/" + encodeURIComponent(server.name), { method: "PATCH", body: JSON.stringify({ config }) });
     configStatus(server.name + (server.disabled ? " を有効にしました" : " を無効にしました"));
     usageRecordServer("ui:mcp-toggle");
     await loadMcpPanel();
@@ -21998,7 +22395,7 @@ async function mcpToggle(server, button) {
 async function mcpConnect(server, connect, button) {
   button.disabled = true;
   try {
-    await api("/mcp/" + encodeURIComponent(server.name) + (connect ? "/connect" : "/disconnect"), { method: "POST", body: "{}" });
+    await api("/mcps/" + encodeURIComponent(server.name) + (connect ? "/connect" : "/disconnect"), { method: "POST", body: "{}" });
     configStatus(server.name + (connect ? " を接続しました" : " を切断しました"));
     usageRecordServer("ui:mcp-connect");
     await loadMcpPanel();
@@ -22012,7 +22409,7 @@ function mcpDelete(server, button) {
   button.disabled = true;
   (async () => {
     try {
-      await api("/mcp/" + encodeURIComponent(server.name), { method: "DELETE" });
+      await api("/mcps/" + encodeURIComponent(server.name), { method: "DELETE" });
       usageRecordServer("ui:mcp-del");
       await loadMcpPanel();
       configStatus(server.name + " を削除しました");
@@ -26248,7 +26645,7 @@ GET_ROUTES = {
     "/models/config": lambda self, q: self.send_payload(200, {"config": load_models_file()}),
     "/git": lambda self, q: self.send_payload(200, git_status()),
     "/accounts": lambda self, q: self.send_payload(200, list_accounts()),
-    "/mcp": lambda self, q: self.send_payload(200, list_mcp()),
+    "/mcps": lambda self, q: self.send_payload(200, list_mcp()),
     "/projects": lambda self, q: self.send_payload(200, self.list_projects_route()),
     "/history": _get_history,
     "/usage": lambda self, q: self.send_payload(200, {"usage": usage_stats()}),
@@ -26382,7 +26779,7 @@ POST_ROUTES = {
     "/file/mkdir": _post_file_mkdir,
     "/exec": _post_exec,
     "/accounts": lambda self, body: self.send_payload(200, create_account(body)),
-    "/mcp": lambda self, body: self.send_payload(200, create_mcp(body or {})),
+    "/mcps": lambda self, body: self.send_payload(200, create_mcp(body or {})),
     "/git/project": lambda self, body: self.send_payload(200, upsert_git_project(body or {})),
     "/backends": _post_backends,
     "/backends/assign": _post_backend_assign,
@@ -27127,6 +27524,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
                 return
+            if path == "/mcp":
+                # MCP の Streamable HTTP は POST だけ。SSE（GET）は未対応の合図。
+                self.send_payload(405, {"error": "MCP endpoint は POST だけを受け付けます。"})
+                return
             if path == "/preview" or path.startswith("/preview/"):
                 self.preview_route(parsed.path, query)
                 return
@@ -27143,6 +27544,53 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
             self.send_error_json(error)
 
+    def mcp_endpoint(self):
+        """POST /mcp — リモート MCP（Streamable HTTP、応答は JSON）。
+
+        通知だけのバッチは 202、それ以外は JSON-RPC の応答を返す。
+        サーバー発の通知（SSE）は使わない。tools/call の baton_send は
+        利用者の送信なので停止中の pod を起こす。
+        """
+        try:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY_BYTES:
+                self.send_payload(413, {"error": "リクエストが大きすぎます（2MB まで）。"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            messages = json.loads(raw.decode("utf-8")) if raw else []
+        except (ValueError, UnicodeDecodeError):
+            self.send_payload(400, {"error": "JSON が不正です。"})
+            return
+        if isinstance(messages, dict):
+            messages = [messages]
+        if not isinstance(messages, list) or not messages:
+            self.send_payload(400, {"error": "JSON-RPC のオブジェクトか配列を送ってください。"})
+            return
+        responses = []
+        for msg in messages:
+            params = msg.get("params") if isinstance(msg, dict) and isinstance(msg.get("params"), dict) else {}
+            if msg.get("method") == "tools/call" and params.get("name") == "baton_send":
+                wake_context(True)
+            try:
+                resp = mcp_handle(msg, self)
+            except Exception as error:  # noqa: BLE001 - ハンドラは落とさない
+                print(f"baton mcp error: {error}", file=sys.stderr)
+                if isinstance(msg, dict) and "id" in msg:
+                    resp = {"jsonrpc": "2.0", "id": msg.get("id"),
+                            "error": {"code": -32603, "message": str(error)[:200]}}
+                else:
+                    resp = None
+            if resp is not None:
+                responses.append(resp)
+        if not responses:
+            self.send_response(202)
+            self.end_headers()
+            return
+        self.send_payload(200, responses[0] if len(responses) == 1 else responses)
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
@@ -27153,6 +27601,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/upload":
                 self.upload_route()
+                return
+            if path == "/mcp":
+                self.mcp_endpoint()
                 return
             body = self.read_body()
             # 発言・セッション作成・停止・複製など、利用者の操作は停止中の pod を起こす。
@@ -27195,6 +27646,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self.authorized(parsed.query):
                 self.send_unauthorized()
+                return
+            if path == "/mcp":
+                self.send_payload(405, {"error": "MCP のセッション管理は未対応です。"})
                 return
             handler = DELETE_ROUTES.get(path)
             if handler is not None:
@@ -27302,7 +27756,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[0] == "accounts" and parts[2] == "activate":
             self.send_payload(200, activate_account(parts[1]))
             return True
-        if len(parts) == 3 and parts[0] == "mcp" and parts[2] in ("connect", "disconnect"):
+        if len(parts) == 3 and parts[0] == "mcps" and parts[2] in ("connect", "disconnect"):
             self.send_payload(200, mcp_connect(parts[1], parts[2] == "connect"))
             return True
         return False
@@ -27310,7 +27764,7 @@ class Handler(BaseHTTPRequestHandler):
     def patch_param_route(self, path):
         # PATCH の /a/<id> 形式。処理したら True。
         parts = path.strip("/").split("/")
-        if len(parts) == 2 and parts[0] == "mcp":
+        if len(parts) == 2 and parts[0] == "mcps":
             self.send_payload(200, update_mcp(parts[1], self.read_body() or {}))
             return True
         if len(parts) == 2 and parts[0] == "secrets":
@@ -27329,7 +27783,7 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 2 and parts[0] == "accounts":
             self.send_payload(200, delete_account(parts[1]))
             return True
-        if len(parts) == 2 and parts[0] == "mcp":
+        if len(parts) == 2 and parts[0] == "mcps":
             self.send_payload(200, delete_mcp(parts[1]))
             return True
         if len(parts) == 2 and parts[0] == "secrets":

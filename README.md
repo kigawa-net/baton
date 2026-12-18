@@ -13,6 +13,7 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - 実行中の操作の停止（ヘッダーの「停止」ボタン。セッション選択中は常に押せる。実行中と判定できないときは確認してから送る。v0.10.111）。実行中の表示バーにも「停止」ボタンを出す。実行中のまま進捗（メッセージの更新）が30分無いときは「応答なし」を添えて出す（v0.10.378。固まった run が `/active` に残り続けると実行中表示が数時間続くため）
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
 - プロジェクトごとの pod は、使っていないときに自動で止まり（`replicas=0`）、アクセスすると自動で起動する（v0.10.285。下記「コールドスタート」）
+- 自分自身の API をリモート MCP として公開する（`POST /mcp`。OpenCode などから baton の操作をツールとして使える。v0.10.412）
 
 OpenCode の共有サービス（`$XDG_STATE_HOME/opencode/service.json`、未設定時は
 `~/.local/state/opencode/service.json`）を Basic 認証で叩くだけで、
@@ -174,12 +175,13 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `DELETE` | `/sessions/{id}` | セッション削除 |
 | `GET` | `/messages?sessionID=...&limit=20` | 会話の抜粋（user / assistant の本文） |
 | `GET` | `/terminal/ws` | WebSocket で PTY を中継（`dir`, `cols`, `rows`, `session`, `backend`）。pod のセッションは同じ pod 内で起動 |
-| `GET` | `/mcp` | MCPサーバーの一覧（設定＋稼働状態） |
-| `POST` | `/mcp` | MCPサーバーの追加（`name`, `config`） |
-| `PATCH` | `/mcp/{name}` | MCPサーバーの更新（`config`, `newName`） |
-| `DELETE` | `/mcp/{name}` | MCPサーバーの削除 |
-| `POST` | `/mcp/{name}/connect` | MCPサーバーの接続（ランタイム＋有効化） |
-| `POST` | `/mcp/{name}/disconnect` | MCPサーバーの切断（ランタイム＋無効化） |
+| `GET` | `/mcps` | MCPサーバーの一覧（設定＋稼働状態） |
+| `POST` | `/mcps` | MCPサーバーの追加（`name`, `config`） |
+| `PATCH` | `/mcps/{name}` | MCPサーバーの更新（`config`, `newName`） |
+| `DELETE` | `/mcps/{name}` | MCPサーバーの削除 |
+| `POST` | `/mcps/{name}/connect` | MCPサーバーの接続（ランタイム＋有効化） |
+| `POST` | `/mcps/{name}/disconnect` | MCPサーバーの切断（ランタイム＋無効化） |
+| `POST` | `/mcp` | リモートMCPのエンドポイント（Streamable HTTP。baton 自身のツールを tools/call で出す。v0.10.412） |
 | `GET` | `/git` | Git の識別情報の現在値（全体・ホスト・プロジェクト別） |
 | `PATCH` | `/git` | 全体の Git 識別情報を保存して全環境に反映（`name`, `email`） |
 | `POST` | `/git/project` | プロジェクト別の Git 識別情報（`directory`, `name`, `email`。両方空なら削除） |
@@ -371,7 +373,7 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - 「再接続／切断」はランタイム操作（切断すると `disabled: true` として保存）
 - 新規追加・編集・削除・リネーム（編集時の名前変更）に対応。`local` は `command`（1行1引数）・`cwd`・`environment`（`KEY=VALUE`）、`remote` は `url`・`headers`（`KEY=VALUE`）を編集。`oauth` は保持のみ（OpenCode 側で設定）
 - 保存前に既存ファイルは `.bak` に退避。JSONC のコメントは除去されて JSON として保存される
-- API: `GET /mcp`、`POST /mcp`（`{name, config}`）、`PATCH /mcp/{name}`（`{config, newName}`）、`DELETE /mcp/{name}`、`POST /mcp/{name}/connect`、`POST /mcp/{name}/disconnect`
+- API: `GET /mcps`、`POST /mcps`（`{name, config}`）、`PATCH /mcps/{name}`（`{config, newName}`）、`DELETE /mcps/{name}`、`POST /mcps/{name}/connect`、`POST /mcps/{name}/disconnect`（v0.10.412 で `/mcp` から `/mcps` に移した。`/mcp` は下記のリモートMCPエンドポイント）
 
 ### Git の識別情報（v0.10.362）
 
@@ -405,6 +407,33 @@ API: `GET /git`（現在値）、`PATCH /git`（`{"name", "email"}`・全体）�
 - 接続先は環境変数 `BATON_URL`、無ければ baton と同じ `~/.config/baton/baton.json` の `host` / `port`（既定 127.0.0.1:8788）。トークンは `BATON_TOKEN`、無ければ設定ファイルの `token` を `X-Prompt-Token` で送る
 - 確認: `python3 mcp-baton --selftest`（プロトコルと接続先の判定。baton には接続しない）、テスト: `python3 -m unittest tests.test_mcp_baton -v`
 - このリポジトリの `opencode.json` に登録済み。どのプロジェクトからでも使うときは、グローバルの `~/.config/opencode/opencode.json` に絶対パスで登録する
+- 同じ 10 ツールは baton 本体のリモートMCP（`POST /mcp`）でも使える（下記）
+
+### リモートMCP（`POST /mcp`、v0.10.412）
+
+baton 自身の API をリモート MCP（Streamable HTTP、応答は JSON）として出す。
+OpenCode の `mcp.servers` に remote で登録すれば、baton と同じホストでなくても baton の操作をツールとして使える。
+
+- ツールは `mcp-baton`（stdio 版）と同じ 10 個。tools/call は baton 内部の処理を直接呼ぶ
+- 認証は他の API と同じ。`token` を設定しているなら `X-Prompt-Token`（`Authorization: Bearer` も可）で送る
+- 通知だけの要求は 202 を返す。SSE（サーバー発の通知。`GET /mcp`）は未対応で 405
+- 旧 `/mcp` の管理 API は `/mcps` に移した
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "baton": {
+        "type": "remote",
+        "url": "https://baton.kigawa.net/mcp",
+        "headers": { "X-Prompt-Token": "{env:BATON_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+- 確認: `python3 -m unittest tests.test_mcp_http -v`
 
 ### プロジェクト（v0.10.209）
 
