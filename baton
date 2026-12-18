@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.414"
+VERSION = "0.10.415"
 HOME = Path.home()
 
 
@@ -14573,6 +14573,12 @@ def normalize_oidc_config(raw):
     if token_auth_method not in ("client_secret_basic", "client_secret_post", "none"):
         raise RelayError(
             "oidc.token_auth_method は client_secret_basic / client_secret_post / none のどれかです。", 400)
+    # リモートMCP（Authorization: Bearer）のトークンを発行してよいクライアント。
+    # Keycloak に登録した MCP 用クライアントのID（例: baton-mcp）。省略時は
+    # oidc.client_id のトークンだけを通す。
+    mcp_client_id = str(raw.get("mcp_client_id") or "").strip()
+    if mcp_client_id and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", mcp_client_id):
+        raise RelayError("oidc.mcp_client_id はクライアントIDの形で指定してください。", 400)
     secure_cookie = raw.get("secure_cookie")
     if secure_cookie is not None and not isinstance(secure_cookie, bool):
         raise RelayError("oidc.secure_cookie は true / false で指定してください。", 400)
@@ -14588,6 +14594,7 @@ def normalize_oidc_config(raw):
         "session_hours": session_hours,
         "token_auth_method": token_auth_method,
         "secure_cookie": secure_cookie,
+        "mcp_client_id": mcp_client_id,
     }
 
 
@@ -14800,19 +14807,23 @@ def _oidc_rsa_verify(message, signature, jwk, alg):
     return hmac.compare_digest(encoded[separator + 1:], expected)
 
 
-def oidc_verify_id_token(oidc, token, nonce, metadata):
+def _oidc_jwt_claims(oidc, token, metadata):
+    """JWT の形式・署名・issuer・時刻を検証して claims を返す。
+
+    audience と nonce の検証は呼び出し側（id_token / access token で違いがある）。
+    """
     try:
         header_b64, payload_b64, signature_b64 = str(token).split(".")
         header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
         claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
         signature = _b64url_decode(signature_b64)
     except (ValueError, TypeError):
-        raise RelayError("id_token の形式が不正です。", 401)
+        raise RelayError("token の形式が不正です。", 401)
     if not isinstance(header, dict) or not isinstance(claims, dict):
-        raise RelayError("id_token の形式が不正です。", 401)
+        raise RelayError("token の形式が不正です。", 401)
     alg = str(header.get("alg") or "")
     if alg not in ("RS256", "RS384", "RS512"):
-        raise RelayError(f"id_token の署名方式に対応していません: {alg or 'なし'}", 401)
+        raise RelayError(f"token の署名方式に対応していません: {alg or 'なし'}", 401)
     kid = header.get("kid")
     keys = [
         key for key in oidc_jwks(oidc, metadata)
@@ -14823,11 +14834,28 @@ def oidc_verify_id_token(oidc, token, nonce, metadata):
     candidates = [key for key in keys if kid and key.get("kid") == kid] or keys
     message = (header_b64 + "." + payload_b64).encode("ascii")
     if not any(_oidc_rsa_verify(message, signature, key, alg) for key in candidates):
-        raise RelayError("id_token の署名を確認できません。", 401)
+        raise RelayError("token の署名を確認できません。", 401)
     now = int(time.time())
     issuer = str(claims.get("iss") or "").rstrip("/")
     if issuer != oidc["issuer"]:
-        raise RelayError("id_token の issuer が一致しません。", 401)
+        raise RelayError("token の issuer が一致しません。", 401)
+    try:
+        expires = int(claims.get("exp") or 0)
+    except (TypeError, ValueError):
+        expires = 0
+    if expires <= now - 60:
+        raise RelayError("token の有効期限が切れています。", 401)
+    try:
+        issued = int(claims.get("iat") or 0)
+    except (TypeError, ValueError):
+        issued = 0
+    if issued > now + 300:
+        raise RelayError("token の時刻が不正です。", 401)
+    return claims
+
+
+def oidc_verify_id_token(oidc, token, nonce, metadata):
+    claims = _oidc_jwt_claims(oidc, token, metadata)
     audience = claims.get("aud")
     if isinstance(audience, list):
         audiences = [str(item) for item in audience]
@@ -14835,20 +14863,28 @@ def oidc_verify_id_token(oidc, token, nonce, metadata):
         audiences = [str(audience or "")]
     if oidc["client_id"] not in audiences:
         raise RelayError("id_token の audience が一致しません。", 401)
-    try:
-        expires = int(claims.get("exp") or 0)
-    except (TypeError, ValueError):
-        expires = 0
-    if expires <= now - 60:
-        raise RelayError("id_token の有効期限が切れています。", 401)
-    try:
-        issued = int(claims.get("iat") or 0)
-    except (TypeError, ValueError):
-        issued = 0
-    if issued > now + 300:
-        raise RelayError("id_token の時刻が不正です。", 401)
     if nonce and str(claims.get("nonce") or "") != nonce:
         raise RelayError("id_token の nonce が一致しません。", 401)
+    return claims
+
+
+def oidc_verify_access_token(oidc, token, metadata):
+    """リモートMCPなどが送る Authorization: Bearer のアクセストークン（JWT）を検証する。
+
+    Keycloak のアクセストークンは aud に自分の client を含まないことが多いため、
+    発行クライアント（azp）も許可に使う。どのクライアントを許すかは
+    oidc.mcp_client_id（省略時は oidc.client_id だけ）。
+    """
+    claims = _oidc_jwt_claims(oidc, token, metadata)
+    allowed = {oidc["client_id"]}
+    mcp_client = str(oidc.get("mcp_client_id") or "").strip()
+    if mcp_client:
+        allowed.add(mcp_client)
+    audience = claims.get("aud")
+    audiences = [str(a) for a in audience] if isinstance(audience, list) else [str(audience or "")]
+    azp = str(claims.get("azp") or "")
+    if not (any(a in allowed for a in audiences) or azp in allowed):
+        raise RelayError("token のクライアントが許可されていません。", 401)
     return claims
 
 
@@ -27229,7 +27265,8 @@ class Handler(BaseHTTPRequestHandler):
         value = str(self.headers.get("Accept-Encoding") or "").lower()
         return "gzip" in value
 
-    def send_payload(self, status, payload, content_type="application/json; charset=utf-8"):
+    def send_payload(self, status, payload, content_type="application/json; charset=utf-8",
+                     extra_headers=None):
         if status >= 400 and status != 401 and isinstance(payload, dict) and payload.get("error"):
             # 失敗の理由が、アクセスログ(ステータスだけ)に残らないため、標準エラーに出す。
             print(f"baton: {getattr(self, 'command', '?')} {str(getattr(self, 'path', '?'))[:120]} "
@@ -27263,6 +27300,8 @@ class Handler(BaseHTTPRequestHandler):
             vary.append("Origin")
         if vary:
             self.send_header("Vary", ", ".join(vary))
+        for name, value in (extra_headers or []):
+            self.send_header(name, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(raw)
@@ -27426,13 +27465,45 @@ class Handler(BaseHTTPRequestHandler):
         )
         self.send_payload(status, body, "text/html; charset=utf-8")
 
+    def request_origin_url(self):
+        """プロキシ越しから見た baton の起点URL（リソースメタデータ等の絶対URL用）。"""
+        proto = "https" if _request_is_https(self.headers) else "http"
+        host = str(self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "localhost")
+        host = host.split(",")[0].strip() or "localhost"
+        return f"{proto}://{host}"
+
     def send_unauthorized(self):
         payload = {"error": "unauthorized"}
         oidc = getattr(self.server, "oidc", None)
         if oidc:
             next_path = safe_next_path(urllib.parse.urlparse(self.path or "/").path or "/")
             payload["login"] = "/auth/login?next=" + urllib.parse.quote(next_path)
-        self.send_payload(401, payload)
+        extra = None
+        # MCP のエンドポイントは RFC 6750 / MCP 認可の形式で伝える（v0.10.415）。
+        if (urllib.parse.urlparse(self.path or "/").path or "/").rstrip("/") == "/mcp":
+            extra = [("WWW-Authenticate",
+                      f'Bearer resource_metadata="{self.request_origin_url()}'
+                      f'/.well-known/oauth-protected-resource"')]
+        self.send_payload(401, payload, extra_headers=extra)
+
+    def oauth_protected_resource_route(self, path):
+        """RFC 9728 の Protected Resource Metadata（認証不要）。
+
+        MCP クライアントが 401 のあとに読み、認可サーバー（Keycloak の realm）を
+        突き止める。oidc が無い構成では提供しない。
+        """
+        oidc = getattr(self.server, "oidc", None)
+        if not oidc:
+            self.send_payload(404, {"error": f"not found: {path}"})
+            return
+        origin = self.request_origin_url()
+        self.send_payload(200, {
+            "resource": origin + "/mcp",
+            "authorization_servers": [oidc["issuer"]],
+            "scopes_supported": str(oidc.get("scopes") or "").split() or ["openid"],
+            "bearer_methods_supported": ["header"],
+            "resource_documentation": origin + "/",
+        })
 
     def redirect_to_login(self, parsed):
         next_path = safe_next_path(parsed.path or "/")
@@ -27543,6 +27614,37 @@ class Handler(BaseHTTPRequestHandler):
             clear_state,
         ])
 
+    def oidc_bearer_ok(self, bearer):
+        """Authorization: Bearer の OIDC アクセストークンを検証する（リモートMCP用）。
+
+        Keycloak 発行の JWT を署名ごと検証し、email の許可リストも
+        ブラウザログインと同じ基準で通す。失敗は False（401 にするだけ）。
+        """
+        oidc = getattr(self.server, "oidc", None)
+        if not oidc or not bearer:
+            return False
+        try:
+            metadata = oidc_metadata(oidc)
+            claims = oidc_verify_access_token(oidc, bearer, metadata)
+            email = oidc_claims_email(claims)
+            if not email and (self.server.require_email
+                              or oidc.get("allowed_emails") or oidc.get("allowed_domains")):
+                # アクセストークンに email が無いときは userinfo で取り直す。
+                info = oidc_userinfo(metadata, bearer)
+                email = oidc_claims_email(info)
+            if self.server.require_email and email != self.server.require_email:
+                return False
+            checks = dict(claims)
+            if email:
+                checks["email"] = email
+            if not oidc_allowed(oidc, checks):
+                return False
+        except RelayError:
+            return False
+        except Exception:  # noqa: BLE001 - 認証の失敗は 401 に落とすだけ
+            return False
+        return True
+
     def authorized(self, query):
         token = self.server.token
         email = self.server.require_email
@@ -27553,10 +27655,16 @@ class Handler(BaseHTTPRequestHandler):
             return True
         supplied = self.headers.get("X-Prompt-Token") or ""
         authorization = self.headers.get("Authorization") or ""
+        bearer = ""
         if authorization.lower().startswith("bearer "):
-            supplied = authorization[7:]
+            bearer = authorization[7:]
+            supplied = bearer
         if not supplied:
             supplied = urllib.parse.parse_qs(query).get("token", [""])[0]
+        # OIDC のアクセストークン（リモートMCPの OAuth フロー）。静的な token より先に
+        # 検証してよい: 署名と email 許可リストを通った本物だけがここに来る（v0.10.415）。
+        if bearer and self.oidc_bearer_ok(bearer):
+            return True
         if token and not hmac.compare_digest(str(supplied).encode("utf-8"), str(token).encode("utf-8")):
             return False
         if email:
@@ -27657,6 +27765,11 @@ class Handler(BaseHTTPRequestHandler):
             vendor = VENDOR_ROUTES.get(path)
             if vendor is not None:
                 self.send_vendor(*vendor)
+                return
+            # MCP クライアントが 401 のあとに読む認可メタデータ（認証不要。RFC 9728）。
+            if path in ("/.well-known/oauth-protected-resource",
+                        "/.well-known/oauth-protected-resource/mcp"):
+                self.oauth_protected_resource_route(path)
                 return
             if not self.authorized(parsed.query):
                 self.send_unauthorized()

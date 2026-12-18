@@ -415,9 +415,18 @@ baton 自身の API をリモート MCP（Streamable HTTP、応答は JSON）と
 OpenCode の `mcp.servers` に remote で登録すれば、baton と同じホストでなくても baton の操作をツールとして使える。
 
 - ツールは `mcp-baton`（stdio 版）と同じ 10 個。tools/call は baton 内部の処理を直接呼ぶ
-- 認証は他の API と同じ。`token` を設定しているなら `X-Prompt-Token`（`Authorization: Bearer` も可）で送る
+- 認証は他の API と同じ。次のいずれかで通す:
+  - `token`（設定の静的トークン。`X-Prompt-Token` か `Authorization: Bearer`）
+  - **OAuth（OIDC）**: `oidc` を設定しているなら、Keycloak が発行したアクセストークン（JWT）を
+    `Authorization: Bearer` で検証して通す（v0.10.415）。署名は realm の JWKS で確認し、email の
+    許可リスト（`allowed_emails` / `allowed_domains` / `require_email`）もブラウザログインと同じ基準で効く。
+    トークンを発行してよいクライアントは `oidc.mcp_client_id`（例: `baton-mcp`）に絞れる（省略時は `oidc.client_id` だけ）。
+    401 には `WWW-Authenticate: Bearer resource_metadata=…` を付け、
+    `/.well-known/oauth-protected-resource`（`/mcp` 付きも）に RFC 9728 のメタデータを返す
 - 通知だけの要求は 202 を返す。SSE（サーバー発の通知。`GET /mcp`）は未対応で 405
 - 旧 `/mcp` の管理 API は `/mcps` に移した
+
+OpenCode の設定（OAuth・PKCE。初回は TUI の `/mcps` でサインインする）:
 
 ```json
 {
@@ -426,12 +435,22 @@ OpenCode の `mcp.servers` に remote で登録すれば、baton と同じホス
       "baton": {
         "type": "remote",
         "url": "https://baton.kigawa.net/mcp",
-        "headers": { "X-Prompt-Token": "{env:BATON_TOKEN}" }
+        "oauth": {
+          "client_id": "baton-mcp",
+          "scope": "openid email profile",
+          "callback_port": 19516,
+          "redirect_uri": "http://127.0.0.1:19516/callback",
+          "auth_server_metadata_url": "https://user.kigawa.net/realms/kigawa-net/.well-known/openid-configuration"
+        }
       }
     }
   }
 }
 ```
+
+- Keycloak 側には `baton-mcp`（public・PKCE・ループバックのコールバック）があり、
+  アクセストークンの `aud` に `baton` を含めるマッパーを付けてある（infra リポジトリで管理）
+- 静的トークン方式（`headers` で `X-Prompt-Token`）も併用できる
 
 - 確認: `python3 -m unittest tests.test_mcp_http -v`
 
