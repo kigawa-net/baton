@@ -449,8 +449,8 @@ class PodSeedWiringTest(unittest.TestCase):
 
     def test_routes_exist(self):
         source = (ROOT / "baton").read_text(encoding="utf-8")
-        self.assertIn('path == "/git":', source)
-        self.assertIn('path == "/git/project":', source)
+        self.assertIn('"/git": lambda', source)
+        self.assertIn('"/git/project": lambda', source)
 
 
 if __name__ == "__main__":

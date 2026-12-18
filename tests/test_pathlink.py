@@ -40,7 +40,7 @@ class ChatPathWiringTest(unittest.TestCase):
             self.assertIn(needle, SOURCE)
 
     def test_locate_route(self):
-        self.assertIn('if path == "/locate":', SOURCE)
+        self.assertIn('"/locate": _get_locate,', SOURCE)
         self.assertIn("def locate_path(session_dir, rel, workspace", SOURCE)
         self.assertIn("def _locate_search(", SOURCE)
 
