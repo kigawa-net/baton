@@ -63,8 +63,22 @@ class AccessTokenTest(unittest.TestCase):
             got = baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
         self.assertEqual(got["azp"], "baton-mcp")
 
-    def test_azp_rejected_without_mcp_client(self):
+    def test_azp_of_dcr_client_without_mcp_client_id(self):
+        # mcp_client_id が無いときは realm 内のクライアント（DCR で作られた動的クライアントを含む）を通す
         oidc = make_oidc()
+        with mock.patch.object(baton, "_oidc_jwt_claims", return_value=claims(azp="9d1f-mcp-uuid", aud=["account"])):
+            got = baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+        self.assertEqual(got["azp"], "9d1f-mcp-uuid")
+
+    def test_rejected_without_azp_and_matching_aud(self):
+        # azp が無く aud にも自分の client が無いトークンは拒否
+        oidc = make_oidc()
+        with mock.patch.object(baton, "_oidc_jwt_claims", return_value=claims(aud=["account"])):
+            with self.assertRaises(baton.RelayError):
+                baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+
+    def test_azp_of_other_client_strict_when_mcp_client_id_set(self):
+        oidc = make_oidc(mcp_client_id="baton-mcp")
         with mock.patch.object(baton, "_oidc_jwt_claims", return_value=claims(azp="other-app", aud=["account"])):
             with self.assertRaises(baton.RelayError):
                 baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)

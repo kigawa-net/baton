@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.416"
+VERSION = "0.10.417"
 HOME = Path.home()
 
 
@@ -14872,18 +14872,24 @@ def oidc_verify_access_token(oidc, token, metadata):
     """リモートMCPなどが送る Authorization: Bearer のアクセストークン（JWT）を検証する。
 
     Keycloak のアクセストークンは aud に自分の client を含まないことが多いため、
-    発行クライアント（azp）も許可に使う。どのクライアントを許すかは
-    oidc.mcp_client_id（省略時は oidc.client_id だけ）。
+    発行クライアント（azp）も許可に使う。
+    - oidc.mcp_client_id があれば、そのクライアントと oidc.client_id だけを通す。
+    - 省略時は realm 内のクライアントのトークンを通す（Claude など MCP クライアントが
+      動的クライアント登録 DCR で作るクライアントは baton が事前に知れないため）。
+      issuer の署名検証と email 許可リストは常に有効なので、realm でログインできた
+      本人のトークンだけが届く。
     """
     claims = _oidc_jwt_claims(oidc, token, metadata)
-    allowed = {oidc["client_id"]}
-    mcp_client = str(oidc.get("mcp_client_id") or "").strip()
-    if mcp_client:
-        allowed.add(mcp_client)
     audience = claims.get("aud")
     audiences = [str(a) for a in audience] if isinstance(audience, list) else [str(audience or "")]
     azp = str(claims.get("azp") or "")
-    if not (any(a in allowed for a in audiences) or azp in allowed):
+    mcp_client = str(oidc.get("mcp_client_id") or "").strip()
+    if mcp_client:
+        allowed = {oidc["client_id"], mcp_client}
+        ok = any(a in allowed for a in audiences) or azp in allowed
+    else:
+        ok = oidc["client_id"] in audiences or bool(azp)
+    if not ok:
         raise RelayError("token のクライアントが許可されていません。", 401)
     return claims
 

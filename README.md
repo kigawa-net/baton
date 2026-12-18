@@ -422,7 +422,9 @@ OpenCode の `mcp.servers` に remote で登録すれば、baton と同じホス
   - **OAuth（OIDC）**: `oidc` を設定しているなら、Keycloak が発行したアクセストークン（JWT）を
     `Authorization: Bearer` で検証して通す（v0.10.415）。署名は realm の JWKS で確認し、email の
     許可リスト（`allowed_emails` / `allowed_domains` / `require_email`）もブラウザログインと同じ基準で効く。
-    トークンを発行してよいクライアントは `oidc.mcp_client_id`（例: `baton-mcp`）に絞れる（省略時は `oidc.client_id` だけ）。
+    トークンを発行してよいクライアントは `oidc.mcp_client_id`（例: `baton-mcp`）に絞れる。
+    省略時は realm 内のクライアントのトークンを通す（Claude などが動的クライアント登録 DCR で
+    作るクライアントを事前に知れないため。issuer 検証と email 許可リストは常に有効）（v0.10.417）。
     401 には `WWW-Authenticate: Bearer resource_metadata=…` を付け、
     `/.well-known/oauth-protected-resource`（`/mcp` 付きも）に RFC 9728 のメタデータを返す
 - 通知だけの要求は 202 を返す。SSE（サーバー発の通知。`GET /mcp`）は未対応で 405
