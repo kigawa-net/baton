@@ -205,7 +205,20 @@ class RequestTest(ColdBase):
 
 class IdleTest(ColdBase):
     DEPLOY = {"metadata": {"name": "opencode-backend-b"},
-              "spec": {"replicas": 1}}
+              "spec": {"replicas": 1}, "status": {"readyReplicas": 1}}
+
+    def test_not_ready_pod_is_never_stopped(self):
+        """起動途中（Ready でない）の pod は、アイドル扱いで止めない。"""
+        starting = {"metadata": {"name": "opencode-backend-b"},
+                    "spec": {"replicas": 1}, "status": {}}
+        baton.COLDSTART["last"]["b"] = 100
+        with mock.patch.object(baton, "kubectl_run",
+                               return_value=json.dumps({"items": [starting]})), \
+                mock.patch.object(baton, "coldstart_busy", return_value=False), \
+                mock.patch.object(baton, "coldstart_pending_question", return_value=False), \
+                mock.patch.object(baton, "kubectl_scale") as scale:
+            self.assertEqual(baton.coldstart_idle_tick(now=100 + 31 * 60), [])
+        scale.assert_not_called()
 
     def test_first_sight_starts_the_clock(self):
         with mock.patch.object(baton, "kubectl_run",

@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.407"
+VERSION = "0.10.408"
 HOME = Path.home()
 
 
@@ -2815,6 +2815,11 @@ def coldstart_idle_tick(now=None):
         replicas = 1 if replicas is None else int(replicas)
         coldstart_note(name, replicas)
         if replicas == 0:
+            continue
+        if not int((deploy.get("status") or {}).get("readyReplicas") or 0):
+            # 起動途中（ContainerCreating 等）の pod は止めない。止めると、
+            # 遅い volume のマウントが毎回最初からになり、起動し切れない。
+            coldstart_mark(name)
             continue
         if coldstart_inflight(name) or coldstart_waking(name):
             continue
