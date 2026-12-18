@@ -2325,6 +2325,32 @@ def coldstart_pod_up(name, timeout=3.0):
         return error.status != 503
 
 
+_POD_UP_CACHE = {}
+POD_UP_CACHE_TTL = 2.0  # 秒。起動待ちの再試行（1.5秒おき）が毎回2秒待たないための猶予
+
+
+def coldstart_pod_up_cached(name):
+    """直近の pod 確認結果を短く使い回す（上がりかけの窓で毎リクエスト待たない）。
+
+    起動待ちの間、UI は複数の表示取得を 1.5 秒おきに再試行する。確認ごとに
+    2 秒かかるとリクエストが詰まるため、結果を 2 秒だけ覚える。pod が上がった
+    ことの検出は最大この分だけ遅れる。覚えは起動の窓ごとに無効にする
+    （新しい窓＝新しい起動試行なので、前の窓の結果を使い回さない）。
+    """
+    key = str(name)
+    now = time.time()
+    with COLDSTART["lock"]:
+        window = COLDSTART["wakeWindow"].get(key)
+        entry = _POD_UP_CACHE.get(key)
+        if (entry is not None and entry[2] == window
+                and now - entry[0] < POD_UP_CACHE_TTL):
+            return entry[1]
+    up = coldstart_pod_up(name, timeout=2)
+    with COLDSTART["lock"]:
+        _POD_UP_CACHE[key] = (time.time(), up, window)
+    return up
+
+
 def _coldstart_scale_up(name):
     """Deployment を 1 に戻す。True=起動した, False=起動済み, None=対象外/不明。"""
     full = pod_full_of(name)
@@ -2486,7 +2512,7 @@ def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=
         # waking を即返して UI の自動再試行（10分上限）に任せる。pod が上がった
         # ことが確認できたらそのまま処理を続ける。
         try:
-            up = coldstart_pod_up(name, timeout=2)
+            up = coldstart_pod_up_cached(name)
         except Exception:  # noqa: BLE001 - 確認できないときは素通しせず waking
             up = False
         if not up:
@@ -6162,6 +6188,35 @@ MESSAGE_CACHE_LOCK = threading.Lock()
 # 毎回の JSON 化（3000件で約45ms）と gzip（約25ms）を避ける。
 MESSAGES_PACK_MAX = 8
 _MESSAGES_PACK = {}
+_MESSAGES_TAIL_INFLIGHT = {}
+_MESSAGES_TAIL_LOCK = threading.Lock()
+
+
+class messages_tail_gate:
+    """同じ会話の tail 取り直しを 1 つにまとめる。
+
+    上流が遅いとき、1.5 秒おきのポーリングが取り直しの完了を待たずに
+    重なって待ち行列になる（5 秒 × 同時 4 件の実測）。2 件目以降は
+    保存済みの内容ですぐ返すので、リクエストが詰まらない。
+    """
+
+    def __init__(self, session_id):
+        self.session_id = session_id
+        self.leader = False
+
+    def __enter__(self):
+        with _MESSAGES_TAIL_LOCK:
+            if _MESSAGES_TAIL_INFLIGHT.get(self.session_id):
+                return False
+            _MESSAGES_TAIL_INFLIGHT[self.session_id] = True
+        self.leader = True
+        return True
+
+    def __exit__(self, *exc):
+        if self.leader:
+            with _MESSAGES_TAIL_LOCK:
+                _MESSAGES_TAIL_INFLIGHT.pop(self.session_id, None)
+        return False
 
 
 def messages_sig(messages, running, inbox_count):
@@ -27992,13 +28047,23 @@ class Handler(BaseHTTPRequestHandler):
                 # 回答待ち検知用。最新 limit 件だけを1ページで取る。
                 # ポーリング用なので上流停滞時の塞がりを短めに（朝の窓で30秒超92件の
                 # 実測。通常時は1〜5秒）。失敗したら表示は古いままで再試行になる。
-                params = urllib.parse.urlencode({"limit": str(limit), "order": "desc"})
-                data = oc_request(
-                    "GET", f"/api/session/{session_id}/message?" + params,
-                    timeout=TAIL_TIMEOUT
-                )
-                messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
-                message_cache_disk_put(session_id, messages)
+                # 同じ会話の取り直しは 1 つにまとめる（上流が遅いときポーリングが
+                # 同時多発して待ち行列になるのを防ぐ）。
+                cached = message_cache_disk_get(session_id)
+                with messages_tail_gate(session_id) as leader:
+                    if leader or cached is None:
+                        params = urllib.parse.urlencode(
+                            {"limit": str(limit), "order": "desc"})
+                        data = oc_request(
+                            "GET", f"/api/session/{session_id}/message?" + params,
+                            timeout=TAIL_TIMEOUT
+                        )
+                        messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
+                        message_cache_disk_put(session_id, messages)
+                    else:
+                        # 別リクエストが取り直し中。保存済みで応答する（完了後の
+                        # 次のポーリングが差分を取る）。
+                        messages = list(cached["messages"])[:MESSAGE_ALL_MAX]
             else:
                 # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
                 messages = fetch_session_messages(session_id, limit)
