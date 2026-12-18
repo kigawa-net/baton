@@ -30,7 +30,7 @@ class WebUpdateTest(unittest.TestCase):
             "new-title", "new-dir", "create", "create-cancel", "create-dialog",
             "token", "search", "archived", "flat", "running", "sessions", "log", "text",
             "send", "delivery", "status", "title", "meta", "backlist",
-            "rename", "archive", "link", "copyall", "stop", "remove", "settings", "notify", "moremenu",
+            "rename", "archive", "copyid", "stop", "remove", "settings", "notify", "moremenu",
             "update-banner", "update-now", "update-msg", "health", "chips",
             "files", "urls", "clip",
             "schedbox", "sched-count", "schedules",

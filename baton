@@ -15182,9 +15182,6 @@ INDEX_HTML = r"""<!doctype html>
             <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
             <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
-            <button id="fork" class="secondary" disabled title="このセッションを分岐">フォーク</button>
-            <button id="copyall" class="secondary" disabled>会話をコピー</button>
-            <button id="link" class="secondary" disabled>リンクをコピー</button>
             <button id="copyid" class="secondary" disabled title="セッションID（ses_…）をコピー">IDをコピー</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
             <button id="rewind" class="secondary" title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
@@ -17499,7 +17496,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "pin", "move", "archive", "link", "copyid", "copyall", "fork", "model", "inbox", "remove", "send", "stop", "find-open"];
+  const buttons = ["rename", "move", "archive", "copyid", "model", "inbox", "remove", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -18764,13 +18761,6 @@ function useRecent(text) {
 }
 // --- /input history ---
 
-// --- conversation copy (shared, testable) ---
-function formatConversation(messages) {
-  return (messages || [])
-    .map((m) => "## " + (m.role === "user" ? "あなた" : "OpenCode") + "\n\n" + (m.text || ""))
-    .join("\n\n---\n\n");
-}
-// --- /conversation copy ---
 
 async function copyText(text) {
   try {
@@ -19104,17 +19094,6 @@ async function openFork(data, wasActive) {
   setStatus(opened ? text : text + "が、開けませんでした（一覧を更新してください）");
   return opened;
 }
-async function forkSession() {
-  if (!state.current) return;
-  const wasActive = isActiveNow(state.current);
-  try {
-    setStatus("フォーク中…");
-    const data = await api("/sessions/" + state.current.id + "/fork", {method: "POST", body: "{}"});
-    await openFork(data, wasActive);
-  } catch (error) {
-    fail(error);
-  }
-}
 function markQuestionAnswered(callID, qindex) {
   // 送信成功を即座に反映する（サーバー側の反映待ちだと無反応に見えるため）。
   // 次のポーリングで本物の状態に置き換わる。
@@ -19190,14 +19169,6 @@ async function runCommand(text) {
     $("send").disabled = false;
   }
 }
-async function copyAllMessages() {
-  if (!state.lastMessages || !state.lastMessages.length) {
-    setStatus("コピーする会話がありません");
-    return;
-  }
-  await copyMessage(formatConversation(state.lastMessages), null);
-}
-
 // --- question multi (shared, testable) ---
 function collectSelectedLabels(opts) {
   if (!opts || !opts.querySelectorAll) return [];
@@ -20967,17 +20938,6 @@ async function checkClientVersion() {
     }
   } catch (error) {}
 }
-async function copyLink() {
-  if (!state.current) return;
-  const url = location.origin + "/?session=" + encodeURIComponent(state.current.id);
-  try {
-    await navigator.clipboard.writeText(url);
-    setStatus("リンクをコピーしました: " + url);
-  } catch (error) {
-    prompt("この URL をコピーしてください", url);
-  }
-}
-
 // --- schedules (GUI) ---
 const schedState = { items: [], editing: null, saved: null };
 function schedStatus(text) { $("sched-status").textContent = text || ""; }
@@ -22196,8 +22156,8 @@ function mcpDelete(server, button) {
 const USAGE_LABELS = {
   "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
   "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "待機一覧", "ui:model": "モデル変更",
-  "ui:rename": "名前変更", "ui:move": "移動", "ui:fork": "フォーク", "ui:copyall": "会話コピー",
-  "ui:link": "リンク", "ui:copy-id": "IDコピー", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
+  "ui:rename": "名前変更", "ui:move": "移動",
+  "ui:copy-id": "IDコピー", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
   "ui:notify": "通知切替", "ui:settings": "設定", "ui:remove": "削除",
   "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
@@ -24629,7 +24589,7 @@ $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
 // 操作の利用率を端末内に記録する（レイアウト判断の材料）。
 for (const id of ["attach", "rewind", "reserve-toggle", "reserve-save", "stop",
-    "inbox", "model", "rename", "move", "fork", "copyall", "link", "archive",
+    "inbox", "model", "rename", "move", "archive",
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
     "file-save", "file-new", "file-rename", "file-del",
@@ -24812,7 +24772,6 @@ $("log").addEventListener("scroll", () => {
 window.addEventListener("resize", updateLogBottomBtn);
 $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
-$("link").onclick = copyLink;
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
 $("title").ondblclick = () => { if (state.current) renameSession(); };
 $("copyid").onclick = () => {
@@ -25247,8 +25206,7 @@ async function saveDefaultModel() {
     fail(error);
   }
 }
-$("fork").onclick = forkSession;
-$("copyall").onclick = copyAllMessages;
+
 $("stop").onclick = stopSession;
 $("remove").onclick = removeSession;
 $("sched-save").onclick = saveSchedule;
