@@ -696,6 +696,23 @@ python3 -m unittest discover -s tests -v
 
 依存はありません。Python 3.10 以降を想定しています。
 
+## 2 pod で動かす（設定・状態の共有、v0.10.401）
+
+baton 本体の設定・状態（baton.json / backends.json / schedules.json / shortcuts.json /
+models.json / projects-order.json / history.json / usage.json / routing.json）は、
+`BATON_DB_HOST` など DB モードの接続設定があるとき、MariaDB の `opencode_assets`
+テーブルの `baton/` プレフィックスに置いて 2 pod で共有します。
+
+- ホスト（`~/.config/baton` が見える環境）はファイルが正。DB に無い項目は起動後の
+  最初の読み込みでファイルから取り込みます。書き込みは DB とファイルの両方に入ります
+  （ファイルが残るので切り戻しやすい）
+- pod（ファイルが無い環境）は DB が正。書き込みは DB のみ
+- 書き込みは MariaDB の `GET_LOCK` で pod 間でも直列化します
+- 定期送信・送信待ちの消化・コールドスタートの休止判定・認証情報の同期は、
+  `GET_LOCK('baton-leader')` を取ったリーダー 1 pod だけが走らせます
+  （2 pod での二重送信を防ぐ）。接続が切れるとロックが外れて自動で引き継ぎます
+- backends.json を空にすると、DB 側の 1 件も消して単一接続に戻します
+
 ## 複数バックエンド(プロジェクトごとの OpenCode)
 
 `~/.config/baton/backends.json`(`BATON_BACKENDS_FILE` で変更可)があると、複数の OpenCode に振り分けます。無ければ従来の単一接続です。

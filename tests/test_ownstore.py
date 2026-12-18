@@ -1,0 +1,221 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+loader_mod = None
+import importlib.machinery
+import importlib.util
+
+loader = importlib.machinery.SourceFileLoader("baton", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+baton.ROUTING_PERSIST = False
+baton._limit_state = {"providers": {}, "models": {}, "strikes": {}}
+baton._limit_cache = {"at": 0.0, "limits": None}
+baton._avoid_until = {}
+baton.AUTO_RETURN.clear()
+
+
+class FakeConn:
+    """GET_LOCK / IS_USED_LOCK だけ答える偽の MariaDB 接続。"""
+
+    def __init__(self, results):
+        self.results = results
+        self.queries = []
+
+    def cursor(self):
+        conn = self
+
+        class Cur:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, query, params=None):
+                conn.queries.append(query)
+                for key, value in conn.results.items():
+                    if key in query:
+                        self.row = value
+                        return
+                self.row = None
+
+            def fetchone(self):
+                row = getattr(self, "row", None)
+                return (row,) if row is not None else None
+
+        return Cur()
+
+
+class FakeAssets:
+    def __init__(self):
+        self.store = {}
+
+    def put(self, path, data, mode=0):
+        self.store[str(path)] = bytes(data)
+
+    def get(self, path):
+        return self.store.get(str(path))
+
+    def delete(self, path):
+        return self.store.pop(str(path), None) is not None
+
+
+class OwnStoreTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.assets = FakeAssets()
+        # 実ファイルの設定先は一切触らない。すべて tmp へ向け直す。
+        self._path_originals = {}
+        for name in ("BACKENDS_FILE", "CONFIG_FILE", "CONFIG_DIR", "SCHEDULES_FILE",
+                     "SHORTCUTS_FILE", "MODELS_FILE", "ORDER_FILE", "HISTORY_FILE",
+                     "USAGE_FILE", "ROUTING_FILE", "STATE_DIR", "LEGACY_CONFIG_FILE",
+                     "LEGACY_SHORTCUTS_FILE"):
+            self._path_originals[name] = getattr(baton, name)
+            setattr(baton, name, self.dir / (name.lower() + ".json"))
+        self.db_enabled = False
+        self._originals = {}
+        patches = {
+            "db_enabled": lambda: self.db_enabled,
+            "asset_get": self.assets.get,
+            "asset_put": self.assets.put,
+            "asset_delete": self.assets.delete,
+            "_db_get_lock": lambda name, timeout: True,
+            "_db_release_lock": lambda name: None,
+        }
+        for name, value in patches.items():
+            self._originals[name] = getattr(baton, name)
+            setattr(baton, name, value)
+        baton._LEADER.update(db=False, since=0.0)
+        baton._BACKENDS_DB_CACHE.update(at=0.0, value=None)
+
+    def tearDown(self):
+        for name, value in self._path_originals.items():
+            setattr(baton, name, value)
+        for name, value in self._originals.items():
+            setattr(baton, name, value)
+        baton._LEADER.update(db=False, since=0.0)
+        self.tmp.cleanup()
+
+    def enable_db(self):
+        self.db_enabled = True
+
+
+class OwnStoreFileModeTest(OwnStoreTestBase):
+    def test_read_missing_returns_default(self):
+        path = self.dir / "x.json"
+        self.assertEqual(baton.own_read("schedules", path, list), [])
+        self.assertEqual(baton.own_read("config", path, dict), {})
+
+    def test_write_then_read_roundtrip(self):
+        path = self.dir / "sub" / "x.json"
+        baton.own_write("schedules", path, [{"name": "朝会"}])
+        self.assertEqual(baton.own_read("schedules", path, list), [{"name": "朝会"}])
+        # JSON は整形して書く（人が読める形を維持）。
+        self.assertIn("\n", path.read_text(encoding="utf-8"))
+
+    def test_store_roundtrip_schedules_and_config(self):
+        baton.save_schedules([{"name": "s1"}])
+        self.assertEqual(baton.load_schedules(), [{"name": "s1"}])
+        baton.save_config_file({"host": "127.0.0.1"})
+        self.assertEqual(baton.load_config(), {"host": "127.0.0.1"})
+
+    def test_store_lock_is_reentrant_without_db(self):
+        with baton.StoreLock("history"):
+            with baton.StoreLock("history"):
+                pass
+
+
+class OwnStoreDbModeTest(OwnStoreTestBase):
+    def setUp(self):
+        super().setUp()
+        self.enable_db()
+
+    def test_read_prefers_db_and_imports_file_once(self):
+        path = self.dir / "schedules.json"
+        path.write_text(json.dumps([{"name": "from-file"}]), encoding="utf-8")
+        self.assets.put(baton.own_asset_path("schedules"),
+                        json.dumps([{"name": "from-db"}]).encode("utf-8"))
+        self.assertEqual(baton.own_read("schedules", path, list), [{"name": "from-db"}])
+        # DB が空のときはファイルを正として取り込む。
+        self.assets.store.pop(baton.own_asset_path("schedules"), None)
+        self.assertEqual(baton.own_read("schedules", path, list), [{"name": "from-file"}])
+        self.assertIn(baton.own_asset_path("schedules"), self.assets.store)
+
+    def test_write_goes_to_db_and_file_only_when_parent_exists(self):
+        in_pod = self.dir / "pod" / "baton.json"  # 親ディレクトリが無い（pod の想定）
+        baton.own_write("config", in_pod, {"a": 1})
+        self.assertEqual(self.assets.get(baton.own_asset_path("config")),
+                         b'{"a": 1}')
+        self.assertFalse(in_pod.exists())
+        on_host = self.dir / "cfg" / "baton.json"
+        on_host.parent.mkdir(parents=True)
+        baton.own_write("config", on_host, {"a": 2})
+        self.assertEqual(json.loads(on_host.read_text(encoding="utf-8")), {"a": 2})
+
+    def test_nested_store_lock_is_reentrant(self):
+        # own_write は StoreLock の内側。呼び出し側がさらに握ってもデッドロックしない。
+        with baton.StoreLock("config"):
+            baton.own_write("config", self.dir / "a.json", {"x": 1})
+
+    def test_load_schedules_reads_db(self):
+        self.assets.put(baton.own_asset_path("schedules"),
+                        json.dumps([{"name": "a"}, "not-dict"]).encode("utf-8"))
+        self.assertEqual(baton.load_schedules(), [{"name": "a"}])
+
+    def test_backends_write_and_read(self):
+        payload = {"default": "main",
+                   "backends": [{"name": "main", "url": "http://x:1"}]}
+        self.assertIsNone(baton.read_backends_raw())
+        baton.write_backends_file(payload)
+        self.assertEqual(baton.read_backends_raw()["default"], "main")
+        self.assertEqual(baton.load_backends()["order"], ["main"])
+        # 空にすると DB 側の1件も消える（単一接続に戻す）。
+        baton.write_backends_file({"backends": []})
+        self.assertNotIn(baton.own_asset_path("backends"), self.assets.store)
+        self.assertIsNone(baton.read_backends_raw())
+
+    def test_become_leader_follows_named_lock(self):
+        conn = FakeConn({"GET_LOCK": 1})
+        with mock.patch.object(baton, "_db_conn", return_value=conn):
+            self.assertTrue(baton.become_leader())
+            self.assertTrue(baton.is_leader())
+        # ロックが自分のものでない（=他の pod がリーダー）ときは担当しない。
+        conn2 = FakeConn({"GET_LOCK": 0, "IS_USED_LOCK": False})
+        baton._LEADER.update(db=False, since=0.0)
+        with mock.patch.object(baton, "_db_conn", return_value=conn2):
+            self.assertFalse(baton.become_leader())
+            self.assertFalse(baton.is_leader())
+
+    def test_leader_without_db_is_self(self):
+        self.db_enabled = False
+        self.assertTrue(baton.become_leader())
+        self.assertTrue(baton.is_leader())
+
+
+class LeaderWiringTest(unittest.TestCase):
+    SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+
+    def test_background_loops_are_leader_gated(self):
+        # 二重送信・二重停止を防ぐため、裏方のうち「他 pod と重複するとまずい」
+        # ものはリーダーだけが走らせる。
+        for fn in ("scheduler_loop", "send_queue_loop", "coldstart_loop",
+                   "credential_sync_loop"):
+            idx = self.SOURCE.index("def " + fn + "(")
+            block = self.SOURCE[idx:idx + 900]
+            self.assertIn("become_leader()", block, fn)
+
+    def test_own_files_cover_the_shared_state(self):
+        for key in ("config", "backends", "schedules", "shortcuts", "models",
+                    "order", "history", "usage", "routing"):
+            self.assertIn('"%s"' % key, self.SOURCE)
+
+
+if __name__ == "__main__":
+    unittest.main()

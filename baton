@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.400"
+VERSION = "0.10.401"
 HOME = Path.home()
 
 
@@ -195,8 +195,34 @@ _SESSION_PATH_RE = re.compile(r"^/api/session/(ses[0-9A-Za-z_-]+)")
 BACKEND_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+def _backends_value_of(raw):
+    """backends.json の生の dict を load_backends の戻り値の形にする。"""
+    items = [b for b in (raw.get("backends") or []) if isinstance(b, dict) and b.get("name")]
+    value = None
+    if items:
+        names = [b["name"] for b in items]
+        default = raw.get("default") or names[0]
+        if default not in names:
+            raise RelayError(f"backends.json の default が backends にありません: {default}", 503)
+        value = {"default": default, "backends": {b["name"]: b for b in items}, "order": names}
+    return value
+
+
+_BACKENDS_DB_TTL_S = 5.0
+_BACKENDS_DB_CACHE = {"at": 0.0, "value": None}
+
+
 def load_backends():
     """設定ファイルからバックエンド定義を返す。無ければ None（従来の単一接続）。"""
+    if db_enabled():
+        # DB には mtime が無い。要求ごとに DB を叩くと重いので短い TTL で間引く。
+        now = time.time()
+        if now - _BACKENDS_DB_CACHE["at"] < _BACKENDS_DB_TTL_S:
+            return _BACKENDS_DB_CACHE["value"]
+        raw = read_backends_raw()
+        value = _backends_value_of(raw) if isinstance(raw, dict) else None
+        _BACKENDS_DB_CACHE.update(at=now, value=value)
+        return value
     try:
         st = BACKENDS_FILE.stat()
     except OSError:
@@ -206,16 +232,9 @@ def load_backends():
         return _BACKENDS_CACHE["value"]
     try:
         raw = json.loads(BACKENDS_FILE.read_text(encoding="utf-8"))
-        items = [b for b in (raw.get("backends") or []) if isinstance(b, dict) and b.get("name")]
     except (OSError, ValueError, AttributeError) as error:
         raise RelayError(f"backends.json を読めません: {error}", 503)
-    value = None
-    if items:
-        names = [b["name"] for b in items]
-        default = raw.get("default") or names[0]
-        if default not in names:
-            raise RelayError(f"backends.json の default が backends にありません: {default}", 503)
-        value = {"default": default, "backends": {b["name"]: b for b in items}, "order": names}
+    value = _backends_value_of(raw)
     _BACKENDS_CACHE.update(key=key, value=value)
     return value
 
@@ -285,6 +304,9 @@ def _validate_backend_entry(item):
 
 def read_backends_raw():
     """backends.json の生内容。無ければ None。"""
+    if db_enabled():
+        value = own_read("backends", BACKENDS_FILE, lambda: None)
+        return value if isinstance(value, dict) else None
     try:
         return json.loads(BACKENDS_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -306,10 +328,23 @@ def write_backends_file(data):
     if len(names) != len(set(names)):
         raise RelayError("backend名が重複しています。", 400)
     if not cleaned:
-        try:
-            BACKENDS_FILE.unlink()
-        except FileNotFoundError:
-            pass
+        if db_enabled():
+            try:
+                asset_delete(own_asset_path("backends"))
+            except RelayError as error:
+                raise RelayError(f"backends.json を保存できません: {error}", 500)
+            # ファイルが見える環境（ホスト）では消しておかないと、
+            # 次に読んだときに取り込んで復活してしまう。
+            try:
+                BACKENDS_FILE.unlink()
+            except FileNotFoundError:
+                pass
+        else:
+            try:
+                BACKENDS_FILE.unlink()
+            except FileNotFoundError:
+                pass
+        _BACKENDS_DB_CACHE.update(at=0.0, value=None)
         _BACKENDS_CACHE.update(key=None, value=None)
         return None
     default = str(data.get("default") or names[0])
@@ -318,13 +353,10 @@ def write_backends_file(data):
     # order は入力順を保つ。default を先頭にしない（表示順を維持するため）。
     payload = {"default": default, "backends": cleaned}
     try:
-        BACKENDS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = BACKENDS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                       encoding="utf-8")
-        os.replace(tmp, BACKENDS_FILE)
-    except OSError as error:
+        own_write("backends", BACKENDS_FILE, payload)
+    except RelayError as error:
         raise RelayError(f"backends.json を保存できません: {error}", 500)
+    _BACKENDS_DB_CACHE.update(at=0.0, value=_backends_value_of(payload))
     _BACKENDS_CACHE.update(key=None, value=None)
     return payload
 
@@ -1062,6 +1094,17 @@ def asset_get(path):
         else str(data).encode("utf-8")
 
 
+def asset_delete(path):
+    """assets から1件消す。無くても問題ない（消せたかを返す）。"""
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM " + ASSET_TABLE + " WHERE path=%s",
+                        (str(path),))
+            deleted = cur.rowcount
+    return bool(deleted)
+
+
 def asset_list(prefix, limit=0):
     """prefix で始まる path の一覧。"""
     conn = _db_conn()
@@ -1250,6 +1293,199 @@ def build_seed_tar(files):
 # pod 実体 (Deployment/Service/PVC) を作り、backends.json へ自動登録する。
 # 既存 pod (既定は opencode-backend-baton) の live 定義を複製する。
 # 複製元が無いときだけ内蔵テンプレートを使う。
+# ---- baton 本体の設定・状態（DB モードでは MariaDB の assets に置く） ----
+# 2 pod で動かすときは ~/.config/baton を共有できないため、opencode_assets テーブルの
+# baton/ プレフィックスに置く。ホスト（ファイルが見えるとき）はファイルが正で DB へ
+# 取り込む。pod（ファイルが無いとき）は DB が正。読み書きは StoreLock で pod 間でも
+# 直列化する（MariaDB の GET_LOCK）。
+OWN_ASSET_PREFIX = "baton/"
+_OWN_FILES = {
+    "config": "baton.json",
+    "backends": "backends.json",
+    "schedules": "schedules.json",
+    "shortcuts": "shortcuts.json",
+    "models": "models.json",
+    "order": "projects-order.json",
+    "history": "history.json",
+    "usage": "usage.json",
+    "routing": "routing.json",
+}
+_LEADER = {"db": False, "since": 0.0}
+
+
+class StoreLock:
+    """1つの共有文書のロック。
+
+    DB モードでは MariaDB の名前付きロック（GET_LOCK）も取るので pod をまたいで
+    直列化される。接続が切れると MariaDB 側が自動で外す。DB が無いときは
+    プロセス内のロックだけ（ホストの単体運用・テスト）。
+    """
+
+    def __init__(self, name):
+        self.name = name
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._depth += 1
+        if self._depth == 1 and db_enabled():
+            try:
+                _db_get_lock("baton:" + self.name, 10)
+            except Exception:
+                self._depth -= 1
+                self._lock.release()
+                raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self._depth == 1 and db_enabled():
+                try:
+                    _db_release_lock("baton:" + self.name)
+                except Exception:  # noqa: BLE001 - 解放失敗で処理を落とさない
+                    pass
+        finally:
+            self._depth -= 1
+            self._lock.release()
+        return False
+
+
+def _db_get_lock(name, timeout):
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, %s)", (name, int(timeout)))
+            row = cur.fetchone()
+    if not row or row[0] != 1:
+        raise RelayError(f"共有ストアのロックを取れませんでした（{name}）。", 503)
+    return True
+
+
+def _db_release_lock(name):
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute("SELECT RELEASE_LOCK(%s)", (name,))
+
+
+def own_asset_path(name):
+    filename = _OWN_FILES.get(name)
+    if not filename:
+        raise RelayError(f"共有ストアの対象外です: {name}", 400)
+    return OWN_ASSET_PREFIX + filename
+
+
+def own_read(name, path, default_factory):
+    """baton 本体の設定・状態を共有ストアから読む。
+
+    DB モードでまだ無いときは、ホストのファイル（見えれば）を正として取り込む。
+    ファイルも無ければ既定値（DB には保存しない。取り込みは書き込み時と
+    --import-opencode-assets で行う）。
+    """
+    if not db_enabled():
+        return _read_json_file(path) if path.exists() else default_factory()
+    raw = asset_get(own_asset_path(name))
+    if raw is not None:
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            print(f"baton: {name} が壊れています: {error}", file=sys.stderr)
+            return default_factory()
+    if path.exists():
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return default_factory()
+        try:
+            asset_put(own_asset_path(name),
+                      json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        except RelayError as error:
+            print(f"baton: {name} の取り込みに失敗: {error}", file=sys.stderr)
+        return value
+    return default_factory()
+
+
+def own_write(name, path, value):
+    """baton 本体の設定・状態を共有ストアへ書く。
+
+    DB モードでは assets が正。ホストで動いている（ディレクトリがある）ときは
+    ファイルも更新する（切り戻しやすくするため）。書き込みは StoreLock で
+    pod 間でも直列化する。
+    """
+    with StoreLock(name):
+        return _own_write_locked(name, path, value)
+
+
+def _own_write_locked(name, path, value):
+    if db_enabled():
+        asset_put(own_asset_path(name),
+                  json.dumps(value, ensure_ascii=False).encode("utf-8"))
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.exists():
+        try:
+            raw = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(raw, encoding="utf-8")
+            os.replace(temporary, path)
+        except OSError as error:
+            if not db_enabled():
+                raise
+            print(f"baton: {path.name} を書けません: {error}", file=sys.stderr)
+    return value
+
+
+def _db_become_leader():
+    """MariaDB の名前付きロックでリーダーを決める（接続が切れると自動で外れる）。"""
+    if _LEADER["db"]:
+        try:
+            if _db_leader_alive():
+                return True
+        except RelayError:
+            pass
+        _LEADER.update(db=False, since=0.0)
+    try:
+        conn = _db_conn()
+        with _DB["lock"]:
+            with conn.cursor() as cur:
+                cur.execute("SELECT GET_LOCK('baton-leader', 0)")
+                row = cur.fetchone()
+    except RelayError as error:
+        print(f"baton: leader (db): {error}", file=sys.stderr)
+        _LEADER.update(db=False)
+        return False
+    if not row or row[0] != 1:
+        return False
+    _LEADER.update(db=True, since=time.time())
+    print(f"baton: leader (db)", file=sys.stderr)
+    return True
+
+
+def _db_leader_alive():
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute("SELECT IS_USED_LOCK('baton-leader') = CONNECTION_ID()")
+            row = cur.fetchone()
+    return bool(row and row[0] == 1)
+
+
+def become_leader():
+    """裏方の処理を担当するインスタンスか。担当なら True。
+
+    DB モードでは MariaDB のロックを取った 1 pod だけが担当する。DB が無い
+    （ホストの単体運用・テスト）ときは従来どおり自分が担当する。
+    """
+    if not db_enabled():
+        return True
+    return _db_become_leader()
+
+
+def is_leader():
+    return (not db_enabled()) or bool(_LEADER["db"])
+
+
 PODS_NAMESPACE = os.environ.get("BATON_POD_NAMESPACE") or "kigawa-net-opencode"
 POD_NAME_PREFIX = "opencode-backend-"
 POD_MAIN_NAME = "opencode-backend"
@@ -2535,8 +2771,10 @@ def coldstart_loop():
     while True:
         try:
             # 間引きで保留した会話を確定させる（眠る直前のやり取りを残す）。
+            # これは pod ローカルの処理なので全 pod で行う。休止の判定はリーダーだけ。
             message_cache_disk_flush()
-            coldstart_idle_tick()
+            if become_leader():
+                coldstart_idle_tick()
         except Exception as error:  # noqa: BLE001 - 停止の失敗で baton を落とさない
             print(f"baton coldstart: {error}", file=sys.stderr)
         time.sleep(COLDSTART_TICK)
@@ -4017,7 +4255,9 @@ def credential_sync_loop():
     time.sleep(10)
     while True:
         try:
-            sync_credentials()
+            # 全 pod への書き込みを伴うため、リーダーだけが同期する。
+            if become_leader():
+                sync_credentials()
         except Exception as error:  # noqa: BLE001 - 同期の失敗で baton を落とさない
             print(f"baton: credential sync error: {error}", file=sys.stderr)
         time.sleep(CREDENTIAL_SYNC_INTERVAL)
@@ -5267,17 +5507,31 @@ def session_peek(session_id):
 # ------------------------------------------------------------------ ショートカット
 
 
-def load_shortcuts():
-    shortcuts = {name: dict(value) for name, value in DEFAULT_SHORTCUTS.items()}
+def _load_shortcuts_raw():
+    if db_enabled():
+        value = own_read("shortcuts", SHORTCUTS_FILE, lambda: None)
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise RelayError("shortcuts.json は {名前: 文字列 or {text, description}} の形にしてください。", 500)
+        return value
     path = SHORTCUTS_FILE if SHORTCUTS_FILE.exists() else LEGACY_SHORTCUTS_FILE
     if not path.exists():
-        return shortcuts
+        return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise RelayError(f"{path.name} を読めません: {error}", 500)
     if not isinstance(raw, dict):
         raise RelayError(f"{path.name} は {{名前: 文字列 or {{text, description}}}} の形にしてください。", 500)
+    return raw
+
+
+def load_shortcuts():
+    shortcuts = {name: dict(value) for name, value in DEFAULT_SHORTCUTS.items()}
+    raw = _load_shortcuts_raw()
+    if raw is None:
+        return shortcuts
     for name, value in raw.items():
         if isinstance(value, str):
             shortcuts[str(name)] = {"description": "", "text": value}
@@ -6842,10 +7096,15 @@ def load_models_file():
 
     旧形式（配列そのもの）は allow として扱う。無いキー・壊れたファイルは省く。
     """
-    try:
-        data = json.loads(MODELS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    if db_enabled():
+        data = own_read("models", MODELS_FILE, lambda: None)
+        if data is None:
+            return {}
+    else:
+        try:
+            data = json.loads(MODELS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
     if isinstance(data, list):
         return {"allow": [item.strip() for item in data
                           if isinstance(item, str) and item.strip()]}
@@ -6861,11 +7120,7 @@ def load_models_file():
 
 
 def save_models_file(data):
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    temporary = MODELS_FILE.with_suffix(".tmp")
-    temporary.write_text(raw, encoding="utf-8")
-    os.replace(temporary, MODELS_FILE)
+    own_write("models", MODELS_FILE, data)
 
 
 def validate_model_keys(value, field):
@@ -7874,6 +8129,13 @@ def save_routing_state():
     except (TypeError, ValueError) as error:
         print(f"baton routing save: {error}", file=sys.stderr)
         return
+    if db_enabled():
+        # DB モードでは assets が正。pod には state のディレクトリが無い。
+        try:
+            own_write("routing", ROUTING_FILE, json.loads(raw))
+        except (RelayError, ValueError) as error:
+            print(f"baton routing save: {error}", file=sys.stderr)
+        return
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         temporary = ROUTING_FILE.with_suffix(".tmp")
@@ -7885,16 +8147,21 @@ def save_routing_state():
 
 def load_routing_state():
     """起動時にファイルから戻す。期限切れは捨てる。壊れていても空で始める。"""
-    try:
-        raw = ROUTING_FILE.read_text(encoding="utf-8")
-    except OSError:
-        return
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return
-    if not isinstance(data, dict):
-        return
+    if db_enabled():
+        data = own_read("routing", ROUTING_FILE, lambda: None)
+        if not isinstance(data, dict):
+            return
+    else:
+        try:
+            raw = ROUTING_FILE.read_text(encoding="utf-8")
+        except OSError:
+            return
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
     now_s = time.time()
     now_ms = int(now_s * 1000)
     try:
@@ -8584,6 +8851,11 @@ def cron_next(expr, start=None):
 
 
 def load_schedules():
+    if db_enabled():
+        value = own_read("schedules", SCHEDULES_FILE, list)
+        if not isinstance(value, list):
+            return []
+        return [item for item in value if isinstance(item, dict)]
     if not SCHEDULES_FILE.exists():
         return []
     try:
@@ -8596,11 +8868,7 @@ def load_schedules():
 
 
 def save_schedules(items):
-    SCHEDULES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(items, ensure_ascii=False, indent=2) + "\n"
-    temporary = SCHEDULES_FILE.with_suffix(".tmp")
-    temporary.write_text(raw, encoding="utf-8")
-    os.replace(temporary, SCHEDULES_FILE)
+    own_write("schedules", SCHEDULES_FILE, list(items))
 
 
 def parse_runat(value):
@@ -8708,6 +8976,11 @@ def describe_schedule(item):
 
 
 def load_project_order():
+    if db_enabled():
+        data = own_read("order", ORDER_FILE, list)
+        if isinstance(data, dict):
+            data = data.get("order", [])
+        return [item for item in data if isinstance(item, str)] if isinstance(data, list) else []
     try:
         data = json.loads(ORDER_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -8719,11 +8992,7 @@ def load_project_order():
 
 def save_project_order(order):
     order = [item for item in order if isinstance(item, str)]
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps({"order": order}, ensure_ascii=False, indent=2) + "\n"
-    temporary = ORDER_FILE.with_suffix(".tmp")
-    temporary.write_text(raw, encoding="utf-8")
-    os.replace(temporary, ORDER_FILE)
+    own_write("order", ORDER_FILE, {"order": order})
     return order
 
 
@@ -8735,6 +9004,9 @@ HISTORY_SESSIONS_LIMIT = 500
 
 
 def load_history():
+    if db_enabled():
+        value = own_read("history", HISTORY_FILE, lambda: None)
+        return value if isinstance(value, dict) else {}
     try:
         data = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -8743,11 +9015,7 @@ def load_history():
 
 
 def save_history(data):
-    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    temporary = HISTORY_FILE.with_suffix(".tmp")
-    temporary.write_text(raw, encoding="utf-8")
-    os.replace(temporary, HISTORY_FILE)
+    own_write("history", HISTORY_FILE, data)
 
 
 def history_push(entries, text):
@@ -8811,6 +9079,12 @@ USAGE_KEY_RE = re.compile(r"^ui:[A-Za-z0-9_-]{1,48}$")
 
 
 def load_usage_log():
+    if db_enabled():
+        value = own_read("usage", USAGE_FILE, list)
+        if not isinstance(value, list):
+            return []
+        return [e for e in value
+                if isinstance(e, dict) and isinstance(e.get("t"), int) and isinstance(e.get("k"), str)]
     try:
         data = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -8822,11 +9096,7 @@ def load_usage_log():
 
 
 def save_usage_log(log):
-    USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(log, ensure_ascii=False) + "\n"
-    temporary = USAGE_FILE.with_suffix(".tmp")
-    temporary.write_text(raw, encoding="utf-8")
-    os.replace(temporary, USAGE_FILE)
+    own_write("usage", USAGE_FILE, list(log))
 
 
 def usage_record(key, at=None):
@@ -12490,9 +12760,11 @@ def send_queue_tick(default_directory, now=None):
 
 
 def send_queue_loop(default_directory):
+    # 送信待ちの消化はリーダーだけ（2 pod で二重送信しない）。
     while True:
         try:
-            send_queue_tick(default_directory)
+            if become_leader():
+                send_queue_tick(default_directory)
         except Exception as error:  # noqa: BLE001
             print(f"baton send queue: {error}", file=sys.stderr)
         time.sleep(15)
@@ -12530,13 +12802,15 @@ def inbox_count(session_id):
 def scheduler_loop(default_directory):
     # 初回は即時照合する。再起動が cron の発火時刻に重なっても取りこぼさない。
     # lastRun ガードがあるため二重発火はしない。
+    # DB モード（2 pod）ではリーダーだけが照合する（二重送信の防止）。
     first = True
     while True:
         if not first:
             time.sleep(30)
         first = False
         try:
-            scheduler_tick(default_directory)
+            if become_leader():
+                scheduler_tick(default_directory)
         except Exception as error:  # noqa: BLE001
             print(f"baton scheduler: {error}", file=sys.stderr)
 
@@ -13035,6 +13309,8 @@ def update_loop():
 
 
 def load_config():
+    if db_enabled():
+        return own_read("config", CONFIG_FILE, dict) or {}
     path = CONFIG_FILE if CONFIG_FILE.exists() else LEGACY_CONFIG_FILE
     if not path.exists():
         return {}
@@ -13162,11 +13438,7 @@ def validate_config_update(body):
 
 
 def save_config_file(data):
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    temporary = CONFIG_FILE.with_suffix(".tmp")
-    temporary.write_text(raw, encoding="utf-8")
-    os.replace(temporary, CONFIG_FILE)
+    own_write("config", CONFIG_FILE, data)
 
 
 def request_email(headers):
