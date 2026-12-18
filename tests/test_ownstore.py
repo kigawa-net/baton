@@ -219,3 +219,25 @@ class LeaderWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExportStateTest(OwnStoreTestBase):
+    def test_export_writes_present_entries_only(self):
+        self.enable_db()
+        self.assets.put(baton.own_asset_path("config"),
+                        json.dumps({"host": "0.0.0.0"}).encode("utf-8"))
+        self.assets.put(baton.own_asset_path("schedules"),
+                        json.dumps([{"name": "s"}]).encode("utf-8"))
+        target, written = baton.export_state(str(self.dir / "out"))
+        out = Path(target)
+        self.assertEqual(written, ["baton.json", "schedules.json"])
+        self.assertEqual(json.loads((out / "baton.json").read_text(encoding="utf-8")),
+                         {"host": "0.0.0.0"})
+        self.assertEqual(json.loads((out / "schedules.json").read_text(encoding="utf-8")),
+                         [{"name": "s"}])
+        # DB に無い項目のファイルは作らない（古い内容で上書きしない）。
+        self.assertFalse((out / "backends.json").exists())
+
+    def test_export_requires_db_mode(self):
+        with self.assertRaises(baton.RelayError):
+            baton.export_state(str(self.dir / "out"))
