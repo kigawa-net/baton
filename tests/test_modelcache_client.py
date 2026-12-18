@@ -26,8 +26,8 @@ cache["s1"] = { ok: true, model: { id: "gpt" }, at: now };
 check("fresh ok", modelInfoEntry(cache, "s1", now + 5 * 60 * 1000 - 1).model.id, "gpt");
 check("expired ok", modelInfoEntry(cache, "s1", now + 5 * 60 * 1000 + 1), null);
 cache["s2"] = { ok: false, model: null, at: now };
-check("fresh fail", modelInfoEntry(cache, "s2", now + 59 * 1000), cache["s2"]);
-check("expired fail", modelInfoEntry(cache, "s2", now + 61 * 1000), null);
+check("fresh fail", modelInfoEntry(cache, "s2", now + 5 * 60 * 1000 - 1), cache["s2"]);
+check("expired fail", modelInfoEntry(cache, "s2", now + 5 * 60 * 1000 + 1), null);
 console.log("modelinfo OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

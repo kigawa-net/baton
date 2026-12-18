@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.401"
+VERSION = "0.10.402"
 HOME = Path.home()
 
 
@@ -24973,7 +24973,7 @@ function fillModelSelect(select, models, cur) {
 // select のたびに /model を取ると、pod 停止中のセッションで毎回503になる
 // （1時間で245回の実測）。セッション単位で覚え、成功は5分・失敗は1分で再試行。
 const MODEL_INFO_TTL_MS = 5 * 60 * 1000;
-const MODEL_INFO_FAIL_TTL_MS = 60 * 1000;
+const MODEL_INFO_FAIL_TTL_MS = 5 * 60 * 1000; // pod が上がるまで表示は古くても変わらない
 const modelInfoCache = {};
 function modelInfoEntry(cache, sessionId, nowMs) {
   const entry = cache[sessionId];
