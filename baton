@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.392"
+VERSION = "0.10.393"
 HOME = Path.home()
 
 
@@ -1266,6 +1266,9 @@ POD_DATA_ROOT = "/data/opencode"
 POD_WORKSPACE_MOUNT = "/home/kigawa/dev"
 POD_WORKSPACE_SIZE = os.environ.get("BATON_POD_WORKSPACE_SIZE") or "50Gi"
 POD_STORAGE_CLASS = os.environ.get("BATON_POD_STORAGE_CLASS") or "rook-ceph-rbd"
+# *-data（セッション DB 等、遅延に敏感）は SSD プール。workspace は HDD のまま。
+POD_DATA_STORAGE_CLASS = (os.environ.get("BATON_POD_DATA_STORAGE_CLASS")
+                          or "rook-ceph-rbd-ssd")
 # gh CLI の認証 (hosts.yml) を pod 間で共有する CephFS ボリューム。
 # どれか1つの pod で `gh auth login` すれば全 pod の gh が使える。
 GH_PVC_NAME = "opencode-gh-config"
@@ -3635,7 +3638,7 @@ def _pod_template_spec(short, node_port=None):
             "apiVersion": "v1", "kind": "PersistentVolumeClaim",
             "metadata": {"name": data_pvc, "namespace": PODS_NAMESPACE},
             "spec": {"accessModes": ["ReadWriteOnce"],
-                     "storageClassName": POD_STORAGE_CLASS,
+                     "storageClassName": POD_DATA_STORAGE_CLASS,
                      "resources": {"requests": {"storage": "20Gi"}}},
         },
         "workspace_pvc": _pod_template_workspace_pvc(short),
