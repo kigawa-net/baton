@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.402"
+VERSION = "0.10.403"
 HOME = Path.home()
 
 
@@ -1484,6 +1484,45 @@ def become_leader():
 
 def is_leader():
     return (not db_enabled()) or bool(_LEADER["db"])
+
+
+# DB の設定・状態をファイルへ戻すときの対応（--export-db。切り戻し・確認用）。
+DB_EXPORT_FILES = {
+    "config": "baton.json",
+    "backends": "backends.json",
+    "schedules": "schedules.json",
+    "shortcuts": "shortcuts.json",
+    "models": "models.json",
+    "order": "projects-order.json",
+    "history": "history.json",
+    "usage": "usage.json",
+    "routing": "routing.json",
+}
+
+
+def export_state(directory):
+    """DB モードの設定・状態を JSON ファイルに書き出す（切り戻し・確認用）。
+
+    DB に無い項目は飛ばす（ファイルを上書きしない）。戻り値は (出力先, 書いた一覧)。
+    """
+    if not db_enabled():
+        raise RelayError("BATON_DB_HOST が設定されていません（DB モードではありません）。", 400)
+    target = Path(directory).expanduser()
+    target.mkdir(parents=True, exist_ok=True)
+    written = []
+    for name, filename in DB_EXPORT_FILES.items():
+        raw = asset_get(own_asset_path(name))
+        if raw is None:
+            continue
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as error:
+            print(f"baton: {name} が壊れています: {error}", file=sys.stderr)
+            continue
+        (target / filename).write_text(
+            json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        written.append(filename)
+    return target, written
 
 
 PODS_NAMESPACE = os.environ.get("BATON_POD_NAMESPACE") or "kigawa-net-opencode"
@@ -28478,11 +28517,18 @@ def main(argv):
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("--import-opencode-assets", action="store_true",
                         help="main の config/state/share を MariaDB に取り込む")
+    parser.add_argument("--export-db", metavar="DIR",
+                        help="DB の設定・状態を JSON ファイルに書き出す（切り戻し用）")
     args = parser.parse_args(argv)
 
     if args.import_opencode_assets:
         count = import_opencode_assets()
         print(f"opencode の seed 元を {count} 件 MariaDB に取り込みました")
+        return 0
+
+    if args.export_db:
+        target, written = export_state(args.export_db)
+        print(f"{target} に書き出しました: {', '.join(written) or '（空）'}")
         return 0
 
     config = load_config()

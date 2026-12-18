@@ -712,6 +712,8 @@ models.json / projects-order.json / history.json / usage.json / routing.json）�
   `GET_LOCK('baton-leader')` を取ったリーダー 1 pod だけが走らせます
   （2 pod での二重送信を防ぐ）。接続が切れるとロックが外れて自動で引き継ぎます
 - backends.json を空にすると、DB 側の 1 件も消して単一接続に戻します
+- `baton --export-db DIR` で DB の設定・状態を JSON ファイルに書き出せます
+  （切り戻し・確認用。DB に無い項目のファイルは上書きしません。v0.10.403）
 
 ## 複数バックエンド(プロジェクトごとの OpenCode)
 
