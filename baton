@@ -13616,7 +13616,7 @@ def ensure_pod_bootstrap(short):
 
 OIDC_DEFAULT_SCOPES = "openid email profile"
 OIDC_CACHE_TTL = 3600
-OIDC_CACHE = {"metadata": {}, "jwks": {}}
+OIDC_CACHE = {"metadata": {}, "jwks": {}, "meta_refresh": {}}
 OIDC_CACHE_LOCK = threading.Lock()
 
 
@@ -13781,6 +13781,11 @@ def oidc_metadata(oidc):
     if cached and now - cached[0] < OIDC_CACHE_TTL:
         return cached[1]
     url = issuer + "/.well-known/openid-configuration"
+    if cached:
+        # 期限切れでも古い内容で即返し、裏で取り直す。discovery はほぼ不変で、
+        # 取り直しが遅いときに /auth/login（ログイン・監視）まで止めないため。
+        oidc_metadata_refresh(issuer, url)
+        return cached[1]
     data = oidc_http_json(url)
     if not isinstance(data, dict):
         raise RelayError("OIDC の discovery 応答が不正です。", 502)
@@ -13794,6 +13799,38 @@ def oidc_metadata(oidc):
     with OIDC_CACHE_LOCK:
         OIDC_CACHE["metadata"][issuer] = (now, data)
     return data
+
+
+def oidc_metadata_refresh(issuer, url):
+    """discovery を裏で取り直す（走っていれば何もしない。失敗は古い内容を維持）。"""
+    with OIDC_CACHE_LOCK:
+        if OIDC_CACHE["meta_refresh"].get(issuer):
+            return
+        OIDC_CACHE["meta_refresh"][issuer] = True
+
+    def run():
+        try:
+            data = oidc_http_json(url)
+            ok = isinstance(data, dict)
+            if ok:
+                found = str(data.get("issuer") or "").rstrip("/")
+                if found and found != issuer:
+                    ok = False
+            if ok:
+                for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+                    if not str(data.get(key) or "").startswith(("http://", "https://")):
+                        ok = False
+                        break
+            if ok:
+                with OIDC_CACHE_LOCK:
+                    OIDC_CACHE["metadata"][issuer] = (time.time(), data)
+        except RelayError:
+            pass  # 取れないときは古い内容のまま（次の期限切れ時にまた試す）
+        finally:
+            with OIDC_CACHE_LOCK:
+                OIDC_CACHE["meta_refresh"][issuer] = False
+
+    threading.Thread(target=run, daemon=True, name="baton-oidc-meta").start()
 
 
 def oidc_http_json(url, form=None, headers=None):

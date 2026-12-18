@@ -225,5 +225,58 @@ class OidcWiringTest(unittest.TestCase):
         self.assertNotIn('self.send_payload(401, {"error": "unauthorized"})', SOURCE)
 
 
+class MetadataStaleTest(unittest.TestCase):
+    """discovery の取り直しは裏側で行い、ログインと監視を止めない。"""
+
+    def setUp(self):
+        baton.OIDC_CACHE["metadata"].pop(ISSUER, None)
+        baton.OIDC_CACHE["meta_refresh"].pop(ISSUER, None)
+        self.addCleanup(baton.OIDC_CACHE["metadata"].pop, ISSUER, None)
+        self.addCleanup(baton.OIDC_CACHE["meta_refresh"].pop, ISSUER, None)
+
+    def _wait_refresh_done(self):
+        deadline = time.time() + 5
+        while baton.OIDC_CACHE["meta_refresh"].get(ISSUER) and time.time() < deadline:
+            time.sleep(0.01)
+
+    def test_expired_serves_stale_and_refreshes_in_background(self):
+        stale = {"authorization_endpoint": ISSUER + "/auth",
+                 "token_endpoint": ISSUER + "/token",
+                 "jwks_uri": ISSUER + "/jwks"}
+        baton.OIDC_CACHE["metadata"][ISSUER] = (
+            time.time() - baton.OIDC_CACHE_TTL - 10, stale)
+        calls = []
+
+        def fail(url):
+            calls.append(url)
+            raise baton.RelayError("OIDC discovery に接続できません", 503)
+
+        with mock.patch.object(baton, "oidc_http_json", side_effect=fail):
+            out = baton.oidc_metadata(make_oidc())
+        self.assertEqual(out, stale)  # 古い内容で即返る（ブロックしない）
+        self._wait_refresh_done()
+        self.assertEqual(len(calls), 1)  # 裏で1回だけ取り直した
+        self.assertFalse(baton.OIDC_CACHE["meta_refresh"].get(ISSUER))
+
+    def test_expired_and_refresh_success_updates_cache(self):
+        stale = {"authorization_endpoint": ISSUER + "/auth",
+                 "token_endpoint": ISSUER + "/token",
+                 "jwks_uri": ISSUER + "/jwks"}
+        baton.OIDC_CACHE["metadata"][ISSUER] = (
+            time.time() - baton.OIDC_CACHE_TTL - 10, stale)
+        fresh = dict(stale)
+        with mock.patch.object(baton, "oidc_http_json", return_value=fresh):
+            out = baton.oidc_metadata(make_oidc())
+        self.assertEqual(out, stale)  # 呼び出しには古い内容
+        self._wait_refresh_done()
+        self.assertEqual(baton.OIDC_CACHE["metadata"][ISSUER][1], fresh)  # 裏で更新
+
+    def test_no_cache_failure_raises(self):
+        with mock.patch.object(baton, "oidc_http_json",
+                               side_effect=baton.RelayError("down", 503)):
+            with self.assertRaises(baton.RelayError):
+                baton.oidc_metadata(make_oidc())
+
+
 if __name__ == "__main__":
     unittest.main()
