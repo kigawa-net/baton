@@ -240,5 +240,34 @@ class MigrateMainTest(MainDeprecationTest):
         self.assertIn("main から pod へ移行", baton.INDEX_HTML)
 
 
+class NoMainBootstrapTest(unittest.TestCase):
+    """backends.json が無い状態で割り当てると、main を入れずに作る（v0.10.422）。"""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.f = pathlib.Path(self.d.name) / "backends.json"
+        baton._BACKENDS_CACHE.update(key=None, value=None)
+        self.patches = [mock.patch.object(baton, "BACKENDS_FILE", self.f)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.d.cleanup()
+
+    def test_empty_assign_without_file_creates_nothing(self):
+        self.assertIsNone(baton.assign_directory_backend("/proj", ""))
+        self.assertFalse(self.f.exists())
+
+    def test_first_assignment_creates_pod_default_without_main(self):
+        baton.assign_directory_backend("/proj", "x")
+        raw = json.loads(self.f.read_text(encoding="utf-8"))
+        self.assertEqual(raw["default"], "x")
+        self.assertEqual([b["name"] for b in raw["backends"]], ["x"])
+        self.assertEqual(raw["backends"][0]["directories"], ["/proj"])
+        self.assertNotIn("main", [b["name"] for b in raw["backends"]])
+
+
 if __name__ == "__main__":
     unittest.main()

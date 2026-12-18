@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.421"
+VERSION = "0.10.422"
 HOME = Path.home()
 
 
@@ -512,7 +512,8 @@ def assign_directory_backend(directory, backend):
     """プロジェクトの directory を指定 backend に割り当てる。
 
     backend が空なら全 backend から外す（default 振り分けに戻す）。
-    backends.json が無ければ main 基点で新規作成する。
+    backends.json が無ければ backend 基点で新規作成する（main は入れない。
+    v0.10.422）。
     """
     target = _normalize_backend_dir(directory)
     if not target:
@@ -524,8 +525,10 @@ def assign_directory_backend(directory, backend):
             return None
         if not BACKEND_NAME_RE.match(backend):
             raise RelayError(f"backend がありません: {backend}", 404)
-        raw = {"default": "main",
-               "backends": [{"name": "main"}, {"name": backend, "directories": [target]}]}
+        # 新規作成に main を入れない（v0.10.422。main backend の段階的廃止）。
+        # 最初の接続先を既定にする。以後の新規セッションはその接続先で動く。
+        raw = {"default": backend,
+               "backends": [{"name": backend, "directories": [target]}]}
         return write_backends_file(raw)
     names = [b["name"] for b in raw["backends"] if isinstance(b, dict) and b.get("name")]
     if backend and backend not in names:
