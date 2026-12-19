@@ -1,0 +1,17 @@
+{
+  "listenHost": "0.0.0.0",
+  "listenPort": 8790,
+  "anthropicBaseURL": "https://api.anthropic.com",
+  "oauthURL": "https://api.anthropic.com",
+  "tokenExchangePath": "/v1/oauth/token",
+  "federationRuleId": "fdrl_...",
+  "organizationId": "00000000-0000-0000-0000-000000000000",
+  "tokenExchangeScope": "",
+  "tokenFile": "/var/run/secrets/tokens/anthropic",
+  "tokenFileFallback": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+  "audience": "https://api.anthropic.com",
+  "refreshMargin": 60,
+  "requestTimeout": 600,
+  "listenToken": "",
+  "usageKeep": 500
+}

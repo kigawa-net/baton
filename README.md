@@ -921,6 +921,84 @@ baton は接続中のセッションを2秒おきに巡回し、会話の変化�
 
 既読カーソルが消えても接続は失われず、そのときも接続前の履歴は流れません。
 
+## Anthropic Gateway（v0.10.456）
+
+OpenCode の Pod に Anthropic の認証情報を渡さず、Gateway の中だけが短命
+アクセストークンを持つ中継です（設計 §8）。依存は標準ライブラリだけ。
+
+```
+Pod → http://anthropic-gateway:8790/v1/messages（認証なし・内部のみ）
+        → OIDC JWT（ServiceAccount の投影トークン）
+        → POST /v1/oauth/token で短命アクセストークン（メモリのみ）
+        → https://api.anthropic.com
+```
+
+### 事前に用意するもの
+
+1. **Anthropic 側の連携ルール**: Workload Identity Federation のルールを作り、
+   `federation_rule_id`（`fdrl_...`）と組織の UUID（`organization_id`）を得る
+2. **投影トークン**: サービスアカウントのトークンを **audience を
+   `https://api.anthropic.com` で** TokenRequest してマウントする
+   （`kubectl create token <sa> --audience=https://api.anthropic.com` と同等の
+   projected volume）。既定の SA トークンは audience が違うので
+   `--verify` が注意を出します
+
+### トークン交換の形式（実 API で確認済み・2026-12-19）
+
+```
+POST https://api.anthropic.com/v1/oauth/token
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
+assertion=<OIDC JWT>
+federation_rule_id=fdrl_...
+organization_id=<組織の UUID>
+（scope は任意。audience は送ると "Extra inputs are not permitted"）
+```
+
+- `audience` は **リクエストに含めない**。設計書の「Audience」は JWT 側の値
+- 応答の `access_token` / `expires_in` は標準 OAuth を仮定（成功レスポンスは
+  未確認。`--verify --exchange` で実際の ID を使って確かめる）
+
+### 使い方
+
+```bash
+# 設定とトークンの確認（audience の食い違いも通知する）
+anthropic-gateway --verify
+
+# トークン交換まで実行して確かめる
+anthropic-gateway --verify --exchange
+
+# 中継を起動
+anthropic-gateway --config /path/to/anthropic-gateway.json
+```
+
+設定は JSON（`examples/anthropic-gateway.json`）か環境変数
+（`ANTHROPIC_GATEWAY_<大文字スネーク>`。例: `ANTHROPIC_GATEWAY_FEDERATION_RULE_ID`）。
+
+| フィールド | 内容 |
+| --- | --- |
+| `listenHost` / `listenPort` | 待ち受け（既定 `0.0.0.0:8790`） |
+| `anthropicBaseURL` | 中継先（既定 `https://api.anthropic.com`） |
+| `oauthURL` / `tokenExchangePath` | 交換先（既定 `/v1/oauth/token`） |
+| `federationRuleId` | `fdrl_...`（必須） |
+| `organizationId` | 組織の UUID（必須） |
+| `tokenFile` / `tokenFileFallback` | OIDC JWT の置き場所 |
+| `audience` | 期待する JWT の audience（`--verify` の照合にだけ使う） |
+| `refreshMargin` | 期限の何秒前から張り替えるか（既定 60 秒） |
+| `listenToken` | 受け口の任意認証。設定すると中継と `/usage` が要る（`/health` は開いたまま） |
+| `usageKeep` | 利用量の記録件数（既定 500） |
+
+### Pod 側の向け方
+
+OpenCode の Anthropic プロバイダの base URL を
+`http://anthropic-gateway.baton.svc:8790` に向けるだけです（API キーは不要。
+Pod が持ち込んでも `Authorization` / `X-Api-Key` は取り除かれます）。
+
+- `GET /health` — 設定・JWT の残り時間・アクセストークンの状態（認証不要）
+- `GET /usage` — リクエストごとの入出力トークン（認証あり。トークン自体は残さない）
+- 応答は SSE をそのまま流します（途中からでも使える）
+
 ## 開発
 
 ```bash
