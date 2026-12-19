@@ -32,8 +32,7 @@ check("active", sessionsSig("s1", false, {}, [{id: "s1", updated: 100, active: t
 check("read", sessionsSig("s1", false, {}, sessions, projects, {s1: 200}) === a, false);
 check("pendingver", sessionsSig("s1", false, {}, sessions, projects, {}, false, 1) === a, false);
 check("pendingver-stable", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0) === a, true);
-check("searching", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, true) === a, false);
-check("unreadonly", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, false, true) === a, false);
+check("unreadonly", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, true) === a, false);
 const msgs = [{role: "user", id: "m1", text: "hi"}];
 const c = messagesSig(msgs, false);
 check("msame", messagesSig(msgs, false) === c, true);
@@ -118,10 +117,10 @@ console.log("sortrank OK");
         self.assertIn("sortrank OK", result.stdout)
 
 
-class SearchUxWiringTest(unittest.TestCase):
-    def test_search_expands_collapsed_groups(self):
-        self.assertIn('const searching = !!$("search").value.trim();', SOURCE)
-        self.assertIn("const collapsed = !searching && !flat", SOURCE)
+class CollapsedGroupWiringTest(unittest.TestCase):
+    def test_reveal_expands_collapsed_groups(self):
+        # 選んだ行が畳んだプロジェクトの中なら、開いて見えるようにする（回答待ち・予定ジャンプ）。
+        self.assertIn('const collapsed = !flat && group.id !== "__other"', SOURCE)
         self.assertIn("選択したセッションが折りたたまれたプロジェクト内なら", SOURCE)
 
 
@@ -154,11 +153,10 @@ class SessionListScrollWiringTest(unittest.TestCase):
         self.assertIn('header.dataset.key = "g:" + group.id;', SOURCE)
 
     def test_explicit_actions_reveal_the_selected_row(self):
-        # クイック切替・回答待ちジャンプ・予定ジャンプだけは、選んだ行を見える位置へ動かす。
+        # 回答待ちジャンプ・予定ジャンプは、選んだ行を見える位置へ動かす。
         self.assertIn("function revealDelta(rowTop, rowBottom, boxTop, boxBottom, pad)", SOURCE)
         self.assertIn("function revealRow(box, sessionId)", SOURCE)
         self.assertIn("state.revealOnRender = session.id;", SOURCE)
-        self.assertIn("selectSession(id, {reveal: true});", SOURCE)
         self.assertIn("selectSession(target.id, {reveal: true});", SOURCE)
         self.assertIn("selectSession(sessionID, {reveal: true});", SOURCE)
 

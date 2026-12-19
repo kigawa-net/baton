@@ -22,7 +22,6 @@ const window = { matchMedia: (query) => {
 ''' + block + r'''
 const state = { listScroll: 0 };
 const classes = new Set();
-const searchFocused = { value: false };
 const listBox = { scrollTop: 0 };
 const fakeDocument = {
   body: { classList: {
@@ -30,7 +29,6 @@ const fakeDocument = {
     contains: (name) => classes.has(name),
   } },
   getElementById: (id) => {
-    if (id === "search") return { focus: () => { searchFocused.value = true; } };
     if (id === "sessions") return listBox;
     throw new Error("unexpected id " + id);
   },
@@ -67,14 +65,10 @@ runRaf();
 check("restore-list-scroll-frame", listBox.scrollTop, 240);
 backToList();
 check("back-clears", cleared, 1);
-check("back-focus", searchFocused.value, true);
 check("back-no-chat", [...classes], []);
 check("wide", isNarrowScreen(), false);
 narrow = true;
 check("narrow", isNarrowScreen(), true);
-searchFocused.value = false;
-backToList();
-check("back-narrow-no-keyboard", searchFocused.value, false);
 check("auto-wide-saved", shouldAutoOpenSession(null, false), true);
 check("auto-wide-explicit", shouldAutoOpenSession("ses_1", false), true);
 check("auto-narrow-saved", shouldAutoOpenSession(null, true), false);

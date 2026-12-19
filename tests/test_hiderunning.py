@@ -42,7 +42,7 @@ class HideRunningWiringTest(unittest.TestCase):
         # 空になったときの案内と「条件をクリア」の対象。
         self.assertIn('if (hideRunning) return "hide-running";', SOURCE)
         self.assertIn("実行中以外のセッションはありません", SOURCE)
-        self.assertIn("hasListFilter(searching, runningOnly, unreadOnly, hideRunning)", SOURCE)
+        self.assertIn("hasListFilter(runningOnly, unreadOnly, hideRunning)", SOURCE)
         # 実行中のみ/実行中除くは同時に立たない（片方を選んだらもう片方を外す）。
         self.assertIn('if ($("running").checked && $("hide-running").checked)', SOURCE)
         self.assertIn('if ($("hide-running").checked && $("running").checked)', SOURCE)

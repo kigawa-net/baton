@@ -33,7 +33,7 @@ class FindHighlightRuntimeTest(unittest.TestCase):
         end = "function moveFind(delta)"
         helpers = SOURCE[SOURCE.index(start):SOURCE.index(end)]
         ranges_start = "// 検索語の一致位置を求める"
-        ranges_end = "function fillHighlight(el, text, query)"
+        ranges_end = "function sessionAriaLabel("
         ranges = SOURCE[SOURCE.index(ranges_start):SOURCE.index(ranges_end)]
         script = r'''
 global.NodeFilter = { SHOW_TEXT: 4, FILTER_REJECT: 2, FILTER_ACCEPT: 1 };

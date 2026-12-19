@@ -42,7 +42,7 @@ class SortReverseWiringTest(unittest.TestCase):
         self.assertIn('"baton-reverse"', SOURCE)
         self.assertIn("sortSessionsVisible(group.sessions, flagsOf, reverse)", SOURCE)
         # 逆順のときは「最新」（新しい順）を出さない。逆順と矛盾するため。
-        self.assertIn("!flat && !searching && !reverse && groups.length >= 2", SOURCE)
+        self.assertIn("!flat && !reverse && groups.length >= 2", SOURCE)
         self.assertIn('await safe(async () => { $("reverse").checked = isReverseSort(); });', SOURCE)
         # 再描画スキップの署名に含めて、チェックの変え替えで必ず描き直す。
         self.assertIn("hideRunning ? \"1\" : \"0\", reverse ? \"1\" : \"0\"", SOURCE)

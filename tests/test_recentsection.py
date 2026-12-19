@@ -33,10 +33,10 @@ console.log("recent OK");
 
 class RecentSectionWiringTest(unittest.TestCase):
     def test_prepended_only_when_grouped(self):
-        # グループ表示かつ検索でないときだけ、先頭に「最新」を出す（フラットでは二重になる）。
+        # グループ表示のときだけ、先頭に「最新」を出す（フラットでは二重になる）。
         # 逆順のときは新しい順の「最新」が逆順と矛盾するため出さない。
         self.assertIn('groups = [{ id: "__recent"', SOURCE)
-        self.assertIn("if (!flat && !searching && !reverse && groups.length >= 2) {", SOURCE)
+        self.assertIn("if (!flat && !reverse && groups.length >= 2) {", SOURCE)
 
     def test_keeps_recency_order(self):
         # 「最新」の中身は未読などを優先せず、更新の新しい順を保つ。
