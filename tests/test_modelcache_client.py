@@ -58,6 +58,11 @@ class ModelCacheWiringTest(unittest.TestCase):
     def test_reachable_session_drops_failure_cache(self):
         # 会話が取れたら失敗キャッシュを捨てて表示を取り直す（復帰後の古い表示対策）。
         self.assertIn("function noteModelInfoReachable(sid, nowMs)", SOURCE)
+        # 停止中の pod へ取りに行かない（失敗の500が止まる）。
+        self.assertIn("if (listed && listed.offline) {", SOURCE)
+        idx = SOURCE.index("async function refreshModelInfo(sid)")
+        block = SOURCE[idx:idx + 700]
+        self.assertIn("return held ? held.model : null;", block)
         self.assertIn("noteModelInfoReachable(sid, Date.now());", SOURCE)
         # 直後の失敗で毎回取りに行かないよう 30 秒は待つ。
         self.assertIn("if (nowMs - entry.at < MODEL_INFO_RECHECK_MS) return;", SOURCE)

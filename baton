@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.448"
+VERSION = "0.10.451"
 HOME = Path.home()
 
 
@@ -26499,6 +26499,15 @@ function noteModelInfoReachable(sid, nowMs) {
 }
 // --- /model info cache ---
 async function refreshModelInfo(sid) {
+  // 停止中の pod は上流に繋がらず失敗するだけなので取りに行かない
+  // （特定セッションの /model 500 が 355件/24h の実測）。一覧で停止中と
+  // 分かっている間は最後に知っているモデルを返す。会話が取れたら
+  // noteModelInfoReachable が失敗を消すので、復帰後は自動で取り直す。
+  const listed = (state.allSessions || []).find((s) => s && s.id === sid);
+  if (listed && listed.offline) {
+    const held = modelInfoCache[sid];
+    return held ? held.model : null;
+  }
   // 同じセッションの取り直しは1つにまとめる（連続した select で重ねない）。
   if (modelInfoInflight[sid]) {
     const busy = modelInfoCache[sid];
@@ -27181,8 +27190,10 @@ function uiStateQueuePut(key, value) {
   if (!uiStateSyncable(key)) return;
   if (!uiStateQueue) uiStateQueue = {};
   uiStateQueue[key] = value;
-  if (uiStateTimer) return;
-  uiStateTimer = setTimeout(() => { uiStateTimer = null; uiStateFlush(); }, 300);
+  // 打ち間を空けて送る（打鍵の最中は送らず、止まってから1回に束ねる。
+  // その場で毎回送ると、下書き入力の最中に全文書を毎秒何度も書き直す）。
+  if (uiStateTimer) clearTimeout(uiStateTimer);
+  uiStateTimer = setTimeout(() => { uiStateTimer = null; uiStateFlush(); }, 500);
 }
 
 async function uiStateFlush() {
