@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.441"
+VERSION = "0.10.442"
 HOME = Path.home()
 
 
@@ -15906,6 +15906,10 @@ INDEX_HTML = r"""<!doctype html>
   .proj .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .check { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap; }
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 8px 10px; }
+  .sessionrow { position:relative; }
+  .rowact { position:absolute; right:6px; top:50%; transform:translateY(-50%); width:32px; min-height:32px; padding:0; font-size:14px; line-height:1; background:var(--panel); border:1px solid var(--line); border-radius:6px; color:var(--muted); cursor:pointer; opacity:0; z-index:2; }
+  .rowact:hover { color:var(--fg); border-color:var(--accent); }
+  .sessionrow:hover .rowact, .sessionrow:focus-within .rowact, .rowact:focus-visible { opacity:1; }
   .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 10px; margin:3px 0; color:var(--fg); }
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .session:hover { background:var(--input); }
@@ -16276,6 +16280,10 @@ INDEX_HTML = r"""<!doctype html>
     .session { padding:11px 10px; min-width:0; }
     .session .t { font-size:14px; }
     .sessionrow { min-width:0; }
+    /* タップで確実に押せるよう、行のアーカイブボタンは常時表示する。
+       押す領域を確保するため本文の右に余白を取る（重なり防止）。 */
+    .rowact { opacity:1; width:36px; min-height:36px; }
+    .session { padding-right:46px; }
     /* 長いコードや表はページごと横に広げず、ブロック内で横スクロールさせる */
     .md pre { overflow-x:auto; }
     body { overflow-x:hidden; }
@@ -18402,6 +18410,25 @@ function renderSessions() {
       row.className = "sessionrow";
       row.dataset.key = "s:" + session.id;
       row.appendChild(item);
+      // アーカイブはメニュー経由が最多（利用統計: メニュー直後の69%）なので行へ出す。
+      const arch = document.createElement("button");
+      arch.type = "button";
+      arch.className = "rowact";
+      arch.textContent = session.archived ? "↩" : "🗂";
+      arch.title = session.archived
+        ? "復元して一覧に戻す"
+        : "アーカイブして一覧から隠す（「アーカイブ含む」で表示できます）";
+      arch.setAttribute("aria-label",
+        (session.archived ? "復元: " : "アーカイブ: ") + (session.title || session.id));
+      arch.onclick = (event) => {
+        // 行そのものを開かないようにする（開くは行の本体クリック）。
+        event.preventDefault();
+        event.stopPropagation();
+        usageRecord(localStorage, "ui:archive");
+        usageRecordServer("ui:archive");
+        toggleArchive(session);
+      };
+      row.appendChild(arch);
       item.addEventListener("mouseenter", () => showPeek(session, item));
       item.addEventListener("mouseleave", hidePeek);
       item.addEventListener("focus", () => showPeek(session, item));
@@ -21518,12 +21545,16 @@ function pickNextAfterArchive(pool, excludeId, directory) {
 }
 // --- /archive next pick ---
 
-async function toggleArchive() {
-  if (!state.current) return;
-  const id = state.current.id;
-  const dir = state.current.directory || "";
-  const archived = !state.current.archived;
-  const active = isActiveNow(state.current);
+// target は一覧の行ボタンから渡すセッション（省略時は開いているセッション）。
+async function toggleArchive(target) {
+  const session = (target && target.id && !target.type) ? target : state.current;
+  if (!session) return;
+  const id = session.id;
+  const dir = session.directory || "";
+  const archived = !session.archived;
+  const active = isActiveNow(session);
+  // 行のボタンでアーカイブしたときは、いま開いているセッションのときだけ次を開く。
+  const wasCurrent = !!(state.current && state.current.id === id);
   if (archived && active && !confirm("実行中です。アーカイブしますか？（実行は続きます）")) return;
   try {
     await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({archived})});
@@ -21536,6 +21567,7 @@ async function toggleArchive() {
     setStatus(note);
     setListStatus(note);
     await loadSessions(true);
+    if (!wasCurrent) return;
     const all = (state.allSessions.length ? state.allSessions : state.sessions);
     if (all.some((s) => s.id === id)) await selectSession(id);
     else {
@@ -25830,7 +25862,7 @@ $("log").addEventListener("scroll", () => {
 window.addEventListener("resize", updateLogBottomBtn);
 window.addEventListener("resize", syncChatVisibility);
 $("rename").onclick = renameSession;
-$("archive").onclick = toggleArchive;
+$("archive").onclick = () => toggleArchive();
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
 $("title").ondblclick = () => { if (state.current) renameSession(); };
 // --- model switch ---
