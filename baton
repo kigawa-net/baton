@@ -29195,12 +29195,19 @@ class Handler(BaseHTTPRequestHandler):
         messages.reverse()
         # ツールの running 状態だけで判断すると、中断・失敗した run の
         # 取り残しで終了済みが実行中のままになる。/active を正とする。
-        running = session_id in active_session_ids()
-        try:
-            inbox = session_inbox_cached(session_id)["inbox"]
-            inbox_count = len(inbox)
-        except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
+        # 上流が止まっている（保存分を表示している）間は、実行中・送信待ちの
+        # 取得も上流へ行わない。会話の取得で失敗した直後に active/inbox が
+        # 直列でタイムアウトを待つと tail が 32 秒になる（実測）。
+        if offline:
+            running = False
             inbox_count = None
+        else:
+            running = session_id in active_session_ids()
+            try:
+                inbox = session_inbox_cached(session_id)["inbox"]
+                inbox_count = len(inbox)
+            except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
+                inbox_count = None
         # 停止中は保存した会話を返しているので、中の変化は分からない。作り直す。
         sig = messages_sig(messages, running, inbox_count) if not offline else None
         if packed and sig is not None:
