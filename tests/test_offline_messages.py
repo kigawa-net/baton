@@ -387,6 +387,29 @@ class ListMessagesOfflineTest(OfflineBase):
             out = baton.session_peek("ses_a")
         self.assertEqual(out["text"], "最新の返事")
 
+    def test_offline_does_not_touch_active_or_inbox(self):
+        # 保存分を表示している間は上流へ行わない（会話取得の失敗のあとに
+        # active/inbox が直列でタイムアウトを待つと tail が 32 秒になる）。
+        calls = []
+
+        def rec_active():
+            calls.append("active")
+            return set()
+
+        def rec_inbox(*args, **kwargs):
+            calls.append("inbox")
+            raise baton.RelayError("down", 503)
+
+        with mock.patch.object(baton, "active_session_ids", side_effect=rec_active), \
+                mock.patch.object(baton, "session_inbox", side_effect=rec_inbox), \
+                mock.patch.object(baton, "oc_request",
+                                  side_effect=baton.RelayError("接続できません", 503)):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_a"], "limit": ["50"], "tail": ["1"]})
+        self.assertTrue(out["offline"])
+        self.assertEqual(calls, [])  # 上流へは行かない
+        self.assertIsNone(out["inbox"])
+
     def test_peek_short_budget_when_cached(self):
         # 保存済みプレビューがあるときは短い予算で切り上げ、保存分を返す
         # （プレビューが上流停止で 15 秒待って 503 になるのを防ぐ）。
