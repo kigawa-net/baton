@@ -4254,8 +4254,13 @@ def _seed_pod_spec(short, image):
                      "labels": {"app": full + "-seed"}},
         "spec": {
             "restartPolicy": "Never",
+            # fsGroupChangePolicy が無いと kubelet がマウントのたびに
+            # ボリューム全体を再帰 chown し、巨大な workspace で
+            # pod worker の2分デッドラインを超えて固まる
+            # (2026-12-18 実測)。ルート所有者が合えば全走査を省く。
             "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
-                                "fsGroup": 1000},
+                                "fsGroup": 1000,
+                                "fsGroupChangePolicy": "OnRootMismatch"},
             "imagePullSecrets": [{"name": "harbor-registry"}],
             "containers": [{
                 "name": "seed",
@@ -4344,7 +4349,8 @@ def _pod_template_spec(short, node_port=None):
                     "metadata": {"labels": {"app": full}},
                     "spec": {
                         "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
-                                            "fsGroup": 1000},
+                                            "fsGroup": 1000,
+                                            "fsGroupChangePolicy": "OnRootMismatch"},
                         "imagePullSecrets": [{"name": "harbor-registry"}],
                         "serviceAccountName": POD_SERVICE_ACCOUNT,
                         "containers": [{
