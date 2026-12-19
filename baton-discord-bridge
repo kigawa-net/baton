@@ -186,6 +186,39 @@ class BatonAPI:
     def prompt(self, body):
         return self.request("POST", "/prompt", body, timeout=120)
 
+    # --- モデルとプロバイダーの方針
+    def models(self):
+        payload = self.request("GET", "/models")
+        models = payload.get("models") if isinstance(payload, dict) else None
+        return models if isinstance(models, list) else []
+
+    def providers(self):
+        """利用可能なプロバイダー ID（出現順・重複なし）。"""
+        seen = []
+        for model in self.models():
+            provider = str(model.get("providerID") or "")
+            if provider and provider not in seen:
+                seen.append(provider)
+        return seen
+
+    def provider_policy(self, session_id):
+        payload = self.request(
+            "GET", "/sessions/%s/provider-policy" % session_id)
+        policy = payload.get("policy") if isinstance(payload, dict) else None
+        return policy if isinstance(policy, dict) else {"mode": "auto"}
+
+    def set_provider_policy(self, session_id, policy):
+        payload = self.request(
+            "PATCH", "/sessions/%s/provider-policy" % session_id, policy)
+        saved = payload.get("policy") if isinstance(payload, dict) else None
+        return saved if isinstance(saved, dict) else {"mode": "auto"}
+
+    def session_model(self, session_id):
+        payload = self.request(
+            "GET", "/sessions/%s/model" % session_id)
+        model = payload.get("model") if isinstance(payload, dict) else None
+        return model if isinstance(model, dict) else None
+
     # --- 連携イベント（SSE）
     def event_stream(self, since=None, stop=None):
         """イベントを1件ずつ yield する。接続できた最初に open を返す。
@@ -559,12 +592,25 @@ class SyncBatch:
 
 # ------------------------------------------------------ コマンド（Discord 非依存）
 
+def describe_policy(policy):
+    """方針を1行で言う（Discord の表示用）。"""
+    mode = (policy or {}).get("mode") or "auto"
+    if mode == "provider-fixed":
+        return f"プロバイダー固定: {policy.get('providerId')}"
+    if mode == "model-fixed":
+        return (f"モデル固定: "
+                f"{policy.get('providerId')}/{policy.get('modelId')}")
+    return "自動（プロバイダー・モデルは自動選択）"
+
+
 def command_help(prefix="/baton"):
     return "\n".join([
         f"`{prefix} link <セッションID>` — 既存セッションと接続（ID 省略で最近の一覧）",
         f"`{prefix} new [タイトル]` — 新しいセッションを作って接続",
         f"`{prefix} unlink` — 接続を解除（セッションは消しません）",
         f"`{prefix} status` — 接続先と実行状態を表示",
+        f"`{prefix} provider [ID|auto]` — プロバイダーを固定（省略で現在の方針と一覧）",
+        f"`{prefix} model [プロバイダー/モデル|auto]` — モデルを固定",
         "スラッシュコマンドの `/baton ...` でも同じ操作ができます。",
     ])
 
@@ -605,6 +651,91 @@ def command_new(core, channel_id, title=None, guild_id=None, created_by=None):
         f"（{title}）" if title else "")
 
 
+def command_provider(core, channel_id, argument="", prefix="/baton"):
+    """プロバイダーの方針を見る・変更する（設計の /baton provider）。"""
+    binding = core.binding(channel_id)
+    if binding is None:
+        return "このチャンネルは未接続です。"
+    session_id = binding["sessionID"]
+    argument = str(argument or "").strip()
+    if not argument:
+        try:
+            policy = core.baton.provider_policy(session_id)
+        except BatonError as error:
+            return f"方針を取得できません: {error}"
+        lines = [f"セッション `{session_id}` の方針: {describe_policy(policy)}"]
+        try:
+            providers = core.baton.providers()
+        except BatonError as error:
+            lines.append(f"（プロバイダー一覧を取得できません: {error}）")
+        else:
+            lines.append("利用可能なプロバイダー: "
+                         + (", ".join(providers) if providers else "（不明）"))
+        lines.append(f"設定 `{prefix} provider <ID>` / 解除 `{prefix} provider auto`")
+        return "\n".join(lines)
+    if argument.lower() in ("auto", "off", "clear", "解除"):
+        try:
+            core.baton.set_provider_policy(session_id, {"mode": "auto"})
+        except BatonError as error:
+            return f"方針を解除できません: {error}"
+        return (f"方針を解除しました（自動選択に戻す）: `{session_id}`。"
+                f"\n{describe_policy({'mode': 'auto'})}")
+    try:
+        policy = core.baton.set_provider_policy(
+            session_id, {"mode": "provider-fixed", "providerId": argument})
+    except BatonError as error:
+        return f"設定できません: {error}"
+    return f"方針を設定しました: {describe_policy(policy)}（`{session_id}`）"
+
+
+def command_model(core, channel_id, argument="", prefix="/baton"):
+    """モデルの方針を見る・変更する（設計の /baton model）。"""
+    binding = core.binding(channel_id)
+    if binding is None:
+        return "このチャンネルは未接続です。"
+    session_id = binding["sessionID"]
+    argument = str(argument or "").strip()
+    try:
+        policy = core.baton.provider_policy(session_id)
+        current = core.baton.session_model(session_id)
+    except BatonError as error:
+        return f"状態を取得できません: {error}"
+    if not argument:
+        model = current.get("id") if current else None
+        key = (f"{current.get('providerID')}/{model}" if model else "（未設定）")
+        lines = [f"セッション `{session_id}` の現在のモデル: `{key}`",
+                 f"方針: {describe_policy(policy)}"]
+        try:
+            models = core.baton.models()
+        except BatonError as error:
+            lines.append(f"（モデル一覧を取得できません: {error}）")
+        else:
+            keys = [f"{m.get('providerID')}/{m.get('id')}" for m in models]
+            shown = keys[:20]
+            lines.append("利用可能なモデル: "
+                         + (", ".join(shown) if shown else "（不明）")
+                         + (f" ほか {len(keys) - len(shown)} 件" if len(keys) > len(shown) else ""))
+        lines.append(f"設定 `{prefix} model <provider/model>` / 解除 `{prefix} model auto`")
+        return "\n".join(lines)
+    if argument.lower() in ("auto", "off", "clear", "解除"):
+        try:
+            core.baton.set_provider_policy(session_id, {"mode": "auto"})
+        except BatonError as error:
+            return f"方針を解除できません: {error}"
+        return f"方針を解除しました（自動選択に戻す）: `{session_id}`"
+    provider, _, model_id = argument.partition("/")
+    if not provider or not model_id:
+        return (f"`{argument}` は `プロバイダー/モデル` の形で指定してください"
+                f"（例: `p2/m2`）。")
+    try:
+        policy = core.baton.set_provider_policy(
+            session_id, {"mode": "model-fixed", "providerId": provider,
+                         "modelId": model_id})
+    except BatonError as error:
+        return f"設定できません: {error}"
+    return f"方針を設定しました: {describe_policy(policy)}（`{session_id}`）"
+
+
 def command_unlink(core, channel_id):
     try:
         binding = core.unlink(channel_id)
@@ -640,6 +771,11 @@ def command_status(core, channel_id):
         f"タイトル: {str(session.get('title') or '(無題)')}",
         f"状態: {state}",
     ]
+    try:
+        lines.append("方針: "
+                     + describe_policy(core.baton.provider_policy(session_id)))
+    except BatonError:
+        pass  # 方針が取れなくても状態表示は続ける
     model = session.get("model") or {}
     if isinstance(model, dict) and model.get("id"):
         provider = str(model.get("providerID") or "")
@@ -659,7 +795,8 @@ def parse_command(content, prefix="/baton"):
         parts = rest.split(None, 1)
         name = parts[0].lower()
         argument = parts[1].strip() if len(parts) > 1 else ""
-        if name in ("link", "new", "unlink", "status", "help", "open"):
+        if name in ("link", "new", "unlink", "status", "help", "open",
+                    "provider", "model"):
             return name, argument
         return "unknown", parts[0]
     return None
@@ -680,6 +817,10 @@ def run_command(core, name, argument, channel_id, guild_id=None, created_by=None
         return command_unlink(core, channel_id)
     if name == "status":
         return command_status(core, channel_id)
+    if name == "provider":
+        return command_provider(core, channel_id, argument, prefix=prefix)
+    if name == "model":
+        return command_model(core, channel_id, argument, prefix=prefix)
     if name == "open":
         return "Web UI での表示はまだ対応していません（`/baton status` を使ってください）。"
     if name == "unknown":
@@ -820,6 +961,16 @@ def run_bot(core, config, log=print):
     @app_commands.describe(title="セッションのタイトル（省略時はチャンネル名）")
     async def slash_new(interaction, title: str = None):
         await slash(interaction, "new", title or "")
+
+    @baton_group.command(name="provider", description="プロバイダーの方針を設定する")
+    @app_commands.describe(provider="プロバイダー ID（auto で解除。省略時は現在の方針と一覧）")
+    async def slash_provider(interaction, provider: str = None):
+        await slash(interaction, "provider", provider or "")
+
+    @baton_group.command(name="model", description="モデルの方針を設定する")
+    @app_commands.describe(model="プロバイダー/モデル（auto で解除。省略時は現在のモデルと一覧）")
+    async def slash_model(interaction, model: str = None):
+        await slash(interaction, "model", model or "")
 
     @baton_group.command(name="unlink", description="このチャンネルの接続を解除する")
     async def slash_unlink(interaction):

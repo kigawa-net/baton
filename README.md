@@ -284,6 +284,8 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `DELETE` | `/schedules/{id}` | 定期送信の削除 |
 | `POST` | `/schedules/{id}/run` | 定期送信の今すぐ実行 |
 | `POST` | `/sessions/{id}/interrupt` | 実行中の操作を停止 |
+| `GET` | `/sessions/{id}/provider-policy` | セッションごとのプロバイダー方針の取得（v0.10.451） |
+| `PATCH` | `/sessions/{id}/provider-policy` | 方針の保存（`{"mode":"auto"\|"provider-fixed"\|"model-fixed", "providerId"?, "modelId"?}`。auto は解除） |
 | `POST` | `/update/check` | 更新チェック（更新があればインストールして再起動） |
 
 ## 稼働確認（v0.10.234）
@@ -844,9 +846,38 @@ uv pip install --python ~/.local/share/baton/discord-bridge/bin/python discord.p
 | `/baton new [タイトル]` | 新規セッションを作成して接続（省略時はチャンネル名） |
 | `/baton unlink` | 接続解除（セッションと会話は残す） |
 | `/baton status` | 接続先と実行状態を表示 |
+| `/baton provider [ID\|auto]` | プロバイダーを固定（省略で現在の方針と一覧、auto で解除） |
+| `/baton model [プロバイダー/モデル\|auto]` | モデルを固定（省略で現在のモデルと一覧、auto で解除） |
 
 スラッシュコマンドと、チャンネルへのプレーンテキスト（`/baton status`）の両方で
 動きます。未接続チャンネルへの接続方法の返信は、チャンネルごとに1回だけです。
+
+### プロバイダー・モデルの固定（v0.10.451）
+
+セッションごとにプロバイダー／モデルを固定できます（正本は baton、
+`provider-policies.json`。Discord・Web UI で同じ設定を共有します）。
+
+| モード | 動作 |
+| --- | --- |
+| `auto` | 従来どおりプロバイダーとモデルを自動選択（既定） |
+| `provider-fixed` | 指定プロバイダー内でモデルを選択。**利用上限・ブロックに当たっても他プロバイダーへ自動で逃げない**（同プロバイダ内の別モデルには替わる） |
+| `model-fixed` | 特定のモデルに固定。自動で替わらない |
+
+```bash
+# 現在の方針と利用可能なプロバイダーを表示
+curl -s http://127.0.0.1:8788/sessions/ses_xxx/provider-policy
+
+# プロバイダーを固定 / 解除
+curl -s -X PATCH http://127.0.0.1:8788/sessions/ses_xxx/provider-policy \
+  -d '{"mode":"provider-fixed","providerId":"anthropic"}'
+curl -s -X PATCH http://127.0.0.1:8788/sessions/ses_xxx/provider-policy \
+  -d '{"mode":"auto"}'
+```
+
+- 指定先が存在しないときは 404（モデル一覧が取れないときは保存だけ通す）
+- 固定中は `POST /sessions/{id}/model` で方針の外へ明示的に替えることもできない（409。先に方針を変える）
+- 方針に合うモデルへ寄せられない状態で送信すると 409 で止まる
+  （503 にすると送信待ちへ預けられるため、方針由来の停止は 409）
 
 ### イベント配信（v0.10.448）
 

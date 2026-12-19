@@ -33,6 +33,10 @@ class FakeBaton:
         self.messages_data = {}
         self.prompts = []
         self.bound_session = None  # bind した回数
+        self.policies = {}
+        self.current_model = {"providerID": "go", "id": "m1"}
+        self.models_data = [{"providerID": "go", "id": "m1"},
+                            {"providerID": "p2", "id": "m2"}]
 
     def health(self):
         return {"version": "test", "directory": "/tmp"}
@@ -84,6 +88,43 @@ class FakeBaton:
             raise bridge.BatonError("セッションが見つかりません。", 404)
         self.prompts.append(dict(body))
         return {"sessionID": body.get("sessionID"), "itemID": "item-1"}
+
+    def models(self):
+        return [dict(m) for m in self.models_data]
+
+    def providers(self):
+        seen = []
+        for model in self.models_data:
+            if model["providerID"] not in seen:
+                seen.append(model["providerID"])
+        return seen
+
+    def provider_policy(self, session_id):
+        return dict(self.policies.get(session_id) or {"mode": "auto"})
+
+    def set_provider_policy(self, session_id, policy):
+        mode = (policy or {}).get("mode") or "auto"
+        if mode == "auto":
+            self.policies.pop(session_id, None)
+            return {"mode": "auto"}
+        if mode == "provider-fixed" and policy.get("providerId") not in (
+                self.providers()):
+            raise bridge.BatonError(
+                f"プロバイダーがありません: {policy.get('providerId')}", 404)
+        if mode == "model-fixed" and not any(
+                m["providerID"] == policy.get("providerId")
+                and m["id"] == policy.get("modelId")
+                for m in self.models_data):
+            raise bridge.BatonError(
+                f"モデルがありません: {policy.get('providerId')}/"
+                f"{policy.get('modelId')}", 404)
+        self.policies[session_id] = dict(policy)
+        return dict(policy)
+
+    def session_model(self, session_id):
+        if session_id not in self.sessions_data and not self._bindings:
+            raise bridge.BatonError("セッションが見つかりません。", 404)
+        return dict(self.current_model)
 
 
 def make_core(baton=None, tmp=None):
@@ -303,6 +344,83 @@ class CommandTest(unittest.TestCase):
         self.assertTrue(self.core.should_hint("999999999999999999"))
         self.assertFalse(self.core.should_hint("999999999999999999"))
         self.assertTrue(self.core.should_hint("888888888888888888"))
+
+
+class ProviderCommandTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="discord-bridge-")
+        self.addCleanup(self.tmp.cleanup)
+        self.core, self.baton, _state = make_core(tmp=self.tmp.name)
+        self.baton.sessions_data["ses_old"] = {
+            "id": "ses_old", "title": "既存セッション", "active": True}
+        self.baton.messages_data["ses_old"] = []
+        self.channel = "111111111111111111"
+        bridge.command_link(self.core, self.channel, "ses_old")
+
+    def test_unbound_channel_reports(self):
+        self.assertIn("未接続",
+                      bridge.command_provider(self.core, "999999999999999999"))
+        self.assertIn("未接続",
+                      bridge.command_model(self.core, "999999999999999999"))
+
+    def test_provider_without_argument_lists_choices(self):
+        text = bridge.command_provider(self.core, self.channel)
+        self.assertIn("方針: 自動", text)
+        self.assertIn("go, p2", text)
+        self.assertIn("provider auto", text)
+
+    def test_provider_sets_and_clears(self):
+        text = bridge.command_provider(self.core, self.channel, "p2")
+        self.assertIn("プロバイダー固定: p2", text)
+        self.assertEqual({"mode": "provider-fixed", "providerId": "p2"},
+                         self.baton.policies["ses_old"])
+        # 一覧にも方針が出る
+        self.assertIn("プロバイダー固定: p2",
+                      bridge.command_provider(self.core, self.channel))
+        text = bridge.command_provider(self.core, self.channel, "auto")
+        self.assertIn("解除しました", text)
+        self.assertEqual({}, self.baton.policies)
+
+    def test_provider_rejects_unknown(self):
+        text = bridge.command_provider(self.core, self.channel, "ghost")
+        self.assertIn("設定できません", text)
+        self.assertIn("ghost", text)
+
+    def test_model_sets_and_clears(self):
+        text = bridge.command_model(self.core, self.channel, "p2/m2")
+        self.assertIn("モデル固定: p2/m2", text)
+        self.assertEqual({"mode": "model-fixed", "providerId": "p2",
+                          "modelId": "m2"}, self.baton.policies["ses_old"])
+        text = bridge.command_model(self.core, self.channel, "auto")
+        self.assertIn("解除しました", text)
+
+    def test_model_requires_provider_slash_model(self):
+        text = bridge.command_model(self.core, self.channel, "m2")
+        self.assertIn("プロバイダー/モデル", text)
+        text = bridge.command_model(self.core, self.channel, "ghost/m1")
+        self.assertIn("設定できません", text)
+
+    def test_model_without_argument_shows_current(self):
+        text = bridge.command_model(self.core, self.channel)
+        self.assertIn("現在のモデル: `go/m1`", text)
+        self.assertIn("利用可能なモデル", text)
+
+    def test_status_shows_policy(self):
+        bridge.command_provider(self.core, self.channel, "p2")
+        text = bridge.command_status(self.core, self.channel)
+        self.assertIn("方針: プロバイダー固定: p2", text)
+
+    def test_commands_are_reachable(self):
+        self.assertEqual(("provider", "p2"),
+                         bridge.parse_command("/baton provider p2"))
+        self.assertEqual(("model", "p2/m2"),
+                         bridge.parse_command("/baton model p2/m2"))
+        text = bridge.run_command(self.core, "provider", "p2", self.channel)
+        self.assertIn("プロバイダー固定: p2", text)
+        text = bridge.run_command(self.core, "model", "", self.channel)
+        self.assertIn("現在のモデル", text)
+        # ヘルプにも載せる
+        self.assertIn("/baton provider", bridge.command_help())
 
 
 class RenderTest(unittest.TestCase):
@@ -560,7 +678,8 @@ class DiscordAdapterTest(unittest.TestCase):
         group = tree.get_command("baton")
         self.assertIsNotNone(group, "スラッシュコマンドの /baton グループが無い")
         names = sorted(getattr(item, "name", item) for item in group.commands)
-        self.assertEqual(["link", "new", "status", "unlink"], names)
+        self.assertEqual(["link", "model", "new", "provider", "status",
+                          "unlink"], names)
 
     def test_run_bot_requires_token(self):
         try:

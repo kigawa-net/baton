@@ -1370,6 +1370,7 @@ _OWN_FILES = {
     "routing": "routing.json",
     "uistate": "ui-state.json",
     "discord": "discord-bindings.json",
+    "policy": "provider-policies.json",
 }
 _LEADER = {"db": False, "since": 0.0}
 
@@ -5707,7 +5708,10 @@ def switch_if_preferred(session_id):
 
     上限・ブロック・自動復帰のあとに呼ぶ（それらが発動したらそちらを優先する）。
     ルーティングの失敗で送信を止めないため、例外は握って None を返す。
+    プロバイダーを固定しているセッションは対象外（寄せ先が別プロバイダのため）。
     """
+    if provider_policy(session_id).get("mode") != "auto":
+        return None
     try:
         preferred = routing_preferred()
         if preferred:
@@ -6186,7 +6190,7 @@ def resend_after_limit(session_id, entry, message):
         # 利用者が既にモデルを変えている。触らない。
         drop_async_watch(session_id)
         return False
-    alt = fallback_model(exclude=current_key)
+    alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         drop_async_watch(session_id)
         return False
@@ -6285,8 +6289,11 @@ def resend_after_deprecated(session_id, entry, message):
     err = message.get("error") if isinstance(message.get("error"), dict) else {}
     alt = resolve_successor_model(deprecated_successor_id(err.get("message")),
                                   current["providerID"], exclude_key=current_key)
+    if alt and not policy_allows(provider_policy(session_id),
+                                 alt.get("providerID"), alt.get("id")):
+        alt = None  # 方針に反する代替は使わない
     if not alt:
-        alt = fallback_model(exclude=current_key)
+        alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         drop_async_watch(session_id)
         return False
@@ -9517,7 +9524,95 @@ def switch_session_model(session_id, provider_id, model_id):
             "model": {"providerID": provider_id, "id": model_id}}
 
 
-def fallback_model(exclude=None, exclude_provider=None):
+# ------------------------------------------- セッションごとのプロバイダー方針
+# Discord・Web UI からセッション単位でプロバイダー／モデルを固定する。正本は
+# baton（共有ストアの provider-policies.json）。固定されているあいだは、利用
+# 上限やブロックに当たっても自動で別プロバイダーへ逃げない（設計の §7）。
+PROVIDER_POLICY_MODES = ("auto", "provider-fixed", "model-fixed")
+PROVIDER_POLICY_FILE = STATE_DIR / "provider-policies.json"
+
+
+def provider_policies_load():
+    value = own_read("policy", PROVIDER_POLICY_FILE, dict)
+    return value if isinstance(value, dict) else {}
+
+
+def provider_policies_save(policies):
+    own_write("policy", PROVIDER_POLICY_FILE, dict(policies))
+
+
+def provider_policy(session_id):
+    """セッションの方針。無ければ {"mode": "auto"}（従来どおりの自動選択）。"""
+    if not isinstance(session_id, str) or not session_id:
+        return {"mode": "auto"}
+    entry = provider_policies_load().get(session_id)
+    if not isinstance(entry, dict) or entry.get("mode") not in PROVIDER_POLICY_MODES:
+        return {"mode": "auto"}
+    return dict(entry)
+
+
+def validate_provider_policy(body):
+    """PATCH の中身を検証して正規化する（auto は方針の解除を表す）。"""
+    body = body if isinstance(body, dict) else {}
+    mode = str(body.get("mode") or "auto").strip()
+    if mode not in PROVIDER_POLICY_MODES:
+        raise RelayError(
+            f"mode は {' / '.join(PROVIDER_POLICY_MODES)} のどれかです。", 400)
+    policy = {"mode": mode}
+    if mode == "auto":
+        return policy
+    # providerId（設計書の名前）と providerID（baton のモデル API の名前）の両方を受け入れる
+    provider_id = str(body.get("providerId") or body.get("providerID") or "").strip()
+    if not provider_id:
+        raise RelayError("providerId を指定してください。", 400)
+    policy["providerId"] = provider_id
+    if mode == "model-fixed":
+        model_id = str(body.get("modelId") or body.get("modelID") or "").strip()
+        if not model_id:
+            raise RelayError("model-fixed では modelId を指定してください。", 400)
+        policy["modelId"] = model_id
+    return policy
+
+
+def provider_policy_save(session_id, policy):
+    """方針を保存する（auto を渡すと解除）。戻り値は保存後の状態。"""
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    policies = provider_policies_load()
+    if policy.get("mode") == "auto":
+        policies.pop(session_id, None)
+    else:
+        entry = dict(policy)
+        entry["updatedAt"] = (datetime.datetime.now().astimezone()
+                              .isoformat(timespec="seconds"))
+        policies[session_id] = entry
+    provider_policies_save(policies)
+    return provider_policy(session_id)
+
+
+def policy_allows(policy, provider_id, model_id=None):
+    """方針に照らして、そのモデルへ替えてよいか。"""
+    mode = (policy or {}).get("mode") or "auto"
+    if mode == "auto":
+        return True
+    if str(provider_id or "") != str((policy or {}).get("providerId") or ""):
+        return False
+    if mode == "model-fixed":
+        return bool(model_id) and str(model_id) == str(policy.get("modelId") or "")
+    return True
+
+
+def policy_label(policy):
+    """UI・Discord 向けの短い説明。"""
+    mode = (policy or {}).get("mode") or "auto"
+    if mode == "provider-fixed":
+        return f"プロバイダー固定: {policy.get('providerId')}"
+    if mode == "model-fixed":
+        return f"モデル固定: {policy.get('providerId')}/{policy.get('modelId')}"
+    return "自動（プロバイダー・モデルは自動選択）"
+
+
+def fallback_model(exclude=None, exclude_provider=None, session_id=None):
     """優先順・コスパ順に、制限中でない代替モデルを1つ返す。無ければ None。
 
     routing.preferred の候補を先に並べ、残りは list_models の価格順
@@ -9526,7 +9621,10 @@ def fallback_model(exclude=None, exclude_provider=None):
     プロバイダのブロックで逃がすときは exclude_provider にそのプロバイダを
     渡す（同じモデレーションに再び当たらないよう、別プロバイダから選ぶ）。
     回避期間中のモデル（ブロック直後等）も候補から外す。
+    session_id を渡すと、そのセッションのプロバイダー方針に反する候補は
+    外す（provider-fixed のあいだは同プロバイダ内、model-fixed は無変更）。
     """
+    policy = provider_policy(session_id) if session_id else {"mode": "auto"}
     try:
         models = list_models().get("models") or []
     except RelayError:
@@ -9541,6 +9639,8 @@ def fallback_model(exclude=None, exclude_provider=None):
             continue
         if exclude_provider and m["providerID"] == exclude_provider:
             continue
+        if not policy_allows(policy, m["providerID"], m["id"]):
+            continue  # 方針で固定されている（ここでは逃げない）
         if is_model_limited(m["providerID"], m["id"]):
             continue
         if is_avoided(m["providerID"], m["id"]):
@@ -9633,6 +9733,8 @@ def maybe_return_model(session_id):
             save_routing_state()
         return None
     provider_id, _, model_id = entry["from"].partition("/")
+    if not policy_allows(provider_policy(session_id), provider_id, model_id):
+        return None  # 方針で固定されている（ここでは戻さない）
     if is_model_limited(provider_id, model_id or None):
         return None  # 記録の期限が古い。状態を見直して次回戻す
     if not model_selectable(entry["from"]):
@@ -9701,7 +9803,8 @@ def switch_if_blocked(session_id):
         return None
     note_avoid(current["providerID"], current["id"])
     alt = fallback_model(exclude=current_key,
-                         exclude_provider=current["providerID"])
+                         exclude_provider=current["providerID"],
+                         session_id=session_id)
     if not alt:
         return None
     try:
@@ -9854,7 +9957,7 @@ def switch_if_limited(session_id):
     current_key = f"{current['providerID']}/{current['id']}"
     if not is_model_limited(current["providerID"], current["id"]):
         return None
-    alt = fallback_model(exclude=current_key)
+    alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         return None
     try:
@@ -9890,8 +9993,11 @@ def switch_if_deprecated(session_id):
     if not is_model_deprecated(current["providerID"], current["id"]):
         return None
     alt = deprecated_record_successor(current_key)
+    if alt and not policy_allows(provider_policy(session_id),
+                                 alt.get("providerID"), alt.get("id")):
+        alt = None  # 方針に反する代替（別プロバイダ）は使わない
     if not alt:
-        alt = fallback_model(exclude=current_key)
+        alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         return None
     try:
@@ -28404,36 +28510,79 @@ def _prompt_prepare(body, directory):
     return text, original_text, expanded, files
 
 
-def _preset_model_switch(session_id):
-    # 送信前にモデルを寄せる。廃止・上限・ブロック・解除期限・優先モデルの順に
-    # 試し、どれかで替えられたらその結果（替らなければ None）を返す。
-    switched = None
+def switch_if_policy(session_id, policy):
+    """方針（provider-fixed / model-fixed）に合うモデルへ寄せる。
+
+    既に合っていれば None。合っていないのに寄せ先が無ければ、他プロバイダーへ
+    は逃げずに送信を止める（「固定しているあいだは自動で切替えない」）。
+    """
+    mode = (policy or {}).get("mode") or "auto"
+    if mode == "auto":
+        return None
     try:
-        # 廃止を記録したモデルは解除されないため、最優先で逃がす。
-        switched = switch_if_deprecated(session_id)
-    except RelayError:
-        switched = None
-    if switched is None:
+        current = precheck_session_model(session_id).get("model") or {}
+    except RelayError as error:
+        raise RelayError(f"現在のモデルを確認できません: {error}",
+                         getattr(error, "status", 0) or 503)
+    if not current.get("id"):
+        return None  # モデル未設定のセッションは方針を押し付けない
+    if policy_allows(policy, current["providerID"], current["id"]):
+        return None
+    current_key = f"{current['providerID']}/{current['id']}"
+    if mode == "model-fixed":
+        target = {"providerID": policy.get("providerId"),
+                  "id": policy.get("modelId")}
+    else:
+        target = cheapest_usable_model(policy.get("providerId"))
+    if not isinstance(target, dict) or not target.get("id"):
+        # 503 にすると「pod が止まっている」として送信待ちに預けられるので、
+        # 方針由来の停止は 409（方針を変えるか直すまで送らない）にする。
+        raise RelayError(
+            f"プロバイダー固定のため送信できません"
+            f"（{policy.get('providerId')} のモデルが使えません）。",
+            409)
+    key = f"{target['providerID']}/{target['id']}"
+    if not policy_allows(policy, target["providerID"], target["id"]) \
+            or not model_selectable(key):
+        raise RelayError(f"方針のモデルが使えません: {key}", 409)
+    try:
+        switch_session_model(session_id, target["providerID"], target["id"])
+    except RelayError as error:
+        raise RelayError(f"方針のモデルへ切り替えられません: {error}", 503)
+    return {"from": current_key, "to": key, "reason": "policy",
+            "retryAt": 0, "retryAfterMs": 0}
+
+
+def _preset_escape_switch(session_id):
+    """廃止・上限・ブロック・解除期限からの逃がし。
+
+    候補の絞り込みは fallback_model 側でセッションの方針に従う
+    （provider-fixed なら同プロバイダ内、model-fixed なら逃げない）。
+    """
+    switched = None
+    for step in (switch_if_deprecated, switch_if_limited, switch_if_blocked,
+                 maybe_return_model):
+        if switched is not None:
+            break
         try:
-            switched = switch_if_limited(session_id)
+            switched = step(session_id)
         except RelayError:
             switched = None
+    return switched
+
+
+def _preset_model_switch(session_id):
+    # 送信前にモデルを寄せる。プロバイダー方針が auto なら従来どおり、廃止・
+    # 上限・ブロック・解除期限・優先モデルの順に試す。固定されているときは
+    # 方針の対象へ寄せ、逃がしは方針の範囲内だけで行う（優先モデルへは寄せない）。
+    policy = provider_policy(session_id)
+    if policy.get("mode") != "auto":
+        switched = switch_if_policy(session_id, policy)
+        if switched is not None:
+            return switched
+        return _preset_escape_switch(session_id)
+    switched = _preset_escape_switch(session_id)
     if switched is None:
-        # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
-        try:
-            switched = switch_if_blocked(session_id)
-        except RelayError:
-            switched = None
-    if switched is None:
-        # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
-        # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
-        try:
-            switched = maybe_return_model(session_id)
-        except RelayError:
-            switched = None
-    if switched is None:
-        # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
-        # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
         try:
             switched = switch_if_preferred(session_id)
         except RelayError:
@@ -29217,6 +29366,13 @@ class Handler(BaseHTTPRequestHandler):
             view = session_model if parts[2] == "model" else session_inbox
             self.send_payload(200, view(parts[1]))
             return True
+        if len(parts) == 3 and parts[0] == "sessions" \
+                and parts[2] == "provider-policy":
+            # 方針の読み書きは上流へ行かない（pod を起こさない）。
+            if self._session_id_of(parts, path) is None:
+                return True
+            self.send_payload(200, self.provider_policy_route(parts[1]))
+            return True
         return False
 
     def post_param_route(self, path, body):
@@ -29275,6 +29431,13 @@ class Handler(BaseHTTPRequestHandler):
     def patch_param_route(self, path):
         # PATCH の /a/<id> 形式。処理したら True。
         parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "sessions" \
+                and parts[2] == "provider-policy":
+            if self._session_id_of(parts, path) is None:
+                return True
+            self.send_payload(200, self.update_provider_policy_route(
+                parts[1], self.read_body() or {}))
+            return True
         if len(parts) == 2 and parts[0] == "mcps":
             self.send_payload(200, update_mcp(parts[1], self.read_body() or {}))
             return True
@@ -29700,9 +29863,42 @@ class Handler(BaseHTTPRequestHandler):
         result = self.prompt(body)
         return {"sessionID": result.get("sessionID") or session_id, "itemID": result.get("itemID")}
 
+    def provider_policy_route(self, session_id):
+        """セッションごとのプロバイダー方針の読み取り（上流へは行かない）。"""
+        return {"sessionID": session_id, "policy": provider_policy(session_id)}
+
+    def update_provider_policy_route(self, session_id, body):
+        """方針の保存。auto は解除。指定先が実際に存在するか確かめる。"""
+        policy = validate_provider_policy(body)
+        if policy.get("mode") != "auto":
+            try:
+                models = list_models().get("models") or []
+            except RelayError:
+                models = None  # 接続先が落ちていても方針は保存できる
+            if models is not None:
+                provider_id = policy["providerId"]
+                if not any(m.get("providerID") == provider_id for m in models):
+                    raise RelayError(
+                        f"プロバイダーがありません: {provider_id}", 404)
+                if policy.get("mode") == "model-fixed" and not any(
+                        m.get("providerID") == provider_id
+                        and m.get("id") == policy["modelId"] for m in models):
+                    raise RelayError(
+                        f"モデルがありません: {provider_id}/{policy['modelId']}",
+                        404)
+        return {"sessionID": session_id,
+                "policy": provider_policy_save(session_id, policy)}
+
     def switch_session_model(self, session_id, body):
         provider_id = (body or {}).get("providerID")
         model_id = (body or {}).get("id")
+        # 方針で固定しているセッションは、明示切替でも方針の外へ出さない
+        # （出したら次の送信で押し戻され、設定が効いているのか分からない）。
+        policy = provider_policy(session_id)
+        if not policy_allows(policy, provider_id, model_id):
+            raise RelayError(
+                f"このセッションは固定されています（{policy_label(policy)}）。"
+                "先に /sessions/{id}/provider-policy を変更してください。", 409)
         result = switch_session_model(session_id, provider_id, model_id)
         # 上限中でも利用者が明示的に選んだなら、解除の主張として記録を消す。
         # まだ制限中なら次の送信で 429 になり、記録し直して逃がす。
@@ -30234,8 +30430,11 @@ class Handler(BaseHTTPRequestHandler):
                                        current["providerID"],
                                        exclude_key=current_key)
                if current.get("id") else None)
+        if alt and not policy_allows(provider_policy(session_id),
+                                     alt.get("providerID"), alt.get("id")):
+            alt = None  # 方針に反する代替（別プロバイダ）は使わない
         if not alt:
-            alt = fallback_model(exclude=current_key)
+            alt = fallback_model(exclude=current_key, session_id=session_id)
         if not alt:
             raise error
         try:
@@ -30261,7 +30460,7 @@ class Handler(BaseHTTPRequestHandler):
         note_limit_text(str(error), current.get("providerID"), current.get("id"))
         current_key = (f"{current['providerID']}/{current['id']}"
                        if current.get("id") else None)
-        alt = fallback_model(exclude=current_key)
+        alt = fallback_model(exclude=current_key, session_id=session_id)
         if not alt:
             # 切り替え先が無い。最も早く解除される期限を添えて諦める。
             soonest = earliest_limit_reset()
@@ -30309,7 +30508,8 @@ class Handler(BaseHTTPRequestHandler):
         if current.get("id"):
             note_avoid(current["providerID"], current["id"])
         alt = fallback_model(exclude=current_key,
-                             exclude_provider=(current.get("providerID") or None))
+                             exclude_provider=(current.get("providerID") or None),
+                             session_id=session_id)
         if not alt:
             raise error
         try:
