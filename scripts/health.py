@@ -223,13 +223,15 @@ def check(url: str, expected: str, timeout: float = 5.0,
     }
     if expected and running and running != expected:
         result["status"] = "stale"
-        return 2, result
+        # 版ずれでも早期 return しない。凍結中に OIDC が壊れても見逃さないため。
     if oidc_expected is not None:
         oidc = check_oidc(url, oidc_expected, timeout)
         result["oidc"] = oidc
         if not oidc.get("ok"):
             result["status"] = "oidc-broken"
             return 1, result
+    if result["status"] == "stale":
+        return 2, result
     return 0, result
 
 

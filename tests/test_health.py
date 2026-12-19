@@ -164,6 +164,24 @@ class OidcHealthTest(unittest.TestCase):
         self.assertTrue(result["oidc"]["ok"])
         self.assertIn("OIDC 有効", health.describe(result))
 
+    def test_oidc_checked_even_when_stale(self):
+        # 版ずれ（更新凍結）でも OIDC 検査を省略しない。
+        base, stop = routed_server({
+            "/health": (200, {"Content-Type": "application/json"},
+                        {"ok": True, "version": "1.2.3",
+                         "opencode": {"ok": True, "version": "9"}}),
+            "/auth/status": (200, {"Content-Type": "application/json"}, {"oidc": True}),
+            "/auth/login": (302, {"Location": "https://idp.example/auth?client_id=baton&redirect_uri=x"}, b""),
+        })
+        try:
+            code, result = health.check(base + "/health", "1.2.4", 3, oidc_expected=True)
+        finally:
+            stop()
+        self.assertEqual(code, 2)
+        self.assertTrue(result["oidc"]["ok"])
+        self.assertIn("版ずれ", health.describe(result))
+        self.assertIn("OIDC 有効", health.describe(result))
+
     def test_oidc_broken_login_is_failure(self):
         base, stop = routed_server({
             "/health": (200, {"Content-Type": "application/json"}, self.health_payload()),
