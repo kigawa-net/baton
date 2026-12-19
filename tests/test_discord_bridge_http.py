@@ -101,6 +101,13 @@ class BridgeHttpTest(unittest.TestCase):
         self.state = bridge.BridgeState(Path(self.tmp.name) / "state.json")
         self.core = bridge.BridgeCore(
             bridge.BatonAPI(self.base), self.state, log=lambda _text: None)
+        baton.integration_events_clear()
+        baton._INTEGRATION_SNAPSHOT.clear()
+        baton._INTEGRATION_ERROR.clear()
+        self.addCleanup(baton.integration_events_clear)
+        self.addCleanup(baton._INTEGRATION_SNAPSHOT.clear)
+        self.addCleanup(baton._INTEGRATION_ERROR.clear)
+        self.addCleanup(baton.wake_context, False)
 
     def test_full_loop(self):
         session_id = "ses_1"
@@ -166,6 +173,45 @@ class BridgeHttpTest(unittest.TestCase):
         self.assertEqual({}, self.state.data["channels"])
         # unlink はセッションを消さない
         self.assertEqual([], self.oc.deleted)
+
+    def test_event_stream_drives_sync(self):
+        """baton の定期巡回がイベントを出し、それを読むと同期に繋がる。"""
+        session_id = "ses_1"
+        self.oc.messages[session_id] = [assistant("接続前の応答", "msg_old")]
+        binding, _history = self.core.link("111111111111111111", session_id)
+
+        # 巡回1回目は現在の状態を覚えるだけ（イベントは出ない）
+        baton.integration_events_tick()
+        self.assertEqual([], baton.integration_events_all())
+
+        # 新しい応答が届いた
+        self.oc.messages[session_id] = [
+            assistant("新しい応答", "msg_new"),
+            assistant("接続前の応答", "msg_old"),
+        ]
+        before = baton.integration_events_seq()
+        baton.integration_events_tick()
+        produced = baton.integration_events_all()
+        self.assertEqual(["message.created"], [e["type"] for e in produced])
+
+        # SSE からそのイベントを取り直せる（再開位置 = before）。
+        # サーバーは接続を開いたまま待つので、取り分が揃ったら打ち切る。
+        stream = bridge.BatonAPI(self.base)
+        received = []
+        want = len(produced) + 1  # open ＋ 各イベント
+        for item in stream.event_stream(
+                before, stop=lambda: len(received) >= want):
+            received.append(item)
+        self.assertEqual("open", received[0]["type"])
+        self.assertEqual([e["id"] for e in produced],
+                         [item.get("id") for item in received[1:]])
+        self.assertEqual("ses_1", received[1]["data"]["sessionID"])
+
+        # イベントを受けて同期すると、新しい応答だけが Discord 側に出る
+        batch = self.core.sync(binding)
+        self.assertEqual([("msg_new", "新しい応答")], batch.posts)
+        self.core.commit(binding, batch, len(batch.posts))
+        self.assertEqual([], self.core.sync(binding).posts)
 
     def test_binding_endpoints_used_by_bridge(self):
         # 橋渡しが使う3本が実サーバーで動くこと（一覧は空から始まる）

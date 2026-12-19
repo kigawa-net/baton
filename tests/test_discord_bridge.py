@@ -401,6 +401,121 @@ class BatonApiHeaderTest(unittest.TestCase):
         self.assertEqual("/baton", config["commandPrefix"])
 
 
+class EventStreamTest(unittest.TestCase):
+    """baton の SSE（/integrations/events）の読み方。"""
+
+    def _serve(self, body, status=200, content_type="text/event-stream"):
+        seen = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen["path"] = self.path
+                seen["headers"] = {k: v for k, v in self.headers.items()}
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        api = bridge.BatonAPI("http://127.0.0.1:%d" % server.server_address[1],
+                              "sekret", headers={"X-Auth-Request-Email": "a@b"})
+        return api, seen
+
+    def test_reset_and_event_are_parsed(self):
+        body = (b"event: reset\ndata: {\"seq\": 3}\n\n"
+                b"id: 4\nevent: message.created\n"
+                b"data: {\"sessionID\": \"ses_x\"}\n\n"
+                b": keepalive\n\n")
+        api, seen = self._serve(body)
+        events = list(api.event_stream(None))
+        self.assertEqual(["open", "reset", "message.created"],
+                         [e.get("type") for e in events])
+        self.assertEqual({"seq": 3}, events[1]["data"])
+        self.assertEqual(4, events[2]["id"])
+        self.assertEqual("ses_x", events[2]["data"]["sessionID"])
+        # 初回は since を付けない（baton が reset を返す位置）
+        self.assertEqual("/integrations/events", seen["path"])
+        self.assertEqual("sekret", seen["headers"].get("X-Prompt-Token"))
+        self.assertEqual("a@b", seen["headers"].get("X-Auth-Request-Email"))
+
+    def test_cursor_is_sent_as_since(self):
+        api, seen = self._serve(b"")
+        list(api.event_stream(7))
+        self.assertEqual("/integrations/events?since=7", seen["path"])
+        # 0 は「0 まで読んだ」。省略（初回）と区別するため必ず付ける。
+        api, seen = self._serve(b"")
+        list(api.event_stream(0))
+        self.assertEqual("/integrations/events?since=0", seen["path"])
+        api, seen = self._serve(b"")
+        list(api.event_stream(None))
+        self.assertEqual("/integrations/events", seen["path"])
+
+    def test_error_response_raises(self):
+        api, _seen = self._serve(b'{"error": "unauthorized"}', status=401,
+                                 content_type="application/json")
+        with self.assertRaises(bridge.BatonError) as caught:
+            list(api.event_stream(None))
+        self.assertEqual(401, caught.exception.status)
+        self.assertIn("unauthorized", str(caught.exception))
+
+    def test_stop_ends_the_stream(self):
+        api, _seen = self._serve(b"id: 1\nevent: session.status\n"
+                                 b"data: {}\n\n" * 3)
+        stopped = {"value": False}
+
+        def stop():
+            return stopped["value"]
+
+        seen = []
+        for event in api.event_stream(None, stop=stop):
+            seen.append(event)
+            if event.get("type") == "session.status":
+                stopped["value"] = True
+        # open の直後に打ち切られる（残りは読まない）
+        self.assertEqual(["open", "session.status"],
+                         [e.get("type") for e in seen])
+
+
+class EventCursorTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="discord-bridge-")
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "state.json"
+
+    def test_cursor_persists_across_restart(self):
+        state = bridge.BridgeState(self.path)
+        self.assertEqual(0, state.last_event_id())
+        state.set_last_event_id(42)
+        # 再起動しても再開位置が戻る
+        again = bridge.BridgeState(self.path)
+        self.assertEqual(42, again.last_event_id())
+        again.set_last_event_id(43)
+        self.assertEqual(43, bridge.BridgeState(self.path).last_event_id())
+
+    def test_bad_cursor_is_ignored(self):
+        state = bridge.BridgeState(self.path)
+        state.set_last_event_id("x")
+        self.assertEqual(0, state.last_event_id())
+
+    def test_binding_for_session(self):
+        baton = FakeBaton()
+        baton.messages_data["ses_a"] = []
+        core = bridge.BridgeCore(baton, bridge.BridgeState(self.path),
+                                 log=lambda _text: None)
+        core.link("111111111111111111", "ses_a")
+        self.assertEqual("111111111111111111",
+                         core.binding_for_session("ses_a")["channelID"])
+        self.assertIsNone(core.binding_for_session("ses_gone"))
+
+
 class SyncErrorTest(unittest.TestCase):
     def test_messages_error_propagates(self):
         tmp = tempfile.TemporaryDirectory(prefix="discord-bridge-")

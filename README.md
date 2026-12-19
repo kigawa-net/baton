@@ -198,6 +198,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `GET` | `/integrations/discord/bindings` | Discord チャンネルとセッションの接続一覧 |
 | `POST` | `/integrations/discord/bindings` | 接続の作成（`channelID`, `sessionID`, `guildID?`, `createdBy?`。channelID と sessionID は一意） |
 | `DELETE` | `/integrations/discord/bindings/{id}` | 接続の解除（セッションは消さない） |
+| `GET` | `/integrations/events` | 連携イベントの SSE 配信（`since` で再開。付けないと初回で `reset`。v0.10.447） |
 
 ## プロジェクト（v0.9.0、ツリー表示は v0.9.1、未読表示は v0.10.8）
 
@@ -777,7 +778,7 @@ oauth2-proxy を使う構成も残せるが、その場合は `--set-xauthreques
 - ufw で 8788 に届けるのはリバースプロキシの送信元だけにする
 - 直接公開する場合も `token` か OIDC を必ず設定する
 
-## Discord 連携（v0.10.445）
+## Discord 連携（v0.10.447）
 
 Discord のチャンネルを baton のセッションに接続して、Discord からエージェントを
 操作できます（**1 チャンネル = 1 セッション**）。
@@ -820,7 +821,8 @@ uv pip install --python ~/.local/share/baton/discord-bridge/bin/python discord.p
 | `authEmail` | baton が `require_email`（リバースプロキシ）で公開されているときに、認証済みメールのヘッダー（`X-Auth-Request-Email` / `X-Forwarded-Email`）として送るアドレス。token と require_email の両方を要求する baton では両方必要 |
 | `authHeaders` | 追加で送るヘッダー（`{"X-...": "値"}`）。上記で足りない認証ヘッダー用 |
 | `token` | Discord の bot トークン（必須） |
-| `pollSeconds` | 会話を取りにいく間隔（既定 3 秒） |
+| `pollSeconds` | 会話を安全網として取りにいく間隔（既定 3 秒。購読できている間は `pollSecondsWhenSubscribed` に空く） |
+| `pollSecondsWhenSubscribed` | イベントを購読している間の安全網ポーリング間隔（既定 15 秒） |
 | `commandGuildIDs` | スラッシュコマンドを即時反映するサーバー ID の配列。空ならグローバル同期（反映に最長1時間かかる） |
 | `commandPrefix` | プレーンコマンドの接頭辞（既定 `/baton`） |
 
@@ -846,6 +848,22 @@ uv pip install --python ~/.local/share/baton/discord-bridge/bin/python discord.p
 スラッシュコマンドと、チャンネルへのプレーンテキスト（`/baton status`）の両方で
 動きます。未接続チャンネルへの接続方法の返信は、チャンネルごとに1回だけです。
 
+### イベント配信（v0.10.447）
+
+baton は接続中のセッションを2秒おきに巡回し、会話の変化を
+`GET /integrations/events`（SSE）で配ります。橋渡しはこれを購読して、
+イベントが来るたびに即座に同期します（ポーリングは安全網として残り、
+購読できている間だけ間隔を空けます）。
+
+- `event: reset`（`data: {"seq": n}`）＝全量同期が必要（初回接続・取りこぼし・
+  baton の再起動）。初回は `since` を付けずに繋ぎ、以降は直近の `id` を
+  `?since=` として渡します
+- イベント: `message.created` / `message.updated` / `message.completed` /
+  `question.created` / `question.resolved` / `session.status` / `session.error`
+- 巡回の読み取りは停止中の pod を起こさない（`wake` を立てない）
+- 履歴は baton のメモリに500件だけ残します。取りこぼしは `reset` で検知して
+  全量同期で取り返すので、イベントを取り違えても二重投稿にはなりません
+
 ### 保存先
 
 | 内容 | 場所 |
@@ -866,7 +884,8 @@ python3 -m unittest discover -s tests -v
 ## 2 pod で動かす（設定・状態の共有、v0.10.401）
 
 baton 本体の設定・状態（baton.json / backends.json / schedules.json / shortcuts.json /
-models.json / projects-order.json / history.json / usage.json / routing.json）は、
+models.json / projects-order.json / history.json / usage.json / routing.json /
+discord-bindings.json）は、
 `BATON_DB_HOST` など DB モードの接続設定があるとき、MariaDB の `opencode_assets`
 テーブルの `baton/` プレフィックスに置いて 2 pod で共有します。
 

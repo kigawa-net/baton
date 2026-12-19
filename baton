@@ -27705,11 +27705,289 @@ def discord_binding_delete(binding_id):
     return {"ok": True, "binding": discord_binding_view(target)}
 
 
+# ------------------------------------------------- 連携イベント（SSE で配る）
+# 接続中の Discord セッションだけを巡回し、会話の変化をイベントとして配る。
+# 読み取りは配布（message feed）とキャッシュ経由で、停止中の pod を起こさない。
+# 履歴はメモリのリングだけに残す（再起動で消える）。取りこぼしたクライアント
+# には reset を送って全量同期を促す（古い履歴を遡って流すより安全）。
+INTEGRATION_EVENT_TICK = 2.0        # 秒。巡回の間隔
+INTEGRATION_EVENT_TAIL = 100        # 件数。差分を取る会話の大きさ
+INTEGRATION_EVENT_MAX = 500         # 件。メモリに残すイベントの上限
+INTEGRATION_EVENT_WAIT = 2.0        # 秒。SSE の待ち上限（停止にもすぐ気づく）
+INTEGRATION_EVENT_KEEPALIVE = 15.0  # 秒。生存確認（コメント行）の間隔
+INTEGRATION_EVENT_TEXT_MAX = 4000   # 字。イベントに入れる本文の上限
+
+_INTEGRATION_EVENTS = {"lock": threading.Condition(), "items": [], "seq": 0}
+# セッションごとの差分の基準（初回は現在の状態を覚えるだけにして履歴を流さない）
+_INTEGRATION_SNAPSHOT = {}
+# 直前に伝えたエラー（同じエラーを毎秒配らないための記憶）
+_INTEGRATION_ERROR = {}
+
+
+def integration_event(etype, session_id=None, data=None):
+    """イベントを1件記録し、接続中の SSE へ知らせる。戻り値はそのイベント。"""
+    item = {"id": 0, "type": str(etype), "sessionID": session_id,
+            "at": int(time.time() * 1000)}
+    for key, value in (data or {}).items():
+        if key not in ("id", "type", "sessionID", "at"):
+            item[key] = value
+    with _INTEGRATION_EVENTS["lock"]:
+        _INTEGRATION_EVENTS["seq"] += 1
+        item["id"] = _INTEGRATION_EVENTS["seq"]
+        items = _INTEGRATION_EVENTS["items"]
+        items.append(item)
+        if len(items) > INTEGRATION_EVENT_MAX:
+            del items[:len(items) - INTEGRATION_EVENT_MAX]
+        _INTEGRATION_EVENTS["lock"].notify_all()
+    return item
+
+
+def integration_events_seq():
+    with _INTEGRATION_EVENTS["lock"]:
+        return _INTEGRATION_EVENTS["seq"]
+
+
+def integration_events_clear():
+    """テスト用に記録を捨てる。"""
+    with _INTEGRATION_EVENTS["lock"]:
+        _INTEGRATION_EVENTS["items"].clear()
+        _INTEGRATION_EVENTS["seq"] = 0
+        _INTEGRATION_EVENTS["lock"].notify_all()
+
+
+def integration_events_all():
+    with _INTEGRATION_EVENTS["lock"]:
+        return list(_INTEGRATION_EVENTS["items"])
+
+
+def integration_events_since(since):
+    """(イベント一覧, 全量同期が必要か) を返す。
+
+    since を渡さない（None）＝初回接続は履歴を流さず reset を送って全量同期を
+    促す。以降は直近の id を渡す。保持範囲より古い（取りこぼし）ときと、
+    baton の再起動で連番が巻き戻ったときは同じく reset を立てる。
+    """
+    if since is None:
+        return [], True
+    try:
+        since = int(since)
+    except (TypeError, ValueError):
+        return [], True
+    if since < 0:
+        return [], True
+    with _INTEGRATION_EVENTS["lock"]:
+        items = list(_INTEGRATION_EVENTS["items"])
+        seq = _INTEGRATION_EVENTS["seq"]
+    if since > seq:
+        return [], True
+    if items and since < items[0]["id"] - 1:
+        return [], True
+    return [item for item in items if item["id"] > since], False
+
+
+def _integration_sig(message):
+    """本文の変化を安い大きさで表す（会話全体を覚えないため）。"""
+    text = str((message or {}).get("text") or "")
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def integration_message_key(message):
+    """会話1件の識別子。質問は1つの呼び出しに複数項目が付くため index を添える。"""
+    mid = (message or {}).get("id")
+    if not mid:
+        return None
+    if message.get("role") == "question":
+        return f"{mid}#{message.get('index', 0)}"
+    return str(mid)
+
+
+def _integration_brief(message):
+    return {"id": (message or {}).get("id"), "role": (message or {}).get("role"),
+            "text": str((message or {}).get("text") or "")[:INTEGRATION_EVENT_TEXT_MAX],
+            "pending": bool((message or {}).get("pending"))}
+
+
+def _integration_note_error(session_id, error):
+    """エラーは変わったときだけ伝える（同じエラーを毎秒配らない）。"""
+    if error is None:
+        _INTEGRATION_ERROR.pop(session_id, None)
+        return
+    text = f"{getattr(error, 'status', 0) or ''} {error}".strip()
+    if _INTEGRATION_ERROR.get(session_id) == text:
+        return
+    _INTEGRATION_ERROR[session_id] = text
+    integration_event("session.error", session_id,
+                      {"message": text[:500], "status": getattr(error, "status", 0)})
+
+
+def _integration_diff(session_id, payload):
+    """会話の前回との差分をイベントにする。"""
+    messages = (payload or {}).get("messages") or []
+    running = bool((payload or {}).get("running"))
+    offline = bool((payload or {}).get("offline"))
+    current = {}
+    for message in messages:
+        key = integration_message_key(message)
+        if key is None:
+            continue
+        current[key] = {"role": message.get("role"),
+                        "pending": bool(message.get("pending")),
+                        "sig": _integration_sig(message),
+                        "brief": _integration_brief(message)}
+    previous = _INTEGRATION_SNAPSHOT.get(session_id)
+    if previous is None:
+        # 初回は現在の状態を覚えるだけ（接続前の履歴を Discord に流さない）
+        _INTEGRATION_SNAPSHOT[session_id] = {
+            "items": current, "running": running, "offline": offline}
+        return
+    for key, entry in current.items():
+        old = previous["items"].get(key)
+        if old is None:
+            integration_event("message.created", session_id, {"message": entry["brief"]})
+            if entry["role"] == "question" and entry["pending"]:
+                integration_event("question.created", session_id, {"message": entry["brief"]})
+            if entry["role"] == "error":
+                integration_event("session.error", session_id,
+                                  {"message": entry["brief"]["text"]})
+            continue
+        if old["sig"] != entry["sig"]:
+            integration_event("message.updated", session_id, {"message": entry["brief"]})
+        # 本文が同じでも回答だけ付く（選択肢の文面は変わらない）
+        if entry["role"] == "question" and old["pending"] and not entry["pending"]:
+            integration_event("question.resolved", session_id, {"message": entry["brief"]})
+    if previous["running"] != running or previous["offline"] != offline:
+        integration_event("session.status", session_id,
+                          {"running": running, "offline": offline})
+        if previous["running"] and not running:
+            last = messages[-1] if messages else None
+            integration_event("message.completed", session_id,
+                              {"message": _integration_brief(last) if last else None})
+    _INTEGRATION_SNAPSHOT[session_id] = {
+        "items": current, "running": running, "offline": offline}
+
+
+def integration_events_tick():
+    """接続中のセッションを巡回して、会話の変化をイベントにする。
+
+    定期巡回は利用者の操作ではないので pod を起こさない（wake を立てない）。
+    """
+    wake_context(False)
+    try:
+        bindings = discord_bindings_load()
+    except Exception as error:  # noqa: BLE001 - 接続表が読めなくても巡回は続ける
+        print(f"baton integration events: 接続表: {error}", file=sys.stderr)
+        return
+    seen = set()
+    for item in bindings:
+        session_id = str(item.get("sessionID") or "")
+        if not SESSION_RE.match(session_id) or session_id in seen:
+            continue
+        seen.add(session_id)
+        try:
+            # 配布が鮮度内なら上流を見ない。停止中・起動中の pod は起こさない。
+            message_feed_request(session_id, INTEGRATION_EVENT_TAIL)
+            message_feed_refresh(session_id)
+            # 基準が無い初回は描画までして今の状態を覚える。以後は配信分の
+            # 使い回し（packed=True）で、変わっていなければ payload が None に
+            # なり描画と JSON 化を省略できる。
+            packed = session_id in _INTEGRATION_SNAPSHOT
+            payload, _pack = Handler.messages_view(None, {
+                "sessionID": [session_id],
+                "limit": [str(INTEGRATION_EVENT_TAIL)], "tail": ["1"]},
+                packed=packed)
+            if payload is None:
+                _integration_note_error(session_id, None)
+                continue
+        except RelayError as error:
+            _integration_note_error(session_id, error)
+            continue
+        except Exception as error:  # noqa: BLE001 - 1 セッションの失敗で止めない
+            print(f"baton integration events: {session_id}: {error}", file=sys.stderr)
+            continue
+        _integration_note_error(session_id, None)
+        _integration_diff(session_id, payload)
+    # 接続が外れたセッションの覚えは捨てる（次に繋ぎ直すと初回扱いになる）
+    for session_id in list(_INTEGRATION_SNAPSHOT):
+        if session_id not in seen:
+            _INTEGRATION_SNAPSHOT.pop(session_id, None)
+            _INTEGRATION_ERROR.pop(session_id, None)
+
+
+def integration_events_loop():
+    while True:
+        time.sleep(INTEGRATION_EVENT_TICK)
+        try:
+            integration_events_tick()
+        except Exception as error:  # noqa: BLE001 - 巡回の失敗で止めない
+            print(f"baton integration events: {error}", file=sys.stderr)
+
+
+def _events_stream(handler, since):
+    """SSE でイベントを配る。クライアントが切るか、停止中で終わる。"""
+    wake_context(False)  # 読むだけ。停止中の pod を起こさない
+    try:
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Accel-Buffering", "no")
+        handler.end_headers()
+    except OSError:
+        return
+    handler.close_connection = True
+    last = time.monotonic()
+    flush = getattr(handler.wfile, "flush", None)
+    try:
+        while True:
+            if getattr(handler.server, "shutting_down", False):
+                return  # 停止中。切断して drain を待たせない
+            events, reset = integration_events_since(since)
+            if reset:
+                # 全量同期の合図。今の連番を渡し、次からはそこから配る。
+                seq = integration_events_seq()
+                handler.wfile.write(
+                    b"event: reset\ndata: "
+                    + json.dumps({"seq": seq}).encode("utf-8") + b"\n\n")
+                since = seq
+                last = time.monotonic()
+            for item in events:
+                since = item["id"]
+                payload = json.dumps(item, ensure_ascii=False).encode("utf-8")
+                handler.wfile.write(
+                    b"id: " + str(item["id"]).encode("ascii") + b"\n"
+                    b"event: " + str(item["type"]).encode("ascii") + b"\n"
+                    b"data: " + payload + b"\n\n")
+                last = time.monotonic()
+            if flush is not None:
+                flush()
+            with _INTEGRATION_EVENTS["lock"]:
+                _INTEGRATION_EVENTS["lock"].wait(INTEGRATION_EVENT_WAIT)
+            if time.monotonic() - last >= INTEGRATION_EVENT_KEEPALIVE:
+                handler.wfile.write(b": keepalive\n\n")
+                if flush is not None:
+                    flush()
+                last = time.monotonic()
+    except (OSError, ValueError):
+        return  # クライアントが切った（正常）
+
+
+def _get_integration_events(self, query):
+    # since を付けない＝初回接続（reset を返して全量同期を促す）。
+    raw = (query.get("since") or [None])[0]
+    since = None
+    if raw is not None and str(raw).strip() != "":
+        try:
+            since = int(raw)
+        except (TypeError, ValueError):
+            raise RelayError("since は整数で指定してください。", 400)
+    _events_stream(self, since)
+
+
 GET_ROUTES = {
     "/shortcuts": lambda self, q: self.send_payload(200, {"shortcuts": load_shortcuts()}),
     "/integrations/discord/bindings": lambda self, q: self.send_payload(
         200, {"bindings": [discord_binding_view(item)
                            for item in discord_bindings_load()]}),
+    "/integrations/events": _get_integration_events,
     "/send-queue": lambda self, q: self.send_payload(200, list_send_queue()),
     "/sessions": lambda self, q: self.send_payload(200, self.list_sessions(q)),
     "/models": _get_models,
@@ -30157,6 +30435,8 @@ def main(argv):
     # baton の配布分を読むだけ）。ここから有効になる。
     message_feed_start()
     threading.Thread(target=message_feed_loop, daemon=True).start()
+    # 連携（Discord）中のセッションの変化をイベントとして配る（SSE）。
+    threading.Thread(target=integration_events_loop, daemon=True).start()
     session_backend_load()
     threading.Thread(target=coldstart_loop, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)

@@ -5,6 +5,7 @@
   "authHeaders": {},
   "token": "",
   "pollSeconds": 3,
+  "pollSecondsWhenSubscribed": 15,
   "commandPrefix": "/baton",
   "commandGuildIDs": []
 }

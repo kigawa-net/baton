@@ -22,6 +22,8 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,6 +59,8 @@ DEFAULT_CONFIG = {
     "authHeaders": {},
     "token": "",
     "pollSeconds": 3,
+    # 購読できている間の安全網ポーリング（イベントが止まっても必ず拾う）
+    "pollSecondsWhenSubscribed": 15,
     "commandPrefix": "/baton",
 }
 
@@ -182,6 +186,63 @@ class BatonAPI:
     def prompt(self, body):
         return self.request("POST", "/prompt", body, timeout=120)
 
+    # --- 連携イベント（SSE）
+    def event_stream(self, since=None, stop=None):
+        """イベントを1件ずつ yield する。接続できた最初に open を返す。
+
+        - open: 接続できた（`since` の位置から配信を始めた）
+        - reset: 全量同期が必要（初回・取りこぼし・baton の再起動）
+        - それ以外: `id`（連番）と `data`（baton が載せた中身）
+        通信エラーは例外として外へ出す（呼び出し側が張り直す）。
+        """
+        path = "/integrations/events"
+        if since is not None:
+            path += "?since=%d" % int(since)
+        headers = {"Accept": "text/event-stream"}
+        if self.token:
+            headers["X-Prompt-Token"] = self.token
+        headers.update(self.headers)
+        req = urllib.request.Request(self.base + path, headers=headers, method="GET")
+        try:
+            response = urllib.request.urlopen(req, timeout=max(self.timeout, 40))
+        except urllib.error.HTTPError as error:
+            raw = error.read() if hasattr(error, "read") else b""
+            raise BatonError(_error_message(raw) or f"baton が {error.code} を返しました",
+                             error.code)
+        except (urllib.error.URLError, OSError) as error:
+            raise BatonError(f"baton に接続できません ({self.base}): {error}", 0)
+        with response:
+            yield {"type": "open", "since": since}
+            event = {}
+            for raw in response:  # 行単位（サーバーは定期的に keepalive を挟む）
+                if stop is not None and stop():
+                    return
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if line == "":
+                    if event:
+                        yield event
+                        event = {}
+                    continue
+                if line.startswith(":"):
+                    continue  # 生存確認（コメント行）
+                field, _, value = line.partition(":")
+                if value.startswith(" "):
+                    value = value[1:]
+                if field == "id":
+                    try:
+                        event["id"] = int(value)
+                    except ValueError:
+                        event["id"] = value
+                elif field == "event":
+                    event["type"] = value
+                elif field == "data":
+                    try:
+                        event["data"] = json.loads(value)
+                    except ValueError:
+                        event["data"] = value
+            if event:
+                yield event
+
 
 def _error_message(raw) -> str:
     try:
@@ -268,6 +329,25 @@ class BridgeState:
         entry["hinted"] = True
         self.save()
         return True
+
+    # --- 連携イベントの再開位置
+    def last_event_id(self) -> int:
+        try:
+            return int(self.data.get("eventID") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def set_last_event_id(self, value):
+        try:
+            value = int(value or 0)
+        except (TypeError, ValueError):
+            return
+        if value < 0:
+            value = 0
+        if self.data.get("eventID") == value:
+            return
+        self.data["eventID"] = value
+        self.save()
 
     def save(self):
         try:
@@ -371,6 +451,12 @@ class BridgeCore:
     def binding(self, channel_id):
         for item in self.baton.bindings():
             if str(item.get("channelID")) == str(channel_id):
+                return item
+        return None
+
+    def binding_for_session(self, session_id):
+        for item in self.baton.bindings():
+            if str(item.get("sessionID")) == str(session_id):
                 return item
         return None
 
@@ -632,6 +718,7 @@ def run_bot(core, config, log=print):
 
     class BridgeClient(discord.Client):
         poll_started = False
+        events_started = False
 
         async def setup_hook(self):
             # ギルド指定があればそのサーバーに即時反映、無ければグローバル同期
@@ -645,13 +732,24 @@ def run_bot(core, config, log=print):
 
         async def on_ready(self):
             log(f"discord-bridge: {self.user} として接続しました")
+            loop_holder["loop"] = self.loop
             if not BridgeClient.poll_started:
                 BridgeClient.poll_started = True
                 self.loop.create_task(poll_loop(self))
+            if not BridgeClient.events_started:
+                BridgeClient.events_started = True
+                threading.Thread(target=event_loop, daemon=True,
+                                 name="baton-events").start()
 
     client = BridgeClient(intents=intents)
     # コマンドツリーは明示的に作る（discord.Client は tree を持たない）。
     tree = app_commands.CommandTree(client)
+    # 購読の状態。接続できている間だけ安全網ポーリングを間引く。
+    subscribed = {"ok": False}
+    # イベントから来られたときの実行先ループ（SSE はブロッキング読みなので別スレッド）
+    loop_holder = {"loop": None}
+    # 同じチャンネルの同期は直列にする（ポーリングとイベントで二重投稿しない）
+    sync_locks = {}
 
     # ---- コマンドの実行（blocking の baton 呼び出しはスレッドへ逃がす）
     async def send_chunks(channel, text):
@@ -733,34 +831,39 @@ def run_bot(core, config, log=print):
 
     tree.add_command(baton_group)
 
-    # ---- 会話のポーリング（baton → Discord）
+    # ---- 会話の同期（baton → Discord）
     async def sync_binding(bot, binding):
-        batch = await asyncio.to_thread(core.sync, binding)
-        if not batch.posts:
-            return
-        channel_id = int(binding.get("channelID") or 0)
-        channel = bot.get_channel(channel_id)
-        if channel is None:
-            channel = await bot.fetch_channel(channel_id)
-        sent = 0
-        for _key, text in batch.posts:
-            ok = True
-            for chunk in _chunk(text):
-                try:
-                    await channel.send(chunk)
-                except discord.DiscordException as error:
-                    log(f"discord-bridge: 投稿に失敗: {error}")
-                    ok = False
+        channel_key = str(binding.get("channelID"))
+        lock = sync_locks.setdefault(channel_key, asyncio.Lock())
+        async with lock:  # ポーリングとイベントが同時に来ても1回だけ投稿する
+            batch = await asyncio.to_thread(core.sync, binding)
+            if not batch.posts:
+                return
+            channel_id = int(binding.get("channelID") or 0)
+            channel = bot.get_channel(channel_id)
+            if channel is None:
+                channel = await bot.fetch_channel(channel_id)
+            sent = 0
+            for _key, text in batch.posts:
+                ok = True
+                for chunk in _chunk(text):
+                    try:
+                        await channel.send(chunk)
+                    except discord.DiscordException as error:
+                        log(f"discord-bridge: 投稿に失敗: {error}")
+                        ok = False
+                        break
+                if not ok:
                     break
-            if not ok:
-                break
-            sent += 1
-        # 投稿できた分だけ既読にする（失敗分は次回の同期で出し直す）
-        await asyncio.to_thread(core.commit, binding, batch, sent)
+                sent += 1
+            # 投稿できた分だけ既読にする（失敗分は次回の同期で出し直す）
+            await asyncio.to_thread(core.commit, binding, batch, sent)
 
     async def poll_loop(bot):
+        slow = max(interval, float(config.get("pollSecondsWhenSubscribed") or 15))
         while True:
-            await asyncio.sleep(interval)
+            # 購読できているときは安全網だけの間隔に間引く（通常はイベントが即時）
+            await asyncio.sleep(slow if subscribed["ok"] else interval)
             try:
                 bindings = await asyncio.to_thread(core.baton.bindings)
             except Exception as error:  # noqa: BLE001 - ポーリングは落とさない
@@ -772,6 +875,66 @@ def run_bot(core, config, log=print):
                 except Exception as error:  # noqa: BLE001 - 1件の失敗で止める
                     log(f"discord-bridge: 同期に失敗 "
                         f"({binding.get('channelID')}): {error}")
+
+    # ---- 連携イベントの購読（baton → Discord を即時に）
+    async def notify_event(bot, session_id):
+        try:
+            if not session_id:
+                # reset（初回・取りこぼし・baton の再起動）＝全量同期
+                bindings = await asyncio.to_thread(core.baton.bindings)
+                for binding in bindings:
+                    await sync_binding(bot, binding)
+                return
+            binding = await asyncio.to_thread(core.binding_for_session, session_id)
+            if binding is None:
+                return  # 接続が外れている（次の同期で接続表から消える）
+            await sync_binding(bot, binding)
+        except Exception as error:  # noqa: BLE001 - イベント処理で止めない
+            log(f"discord-bridge: イベント処理に失敗: {error}")
+
+    def schedule(session_id):
+        """SSE の読み取りスレッドから、本体のループに同期を投げる。"""
+        loop = loop_holder.get("loop")
+        if loop is None or loop.is_closed():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(notify_event(client, session_id), loop)
+        except RuntimeError:
+            pass  # ループが止まった直後
+
+    def event_loop():
+        # SSE はブロッキング読みなので別スレッド。結果は本体のループへ渡す。
+        backoff = 1.0
+        while True:
+            since = core.state.last_event_id() or None
+            try:
+                for event in core.baton.event_stream(
+                        since, stop=client.is_closed):
+                    if event.get("type") == "open":
+                        subscribed["ok"] = True
+                        backoff = 1.0
+                        continue
+                    if event.get("type") == "reset":
+                        # 全量同期して、次からの再開位置を今の連番に合わせる
+                        seq = (event.get("data") or {}).get("seq")
+                        if seq is not None:
+                            core.state.set_last_event_id(seq)
+                        schedule(None)
+                        continue
+                    event_id = event.get("id")
+                    if event_id:
+                        core.state.set_last_event_id(event_id)
+                    data = event.get("data")
+                    schedule((data or {}).get("sessionID")
+                             if isinstance(data, dict) else None)
+            except Exception as error:  # noqa: BLE001 - 切れたら張り直す
+                subscribed["ok"] = False
+                log(f"discord-bridge: イベント購読に失敗（{backoff:.0f}秒後に再試行）: {error}")
+            else:
+                subscribed["ok"] = False
+                log("discord-bridge: イベント購読が切れました（1秒後に張り直します）")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60.0)
 
     client.run(token, log_handler=None)
 
