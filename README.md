@@ -116,6 +116,7 @@ curl -s http://127.0.0.1:8788/prompt \
 | `model` | `"provider/model"` 形式（新規セッション時） |
 | `agent` | エージェント名（新規セッション時） |
 | `pendingId` | 送信の重複防止用 ID（v0.10.344）。UI は同じ下書きの送り直しに同じ ID を付ける。受理済みの ID で送るとその結果を返す（`duplicate: true`）。失敗した送信は記録が残らないため、時間をおいての送り直しは通る |
+| `metadata` | 会話に残す発言元など（`{"origin":"discord","originName":"名前"}` のような任意のオブジェクト）。`/messages` の user 発言に `origin` として返る（v0.10.443） |
 
 応答の `modelSwitched` が `{"from":"...","to":"..."}` のときは、送信前に
 利用上限に当たったためモデルを切り替えた（v0.10.174）。切り替え先が無ければ
@@ -192,6 +193,9 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `POST` | `/secrets` | シークレットの追加（`backend`, `name`, `value`） |
 | `PATCH` | `/secrets/{name}` | シークレットの更新（`backend`, `value?`, `newName?`） |
 | `DELETE` | `/secrets/{name}?backend=` | シークレットの削除 |
+| `GET` | `/integrations/discord/bindings` | Discord チャンネルとセッションの接続一覧 |
+| `POST` | `/integrations/discord/bindings` | 接続の作成（`channelID`, `sessionID`, `guildID?`, `createdBy?`。channelID と sessionID は一意） |
+| `DELETE` | `/integrations/discord/bindings/{id}` | 接続の解除（セッションは消さない） |
 
 ## プロジェクト（v0.9.0、ツリー表示は v0.9.1、未読表示は v0.10.8）
 
@@ -765,6 +769,84 @@ oauth2-proxy を使う構成も残せるが、その場合は `--set-xauthreques
 
 - ufw で 8788 に届けるのはリバースプロキシの送信元だけにする
 - 直接公開する場合も `token` か OIDC を必ず設定する
+
+## Discord 連携（v0.10.443）
+
+Discord のチャンネルを baton のセッションに接続して、Discord からエージェントを
+操作できます（**1 チャンネル = 1 セッション**）。
+
+- 接続済みチャンネルの発言がそのままプロンプトになる（画像などの URL 添付も転送）
+- baton の新しい応答・エラー・質問がチャンネルに投稿される（2000 字超は分割）
+- Discord から送った発言は `metadata.origin=discord` で識別し、Discord へは再投稿しない
+  （Web UI と双方向に同期して二重表示しない）
+- 接続前の会話履歴は接続時に既読化しており、Discord には流れない
+- 接続の正本は baton 側（`discord-bindings.json`）。解除してもセッションと会話は残る
+
+### 導入
+
+1. Discord Developer Portal でボットを作り、**Message Content Intent** を有効にする
+   （プレーンコマンドとプロンプトの読み取りに必要）
+2. サーバーにボットを招待し、`/baton` スラッシュコマンドを使う権限を付ける
+3. discord.py を venv に入れる
+
+```bash
+uv venv ~/.local/share/baton/discord-bridge
+uv pip install --python ~/.local/share/baton/discord-bridge/bin/python discord.py
+```
+
+4. `~/.config/baton/discord-bridge.json` を置く
+
+```json
+{
+  "batonURL": "http://127.0.0.1:8788",
+  "batonToken": "",
+  "token": "Discord の bot トークン",
+  "pollSeconds": 3,
+  "commandGuildIDs": ["123456789012345678"]
+}
+```
+
+| フィールド | 内容 |
+| --- | --- |
+| `batonURL` | baton の URL（既定 `http://127.0.0.1:8788`） |
+| `batonToken` | baton の `token`。設定していれば送る |
+| `authEmail` | baton が `require_email`（リバースプロキシ）で公開されているときに、認証済みメールのヘッダー（`X-Auth-Request-Email` / `X-Forwarded-Email`）として送るアドレス。token と require_email の両方を要求する baton では両方必要 |
+| `authHeaders` | 追加で送るヘッダー（`{"X-...": "値"}`）。上記で足りない認証ヘッダー用 |
+| `token` | Discord の bot トークン（必須） |
+| `pollSeconds` | 会話を取りにいく間隔（既定 3 秒） |
+| `commandGuildIDs` | スラッシュコマンドを即時反映するサーバー ID の配列。空ならグローバル同期（反映に最長1時間かかる） |
+| `commandPrefix` | プレーンコマンドの接頭辞（既定 `/baton`） |
+
+5. 起動
+
+```bash
+# baton 側だけ確認（Discord に繋がずに接続表を読む）
+~/.local/share/baton/discord-bridge/bin/python baton-discord-bridge --verify
+
+# ボットを起動
+~/.local/share/baton/discord-bridge/bin/python baton-discord-bridge
+```
+
+### コマンド
+
+| コマンド | 機能 |
+| --- | --- |
+| `/baton link [セッションID]` | 既存セッションと接続（ID 省略で最近のセッションを表示） |
+| `/baton new [タイトル]` | 新規セッションを作成して接続（省略時はチャンネル名） |
+| `/baton unlink` | 接続解除（セッションと会話は残す） |
+| `/baton status` | 接続先と実行状態を表示 |
+
+スラッシュコマンドと、チャンネルへのプレーンテキスト（`/baton status`）の両方で
+動きます。未接続チャンネルの発言には接続方法を返信します。
+
+### 保存先
+
+| 内容 | 場所 |
+| --- | --- |
+| 接続表（チャンネル ↔ セッション、正本） | `~/.local/state/baton/discord-bindings.json`（DB モードでは共有ストア） |
+| 既読カーソル（重複投稿の防止） | `~/.local/state/baton/discord-bridge-state.json` |
+
+既読カーソルが消えても接続は失われず、そのときも接続前の履歴は流れません。
 
 ## 開発
 
