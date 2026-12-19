@@ -7168,6 +7168,130 @@ class messages_tail_gate:
         return False
 
 
+# --- 上流の定期取得と配布（tail の共有キャッシュ） ---
+# ブラウザのポーリングは baton の配布分を読むだけで、上流へは baton だけが
+# 定期的に取り直す（複数タブ・端末でも上流への取得は1本）。取り直しの間隔は
+# 見る人のペースに合わせ（1.5〜15秒）、90 秒見られなくなったら止める。
+# 有効になるのはサーバー起動（main）のときだけで、テストは実行しない。
+MESSAGE_FEED_MIN = 1.5        # 秒。配る結果の鮮度（これ以内なら上流を見ない）
+MESSAGE_FEED_MAX = 15.0       # 秒。取り直し間隔の上限（ポーリングが間隔のとき）
+MESSAGE_FEED_WATCH = 90.0     # 秒。最後に見られてから配布を続ける
+MESSAGE_FEED_TICK = 1.0       # 秒。定期取得の巡回間隔
+MESSAGE_FEED_TAIL = 15        # 件数。定期取得する tail のページの大きさ
+MESSAGE_FEED_MAX_SESSIONS = 200
+_MESSAGE_FEED = {"on": False, "lock": threading.Lock(),
+                 "request": {}, "fetch": {}, "tail": {}}
+
+
+def message_feed_start():
+    """サーバー起動時に呼ぶ。定期取得と配布を有効にする。"""
+    _MESSAGE_FEED["on"] = True
+
+
+def message_feed_request(session_id, limit=0):
+    """この会話が見られていると覚える（取り直しの間隔を見る人のペースにする）。"""
+    if not session_id or not _MESSAGE_FEED["on"]:
+        return
+    now = time.time()
+    with _MESSAGE_FEED["lock"]:
+        state = _MESSAGE_FEED
+        state["request"][str(session_id)] = now
+        while len(state["request"]) > MESSAGE_FEED_MAX_SESSIONS:
+            oldest = min(state["request"], key=lambda key: state["request"][key])
+            for table in ("request", "fetch", "tail"):
+                state[table].pop(oldest, None)
+
+
+def message_feed_store(session_id, messages, limit=0):
+    """取り直した結果を配る用に置く（大きいページを優先して残す）。"""
+    if not session_id or not _MESSAGE_FEED["on"]:
+        return
+    now = time.time()
+    with _MESSAGE_FEED["lock"]:
+        key = str(session_id)
+        _MESSAGE_FEED["fetch"][key] = now
+        entry = _MESSAGE_FEED["tail"].get(key)
+        if entry is None or int(limit or 0) >= entry[1]:
+            _MESSAGE_FEED["tail"][key] = (now, int(limit or 0), list(messages))
+
+
+def message_feed_take(session_id, limit=0):
+    """鮮度内なら配る結果を返す（無ければ None）。"""
+    if not session_id or not _MESSAGE_FEED["on"]:
+        return None
+    now = time.time()
+    with _MESSAGE_FEED["lock"]:
+        entry = _MESSAGE_FEED["tail"].get(str(session_id))
+    if entry is None or now - entry[0] >= MESSAGE_FEED_MIN:
+        return None
+    if entry[1] < int(limit or 0):
+        return None  # 残っているページが要求より小さい
+    return list(entry[2])
+
+
+def message_feed_due(session_id, now=None):
+    """定期取り直しの期日に達したか（見る人のペースで1.5〜15秒、90秒で打ち切り）。"""
+    if not session_id or not _MESSAGE_FEED["on"]:
+        return False
+    now = time.time() if now is None else now
+    with _MESSAGE_FEED["lock"]:
+        requested = _MESSAGE_FEED["request"].get(str(session_id))
+        fetched = _MESSAGE_FEED["fetch"].get(str(session_id), 0.0)
+    if requested is None or now - requested > MESSAGE_FEED_WATCH:
+        return False
+    gap = min(max(now - requested, MESSAGE_FEED_MIN), MESSAGE_FEED_MAX)
+    return now - fetched >= gap
+
+
+def message_feed_refresh(session_id):
+    """1 セッション分を取り直して配る（失敗は外に出さず、次の巡回で再試行）。"""
+    backend = SESSION_BACKEND.get(str(session_id)) or ""
+    if backend and (coldstart_asleep(backend) or coldstart_waking(backend)):
+        # 停止中・起動中は起こさない（定期取得は利用者の操作ではない）。
+        return
+    params = urllib.parse.urlencode(
+        {"limit": str(MESSAGE_FEED_TAIL), "order": "desc"})
+    with messages_tail_gate(session_id) as leader:
+        if not leader:
+            return  # 取り直し中（ポーリング側が取り直している）
+        if not message_feed_due(session_id):
+            return
+        try:
+            data = oc_request(
+                "GET", f"/api/session/{session_id}/message?" + params,
+                timeout=TAIL_TIMEOUT)
+        except RelayError:
+            return  # 上流が止まっている（次に見られるとき再試行）
+        messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
+        message_cache_disk_put(session_id, messages)
+        message_feed_store(session_id, messages, MESSAGE_FEED_TAIL)
+
+
+def message_feed_tick():
+    now = time.time()
+    with _MESSAGE_FEED["lock"]:
+        watched = [sid for sid in list(_MESSAGE_FEED["request"])
+                   if now - _MESSAGE_FEED["request"][sid] <= MESSAGE_FEED_WATCH]
+        for sid in list(_MESSAGE_FEED["request"]):
+            if now - _MESSAGE_FEED["request"][sid] > MESSAGE_FEED_WATCH:
+                for table in ("request", "fetch", "tail"):
+                    _MESSAGE_FEED[table].pop(sid, None)
+    for sid in watched:
+        try:
+            message_feed_refresh(sid)
+        except Exception as error:  # noqa: BLE001 - 定期取得の失敗で止めない
+            print(f"baton message feed: {sid}: {error}", file=sys.stderr)
+
+
+def message_feed_loop():
+    while True:
+        time.sleep(MESSAGE_FEED_TICK)
+        try:
+            message_feed_tick()
+        except Exception as error:  # noqa: BLE001 - 巡回の失敗で止めない
+            print(f"baton message feed: {error}", file=sys.stderr)
+
+
 def messages_sig(messages, running, inbox_count):
     """会話が変わったかを安いコストで確かめる（配信分の使い回し判定）。
 
@@ -27865,6 +27989,14 @@ def _fetch_conversation(session_id, limit, tail):
             # 実測。通常時は1〜5秒）。失敗したら表示は古いままで再試行になる。
             # 同じ会話の取り直しは 1 つにまとめる（上流が遅いときポーリングが
             # 同時多発して待ち行列になるのを防ぐ）。
+            # baton が定期的に取り直した結果を配る（複数タブ・端末でも上流は
+            # 1本）。wake=1（利用者の「起動して読み込む」）は配布分を使わず、
+            # 必ず取り直して pod を起こす。
+            message_feed_request(session_id, limit)
+            served = None if wake_wanted() else message_feed_take(session_id, limit)
+            if served is not None:
+                messages = served
+                return messages, offline, waking_now, cached_at
             cached = message_cache_disk_get(session_id)
             with messages_tail_gate(session_id) as leader:
                 if leader or cached is None:
@@ -27876,6 +28008,7 @@ def _fetch_conversation(session_id, limit, tail):
                     )
                     messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
                     message_cache_disk_put(session_id, messages)
+                    message_feed_store(session_id, messages, limit)
                 else:
                     # 別リクエストが取り直し中。保存済みで応答する（完了後の
                     # 次のポーリングが差分を取る）。
@@ -30052,6 +30185,10 @@ def main(argv):
     # 実行中（/active）の直前の集合も引き継ぐ（全 backend が応答しないときの穴埋め）。
     if active_state_load():
         print("baton: 前回の実行中セッションを引き継ぎました", file=sys.stderr)
+    # 会話の tail は baton が定期的に取り直して配る（ブラウザのポーリングは
+    # baton の配布分を読むだけ）。ここから有効になる。
+    message_feed_start()
+    threading.Thread(target=message_feed_loop, daemon=True).start()
     session_backend_load()
     threading.Thread(target=coldstart_loop, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
