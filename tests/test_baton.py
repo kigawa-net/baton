@@ -161,6 +161,22 @@ class BatonTest(unittest.TestCase):
             self.handler(directory).delete_session("ses_new0001")
             self.assertEqual(self.calls[-1][:2], ("DELETE", "/api/session/ses_new0001"))
 
+    def test_archive_updates_cache_flag(self):
+        # アーカイブの変更は停止中 pod 用のキャッシュにも反映する（判定の更新）。
+        with tempfile.TemporaryDirectory() as directory:
+            for archived, expect in ((True, ("ses_new0001", True)),
+                                     (False, ("ses_new0001", False))):
+                self.fake([("/api/session/ses_new0001", None)])
+                with mock.patch.object(baton, "session_cache_note_archived") as note:
+                    self.handler(directory).update_session(
+                        "ses_new0001", {"archived": archived})
+                    note.assert_called_once_with(*expect)
+            # タイトル変更はアーカイブ判定に触らない。
+            self.fake([("/api/session/ses_new0001", None)])
+            with mock.patch.object(baton, "session_cache_note_archived") as note:
+                self.handler(directory).update_session("ses_new0001", {"title": "x"})
+                note.assert_not_called()
+
     def test_interrupt(self):
         self.fake([("/api/session/ses_test0001/interrupt", {"data": {"interrupted": True}})])
         result = self.handler("/tmp").interrupt_session("ses_test0001")
