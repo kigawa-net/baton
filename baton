@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.433"
+VERSION = "0.10.434"
 HOME = Path.home()
 
 
@@ -3264,6 +3264,16 @@ class MariaDBCache:
         ]
         return self._run(statements)
 
+    def set_archived(self, name, session_id, archived):
+        """キャッシュした一覧のアーカイブ旗を更新する（停止中 pod の表示用）。"""
+        rows = self._run([("SELECT `payload` FROM `sessions` WHERE `backend` = %s AND `id` = %s",
+                           (str(name), str(session_id)))], reads=True)
+        item = _cache_item_with_archived(rows[0][0] if rows else None, archived)
+        if item is None:
+            return
+        return self._run([("UPDATE `sessions` SET `payload` = %s WHERE `backend` = %s AND `id` = %s",
+                           (json.dumps(item, ensure_ascii=False), str(name), str(session_id)))])
+
     def projects(self, name):
         rows = self._run([("SELECT `payload` FROM `projects` WHERE `backend` = %s ORDER BY `id`",
                            (str(name),))], reads=True)
@@ -3619,6 +3629,27 @@ def session_cache_put_sessions(name, items):
     _sqlite_session_cache_put_sessions(name, items)
 
 
+def session_cache_note_archived(session_id, archived):
+    """アーカイブ／復元の結果を停止中 pod 用のキャッシュにも反映する。
+
+    一覧の取得は既定で archived=false のため、アーカイブ済みのセッションは
+    取得結果に現れず、キャッシュの旗は最後に取ったときのままになる。pod が
+    停止中の間はそのキャッシュで一覧と絞り込みを出すので、変更のたびに揃える。
+    """
+    try:
+        cfg = load_backends()
+    except RelayError:
+        return
+    if not cfg:
+        return
+    name = backend_for_session(cfg, session_id)
+    db = mariadb()
+    if db is not None:
+        db.set_archived(name, session_id, archived)
+        return
+    _sqlite_session_cache_set_archived(name, session_id, archived)
+
+
 def session_cache_projects(name):
     db = mariadb()
     if db is not None:
@@ -3688,6 +3719,61 @@ def _cache_session_item(item):
         "tokens": item.get("tokens") or {},
         "model": item.get("model") or {},
     }
+
+
+def _cache_item_with_archived(payload, archived):
+    """キャッシュした一覧の行にアーカイブ旗を反映する。壊れた行は None。"""
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8", "replace")
+    if isinstance(payload, str):
+        try:
+            item = json.loads(payload)
+        except ValueError:
+            return None
+    elif isinstance(payload, dict):
+        item = dict(payload)
+    else:
+        return None
+    times = dict(item.get("time") or {})
+    if archived:
+        times["archived"] = int(time.time())
+    else:
+        times.pop("archived", None)
+    item["time"] = times
+    return item
+
+
+def _sqlite_session_cache_set_archived(name, session_id, archived):
+    name = str(name or "")
+    session_id = str(session_id or "")
+    conn = _cache_db()
+    if conn is not None:
+        with _CACHE_LOCK:
+            try:
+                row = conn.execute("SELECT payload FROM sessions WHERE backend=? AND id=?",
+                                   (name, session_id)).fetchone()
+            except sqlite3.Error as error:
+                _cache_db_log(error)
+                return
+        item = _cache_item_with_archived(row[0] if row else None, archived)
+        if item is None:
+            return
+        with _CACHE_LOCK:
+            try:
+                with conn:
+                    conn.execute("UPDATE sessions SET payload=? WHERE backend=? AND id=?",
+                                 (json.dumps(item, ensure_ascii=False), name, session_id))
+            except sqlite3.Error as error:
+                _cache_db_log(error)
+        return
+    cache = session_cache_known()
+    with _CACHE_LOCK:
+        for item in cache["sessions"].get(name) or []:
+            if isinstance(item, dict) and item.get("id") == session_id:
+                updated = _cache_item_with_archived(item, archived)
+                if updated is not None:
+                    item.update(updated)
+                break
 
 
 def _db_put_sessions(conn, name, items):
@@ -28563,6 +28649,10 @@ class Handler(BaseHTTPRequestHandler):
         if not payload:
             raise RelayError("title か archived を指定してください。", 400)
         oc_request("PATCH", f"/api/session/{session_id}", payload)
+        if "archived" in payload:
+            # 停止中 pod 用のキャッシュにも旗を反映する（取得は既定 archived=false
+            # のため、取得結果だけではアーカイブの変更がキャッシュに残らない）。
+            session_cache_note_archived(session_id, payload["archived"])
         return {"ok": True}
 
     def delete_session(self, session_id):

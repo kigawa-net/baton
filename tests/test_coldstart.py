@@ -473,6 +473,44 @@ class SessionCacheTest(ColdBase):
         baton.session_cache_put_projects("b", [{"id": "prj_1", "name": "P"}])
         self.assertEqual(baton.session_cache_projects("b"), [{"id": "prj_1", "name": "P"}])
 
+    def test_archive_flag_updates_cached_sessions(self):
+        # 一覧の取得は既定 archived=false のため、アーカイブの変更は取得結果に
+        # 現れない。停止中の pod はキャッシュで一覧を出すので、変更のたびに
+        # 旗を揃えないと古い判定のまま出てしまう。
+        baton.session_cache_put_sessions("b", [
+            {"id": "ses_a", "title": "A", "location": {"directory": "/dev/proj-b"},
+             "time": {"updated": 20}}])
+        baton.session_backend_note("ses_a", "b")
+        baton.session_cache_note_archived("ses_a", True)
+        self.assertEqual(
+            [i["id"] for i in baton.session_cache_sessions("b", {"archived": "false"})], [])
+        self.assertEqual(
+            [i["id"] for i in baton.session_cache_sessions("b", {"archived": "true"})], ["ses_a"])
+        baton.session_cache_note_archived("ses_a", False)
+        self.assertEqual(
+            [i["id"] for i in baton.session_cache_sessions("b", {"archived": "false"})], ["ses_a"])
+
+    def test_archive_flag_persists_in_db(self):
+        cfgdir = pathlib.Path(self.d.name) / "cfg3"
+        cfgdir.mkdir()
+        backends = cfgdir / "backends.json"
+        backends.write_text(json.dumps(CFG), encoding="utf-8")
+        db = cfgdir / "cache.db"
+        with mock.patch.object(baton, "BACKENDS_FILE", backends), \
+                mock.patch.object(baton, "CONFIG_DIR", cfgdir), \
+                mock.patch.object(baton, "CACHE_DB_FILE", db):
+            baton._close_cache_db()
+            baton._INDEX.update(key=None, loaded=False, map={})
+            baton.session_backend_note("ses_x", "c")
+            baton.session_cache_put_sessions(
+                "c", [{"id": "ses_x", "title": "T", "time": {"updated": 5}}])
+            baton.session_cache_note_archived("ses_x", True)
+            self.assertEqual(
+                [i["id"] for i in baton.session_cache_sessions("c", {"archived": "false"})], [])
+            baton.session_cache_note_archived("ses_x", False)
+            self.assertEqual(
+                [i["id"] for i in baton.session_cache_sessions("c", {"archived": "false"})], ["ses_x"])
+
     def test_cache_does_not_use_db_outside_config_dir(self):
         baton.session_cache_put_sessions("b", [{"id": "ses_a", "time": {"updated": 1}}])
         baton.session_backend_note("ses_a", "b")
