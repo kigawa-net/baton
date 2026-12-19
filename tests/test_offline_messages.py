@@ -387,6 +387,33 @@ class ListMessagesOfflineTest(OfflineBase):
             out = baton.session_peek("ses_a")
         self.assertEqual(out["text"], "最新の返事")
 
+    def test_peek_short_budget_when_cached(self):
+        # 保存済みプレビューがあるときは短い予算で切り上げ、保存分を返す
+        # （プレビューが上流停止で 15 秒待って 503 になるのを防ぐ）。
+        seen = []
+
+        def slow(method, path, body=None, timeout=120.0):
+            seen.append(timeout)
+            raise baton.RelayError("上流が止まっている", 503)
+
+        with mock.patch.object(baton, "oc_request", side_effect=slow):
+            out = baton.session_peek("ses_a")
+        self.assertEqual(out["text"], "最新の返事")
+        self.assertEqual(seen, [baton.PEEK_CACHE_BUDGET])
+
+    def test_peek_keeps_long_budget_without_cache(self):
+        # 保存分が無いときは従来どおり長く待つ（他に表示する物が無いため）。
+        seen = []
+
+        def slow(method, path, body=None, timeout=120.0):
+            seen.append(timeout)
+            raise baton.RelayError("上流が止まっている", 503)
+
+        with mock.patch.object(baton, "oc_request", side_effect=slow):
+            with self.assertRaises(baton.RelayError):
+                baton.session_peek("ses_nocache")
+        self.assertEqual(seen, [15])
+
 
 if __name__ == "__main__":
     unittest.main()

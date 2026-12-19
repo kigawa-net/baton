@@ -15,9 +15,6 @@ class PolishTest(unittest.TestCase):
         self.assertIn('$("health").addEventListener("keydown"', SOURCE)
 
     def test_dialog_focus(self):
-        idx = SOURCE.index("async function openMoveDialog")
-        block = SOURCE[idx:idx + 1400]
-        self.assertIn("select.focus();", block)
         idx = SOURCE.index("async function openModelDialog")
         block = SOURCE[idx:idx + 1400]
         self.assertIn('$("model-select").focus();', block)

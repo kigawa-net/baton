@@ -40,6 +40,7 @@ class WakingFastTest(unittest.TestCase):
             mock.patch.object(baton, "coldstart_waking", lambda n: True),
             mock.patch.object(baton, "coldstart_wake_window", lambda n: True),
             mock.patch.object(baton, "coldstart_pod_up", lambda n, timeout=3: False),
+            mock.patch.object(baton, "coldstart_wake_async", lambda n: None),
             mock.patch.object(baton, "backend_conn", lambda b: {"url": "http://x"}),
             mock.patch.object(baton, "_oc_request_to",
                               lambda *a, **k: calls.append(a) or {"data": {}}),
@@ -64,6 +65,7 @@ class WakingFastTest(unittest.TestCase):
             mock.patch.object(baton, "coldstart_waking", lambda n: True),
             mock.patch.object(baton, "coldstart_wake_window", lambda n: True),
             mock.patch.object(baton, "coldstart_pod_up", lambda n, timeout=3: False),
+            mock.patch.object(baton, "coldstart_wake_async", lambda n: None),
             mock.patch.object(baton, "backend_conn", lambda b: {"url": "http://x"}),
             mock.patch.object(baton, "_oc_request_to",
                               lambda *a, **k: (_ for _ in ()).throw(

@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.424"
+VERSION = "0.10.435"
 HOME = Path.home()
 
 
@@ -2642,6 +2642,68 @@ def coldstart_wake(name, wait=None):
         lock.release()
 
 
+_WAKE_ASYNC = set()  # 裏側で起動を進めている backend（スレッドの単一飛行）
+
+
+def coldstart_wake_async(name):
+    """pod の起動を裏側（スレッド）で進める。呼び出し側のリクエストは待たせない。
+
+    起動の指示と待ち（最大 COLDSTART_WAKE_WINDOW 秒）をスレッドに任せる。
+    呼び出し側は waking を返して、UI の自動再試行と送信待ち（send-queue）に
+    pod が上がった時点の処理を任せる。同じ backend で裏側の起動が走っている
+    ときは何もしない（単一飛行）。戻り値は「裏側での起動を進めることにしたか」。
+    """
+    if not coldstart_is_target(name):
+        return False
+    key = str(name or "")
+    with COLDSTART["lock"]:
+        if key in _WAKE_ASYNC:
+            return True  # すでに裏で起動中（確認の通信も足さない）
+        _WAKE_ASYNC.add(key)
+        lock = COLDSTART["locks"].setdefault(key, threading.Lock())
+    if coldstart_pod_up(name, timeout=2):
+        with COLDSTART["lock"]:
+            _WAKE_ASYNC.discard(key)
+        coldstart_mark(name)
+        return False
+
+    def run():
+        try:
+            with lock:
+                with COLDSTART["lock"]:
+                    COLDSTART["waking"][key] = time.time()
+                    COLDSTART["wakeWindow"][key] = time.time()
+                if _coldstart_scale_up(name) is None:
+                    return
+                # 上がるまで窓（COLDSTART_WAKE_WINDOW）いっぱいまで待つ。
+                # 待っている間も表示系は waking を即返すので、他のリクエストは
+                # 固まらない。失敗しても窓は時間で切れる。
+                if not _wait_for(lambda: coldstart_pod_up(name, timeout=2),
+                                 COLDSTART_WAKE_WINDOW, COLDSTART_HTTP_POLL,
+                                 "coldstart-async " + key):
+                    print(f"baton coldstart: {key} は裏側の起動待ちで上がりませんでした",
+                          file=sys.stderr)
+                    return
+                coldstart_mark(name)
+                print(f"baton coldstart: {key} を裏側で起動しました", file=sys.stderr)
+        except Exception as error:  # noqa: BLE001 - 裏側の失敗で他を止めない
+            print(f"baton coldstart: {key} の裏側起動でエラー: {error}", file=sys.stderr)
+        finally:
+            with COLDSTART["lock"]:
+                COLDSTART["waking"].pop(key, None)
+                _WAKE_ASYNC.discard(key)
+
+    try:
+        threading.Thread(target=run, name="coldstart-wake-" + key, daemon=True).start()
+    except Exception as error:  # noqa: BLE001 - スレッドを増やせないときは単一飛行を残さない
+        with COLDSTART["lock"]:
+            _WAKE_ASYNC.discard(key)
+        print(f"baton coldstart: {key} の裏側起動スレッドを開始できません: {error}",
+              file=sys.stderr)
+        return False
+    return True
+
+
 POD_DEV_ROOT = "/home/kigawa/dev"
 _CLONE_TRIED = {}  # (backend, directory) -> 試した時刻。失敗を繰り返さない
 CLONE_RETRY_SECONDS = 300
@@ -2739,6 +2801,9 @@ def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=
         except Exception:  # noqa: BLE001 - 確認できないときは素通しせず waking
             up = False
         if not up:
+            # 窓があるのに裏側の起動が居ない（再起動やエラーで消えた）ときも
+            # ここで指示し直す。走っていれば何もしない。
+            coldstart_wake_async(name)
             raise _waking_error(name)
         coldstart_mark(name)
     coldstart_begin_request(name)
@@ -2750,21 +2815,15 @@ def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=
         except RelayError as error:
             if not wake or getattr(error, "status", 0) != 503 or not coldstart_is_target(name):
                 raise
-            # 同じリクエストの中で何度も待たない（GET の後に送信が続く場合など）。
+            # 同じリクエストの中で何度も指示を出さない（GET の後に送信が続く場合など）。
             if wake_tried(name):
                 raise _waking_error(name)
-            try:
-                if method == "POST" and str(path).split("?")[0] == "/api/session":
-                    # セッション作成を UI で2分固めない（132秒の実測）。起動指示だけ
-                    # 出して waking を返す。pod が上がった時点で UI の再試行が作る。
-                    coldstart_wake(name, wait=1)
-                else:
-                    coldstart_wake(name)
-            except RelayError:
-                wake_mark_tried(name, False)
-                raise
             wake_mark_tried(name, True)
-            return _oc_request_to(conn, method, path, body, timeout)
+            # 起動は裏側で進める。リクエストを待たせると表示が45秒固まり、送信も
+            # 同じだけ待たされた（実測）。waking を即返して、UI の自動再試行と
+            # 送信待ち（send-queue）が pod が上がった時点で処理を進める。
+            coldstart_wake_async(name)
+            raise _waking_error(name)
     finally:
         coldstart_end_request(name)
 
@@ -3208,41 +3267,46 @@ class MariaDBCache:
         self.conn = None
         self.failed_until = 0.0
         self.schema_done = False
+        # pymysql の接続はスレッドセーフではない。共有の1本を複数スレッドで
+        # 並列に使うと応答が混線して接続が壊れる（Packet sequence wrong / TLS
+        # 破損 / 両側 abort が30秒おきに再発していた）。接続の張り直しと
+        # 実行をまとめて直列化する（読み書きは DB への往復なので待ちは短い）。
+        self.lock = threading.RLock()
 
     def _connect(self):
-        if self.conn is not None:
-            return self.conn
-        now = time.time()
-        if now < self.failed_until:
-            return None
-        try:
-            import pymysql  # 同梱のクライアント
-        except ImportError:
-            self.failed_until = now + 3600
-            return None
-        try:
-            conn = pymysql.connect(
-                host=self.dsn["host"], port=int(self.dsn["port"]),
-                user=self.dsn["user"], password=self.dsn["password"],
-                database=self.dsn["database"], charset="utf8mb4",
-                connect_timeout=5, read_timeout=30, write_timeout=30,
-                autocommit=False)
-            if not self.schema_done:
-                with conn.cursor() as cursor:
-                    for statement in _MARIADB_SCHEMA.split(";"):
-                        if statement.strip():
-                            cursor.execute(statement)
-                conn.commit()
-                self.schema_done = True
+        with self.lock:
+            if self.conn is not None:
+                return self.conn
+            now = time.time()
+            if now < self.failed_until:
+                return None
+            try:
+                import pymysql  # 同梱のクライアント
+            except ImportError:
+                self.failed_until = now + 3600
+                return None
+            try:
+                conn = pymysql.connect(
+                    host=self.dsn["host"], port=int(self.dsn["port"]),
+                    user=self.dsn["user"], password=self.dsn["password"],
+                    database=self.dsn["database"], charset="utf8mb4",
+                    connect_timeout=5, read_timeout=30, write_timeout=30,
+                    autocommit=False)
+                if not self.schema_done:
+                    with conn.cursor() as cursor:
+                        for statement in _MARIADB_SCHEMA.split(";"):
+                            if statement.strip():
+                                cursor.execute(statement)
+                    conn.commit()
+                    self.schema_done = True
+                    self.conn = conn
+                    _sqlite_to_mariadb(self)
                 self.conn = conn
-                _sqlite_to_mariadb(self)
-            self.conn = conn
-            return conn
-        except Exception as error:  # noqa: BLE001 - 接続不能は無視して次に任せる
-            self.failed_until = now + 30
-            _cache_db_log(f"MariaDB に接続できません: {error}")
-            return None
-
+                return conn
+            except Exception as error:  # noqa: BLE001 - 接続不能は無視して次に任せる
+                self.failed_until = now + 30
+                _cache_db_log(f"MariaDB に接続できません: {error}")
+                return None
     def _run(self, statements, reads=False):
         """statement を1トランザクションで実行する。statements は (sql, params) のリスト。
 
@@ -3250,33 +3314,33 @@ class MariaDBCache:
         複数行を渡すとプレースホルダの数が合うときだけ動いて、それ以外は例外に
         なる。実際、一覧・会話の保存が全部失敗していた）。
         """
-        conn = self._connect()
-        if conn is None:
-            return None
-        try:
-            with conn.cursor() as cursor:
-                result = None
-                for sql, params in statements:
-                    if isinstance(params, list):
-                        if params:
-                            cursor.executemany(sql, params)
-                    else:
-                        cursor.execute(sql, params or ())
-                    if reads:
-                        result = cursor.fetchall()
-                if not reads:
-                    conn.commit()
-            return result if reads else True
-        except Exception as error:  # noqa: BLE001
+        with self.lock:
+            conn = self._connect()
+            if conn is None:
+                return None
             try:
-                conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-            _cache_db_log(f"MariaDB: {error}")
-            self.failed_until = time.time() + 30
-            self.conn = None
-            return None
-
+                with conn.cursor() as cursor:
+                    result = None
+                    for sql, params in statements:
+                        if isinstance(params, list):
+                            if params:
+                                cursor.executemany(sql, params)
+                        else:
+                            cursor.execute(sql, params or ())
+                        if reads:
+                            result = cursor.fetchall()
+                    if not reads:
+                        conn.commit()
+                return result if reads else True
+            except Exception as error:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                _cache_db_log(f"MariaDB: {error}")
+                self.failed_until = time.time() + 30
+                self.conn = None
+                return None
     # --- セッション ID -> backend ---
     def session_backend_load(self):
         rows = self._run([("SELECT `session_id`, `backend` FROM `session_backend`", None)], reads=True)
@@ -3325,6 +3389,16 @@ class MariaDBCache:
              (name, name, COLDSTART_SESSION_CACHE_MAX)),
         ]
         return self._run(statements)
+
+    def set_archived(self, name, session_id, archived):
+        """キャッシュした一覧のアーカイブ旗を更新する（停止中 pod の表示用）。"""
+        rows = self._run([("SELECT `payload` FROM `sessions` WHERE `backend` = %s AND `id` = %s",
+                           (str(name), str(session_id)))], reads=True)
+        item = _cache_item_with_archived(rows[0][0] if rows else None, archived)
+        if item is None:
+            return
+        return self._run([("UPDATE `sessions` SET `payload` = %s WHERE `backend` = %s AND `id` = %s",
+                           (json.dumps(item, ensure_ascii=False), str(name), str(session_id)))])
 
     def projects(self, name):
         rows = self._run([("SELECT `payload` FROM `projects` WHERE `backend` = %s ORDER BY `id`",
@@ -3681,6 +3755,27 @@ def session_cache_put_sessions(name, items):
     _sqlite_session_cache_put_sessions(name, items)
 
 
+def session_cache_note_archived(session_id, archived):
+    """アーカイブ／復元の結果を停止中 pod 用のキャッシュにも反映する。
+
+    一覧の取得は既定で archived=false のため、アーカイブ済みのセッションは
+    取得結果に現れず、キャッシュの旗は最後に取ったときのままになる。pod が
+    停止中の間はそのキャッシュで一覧と絞り込みを出すので、変更のたびに揃える。
+    """
+    try:
+        cfg = load_backends()
+    except RelayError:
+        return
+    if not cfg:
+        return
+    name = backend_for_session(cfg, session_id)
+    db = mariadb()
+    if db is not None:
+        db.set_archived(name, session_id, archived)
+        return
+    _sqlite_session_cache_set_archived(name, session_id, archived)
+
+
 def session_cache_projects(name):
     db = mariadb()
     if db is not None:
@@ -3750,6 +3845,61 @@ def _cache_session_item(item):
         "tokens": item.get("tokens") or {},
         "model": item.get("model") or {},
     }
+
+
+def _cache_item_with_archived(payload, archived):
+    """キャッシュした一覧の行にアーカイブ旗を反映する。壊れた行は None。"""
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8", "replace")
+    if isinstance(payload, str):
+        try:
+            item = json.loads(payload)
+        except ValueError:
+            return None
+    elif isinstance(payload, dict):
+        item = dict(payload)
+    else:
+        return None
+    times = dict(item.get("time") or {})
+    if archived:
+        times["archived"] = int(time.time())
+    else:
+        times.pop("archived", None)
+    item["time"] = times
+    return item
+
+
+def _sqlite_session_cache_set_archived(name, session_id, archived):
+    name = str(name or "")
+    session_id = str(session_id or "")
+    conn = _cache_db()
+    if conn is not None:
+        with _CACHE_LOCK:
+            try:
+                row = conn.execute("SELECT payload FROM sessions WHERE backend=? AND id=?",
+                                   (name, session_id)).fetchone()
+            except sqlite3.Error as error:
+                _cache_db_log(error)
+                return
+        item = _cache_item_with_archived(row[0] if row else None, archived)
+        if item is None:
+            return
+        with _CACHE_LOCK:
+            try:
+                with conn:
+                    conn.execute("UPDATE sessions SET payload=? WHERE backend=? AND id=?",
+                                 (json.dumps(item, ensure_ascii=False), name, session_id))
+            except sqlite3.Error as error:
+                _cache_db_log(error)
+        return
+    cache = session_cache_known()
+    with _CACHE_LOCK:
+        for item in cache["sessions"].get(name) or []:
+            if isinstance(item, dict) and item.get("id") == session_id:
+                updated = _cache_item_with_archived(item, archived)
+                if updated is not None:
+                    item.update(updated)
+                break
 
 
 def _db_put_sessions(conn, name, items):
@@ -4640,6 +4790,33 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
                               body, timeout, wake=wake)
 
 
+def _urlopen_total(request, timeout):
+    """urlopen を別スレッドで包み、合計時間で締切る。
+
+    urllib の timeout は「無通信時間」であり、生きた接続が応答を続ける
+    （少しずつ送る・繋がったまま黙る）場合は合計を切れない。timeout=20 の
+    頁送りが 131 秒滞留した実測があるため、合計で打ち切る。締切後に残る
+    滞留ソケットはデーモンスレッドに委ねる（上流の切断か再起動で回収）。
+    """
+    box = {}
+
+    def run():
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                box["raw"] = response.read()
+        except BaseException as error:  # noqa: BLE001 - 呼び出し側で種類を見る
+            box["err"] = error
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TimeoutError(f"合計 {timeout:g} 秒で応答がありません")
+    if "err" in box:
+        raise box["err"]
+    return box.get("raw")
+
+
 def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120.0):
     """指定の接続先 (url, username, password) へ送る。conn が None なら従来の read_service()。"""
     url, username, password = conn if conn else read_service()
@@ -4655,8 +4832,11 @@ def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120
 
     request = urllib.request.Request(url + path, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
+        if timeout:
+            raw = _urlopen_total(request, timeout)
+        else:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read()
     except urllib.error.HTTPError as error:
         raw = error.read()
         detail = raw.decode("utf-8", "replace")
@@ -5233,17 +5413,44 @@ def routing_spread():
     return False
 
 
-def _preferred_start(session_id, count):
-    """セッションIDから決定的な開始位置を返す（routing.spread 用）。
+def _preferred_slots(preferred):
+    """preferred をプロバイダごとのスロットにまとめる（routing.spread 用）。
 
-    同じセッションは常に同じ位置から始めるので、送信ごとに行き先が
-    ふらつかない。セッションが違えば違う位置になりやすく、優先候補への
-    集中を散らせる。
+    同一プロバイダの複数モデル（例: zai の glm-5.3 と glm-5.4）は1つの
+    スロットにまとめ、モデル順に代替として試す。枠はプロバイダ単位で
+    数える（同一枠を2回数えて分散が歪むのを防ぐ）。
+    """
+    slots = []
+    index = {}
+    for key in preferred:
+        provider = str(key).partition("/")[0]
+        if provider in index:
+            slots[index[provider]]["models"].append(key)
+        else:
+            index[provider] = len(slots)
+            slots.append({"provider": provider, "models": [key]})
+    return slots
+
+
+def _spread_start(session_id, count):
+    """セッションごとの開始スロットを、優先度に比例した重みで決める。
+
+    先頭のスロットほど重い（1/2, 1/4, 1/8...、合計を1に正規化）。優先度
+    順を保ちながら全候補へ散らし、どのプロバイダの枠も同時に使う
+    （一方が上限になっても他が空いている）。同じセッションは常に同じ
+    位置から始まるので、送信ごとに行き先がふらつかない。
     """
     if count <= 0:
         return 0
     digest = hashlib.sha256(str(session_id).encode("utf-8", "ignore")).hexdigest()
-    return int(digest[:16], 16) % count
+    r = int(digest[:16], 16) / float(1 << 64)
+    total = 1.0 - (0.5 ** count)
+    cumulative = 0.0
+    for i in range(count):
+        cumulative += (0.5 ** (i + 1)) / total
+        if r < cumulative:
+            return i
+    return count - 1
 
 
 def switch_if_preferred(session_id):
@@ -5265,15 +5472,18 @@ def switch_if_preferred(session_id):
 def _switch_to_routing_preferred(session_id, preferred):
     """管理対象のセッションを、使える優先モデルへ寄せる。
 
-    routing.spread が有効なときは、セッションIDで決めた位置から順に
-    使える候補を探す（全セッションが先頭の候補に集中して、同じ
-    プロバイダの上限に一緒に当たるのを避ける）。無効なら従来どおり
-    先頭から。上限中・回避中の候補は飛ばす点は共通。
+    routing.spread が有効なときは、セッションIDで決めた優先度比例の
+    スロットから順に使える候補を探す（全セッションが先頭に集中して
+    同じプロバイダの上限に一緒に当たるのを避ける）。スロットは
+    プロバイダ単位で、同一プロバイダの複数モデルは順に代替として試す。
+    無効なら従来どおり先頭から。上限中・回避中の候補は飛ばす点は共通。
     """
     order = list(preferred)
     if routing_spread():
-        start = _preferred_start(session_id, len(order))
-        order = order[start:] + order[:start]
+        slots = _preferred_slots(order)
+        start = _spread_start(session_id, len(slots))
+        rotated = slots[start:] + slots[:start]
+        order = [key for slot in rotated for key in slot["models"]]
     with AUTO_RETURN_LOCK:
         entry = AUTO_RETURN.get(session_id)
     current = precheck_session_model(session_id).get("model") or {}
@@ -5970,18 +6180,27 @@ def message_peek_text(message):
     return ""
 
 
+PEEK_CACHE_BUDGET = 3.0  # 秒。保存済みプレビューがあるときの上流待ち（15秒待たない）
+
+
 def session_peek(session_id):
     """最新メッセージ1件だけを取ってプレビューを返す（全件は読まない）。"""
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
         raise RelayError("sessionID が不正です。", 400)
     try:
+        entry = message_cache_disk_get(session_id)
+    except Exception:  # noqa: BLE001 - 保存分の有無だけで予算を決めたい
+        entry = None
+    # 保存済みのプレビューがあるなら、上流が止まっているときでも長く待たない
+    # （プレビューは古い分で十分。15 秒待って 503 になる実測を短くする）。
+    budget = PEEK_CACHE_BUDGET if entry is not None else 15
+    try:
         data = oc_request(
             "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
-                {"limit": "1", "order": "desc"}), timeout=15)
+                {"limit": "1", "order": "desc"}), timeout=budget)
         items = list((data or {}).get("data") or [])
     except RelayError:
         # 停止中の pod は、ディスクに残した最新の1件を返す。
-        entry = message_cache_disk_get(session_id)
         if entry is None:
             raise
         items = list(entry["messages"])[:1]
@@ -6626,6 +6845,32 @@ MESSAGE_PAGE_MAX = 200
 # limit の受け付けが狭い OpenCode（古い版）が 400 を返したときの引き下げ先。
 MESSAGE_PAGE_FLOOR = 100
 _MESSAGE_PAGE_LIMIT = {"value": MESSAGE_PAGE_MAX}
+
+
+def fetch_all_sessions(params):
+    """セッション一覧をカーソルで全件取る（頁数と合計時間に上限あり）。
+
+    50件で切ると古い履歴が見えないため、カーソルを辿って全件取る。
+    1頁ごとの待ちも予算に数える（最初の頁を予算の外に置くと、上流の滞留で
+    最初の頁だけで 20 秒以上積み上がった。毎時 :01 の実測）。超えたら partial
+    で返す。一覧は次のポーリングで取り直すので印は不要。
+    """
+    paging_started = time.time()
+    data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
+    sessions = list((data or {}).get("data") or [])
+    cursor = (data.get("cursor") or {}).get("next")
+    for _ in range(SESSION_MAX_PAGES):
+        if not cursor:
+            break
+        if time.time() - paging_started > SESSION_PAGING_BUDGET:
+            break
+        params["cursor"] = cursor
+        data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
+        sessions.extend((data or {}).get("data") or [])
+        cursor = (data.get("cursor") or {}).get("next")
+    return sessions
+
+
 
 
 def message_page_max():
@@ -9480,6 +9725,98 @@ def _rank_located(matches, session_dir, limit=LOCATE_LIMIT):
     return ranked[:limit]
 
 
+def _locate_allowed(path, allowed_roots):
+    # 解決先として許すのはワークスペースかホーム配下のみ。
+    return any(path == root or root in path.parents for root in allowed_roots)
+
+
+def _locate_direct(raw, target, session, workspace_path, allowed_roots):
+    # 直指定が実在すればそれを使う（絶対パス、またはセッション/ワークスペース相対）。
+    direct = []
+    if target.is_absolute():
+        try:
+            resolved = target.resolve()
+        except OSError:
+            resolved = None
+        if resolved and resolved.exists() and _locate_allowed(resolved, allowed_roots):
+            direct.append((resolved, resolved.is_dir()))
+    else:
+        for base in (session, workspace_path):
+            if not base:
+                continue
+            try:
+                candidate = (base / raw).resolve()
+            except OSError:
+                continue
+            if not candidate.exists():
+                continue
+            if not _locate_allowed(candidate, allowed_roots):
+                continue
+            direct.append((candidate, candidate.is_dir()))
+    return direct
+
+
+def _locate_queries(raw, target):
+    # 実在しない絶対パスは、AI が階層を間違えただけのことが多い。末尾 2 階層 →
+    # ファイル名だけ、の順に緩めて探す（候補は一覧に出して選べるようにする）。
+    queries = [raw]
+    if target.is_absolute():
+        parts = [part for part in target.parts if part not in ("/", "")]
+        for size in (2, 1):
+            if len(parts) >= size:
+                tail = "/".join(parts[-size:])
+                if tail not in queries:
+                    queries.append(tail)
+    return queries
+
+
+def _locate_roots(session, workspace_path, home_path):
+    # セッションに近い場所から順に探す。ワークスペースに無いもの
+    # （~/.config/... など）はホーム配下も探す。
+    roots = []
+    if session and (session == workspace_path or workspace_path in session.parents):
+        roots.append((session, 1.0, 10000))
+        org = session.parent
+        if org != session and org != workspace_path and (org == workspace_path or workspace_path in org.parents):
+            roots.append((org, 1.8, 20000))
+    if all(str(root) != str(workspace_path) for root, _, _ in roots):
+        roots.append((workspace_path, 2.0, LOCATE_MAX_DIRS))
+    if all(str(root) != str(home_path) for root, _, _ in roots):
+        roots.append((home_path, 1.5, 20000))
+    return roots
+
+
+def _locate_by_search(queries, roots, session, limit):
+    # 見つかった時点で打ち切り。空振りでも打ち切り（truncated）ならキャッシュ
+    # しない。冷却直後に「見つからない」を 60 秒引きずらないため。
+    # 戻り値は (matches, truncated, searched)。
+    found = []
+    truncated = False
+    searched = False
+    now = time.monotonic()
+    for query in queries:
+        if found:
+            break
+        for base, budget, max_dirs in roots:
+            key = (str(base), query, budget, max_dirs)
+            cached = _LOCATE_CACHE.get(key)
+            if cached and now - cached[0] < LOCATE_CACHE_TTL:
+                hits, cut = cached[1], cached[2]
+            else:
+                hits, cut = _locate_search(base, query, budget, max_dirs)
+                if hits or not cut:
+                    _LOCATE_CACHE[key] = (now, hits, cut)
+                    if len(_LOCATE_CACHE) > 200:
+                        _LOCATE_CACHE.clear()
+            searched = True
+            if hits:
+                found = hits
+                truncated = cut
+                break
+            truncated = truncated or cut
+    return _rank_located(found, session, limit), truncated, searched
+
+
 def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
     """チャットのパスを実在する場所に解決する。
 
@@ -9497,9 +9834,6 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
     home_path = Path.home().resolve()
     allowed_roots = (workspace_path, home_path)
 
-    def _allowed(path):
-        return any(path == root or root in path.parents for root in allowed_roots)
-
     # dir が無い（セッションにディレクトリが無い等）ときはセッション基準を
     # 使わず、ワークスペースから探す。None を Path に渡すと TypeError になる。
     session = None
@@ -9508,80 +9842,15 @@ def locate_path(session_dir, rel, workspace, limit=LOCATE_LIMIT):
             session = Path(validate_directory(session_dir)).resolve()
         except RelayError:
             session = None
-    direct = []
     target = Path(raw).expanduser()
-    if target.is_absolute():
-        try:
-            resolved = target.resolve()
-        except OSError:
-            resolved = None
-        if resolved and resolved.exists() and _allowed(resolved):
-            direct.append((resolved, resolved.is_dir()))
-    else:
-        for base in (session, workspace_path):
-            if not base:
-                continue
-            try:
-                candidate = (base / raw).resolve()
-            except OSError:
-                continue
-            if not candidate.exists():
-                continue
-            if not _allowed(candidate):
-                continue
-            direct.append((candidate, candidate.is_dir()))
+    direct = _locate_direct(raw, target, session, workspace_path, allowed_roots)
     if direct:
         result["matches"] = _rank_located(direct, session, limit)
         return result
-    # 実在しない絶対パスは、AI が階層を間違えただけのことが多い。末尾 2 階層 →
-    # ファイル名だけ、の順に緩めて探す（候補は一覧に出して選べるようにする）。
-    queries = [raw]
-    if target.is_absolute():
-        parts = [part for part in target.parts if part not in ("/", "")]
-        for size in (2, 1):
-            if len(parts) >= size:
-                tail = "/".join(parts[-size:])
-                if tail not in queries:
-                    queries.append(tail)
-    # セッションに近い場所から順に探し、見つかった時点で打ち切る。
-    # 空振りでも打ち切り（truncated）ならキャッシュしない。冷却直後に
-    # 「見つからない」を 60 秒引きずらないため。
-    roots = []
-    if session and (session == workspace_path or workspace_path in session.parents):
-        roots.append((session, 1.0, 10000))
-        org = session.parent
-        if org != session and org != workspace_path and (org == workspace_path or workspace_path in org.parents):
-            roots.append((org, 1.8, 20000))
-    if all(str(root) != str(workspace_path) for root, _, _ in roots):
-        roots.append((workspace_path, 2.0, LOCATE_MAX_DIRS))
-    # ワークスペースに無いもの（~/.config/... など）はホーム配下も探す。
-    if all(str(root) != str(home_path) for root, _, _ in roots):
-        roots.append((home_path, 1.5, 20000))
-    found = []
-    truncated = False
-    now = time.monotonic()
-    for query in queries:
-        if found:
-            break
-        for base, budget, max_dirs in roots:
-            key = (str(base), query, budget, max_dirs)
-            cached = _LOCATE_CACHE.get(key)
-            if cached and now - cached[0] < LOCATE_CACHE_TTL:
-                hits, cut = cached[1], cached[2]
-            else:
-                hits, cut = _locate_search(base, query, budget, max_dirs)
-                if hits or not cut:
-                    _LOCATE_CACHE[key] = (now, hits, cut)
-                    if len(_LOCATE_CACHE) > 200:
-                        _LOCATE_CACHE.clear()
-            result["searched"] = True
-            if hits:
-                found = hits
-                truncated = cut
-                break
-            truncated = truncated or cut
-    result["truncated"] = truncated
-    result["matches"] = _rank_located(found, session, limit)
+    queries = _locate_queries(raw, target)
+    roots = _locate_roots(session, workspace_path, home_path)
+    result["matches"], result["truncated"], result["searched"] = _locate_by_search(
+        queries, roots, session, limit)
     return result
 
 
@@ -13494,6 +13763,102 @@ def spawn_pty(directory, argv=None, cols=80, rows=24):
     return master, pid
 
 
+def _terminal_child_done(pid):
+    # 子が既に死んでいるか（waitpid は子を刈った後 ChildProcessError になる）。
+    try:
+        done, _ = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        done = pid
+    return done
+
+
+def _terminal_flush_pty(sock, master):
+    # PTY の出力を先に流す。以前はここでクライアント入力を無条件に待っていたため、
+    # コマンド結果が次のキー入力まで配送されず、ターミナルが固まったように見えていた。
+    # 送れないときは False（ループを抜ける）。
+    try:
+        data = os.read(master, WS_MAX_OUT)
+    except OSError:
+        return False
+    if not data:
+        return False
+    try:
+        sock.sendall(ws_encode(0x2, data))
+    except OSError:
+        return False
+    return True
+
+
+def _terminal_frame(sock, master, pid, opcode, payload, cols, rows):
+    # クライアントから 1 フレーム処理する。戻り値は (cols, rows, 続けるか)。
+    if opcode is None or opcode == 0x8:
+        # close。こちらからも close を返す。
+        try:
+            sock.sendall(ws_encode(0x8, payload[:2] if payload else b""))
+        except OSError:
+            pass
+        return cols, rows, False
+    if opcode == 0x9:
+        # ping → pong。
+        try:
+            sock.sendall(ws_encode(0xA, payload))
+        except OSError:
+            return cols, rows, False
+    elif opcode == 0xA:
+        pass
+    elif opcode == 0x1:
+        # テキストフレームは制御用 JSON（resize など）。
+        control = None
+        try:
+            control = json.loads(payload.decode("utf-8", "replace"))
+        except ValueError:
+            pass
+        size = control.get("resize") if isinstance(control, dict) else None
+        if isinstance(size, dict):
+            cols = clamp_int(size.get("cols"), cols, 10, 300)
+            rows = clamp_int(size.get("rows"), rows, 5, 100)
+            try:
+                set_winsize(master, cols, rows)
+                os.killpg(pid, signal.SIGWINCH)
+            except OSError:
+                pass
+    elif opcode == 0x2:
+        if not write_all(master, payload):
+            return cols, rows, False
+    return cols, rows, True
+
+
+def _terminal_drain(sock, master):
+    # 子の残り出力を流し切る（EOF か送信失敗まで）。
+    while True:
+        try:
+            data = os.read(master, WS_MAX_OUT)
+        except OSError:
+            return
+        if not data:
+            return
+        try:
+            sock.sendall(ws_encode(0x2, data))
+        except OSError:
+            return
+
+
+def _terminal_cleanup(master, pid):
+    # 抜けるときの後始末。子に SIGHUP、PTY を閉じ、子を刈る（最善努力）。
+    try:
+        os.killpg(pid, signal.SIGHUP)
+    except OSError:
+        pass
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    try:
+        _, _ = os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
 def run_terminal_session(sock, directory, cols=80, rows=24, argv=None):
     """WebSocket上でPTYを中継する。抜けたら子を刈って閉じる。"""
     master, pid = spawn_pty(directory, argv, cols, rows)
@@ -13517,31 +13882,14 @@ def run_terminal_session(sock, directory, cols=80, rows=24, argv=None):
                         sock.sendall(ws_encode(0x9, b"baton"))
                     except OSError:
                         break
-                    # 子が死んでいたら残りを流して抜ける（下の共通処理へ）。
                     waiting = []
                 if not waiting and not buf:
-                    try:
-                        done, _ = os.waitpid(pid, os.WNOHANG)
-                    except ChildProcessError:
-                        done = pid
-                    if done:
+                    if _terminal_child_done(pid):
                         break
                     continue
             if waiting:
-                # PTY の出力を先に流す。以前はここでクライアント入力を
-                # 無条件に待っていたため、コマンド結果が次のキー入力まで
-                # 配送されず、ターミナルが固まったように見えていた。
-                if master in waiting:
-                    try:
-                        data = os.read(master, WS_MAX_OUT)
-                    except OSError:
-                        break
-                    if not data:
-                        break
-                    try:
-                        sock.sendall(ws_encode(0x2, data))
-                    except OSError:
-                        break
+                if master in waiting and not _terminal_flush_pty(sock, master):
+                    break
                 # 入力があるときだけ読む（buf に残ったフレームも先に処理する）。
                 if buf or sock in waiting:
                     try:
@@ -13552,68 +13900,16 @@ def run_terminal_session(sock, directory, cols=80, rows=24, argv=None):
                         except OSError:
                             pass
                         break
-                    if opcode is None or opcode == 0x8:
-                        try:
-                            sock.sendall(ws_encode(0x8, payload[:2] if payload else b""))
-                        except OSError:
-                            pass
+                    cols, rows, alive = _terminal_frame(
+                        sock, master, pid, opcode, payload, cols, rows)
+                    if not alive:
                         break
-                    if opcode == 0x9:
-                        try:
-                            sock.sendall(ws_encode(0xA, payload))
-                        except OSError:
-                            break
-                    elif opcode == 0xA:
-                        pass
-                    elif opcode == 0x1:
-                        try:
-                            control = json.loads(payload.decode("utf-8", "replace"))
-                        except ValueError:
-                            pass
-                        else:
-                            size = control.get("resize") if isinstance(control, dict) else None
-                            if isinstance(size, dict):
-                                cols = clamp_int(size.get("cols"), cols, 10, 300)
-                                rows = clamp_int(size.get("rows"), rows, 5, 100)
-                                try:
-                                    set_winsize(master, cols, rows)
-                                    os.killpg(pid, signal.SIGWINCH)
-                                except OSError:
-                                    pass
-                    elif opcode == 0x2:
-                        if not write_all(master, payload):
-                            break
             # 子が死んでいたら残りを流して抜ける。
-            try:
-                done, _ = os.waitpid(pid, os.WNOHANG)
-            except ChildProcessError:
-                done = pid
-            if done:
-                while True:
-                    try:
-                        data = os.read(master, WS_MAX_OUT)
-                    except OSError:
-                        break
-                    if not data:
-                        break
-                    try:
-                        sock.sendall(ws_encode(0x2, data))
-                    except OSError:
-                        break
+            if _terminal_child_done(pid):
+                _terminal_drain(sock, master)
                 break
     finally:
-        try:
-            os.killpg(pid, signal.SIGHUP)
-        except OSError:
-            pass
-        try:
-            os.close(master)
-        except OSError:
-            pass
-        try:
-            _, _ = os.waitpid(pid, os.WNOHANG)
-        except (ChildProcessError, OSError):
-            pass
+        _terminal_cleanup(master, pid)
 
 
 def execute_prompt(body, default_directory):
@@ -13627,7 +13923,9 @@ def execute_prompt(body, default_directory):
         if cfg and merged.get("sessionID"):
             coldstart_wake(backend_for_session(cfg, merged["sessionID"]),
                            wait=COLDSTART_WAKE_WAIT_LONG)
-        elif cfg and not merged.get("newSession"):
+        elif cfg:
+            # sessionID が無い（新規セッション宛の送信待ちなど）は directory で
+            # 割り当て先を起こす。
             coldstart_wake_directory(merged.get("directory") or default_directory)
     except RelayError as error:
         print(f"baton coldstart: 定期送信の起動待ち: {error}", file=sys.stderr)
@@ -13641,7 +13939,8 @@ SEND_QUEUE_TICK_LOCK = threading.Lock()
 SEND_QUEUE_INFLIGHT = set()
 SEND_QUEUE_TTL = 24 * 60 * 60
 SEND_QUEUE_FIELDS = ("sessionID", "text", "directory", "delivery", "pendingId",
-                     "resume", "metadata", "skills")
+                     "resume", "metadata", "skills", "newSession", "title",
+                     "agent", "model")
 
 
 def _load_send_queue():
@@ -13676,7 +13975,7 @@ def _find_queued_prompt(state, pending_id):
 
 
 def _send_queue_response(item):
-    return {"queued": True, "queueID": item["id"], "sessionID": item["sessionID"]}
+    return {"queued": True, "queueID": item["id"], "sessionID": item.get("sessionID")}
 
 
 def queued_prompt(pending_id):
@@ -13780,13 +14079,26 @@ def send_queue_tick(default_directory, now=None):
         blocked_sessions = set()
         # 追加順に進め、503 が出たセッションの後続は次回まで待つ。
         for item in queue:
-            session_id = item["sessionID"]
-            if session_id in blocked_sessions:
+            session_id = item.get("sessionID")
+            if session_id and session_id in blocked_sessions:
                 continue
-            name = backend_for_session(cfg, session_id) if cfg else None
+            if cfg:
+                if session_id:
+                    name = backend_for_session(cfg, session_id)
+                else:
+                    # 新規セッション宛の待ち。directory から割り当て先を決める。
+                    name = backend_for_directory(cfg, item.get("directory"))
+            else:
+                name = None
             if name not in up:
                 up[name] = coldstart_pod_up(name)
-            if not up[name] or not _send_queued_prompt(item["id"], default_directory):
+            if not up[name]:
+                # 待ちがある pod は裏側で起こす。baton の再起動で起動指示が
+                # 消えても、待ちが切り出して起動させられる。
+                coldstart_wake_async(name)
+                blocked_sessions.add(session_id)
+                continue
+            if not _send_queued_prompt(item["id"], default_directory):
                 blocked_sessions.add(session_id)
 
 
@@ -15491,9 +15803,6 @@ INDEX_HTML = r"""<!doctype html>
   .usagebadge:hover { color:var(--fg); }
   .usagebadge.limited { color:var(--danger); border-color:var(--danger); }
   .brand .online { color:var(--accent); }
-  .metaid { cursor:pointer; }
-  .metaid:hover { color:var(--fg); text-decoration:underline; }
-  .metaid:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:3px; }
   .brand .offline { color:var(--danger); }
   #health { cursor:pointer; }
   #health:hover { text-decoration:underline; }
@@ -15522,18 +15831,6 @@ INDEX_HTML = r"""<!doctype html>
   dialog#model-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#model-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   dialog#model-dialog .muted { font-size:12px; }
-  dialog#move-dialog:not([open]) { display:none; }
-  dialog#move-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
-  dialog#move-dialog::backdrop { background:rgba(0,0,0,.5); }
-  dialog#move-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  dialog#move-dialog h3 .muted { font-weight:400; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  dialog#move-dialog label { font-size:12px; color:var(--muted); }
-  dialog#move-dialog input, dialog#move-dialog select { width:100%; }
-  #move-picker { display:grid; gap:6px; }
-  .movebar { display:flex; gap:6px; align-items:center; }
-  .movebar input { flex:1; min-width:0; }
-  .movebar button { width:auto; flex:none; }
-  #move-list { border:1px solid var(--line); border-radius:6px; max-height:36vh; overflow:auto; background:var(--input); }
   #new-list { border:1px solid var(--line); border-radius:6px; max-height:28vh; overflow:auto; background:var(--input); }
   #new-list .mrow { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:7px 9px; color:var(--fg); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #new-list .mrow:last-child { border-bottom:0; }
@@ -15541,9 +15838,6 @@ INDEX_HTML = r"""<!doctype html>
   #new-list .empty { padding:8px 9px; }
   dialog#create-dialog input, dialog#create-dialog select { width:100%; }
   dialog#create-dialog label { font-size:12px; color:var(--muted); }
-  #move-list .mrow { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:7px 9px; color:var(--fg); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #move-list .mrow:last-child { border-bottom:0; }
-  #move-list .mrow:hover, #move-list .mrow:focus-visible { background:var(--line); }
   dialog#quick-dialog:not([open]) { display:none; }
   dialog#quick-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px; width:min(520px, 92vw); display:grid; gap:10px; }
   dialog#quick-dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -15573,7 +15867,6 @@ INDEX_HTML = r"""<!doctype html>
   .oact { display:flex; align-items:flex-end; gap:2px; height:34px; padding:2px 0; }
   .oact .obar { flex:1; min-width:2px; background:var(--accent); opacity:.55; border-radius:1px 1px 0 0; }
   .oact .obar.zero { opacity:.12; }
-  #move-list .empty { padding:8px 9px; }
   dialog#inbox-dialog:not([open]) { display:none; }
   dialog#inbox-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
   dialog#inbox-dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -15643,11 +15936,6 @@ INDEX_HTML = r"""<!doctype html>
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 8px 10px; }
   .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 10px; margin:3px 0; color:var(--fg); }
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
-  .sessionrow { position:relative; }
-  .sessionrow .session { padding-right:40px; }
-  .sessionmove { position:absolute; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; right:6px; }
-  .sessionrow:hover .sessionmove, .sessionmove:focus, .sessionrow:focus-within .sessionmove { opacity:1; }
-  .sessionmove:focus-visible { outline:2px solid var(--accent); outline-offset:-1px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
 .sessionrow.kb-active > .session { outline:2px solid var(--accent); outline-offset:-2px; }
@@ -15982,7 +16270,7 @@ INDEX_HTML = r"""<!doctype html>
     * { -webkit-tap-highlight-color: transparent; }
     /* 縦スクロール領域で引っ張ってもページ全体のリロードに繋げない */
     .log, .sessions, #filelist, #filepreview, #schedules,
-    dialog[open], #quick-list, #move-list, #new-list {
+    dialog[open], #quick-list, #new-list {
       overscroll-behavior: contain;
     }
     /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
@@ -15992,7 +16280,7 @@ INDEX_HTML = r"""<!doctype html>
     main.term-open #termbox { border-top:0; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:40px; }
-    .msg .copybtn, .md pre .copybtn, .md .mermaidbox .copybtn, .inbox-item .m button, .sessionmove,
+    .msg .copybtn, .md pre .copybtn, .md .mermaidbox .copybtn, .inbox-item .m button,
     .treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
@@ -16044,7 +16332,7 @@ INDEX_HTML = r"""<!doctype html>
     .md th, .md td { padding:5px 8px; }
     .md table { max-width:100%; }
     /* タッチ端末には hover が無いので、hover で出すボタンは常時表示にする */
-    .md pre .copybtn, .md .mermaidbox .copybtn, .sessionrow .sessionmove { opacity:1; }
+    .md pre .copybtn, .md .mermaidbox .copybtn { opacity:1; }
     /* キーボード表示時もモーダルが画面内に収まるようにする */
     dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
     /* ホームインジケータの下に送信欄が隠れないようにする */
@@ -16061,7 +16349,7 @@ INDEX_HTML = r"""<!doctype html>
     /* 狭幅では分割表示を使わない（排他切替のまま）。 */
     #term-split, #file-split { display:none; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
-    dialog#move-dialog[open], dialog#inbox-dialog[open],
+    dialog#inbox-dialog[open],
     dialog#quick-dialog[open], dialog#config-detail[open] {
       width:min(520px, 94vw); padding:16px;
     }
@@ -16129,8 +16417,6 @@ INDEX_HTML = r"""<!doctype html>
           <div class="menuitems">
             <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
-            <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
-            <button id="copyid" class="secondary" disabled title="セッションID（ses_…）をコピー">IDをコピー</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
@@ -16160,7 +16446,6 @@ INDEX_HTML = r"""<!doctype html>
       <div class="termbar">
         <span id="term-status" class="muted" role="status" aria-live="polite">未接続</span>
         <span id="term-cwd" class="muted"></span>
-        <button id="term-conn" class="secondary">接続</button>
         <button id="term-split" class="secondary" title="会話と並べて表示／縦に並べるに戻す">◫ 分割</button>
         <button id="term-close" class="secondary">閉じる</button>
       </div>
@@ -16501,24 +16786,6 @@ INDEX_HTML = r"""<!doctype html>
   <div class="schedrow">
     <button id="model-cancel" class="secondary">キャンセル</button>
     <button id="model-save" class="primary">変更する</button>
-  </div>
-</dialog>
-<dialog id="move-dialog">
-  <h3>セッションの移動 <span id="move-session" class="muted"></span></h3>
-  <label for="move-target">移動先プロジェクト</label>
-  <select id="move-target" title="移動先プロジェクト"></select>
-  <label for="move-dir" id="move-custom-label" style="display:none">移動先ディレクトリ</label>
-  <div id="move-picker" style="display:none">
-    <div class="movebar">
-      <button id="move-up" class="secondary" title="1つ上へ">↑ 上へ</button>
-      <input id="move-dir" placeholder="/home/kigawa/dev/repo">
-      <button id="move-browse" class="secondary" title="入力したパスを開く">開く</button>
-    </div>
-    <div id="move-list"></div>
-  </div>
-  <div class="schedrow">
-    <button id="move-cancel" class="secondary">キャンセル</button>
-    <button id="move-run" class="primary danger">移動する</button>
   </div>
 </dialog>
 <dialog id="quick-dialog">
@@ -18272,20 +18539,6 @@ function renderSessions() {
       item.addEventListener("mouseleave", hidePeek);
       item.addEventListener("focus", () => showPeek(session, item));
       item.addEventListener("blur", hidePeek);
-      const moveBtn = document.createElement("button");
-      moveBtn.type = "button";
-      moveBtn.className = "sessionmove secondary";
-      moveBtn.textContent = "↔";
-      moveBtn.title = "このセッションを別のプロジェクトへ移動";
-      moveBtn.setAttribute("aria-label", "「" + (session.title || session.id) + "」を別のプロジェクトへ移動");
-      moveBtn.onclick = (event) => {
-        event.stopPropagation();
-        event.preventDefault();
-        usageRecord(localStorage, "ui:move");
-        usageRecordServer("ui:move");
-        openMoveDialog(session);
-      };
-      row.appendChild(moveBtn);
       kids.appendChild(row);
     }
     box.appendChild(kids);
@@ -18448,7 +18701,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "move", "archive", "copyid", "model", "inbox", "remove", "send", "stop", "find-open"];
+  const buttons = ["rename", "archive", "model", "inbox", "remove", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -18466,21 +18719,8 @@ function updateHeader() {
   // 実行中は経過時間も出す（ポーリングごとに更新される。一覧の行と同じ書式）。
   const elapsed = active && session.busy ? " " + fmtElapsed(Date.now() - session.busy) : "";
   $("meta").textContent = "";
-  // セッションIDはヘッダーから直接コピーできる（メニューを開かなくてよい）。
-  const idSpan = document.createElement("span");
-  idSpan.className = "metaid";
-  idSpan.textContent = session.id;
-  idSpan.title = "クリックでセッションIDをコピー（Enter でもコピー）";
-  idSpan.setAttribute("role", "button");
-  idSpan.setAttribute("tabindex", "0");
-  idSpan.onclick = () => $("copyid").click();
-  idSpan.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      $("copyid").click();
-    }
-  });
-  $("meta").appendChild(idSpan);
+  // セッションIDはメタに残す（クリックでのコピーは5.5日間0回のため削除、v0.10.428）。
+  $("meta").appendChild(document.createTextNode(session.id));
   $("meta").appendChild(document.createTextNode(
     " · " + (session.directory || "?") + (active ? " · 実行中" + elapsed : "")));
   $("meta").title = (elapsed ? "開始: " + new Date(session.busy).toLocaleString("ja-JP") + "\n" : "")
@@ -23568,7 +23808,6 @@ function renderTermBar() {
   if (!entry) return;
   $("term-status").textContent = entry.status || "未接続";
   $("term-cwd").textContent = termCwdLabel(entry);
-  $("term-conn").textContent = termWsAlive(entry) ? "切断" : "接続";
 }
 function termStatus(text) {
   const entry = activeTerm();
@@ -25532,11 +25771,11 @@ $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
 // 操作の利用率を端末内に記録する（レイアウト判断の材料）。
 for (const id of ["attach", "reserve-toggle", "reserve-save", "stop",
-    "inbox", "model", "rename", "move", "archive",
+    "inbox", "model", "rename", "archive",
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
     "file-save", "file-new", "file-rename", "file-del",
-    "config-save", "model-save", "term-conn", "upd-check",
+    "config-save", "model-save", "upd-check",
     "sched-preset", "reserve-preset"]) {
   const el = document.getElementById(id);
   if (el) el.addEventListener("click", () => {
@@ -25718,12 +25957,6 @@ $("rename").onclick = renameSession;
 $("archive").onclick = toggleArchive;
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
 $("title").ondblclick = () => { if (state.current) renameSession(); };
-$("copyid").onclick = () => {
-  if (!state.current) return;
-  usageRecord(localStorage, "ui:copy-id");
-  usageRecordServer("ui:copy-id");
-  copyMessage(state.current.id, null);
-};
 // --- model switch ---
 let modelCache = null;
 let modelCacheAt = 0;
@@ -25859,35 +26092,6 @@ async function changeComposerModel() {
     await syncComposerModel();
   }
 }
-let moveSource = null;
-function moveTargetOptions(session, projects) {
-  const current = (session && session.directory) || "";
-  const seen = {};
-  const options = [];
-  function push(value, label) {
-    if (!value || seen[value]) return;
-    seen[value] = true;
-    options.push({ value, label });
-  }
-  if (current) push(current, "（現在）" + current);
-  for (const p of projects || []) {
-    if (!p || !p.directory) continue;
-    push(p.directory, (p.name ? p.name + " — " : "") + p.directory);
-  }
-  push("__custom__", "その他（パスを入力…）");
-  return { current, options };
-}
-function syncMoveTarget() {
-  const custom = $("move-target").value === "__custom__";
-  $("move-picker").style.display = custom ? "" : "none";
-  $("move-custom-label").style.display = custom ? "" : "none";
-  if (!custom) return;
-  const start = moveUI.dir || moveNormalize($("move-dir").value) || "/";
-  moveUI.dir = start;
-  $("move-dir").value = start;
-  loadMoveDir(start);
-  try { $("move-dir").focus({ preventScroll: true }); } catch (error) {}
-}
 // --- move picker (shared, testable) ---
 function moveJoin(dir, name) {
   const base = String(dir || "/").replace(/\/+$/, "");
@@ -25900,106 +26104,6 @@ function moveNormalize(dir) {
   return value.replace(/\/+$/, "");
 }
 // --- /move picker ---
-const moveUI = { dir: "", seq: 0 };
-function renderMoveList(entries) {
-  const box = $("move-list");
-  box.textContent = "";
-  const dirs = (entries || []).filter((item) => item && item.dir);
-  if (!dirs.length) {
-    const empty = document.createElement("div");
-    empty.className = "empty";
-    empty.textContent = "サブディレクトリはありません";
-    box.appendChild(empty);
-    return;
-  }
-  for (const item of dirs) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "mrow";
-    btn.textContent = "📁 " + item.name;
-    btn.title = moveJoin(moveUI.dir, item.name);
-    btn.onclick = () => { loadMoveDir(moveJoin(moveUI.dir, item.name)); };
-    box.appendChild(btn);
-  }
-}
-async function loadMoveDir(dir) {
-  const target = moveNormalize(dir) || "/";
-  const seq = ++moveUI.seq;
-  const box = $("move-list");
-  box.textContent = "";
-  const loading = document.createElement("div");
-  loading.className = "empty";
-  loading.textContent = "読込中…";
-  box.appendChild(loading);
-  try {
-    const data = await api("/files?path=.&dir=" + encodeURIComponent(target));
-    if (seq !== moveUI.seq) return;  // 連続クリック時は最後の結果だけ使う
-    moveUI.dir = data.root || target;
-    $("move-dir").value = moveUI.dir;
-    renderMoveList(data.entries || []);
-  } catch (error) {
-    if (seq !== moveUI.seq) return;
-    box.textContent = "";
-    const failed = document.createElement("div");
-    failed.className = "empty";
-    failed.textContent = "開けません: " + (error && error.message ? error.message : error);
-    box.appendChild(failed);
-  }
-}
-async function openMoveDialog(source) {
-  const session = (source && source.id) ? source : state.current;
-  if (!session) return;
-  moveSource = session;
-  const picker = moveTargetOptions(session, state.projects);
-  const select = $("move-target");
-  select.textContent = "";
-  for (const item of picker.options) {
-    const opt = document.createElement("option");
-    opt.value = item.value;
-    opt.textContent = item.label;
-    select.appendChild(opt);
-  }
-  select.value = picker.current || "__custom__";
-  moveUI.dir = moveNormalize(picker.current) || "/";
-  $("move-dir").value = moveUI.dir;
-  $("move-session").textContent = session.title || session.id || "";
-  syncMoveTarget();
-  document.getElementById("move-dialog").showModal();
-  // キーボードですぐ選べるよう先頭の選択肢にフォーカスする。
-  try { select.focus(); } catch (error) {}
-}
-async function moveSession() {
-  const session = moveSource || state.current;
-  if (!session) return;
-  const selected = $("move-target").value;
-  const dir = moveNormalize(selected === "__custom__" ? ($("move-dir").value || "") : selected);
-  if (!dir) {
-    fail(new Error("移動先ディレクトリを入力してください"));
-    return;
-  }
-  if (dir === moveNormalize(session.directory)) {
-    document.getElementById("move-dialog").close();
-    moveSource = null;
-    setStatus("現在のプロジェクトと同じです");
-    return;
-  }
-  const wasActive = isActiveNow(session);
-  try {
-    setStatus("移動中…");
-    await api("/sessions/" + session.id + "/move", { method: "POST", body: JSON.stringify({ directory: dir }) });
-    document.getElementById("move-dialog").close();
-    moveSource = null;
-    setStatus("移動しました" + (wasActive ? "（実行は継続中）" : ""));
-    await loadSessions(true);
-    await loadProjects();
-    // 移動先ではサーバー側が環境の案内を足すことがある。開いている会話は取り直して揃える。
-    if (state.current && state.current.id === session.id) {
-      try { await loadMessages(); } catch (error) {}
-    }
-  } catch (error) {
-    fail(error);
-  }
-}
 // --- quick session switch ---
 let quickItems = [];
 let quickActive = 0;
@@ -26212,10 +26316,6 @@ $("terminal").onclick = toggleTerminal;
 $("backlist").onclick = backToList;
 $("term-split").onclick = toggleSplitPref;
 $("file-split").onclick = toggleSplitPref;
-$("term-conn").onclick = () => {
-  if (termConnected()) disconnectTerm();
-  else if (activeTerm()) { connectTerm(); activeTerm().term.focus(); }
-};
 $("files").onclick = toggleFiles;
 $("file-jump").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
@@ -26235,25 +26335,6 @@ $("file-new-session").onclick = () => {
 $("model").onclick = openModelDialog;
 $("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
-$("move").onclick = openMoveDialog;
-$("move-cancel").onclick = () => document.getElementById("move-dialog").close();
-$("move-target").onchange = syncMoveTarget;
-$("move-up").onclick = () => { loadMoveDir(parentDir(moveUI.dir || "/")); };
-$("move-browse").onclick = () => {
-  const value = moveNormalize($("move-dir").value);
-  if (value) loadMoveDir(value);
-};
-$("move-dir").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
-    event.preventDefault();
-    const value = moveNormalize($("move-dir").value);
-    if (value) loadMoveDir(value);
-  }
-});
-$("move-run").onclick = moveSession;
-document.getElementById("move-dialog").addEventListener("click", (event) => {
-  if (event.target.id === "move-dialog") event.target.close();
-});
 // 名前を入れて Enter ですぐ作れるようにする（毎回ボタンまで移動しない）。
 $("new-title").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
@@ -27733,8 +27814,9 @@ class Handler(BaseHTTPRequestHandler):
         return "gzip" in value
 
     def send_payload(self, status, payload, content_type="application/json; charset=utf-8",
-                     extra_headers=None):
-        if status >= 400 and status != 401 and isinstance(payload, dict) and payload.get("error"):
+                     extra_headers=None, log_reason=True):
+        if (log_reason and status >= 400 and status != 401
+                and isinstance(payload, dict) and payload.get("error")):
             # 失敗の理由が、アクセスログ(ステータスだけ)に残らないため、標準エラーに出す。
             print(f"baton: {getattr(self, 'command', '?')} {str(getattr(self, 'path', '?'))[:120]} "
                   f"-> {status}: {str(payload['error'])[:300]}", file=sys.stderr)
@@ -27789,7 +27871,7 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(error, RelayError) and error.extra:
             payload.update(error.extra)
         try:
-            self.send_payload(status, payload)
+            self.send_payload(status, payload, log_reason=not expected)
         except OSError:
             pass  # 切れた接続への書き込み。ここで失敗しても呼び出し側に戻さない
 
@@ -27999,46 +28081,61 @@ class Handler(BaseHTTPRequestHandler):
     def handle_auth_route(self, path, query):
         oidc = getattr(self.server, "oidc", None)
         if path == "/auth/status":
-            session = self.oidc_session() if oidc else None
-            self.send_payload(200, {
-                "oidc": bool(oidc),
-                "loggedIn": bool(session),
-                "email": (session or {}).get("email") or "",
-                "name": (session or {}).get("name") or "",
-                "login": "/auth/login" if oidc else "",
-                "logout": "/auth/logout" if oidc else "",
-            })
+            self._auth_status(oidc)
             return
         if not oidc:
             self.send_payload(404, {"error": "OIDC は設定されていません。"})
             return
         if path == "/auth/login":
-            next_path = safe_next_path((query.get("next") or ["/"])[0])
-            redirect_uri = oidc_redirect_uri(oidc, self.headers)
-            url, state_cookie = oidc_login_url(oidc, redirect_uri, next_path)
-            self.send_redirect(url, [self.cookie_header("baton_oidc_state", state_cookie, 600)])
+            self._auth_login(oidc, query)
             return
         if path == "/auth/logout":
-            cookies = [self.cookie_header("baton_session", "", 0)]
-            if (query.get("local") or [""])[0] == "1":
-                self.send_logged_out(cookies)
-                return
-            # discovery に end_session_endpoint があれば IdP 側もログアウトする。
-            try:
-                metadata = oidc_metadata(oidc)
-            except RelayError:
-                metadata = {}
-            end_session = str(metadata.get("end_session_endpoint") or "")
-            if end_session.startswith(("http://", "https://")):
-                separator = "&" if "?" in end_session else "?"
-                url = end_session + separator + urllib.parse.urlencode({
-                    "client_id": oidc["client_id"],
-                })
-                self.send_redirect(url, cookies)
-                return
+            self._auth_logout(oidc, query)
+            return
+        # /auth/callback（do_GET が auth の4パスだけここに流す）
+        self._auth_callback(oidc, query)
+
+    def _auth_status(self, oidc):
+        # /auth/status。OIDC 未設定でもセッション状態を返す（ログイン画面の表示用）。
+        session = self.oidc_session() if oidc else None
+        self.send_payload(200, {
+            "oidc": bool(oidc),
+            "loggedIn": bool(session),
+            "email": (session or {}).get("email") or "",
+            "name": (session or {}).get("name") or "",
+            "login": "/auth/login" if oidc else "",
+            "logout": "/auth/logout" if oidc else "",
+        })
+
+    def _auth_login(self, oidc, query):
+        # /auth/login。state をクッキーに入れて IdP へリダイレクトする。
+        next_path = safe_next_path((query.get("next") or ["/"])[0])
+        redirect_uri = oidc_redirect_uri(oidc, self.headers)
+        url, state_cookie = oidc_login_url(oidc, redirect_uri, next_path)
+        self.send_redirect(url, [self.cookie_header("baton_oidc_state", state_cookie, 600)])
+
+    def _auth_logout(self, oidc, query):
+        # /auth/logout。discovery に end_session_endpoint があれば IdP 側もログアウトする。
+        cookies = [self.cookie_header("baton_session", "", 0)]
+        if (query.get("local") or [""])[0] == "1":
             self.send_logged_out(cookies)
             return
-        # /auth/callback
+        try:
+            metadata = oidc_metadata(oidc)
+        except RelayError:
+            metadata = {}
+        end_session = str(metadata.get("end_session_endpoint") or "")
+        if end_session.startswith(("http://", "https://")):
+            separator = "&" if "?" in end_session else "?"
+            url = end_session + separator + urllib.parse.urlencode({
+                "client_id": oidc["client_id"],
+            })
+            self.send_redirect(url, cookies)
+            return
+        self.send_logged_out(cookies)
+
+    def _auth_callback(self, oidc, query):
+        # /auth/callback。code を token に交換してセッションクッキーを渡す。
         state_value = parse_cookies(self.headers.get("Cookie") or "").get("baton_oidc_state")
         pending = oidc_unpack(state_value, oidc)
         clear_state = self.cookie_header("baton_oidc_state", "", 0)
@@ -28080,6 +28177,7 @@ class Handler(BaseHTTPRequestHandler):
             self.cookie_header("baton_session", session, int(oidc["session_hours"]) * 3600),
             clear_state,
         ])
+
 
     def oidc_bearer_ok(self, bearer):
         """Authorization: Bearer の OIDC アクセストークンを検証する（リモートMCP用）。
@@ -28584,22 +28682,7 @@ class Handler(BaseHTTPRequestHandler):
         if archived in ("true", "false"):
             params["archived"] = archived
 
-        data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-        sessions = list((data or {}).get("data") or [])
-        # 50件で切ると古い履歴が見えないため、カーソルを辿って全件取る（上限あり）。
-        cursor = (data.get("cursor") or {}).get("next")
-        paging_started = time.time()
-        for _ in range(SESSION_MAX_PAGES):
-            if not cursor:
-                break
-            if time.time() - paging_started > SESSION_PAGING_BUDGET:
-                # 上流が遅いとき頁ごとに20秒ずつ積み上がる（35秒の開きの実測）。
-                # partial で返す。一覧は次のポーリングで取り直すので印は不要。
-                break
-            params["cursor"] = cursor
-            data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-            sessions.extend((data or {}).get("data") or [])
-            cursor = (data.get("cursor") or {}).get("next")
+        sessions = fetch_all_sessions(params)
         active = active_session_ids()
         now_ms = int(time.time() * 1000)
         with SCHED_LOCK:
@@ -28734,6 +28817,10 @@ class Handler(BaseHTTPRequestHandler):
         if not payload:
             raise RelayError("title か archived を指定してください。", 400)
         oc_request("PATCH", f"/api/session/{session_id}", payload)
+        if "archived" in payload:
+            # 停止中 pod 用のキャッシュにも旗を反映する（取得は既定 archived=false
+            # のため、取得結果だけではアーカイブの変更がキャッシュに残らない）。
+            session_cache_note_archived(session_id, payload["archived"])
         return {"ok": True}
 
     def delete_session(self, session_id):
@@ -28848,21 +28935,7 @@ class Handler(BaseHTTPRequestHandler):
                 dir_to_pid[directory] = pid
         params = {"limit": "50", "order": "desc",
                   "archived": "all" if include_archived else "false"}
-        first = oc_request(
-            "GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-        sessions = list((first or {}).get("data") or [])
-        cursor = (first.get("cursor") or {}).get("next")
-        paging_started = time.time()
-        for _ in range(SESSION_MAX_PAGES):
-            if not cursor:
-                break
-            if time.time() - paging_started > SESSION_PAGING_BUDGET:
-                break
-            params["cursor"] = cursor
-            chunk = oc_request(
-                "GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
-            sessions.extend((chunk or {}).get("data") or [])
-            cursor = (chunk.get("cursor") or {}).get("next")
+        sessions = fetch_all_sessions(params)
         active = active_session_ids()
         repaired = []
         unrepairable = []
@@ -29265,8 +29338,14 @@ class Handler(BaseHTTPRequestHandler):
         # 返して終わる（タイムアウトのあとの送り直しで二重にならない）。
         pending_id = body.get("pendingId")
         target = body.get("sessionID")
-        can_queue = (queue_on_unavailable and isinstance(target, str) and SESSION_RE.fullmatch(target)
-                     and not any(body.get(key) for key in ("newSession", "files", "urls", "clipboard")))
+        # 送信先が止まっているときは baton の送信待ち（send-queue.json）に預けて、
+        # 復帰後に自動で送る。既存セッション宛のほか、新規セッション宛も預かる
+        # （復帰後に作ってから送る。directory は必ず決まっている）。添付は
+        # 一時ファイルの期限（24時間）と絡むため預けない。
+        can_queue = (queue_on_unavailable
+                     and not any(body.get(key) for key in ("files", "urls", "clipboard"))
+                     and ((isinstance(target, str) and SESSION_RE.fullmatch(target))
+                          or (body.get("newSession") and bool(directory))))
         entry = None
         if isinstance(pending_id, str) and PROMPT_ID_RE.match(pending_id):
             while True:
@@ -29341,8 +29420,16 @@ class Handler(BaseHTTPRequestHandler):
         except BaseException as error:
             if (can_queue and not delivered and isinstance(error, RelayError)
                     and error.status == 503):
+                queued_body = dict(body)
+                if new_session_id:
+                    # 作成だけ済んだセッションがある。宛先をそこに固定して
+                    # 預ける（復帰後の再作成で二重にしない）。
+                    queued_body.pop("newSession", None)
+                    queued_body["sessionID"] = new_session_id
+                elif not queued_body.get("sessionID"):
+                    queued_body.pop("sessionID", None)  # 新規セッション宛は無しで預ける
                 try:
-                    return enqueue_prompt(body, directory, original_text)
+                    return enqueue_prompt(queued_body, directory, original_text)
                 finally:
                     prompt_drop(pending_id, entry)
             # 失敗した送信は記録を残さない（時間をおいての送り直しを通す）。

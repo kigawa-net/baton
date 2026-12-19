@@ -4,6 +4,7 @@ import importlib.util
 import json
 import pathlib
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -45,6 +46,9 @@ class ColdBase(unittest.TestCase):
         baton.COLDSTART["last"].clear()
         baton.COLDSTART["inflight"].clear()
         baton.COLDSTART["waking"].clear()
+        baton.COLDSTART["wakeWindow"].clear()
+        with baton.COLDSTART["lock"]:
+            baton._WAKE_ASYNC.clear()
         baton.TERMINALS_OPEN["count"].clear()
         baton._COLDSTART_CONF.update(at=0.0, value=None)
         baton.wake_context(False)
@@ -119,6 +123,76 @@ class WakeTest(ColdBase):
             self.assertFalse(baton.coldstart_wake("main"))
         up.assert_not_called()
 
+
+def wait_until(cond, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+class AsyncWakeTest(ColdBase):
+    """pod の起動を裏側（スレッド）で進める経路。リクエストは待たない。"""
+
+    def test_async_kicks_thread_and_marks(self):
+        with mock.patch.object(baton, "coldstart_pod_up", return_value=False) as up, \
+                mock.patch.object(baton, "_coldstart_scale_up", return_value=True) as scale, \
+                mock.patch.object(baton, "_wait_for", return_value=True):
+            self.assertTrue(baton.coldstart_wake_async("b"))
+            self.assertTrue(wait_until(lambda: "b" not in baton._WAKE_ASYNC))
+        scale.assert_called_once_with("b")
+        self.assertGreaterEqual(up.call_count, 1)
+        # 上がったことが確認できているので窓と waking は消えている
+        self.assertFalse(baton.coldstart_wake_window("b"))
+        self.assertFalse(baton.coldstart_waking("b"))
+
+    def test_async_is_single_flight(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        def slow_scale_up(name):
+            started.set()
+            release.wait(5)
+            return True
+
+        with mock.patch.object(baton, "coldstart_pod_up", return_value=False), \
+                mock.patch.object(baton, "_coldstart_scale_up", side_effect=slow_scale_up), \
+                mock.patch.object(baton, "_wait_for", return_value=True):
+            self.assertTrue(baton.coldstart_wake_async("b"))
+            self.assertTrue(started.wait(5))
+            # 裏側で起動中のときは、もう一度呼んでもスレッドを増やさない
+            self.assertTrue(baton.coldstart_wake_async("b"))
+            release.set()
+            self.assertTrue(wait_until(lambda: "b" not in baton._WAKE_ASYNC))
+            # 終わったあとの呼び直しは新しい起動として扱う
+            with mock.patch.object(baton, "coldstart_pod_up", return_value=True):
+                self.assertFalse(baton.coldstart_wake_async("b"))
+
+    def test_async_ignores_non_target(self):
+        with mock.patch.object(baton, "coldstart_pod_up") as up:
+            self.assertFalse(baton.coldstart_wake_async("main"))
+        up.assert_not_called()
+
+    def test_async_skips_when_already_up(self):
+        with mock.patch.object(baton, "coldstart_pod_up", return_value=True), \
+                mock.patch.object(baton, "_coldstart_scale_up") as scale:
+            self.assertFalse(baton.coldstart_wake_async("b"))
+        scale.assert_not_called()
+        self.assertEqual(baton._WAKE_ASYNC, set())
+
+    def test_async_failure_keeps_window_until_expiry(self):
+        # 裏側の起動が失敗しても、窓の間は waking を即返し続ける（接続固まり防止）。
+        # 窓は時間で切れるので、その後は本当のエラーが見える。
+        with mock.patch.object(baton, "coldstart_pod_up", return_value=False), \
+                mock.patch.object(baton, "_coldstart_scale_up",
+                                  side_effect=baton.RelayError("kubectl 失敗", 503)):
+            self.assertTrue(baton.coldstart_wake_async("b"))
+            self.assertTrue(wait_until(lambda: "b" not in baton._WAKE_ASYNC))
+        self.assertTrue(baton.coldstart_wake_window("b"))
+        self.assertFalse(baton.coldstart_waking("b"))
+
     def test_scale_up_reads_replicas(self):
         deploy = {"spec": {"replicas": 0}}
         with mock.patch.object(baton, "kubectl_get", return_value=deploy), \
@@ -141,49 +215,48 @@ class WakeTest(ColdBase):
 
 
 class RequestTest(ColdBase):
-    def test_retries_once_after_wake(self):
-        calls = []
+    def test_wake_is_async_and_raises_waking(self):
+        # 起動は裏側（スレッド）に任せ、リクエストは waking を即返す。
+        # 接続の再試行はしない（UI の自動再試行と送信待ちが担う）。
+        kicks = []
 
         def fake(conn, method, path, body=None, timeout=1):
-            calls.append(path)
-            if len(calls) == 1:
-                raise baton.RelayError("down", 503)
-            return {"data": "ok"}
+            raise baton.RelayError("down", 503)
 
         with mock.patch.object(baton, "_oc_request_to", side_effect=fake), \
-                mock.patch.object(baton, "coldstart_wake") as wake:
-            out = baton.coldstart_request("b", ("http://b:1", "u", "p"),
-                                          "GET", "/api/session/ses_x")
-        self.assertEqual(out, {"data": "ok"})
-        wake.assert_called_once_with("b")
-        self.assertEqual(len(calls), 2)
+                mock.patch.object(baton, "coldstart_wake_async",
+                                  side_effect=kicks.append) as wake_async:
+            with self.assertRaises(baton.RelayError) as caught:
+                baton.coldstart_request("b", ("http://b:1", "u", "p"),
+                                        "GET", "/api/session/ses_x")
+        self.assertTrue(caught.exception.extra.get("waking"))
+        self.assertEqual(kicks, ["b"])
+        wake_async.assert_called_once_with("b")
 
     def test_no_wake_for_reads_when_not_user(self):
         with mock.patch.object(baton, "_oc_request_to",
                                side_effect=baton.RelayError("down", 503)), \
-                mock.patch.object(baton, "coldstart_wake") as wake:
+                mock.patch.object(baton, "coldstart_wake_async") as wake_async:
             with self.assertRaises(baton.RelayError):
                 baton.coldstart_request("b", ("http://b:1", "u", "p"),
                                         "GET", "/api/session", wake=False)
-        wake.assert_not_called()
+        wake_async.assert_not_called()
 
-    def test_oc_request_wakes_on_session_write(self):
+    def test_oc_request_wakes_async_on_session_write(self):
         cfg = baton.load_backends()
         self.assertIsNotNone(cfg)
         calls = []
 
         def fake(conn, method, path, body=None, timeout=1):
-            calls.append((method, path))
-            if len(calls) == 1:
-                raise baton.RelayError("down", 503)
-            return {"data": {"id": "ses_x"}}
+            raise baton.RelayError("down", 503)
 
         with mock.patch.object(baton, "_oc_request_to", side_effect=fake), \
                 mock.patch.object(baton, "backend_for_session", return_value="b"), \
-                mock.patch.object(baton, "coldstart_wake") as wake:
-            baton.oc_request("POST", "/api/session/ses_x/prompt", {})
-        wake.assert_called_once_with("b")
-        self.assertEqual(len(calls), 2)
+                mock.patch.object(baton, "coldstart_wake_async") as wake_async:
+            with self.assertRaises(baton.RelayError) as caught:
+                baton.oc_request("POST", "/api/session/ses_x/prompt", {})
+        self.assertTrue(caught.exception.extra.get("waking"))
+        wake_async.assert_called_once_with("b")
 
     def test_oc_request_does_not_wake_for_list(self):
         with mock.patch.object(baton, "_oc_request_to",
@@ -472,6 +545,44 @@ class SessionCacheTest(ColdBase):
     def test_projects_cached(self):
         baton.session_cache_put_projects("b", [{"id": "prj_1", "name": "P"}])
         self.assertEqual(baton.session_cache_projects("b"), [{"id": "prj_1", "name": "P"}])
+
+    def test_archive_flag_updates_cached_sessions(self):
+        # 一覧の取得は既定 archived=false のため、アーカイブの変更は取得結果に
+        # 現れない。停止中の pod はキャッシュで一覧を出すので、変更のたびに
+        # 旗を揃えないと古い判定のまま出てしまう。
+        baton.session_cache_put_sessions("b", [
+            {"id": "ses_a", "title": "A", "location": {"directory": "/dev/proj-b"},
+             "time": {"updated": 20}}])
+        baton.session_backend_note("ses_a", "b")
+        baton.session_cache_note_archived("ses_a", True)
+        self.assertEqual(
+            [i["id"] for i in baton.session_cache_sessions("b", {"archived": "false"})], [])
+        self.assertEqual(
+            [i["id"] for i in baton.session_cache_sessions("b", {"archived": "true"})], ["ses_a"])
+        baton.session_cache_note_archived("ses_a", False)
+        self.assertEqual(
+            [i["id"] for i in baton.session_cache_sessions("b", {"archived": "false"})], ["ses_a"])
+
+    def test_archive_flag_persists_in_db(self):
+        cfgdir = pathlib.Path(self.d.name) / "cfg3"
+        cfgdir.mkdir()
+        backends = cfgdir / "backends.json"
+        backends.write_text(json.dumps(CFG), encoding="utf-8")
+        db = cfgdir / "cache.db"
+        with mock.patch.object(baton, "BACKENDS_FILE", backends), \
+                mock.patch.object(baton, "CONFIG_DIR", cfgdir), \
+                mock.patch.object(baton, "CACHE_DB_FILE", db):
+            baton._close_cache_db()
+            baton._INDEX.update(key=None, loaded=False, map={})
+            baton.session_backend_note("ses_x", "c")
+            baton.session_cache_put_sessions(
+                "c", [{"id": "ses_x", "title": "T", "time": {"updated": 5}}])
+            baton.session_cache_note_archived("ses_x", True)
+            self.assertEqual(
+                [i["id"] for i in baton.session_cache_sessions("c", {"archived": "false"})], [])
+            baton.session_cache_note_archived("ses_x", False)
+            self.assertEqual(
+                [i["id"] for i in baton.session_cache_sessions("c", {"archived": "false"})], ["ses_x"])
 
     def test_cache_does_not_use_db_outside_config_dir(self):
         baton.session_cache_put_sessions("b", [{"id": "ses_a", "time": {"updated": 1}}])

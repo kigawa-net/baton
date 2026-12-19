@@ -30,7 +30,7 @@ class WebUpdateTest(unittest.TestCase):
             "new-title", "new-dir", "create", "create-cancel", "create-dialog",
             "token", "search", "archived", "flat", "running", "sessions", "log", "text",
             "send", "delivery", "status", "title", "meta", "backlist",
-            "rename", "archive", "copyid", "stop", "remove", "settings", "notify", "moremenu",
+            "rename", "archive", "stop", "remove", "settings", "notify", "moremenu",
             "update-banner", "update-now", "update-msg", "health", "chips",
             "files", "urls", "clip",
             "schedbox", "sched-count", "schedules",
@@ -48,8 +48,6 @@ class WebUpdateTest(unittest.TestCase):
             "upd-ver", "upd-check", "upd-status",
             "model-dialog", "model-current", "model-select", "model-cancel", "model-save",
             "model-sel",
-            "move-dialog", "move-target", "move-dir", "move-picker", "move-up",
-            "move-browse", "move-list", "move-run", "move-cancel", "move-session",
         ]:
             self.assertIn(f'id="{element_id}"', head, element_id)
 
@@ -90,7 +88,7 @@ class WebUpdateTest(unittest.TestCase):
         # 横長コンテンツとタッチ端末向けの調整
         self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", head)
         self.assertIn(".md pre { padding:10px 12px; font-size:12px; }", head)
-        self.assertIn(".md pre .copybtn, .md .mermaidbox .copybtn, .sessionrow .sessionmove { opacity:1; }", head)
+        self.assertIn(".md pre .copybtn, .md .mermaidbox .copybtn { opacity:1; }", head)
         # キーボード・セーフエリア対応
         self.assertIn("interactive-widget=resizes-content", head)
         self.assertIn("height:var(--app-height, 100dvh); }", head)
