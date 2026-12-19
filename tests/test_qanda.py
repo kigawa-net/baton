@@ -180,6 +180,56 @@ class AnswerRouteTest(unittest.TestCase):
         self.assertTrue(baton.question_entries(p)[0]["pending"])
         self.assertFalse(baton.question_entries(p, superseded=True)[0]["pending"])
 
+    def test_answer_kept_for_history(self):
+        # 回答済みの質問は、選択肢と回答をあとから見返せるように控えを添える。
+        p = question_part(status="answered", executed=True)
+        p["state"]["output"] = "A"
+        entry = baton.question_entries(p)[0]
+        self.assertEqual(entry["answer"], "A")
+        # 出力が無ければ直後のユーザー発言を回答として控える。
+        p = question_part()
+        entry = baton.question_entries(p, superseded=True, next_user="B")[0]
+        self.assertEqual(entry["answer"], "B")
+        # 未回答の質問に回答の控えは出さない。
+        entry = baton.question_entries(question_part())[0]
+        self.assertEqual(entry["answer"], "")
+
+    def test_answer_from_output_shapes(self):
+        # 出力の形は版で揃わないので、文字列・辞書・JSON 文字列を拾える。
+        self.assertEqual(baton.question_answer({"output": "A"}), "A")
+        self.assertEqual(baton.question_answer({"output": {"answer": "A"}}), "A")
+        self.assertEqual(baton.question_answer({"output": '[{"answer": "A"}]'}), "A")
+        self.assertEqual(baton.question_answer({"output": {"answers": ["A", "B"]}}), "A, B")
+        # 読めても回答が無い JSON は空にし、次の発言の控えに任せる。
+        self.assertEqual(baton.question_answer({"output": '{"note": "x"}'}), "")
+        # 出力が無ければ次の発言を使い、無ければ空。
+        self.assertEqual(baton.question_answer({}, "自由回答"), "自由回答")
+        self.assertEqual(baton.question_answer({}), "")
+        # 長い回答は1行に切り詰める。
+        self.assertTrue(baton.question_answer({"output": "x" * 500}).endswith("…"))
+        self.assertLessEqual(len(baton.question_answer({"output": "x" * 500})),
+                             baton.QUESTION_ANSWER_LIMIT)
+        # 途中の空白は詰めて1行にする。
+        self.assertEqual(baton.question_answer({"output": "A\nB  C"}), "A B C")
+
+    def test_render_conversation_answers_question(self):
+        # 会話の組み立てで、質問の直後（＝回答）の発言を控えにつける。
+        assistant = assistant_msg([question_part()])
+        user = {"type": "user", "id": "msg_u", "text": "A"}
+        result = baton._render_conversation([assistant, user])
+        questions = [m for m in result if m.get("role") == "question"]
+        self.assertEqual(len(questions), 1)
+        self.assertFalse(questions[0]["pending"])
+        self.assertEqual(questions[0]["answer"], "A")
+
+    def test_render_conversation_answered_without_user(self):
+        # 回答済みで直後の発言が無いときはツール出力から控える。
+        p = question_part(status="answered", executed=True)
+        p["state"]["output"] = "B"
+        result = baton._render_conversation([assistant_msg([p])])
+        questions = [m for m in result if m.get("role") == "question"]
+        self.assertEqual(questions[0]["answer"], "B")
+
     def test_list_messages_supersedes_old_question(self):
         assistant = assistant_msg([question_part()])
         user = {"type": "user", "id": "msg_u", "text": "別件を送る"}
