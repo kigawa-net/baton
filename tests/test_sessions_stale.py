@@ -52,6 +52,8 @@ class SessionsStaleTest(unittest.TestCase):
         self.assertEqual([s["id"] for s in out["data"]], ["ses_old1"])
         # 応答しないだけで停止中ではないので、offline マークは付けない
         self.assertNotIn("offline", out["data"][0])
+        # 古い一覧なことは stale 印で伝える（UI が「古い」と表示する）。
+        self.assertIs(out["data"][0]["stale"], True)
 
     def test_no_cache_still_raises(self):
         self.patch_down(target=False)
@@ -79,6 +81,21 @@ class SessionsStaleTest(unittest.TestCase):
             baton._merge_session_lists(
                 cfg(), "GET", "/api/session?limit=50&order=desc&cursor=" + cursor,
                 None, 20)
+
+
+class StaleListUiTest(unittest.TestCase):
+    """一覧行に「古い」印を出し、行を開いても事実が分かるようにする。"""
+
+    def setUp(self):
+        self.source = (ROOT / "baton").read_text(encoding="utf-8")
+
+    def test_simplify_session_exposes_stale(self):
+        self.assertIn('"stale": bool(session.get("stale"))', self.source)
+
+    def test_row_renders_stale_mark(self):
+        self.assertIn('if (session.stale) tail.push({stale: true});', self.source)
+        self.assertIn('staleEl.textContent = "古い";', self.source)
+        self.assertIn('staleEl.title = "応答しない接続先の、最後に取得した一覧です', self.source)
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.442"
+VERSION = "0.10.443"
 HOME = Path.home()
 
 
@@ -4473,9 +4473,10 @@ def _merge_session_lists(cfg, method, path, body, timeout):
                 # 停止中でなく一時的に応答しない backend（負荷で固まったサーバーなど）
                 # も、最後に取得した一覧を見せる。エラーで一覧ごと壊れるより
                 # 少し古い一覧の方がいい（上流停滞時に /sessions が 127〜158 秒後に
-                # 500 になった実測がある。2026-12-17）。
+                # 500 になった実測がある。2026-12-17）。古いことは stale 印で伝える。
                 for item in session_cache_sessions(name, sub):
                     cached = dict(item)
+                    cached["stale"] = True
                     cached["backend"] = name
                     session_backend_note(cached.get("id"), name)
                     merged.append(cached)
@@ -4946,6 +4947,23 @@ def opencode_stats():
         return STATS_CACHE["data"]
 
 
+def opencode_stats_view():
+    """表示用（stale-while-revalidate の結果を分かるようにする）。
+
+    戻り値は {"stats", "stale", "at"}。stale は古い値を先に返したときで、
+    クライアントはそれを受けて裏の取り直しが済むのを待って描き直す。
+    """
+    data = opencode_stats()
+    with STATS_COND:
+        current = STATS_CACHE["data"]
+        at = STATS_CACHE["at"]
+    if current is not None and current is not data:
+        # 呼んでいる間に取り直しが完了した。新しい方を返す。
+        data, at = current, at
+    stale = data is None or time.time() - at > STATS_TTL
+    return {"stats": data, "stale": stale, "at": int(at)}
+
+
 def opencode_usage_limits():
     """OpenCode の利用上限（実験API）。取れなければ None。"""
     try:
@@ -5281,6 +5299,63 @@ def cached_usage_limits():
         _limit_cache["at"] = time.time()
         _limit_cache["limits"] = limits
     return limits
+
+
+_LIMITS_REFRESHING = False
+_LIMITS_COND = threading.Condition()
+
+
+def _limits_refresh():
+    """取り直してキャッシュを更新する（失敗しても古い値は消さない）。"""
+    global _LIMITS_REFRESHING
+    try:
+        limits = opencode_usage_limits()
+    except Exception:  # noqa: BLE001 - バッジはおまけ。取れなくても会話は動く
+        limits = None
+    if limits is not None:
+        with LIMIT_LOCK:
+            _limit_cache["at"] = time.time()
+            _limit_cache["limits"] = limits
+        note_usage_limits(limits)
+    with _LIMITS_COND:
+        _LIMITS_REFRESHING = False
+        _LIMITS_COND.notify_all()
+
+
+def usage_limits_view():
+    """表示用（stale-while-revalidate）。戻り値は {"limits", "stale", "at"}。
+
+    60秒以内の値はそのまま返す。古ければ先に返して裏で取り直す
+    （/usage/limits は集計中だと20秒近く塞がるため、待たせない）。
+    初回だけ取得を待つ。
+    """
+    global _LIMITS_REFRESHING
+    now = time.time()
+    with LIMIT_LOCK:
+        cached = _limit_cache["limits"]
+        at = _limit_cache["at"]
+    if cached is not None and now - at <= LIMIT_STATE_TTL:
+        return {"limits": cached, "stale": False, "at": int(at)}
+    wait = False
+    with _LIMITS_COND:
+        if not _LIMITS_REFRESHING:
+            _LIMITS_REFRESHING = True
+            if cached is None:
+                # 初回だけ待ちに行く（空のバッジを先に見せないため）。
+                wait = True
+            else:
+                # 古い値を先に返し、裏で取り直す。
+                threading.Thread(target=_limits_refresh, daemon=True).start()
+    if wait:
+        _limits_refresh()
+        with LIMIT_LOCK:
+            return {"limits": _limit_cache["limits"], "stale": False,
+                    "at": int(_limit_cache["at"])}
+    with LIMIT_LOCK:
+        cached = _limit_cache["limits"]
+        at = _limit_cache["at"]
+    return {"limits": cached, "stale": cached is None or now - at > LIMIT_STATE_TTL,
+            "at": int(at)}
 
 
 def preferred_provider():
@@ -7166,7 +7241,8 @@ def message_cache_disk_put(session_id, messages, force=False):
                 return
             if now - (seen.get("at") or 0) < MESSAGE_DISK_INTERVAL:
                 pending = _MSG_DISK["pending"]
-                pending[session_id] = {"messages": messages, "sig": signature}
+                pending[session_id] = {"messages": messages, "sig": signature,
+                                       "at": now}
                 while len(pending) > MESSAGE_DISK_PENDING_MAX:
                     pending.pop(next(iter(pending)))
                 return
@@ -7213,11 +7289,37 @@ def _cache_db_prune(conn, now):
 
 
 def message_cache_disk_get(session_id):
-    """DB に残した会話（無ければ None）。"""
+    """DB に残した会話（無ければ None）。
+
+    60 秒の間引きで DB に書いていない保留分（pending）が新しければ、それを
+    先頭に足して返す。間引き中のやり取りが停止中の表示に反映されないのを防ぐ
+    （ baton は内容を知っているのに、表示だけが最大60秒古い状態にならないため）。
+    """
     db = mariadb()
-    if db is not None:
-        return db.messages_get(session_id)
-    return _sqlite_message_cache_get(session_id)
+    entry = db.messages_get(session_id) if db is not None else _sqlite_message_cache_get(session_id)
+    with _CACHE_LOCK:
+        pending = _MSG_DISK["pending"].get(session_id)
+        pending_messages = list(pending.get("messages") or []) if pending else []
+        pending_at = (pending.get("at") or 0) if pending else 0
+    if not pending_messages:
+        return entry
+    if entry is None:
+        return {"messages": [_trim_message_text(m) for m in pending_messages[:MESSAGE_DISK_MAX]],
+                "at": pending_at}
+    # 保留分は新しい順のまま。先頭に足し、DB 側にだけある古い分は後ろへ回す。
+    seen = set()
+    merged = []
+    for message in pending_messages + list(entry.get("messages") or []):
+        mid = message.get("id") if isinstance(message, dict) else None
+        if mid and mid in seen:
+            continue
+        if mid:
+            seen.add(mid)
+        merged.append(message)
+    # 保留分は DB に保存する前（未トリム）の生メッセージ。保存と同じ上限を掛ける。
+    merged = [_trim_message_text(m) for m in merged[:MESSAGE_DISK_MAX]]
+    return {"messages": merged,
+            "at": max(pending_at, entry.get("at") or 0)}
 
 
 def _sqlite_message_cache_get(session_id):
@@ -15917,6 +16019,7 @@ INDEX_HTML = r"""<!doctype html>
 .sessionrow.kb-active > .session { outline:2px solid var(--accent); outline-offset:-2px; }
   .session .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .schedbadge { font-size:10px; color:var(--accent); border:1px solid var(--line); border-radius:4px; padding:0 4px; margin-left:5px; }
+  .stalemark { font-size:10px; color:var(--muted); border:1px dashed var(--line); border-radius:4px; padding:0 4px; }
   .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .session .snippet { color:var(--fg); opacity:.75; }
   .session.archived { opacity:.55; }
@@ -18369,6 +18472,8 @@ function renderSessions() {
       }
       const tail = [];
       if (session.archived) tail.push("アーカイブ");
+      // 応答しない backend の保存した一覧（古いときは分かるようにする）。
+      if (session.stale) tail.push({stale: true});
       // 開いたまま送っていない下書きが残っている（入力欄の中身は見えないため）。
       if (!(state.current && state.current.id === session.id)
           && hasDraftText(loadDraftFor(session.id))) tail.push("下書き");
@@ -18388,6 +18493,14 @@ function renderSessions() {
           if (item.stallat) busyEl.dataset.stallat = String(item.stallat);
           busyEl.textContent = busytimeText(busyEl);
           meta.appendChild(busyEl);
+          continue;
+        }
+        if (item && typeof item === "object" && item.stale) {
+          const staleEl = document.createElement("span");
+          staleEl.className = "stalemark";
+          staleEl.textContent = "古い";
+          staleEl.title = "応答しない接続先の、最後に取得した一覧です（次回の更新で戻ります）";
+          meta.appendChild(staleEl);
           continue;
         }
         meta.appendChild(document.createTextNode(String(item)));
@@ -19155,12 +19268,15 @@ async function loadMessagesInner(opts) {
         renderMessages(tail.messages || []);
         // 停止中は保存した内容を出して終わり（続きは「起動して読み込む」で取り直す）。
         if (tail.offline) return;
+        noteModelInfoReachable(sid, Date.now());
       }
     } catch (error) { /* 全件取得で挽回する */ }
   }
   const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000" + wakeParam);
   if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
   showOfflineBar(data);
+  // 会話が取れた＝pod は生きている。失敗として覚えたモデル表示を取り直す。
+  if (!data.offline) noteModelInfoReachable(sid, Date.now());
   let wasRunning = state.messageRunning;
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
@@ -23259,13 +23375,17 @@ function renderUsageBadge(limits) {
     + (m.resetsAt ? " · リセット " + limitResetText(m.resetsAt) : "")).join("\n");
   badge.classList.toggle("limited", worst.limited || worst.percent >= 100);
 }
-async function loadUsageBadge() {
+async function loadUsageBadge(retry) {
+  const tries = retry || 0;
   try {
     const data = await api("/usage/limits");
     state.usageLimits = data.limits || null;
     renderUsageBadge(state.usageLimits);
+    // 古い値（stale）を先に受け取った。裏の取り直しを待って描き直す
+    // （放っておくと開いた瞬間の古い上限が画面に残る）。
+    if (data.stale && !tries) setTimeout(() => loadUsageBadge(1), 5000);
   } catch (error) {
-    renderUsageBadge(null);
+    if (!tries) renderUsageBadge(null);
   }
 }
 function renderOpenCodeStatsBox(box, stats, limits, sessions) {
@@ -23366,16 +23486,23 @@ function renderOpenCodeStatsBox(box, stats, limits, sessions) {
     box.appendChild(line);
   }
 }
-async function renderOpenCodeStats() {
+async function renderOpenCodeStats(retry, delayMs) {
   const box = $("cfg-ostats");
   if (!box) return;
-  box.textContent = "集計中…";
+  const tries = retry || 0;
+  if (!tries) box.textContent = "集計中…";
   try {
     // /usage/limits は OpenCode が集計中（stats の計算は10秒ほど）だと
     // 塞がれ、20秒近く待たされることがある。stats は先に描画し、
     // limits は届き次第で更新する（待たせない）。
     const statsData = await api("/stats").catch(() => ({}));
     renderOpenCodeStatsBox(box, statsData.stats || null, state.usageLimits || null, state.sessions);
+    if (tries) return;  // 取り直しでは stats だけ描き直す（limits は先に届いている）
+    // 古い統計（stale）を先に受け取った。裏の取り直しが済むのを待って描き直す
+    // （放っておくと開いた瞬間の古い数字が画面に残るため）。
+    if (statsData.stale) {
+      setTimeout(() => { renderOpenCodeStats(1, delayMs); }, delayMs || 4000);
+    }
     const limitsData = await api("/usage/limits").catch(() => ({}));
     const limits = limitsData.limits || null;
     if (!limits) return;
@@ -23383,7 +23510,7 @@ async function renderOpenCodeStats() {
     renderUsageBadge(limits);
     renderOpenCodeStatsBox(box, statsData.stats || null, limits, state.sessions);
   } catch (error) {
-    box.textContent = "取得できませんでした";
+    if (!tries) box.textContent = "取得できませんでした";
   }
 }
 // --- /OpenCode usage stats / limits ---
@@ -25935,32 +26062,68 @@ function fillModelSelect(select, models, cur) {
 }
 // --- model info cache (shared, testable) ---
 // select のたびに /model を取ると、pod 停止中のセッションで毎回503になる
-// （1時間で245回の実測）。セッション単位で覚え、成功は5分・失敗は1分で再試行。
-const MODEL_INFO_TTL_MS = 5 * 60 * 1000;
-const MODEL_INFO_FAIL_TTL_MS = 5 * 60 * 1000; // pod が上がるまで表示は古くても変わらない
+// （1時間で245回の実測）。セッション単位で覚える。成功は60秒までそのまま返し、
+// 超えたら古い値を先に返して裏で取り直す（表示を止めずに古さを最小化する）。
+// 失敗は5分再試行しない（pod が上がるまで値は変わらないので叩いても無駄）。
+const MODEL_INFO_TTL_MS = 60 * 1000;
+const MODEL_INFO_FAIL_TTL_MS = 5 * 60 * 1000;
+const MODEL_INFO_RECHECK_MS = 30 * 1000; // 復帰検知後の再試行までに待つ時間
 const modelInfoCache = {};
+const modelInfoInflight = {};
 function modelInfoEntry(cache, sessionId, nowMs) {
   const entry = cache[sessionId];
   if (!entry) return null;
   const ttl = entry.ok ? MODEL_INFO_TTL_MS : MODEL_INFO_FAIL_TTL_MS;
   return (nowMs - entry.at < ttl) ? entry : null;
 }
+function noteModelInfoReachable(sid, nowMs) {
+  // 会話が取れた＝接続先は生きている。失敗として覚えたモデル情報を捨て、
+  // 表示を取り直す（pod 復帰後も古いモデルが残るのを防ぐ）。
+  // 直後の失敗で毎回取りに行かないよう 30 秒は待つ。
+  const entry = modelInfoCache[sid];
+  if (!entry || entry.ok) return;
+  if (nowMs - entry.at < MODEL_INFO_RECHECK_MS) return;
+  delete modelInfoCache[sid];
+  if (state.current && state.current.id === sid) syncComposerModel();
+}
 // --- /model info cache ---
+async function refreshModelInfo(sid) {
+  // 同じセッションの取り直しは1つにまとめる（連続した select で重ねない）。
+  if (modelInfoInflight[sid]) {
+    const busy = modelInfoCache[sid];
+    return busy ? busy.model : null;
+  }
+  modelInfoInflight[sid] = true;
+  try {
+    const data = await api("/sessions/" + sid + "/model");
+    const model = data.model || null;
+    modelInfoCache[sid] = { ok: true, model, at: Date.now() };
+    // 取り直しが済んだら、開いているセッションの表示を更新する。
+    if (state.current && state.current.id === sid) syncComposerModel();
+    return model;
+  } catch (error) {
+    // 失敗（pod 停止中など）は TTL で覚え、毎回取りに行かない。
+    // 失敗しても最後に知っているモデルは消さない（表示が空になるのを防ぐ）。
+    const prev = modelInfoCache[sid];
+    const model = (prev && prev.model) || null;
+    modelInfoCache[sid] = { ok: false, model, at: Date.now() };
+    return model;
+  } finally {
+    delete modelInfoInflight[sid];
+  }
+}
 async function currentModel() {
   if (!state.current) return null;
   const sid = state.current.id;
   const fresh = modelInfoEntry(modelInfoCache, sid, Date.now());
   if (fresh) return fresh.model;
-  try {
-    const data = await api("/sessions/" + sid + "/model");
-    const model = data.model || null;
-    modelInfoCache[sid] = { ok: true, model, at: Date.now() };
-    return model;
-  } catch (error) {
-    // 失敗（pod 停止中など）は短い TTL で覚え、毎回取りに行かない。
-    modelInfoCache[sid] = { ok: false, model: (fresh && fresh.model) || null, at: Date.now() };
-    return (fresh && fresh.model) || null;
+  const stale = modelInfoCache[sid];
+  if (stale) {
+    // 古い値は先に返し、裏で取り直す（取り直し完了時に表示が更新される）。
+    refreshModelInfo(sid);
+    return stale.model;
   }
+  return refreshModelInfo(sid);
 }
 async function syncComposerModel() {
   const sel = $("model-sel");
@@ -26647,7 +26810,8 @@ $("text").addEventListener("keydown", (event) => {
     }
   } catch (error) {}
   setInterval(() => { if (!document.hidden) refreshRelativeTimes(); }, 60000);
-  setInterval(() => { if (!document.hidden) loadUsageBadge(); }, 300000);
+  // サーバー側が60秒キャッシュして裏で取り直すので、60秒間隔にしても上流は増えない。
+  setInterval(() => { if (!document.hidden) loadUsageBadge(); }, 60000);
   checkClientVersion();
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
   refreshSecretRequestBadge();
@@ -26966,9 +27130,9 @@ def _get_history(self, query):
 
 
 def _get_usage_limits(self, query):
-    limits = opencode_usage_limits()
-    note_usage_limits(limits)
-    self.send_payload(200, {"limits": limits})
+    view = usage_limits_view()
+    self.send_payload(200, {"limits": view["limits"], "stale": view["stale"],
+                            "at": view["at"]})
 
 
 def _get_messages(self, query):
@@ -27092,7 +27256,7 @@ GET_ROUTES = {
     "/history": _get_history,
     "/usage": lambda self, q: self.send_payload(200, {"usage": usage_stats()}),
     "/usage/limits": _get_usage_limits,
-    "/stats": lambda self, q: self.send_payload(200, {"stats": opencode_stats()}),
+    "/stats": lambda self, q: self.send_payload(200, opencode_stats_view()),
     "/messages": _get_messages,
     "/peek": lambda self, q: self.send_payload(200, session_peek((q.get("sessionID") or [""])[0])),
     "/attachment": _get_attachment,
@@ -28508,6 +28672,8 @@ class Handler(BaseHTTPRequestHandler):
             "stalled": session_is_stalled(session, running),
             # 停止中の pod のセッション（最後に取得した一覧から返している）。
             "offline": bool(session.get("offline")),
+            # 応答しない backend の最後に取得した一覧（停止中ではないので offline ではない）。
+            "stale": bool(session.get("stale")),
             "cost": session.get("cost") or 0,
             "tokens": session.get("tokens") or {},
             "model": session.get("model") or {},
