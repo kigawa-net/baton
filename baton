@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.436"
+VERSION = "0.10.437"
 HOME = Path.home()
 
 
@@ -4508,15 +4508,27 @@ def _merge_session_lists(cfg, method, path, body, timeout):
     return out
 
 
+_ACTIVE_LAST = {}  # backend -> (取得時刻, /active の data)。一時的な失敗の穴埋め用
+ACTIVE_CARRY_SECONDS = 600
+
+
 def _merge_active(cfg, timeout):
     merged, ok, last_error = {}, 0, None
     results = _fanout_get(cfg, [(n, "/api/session/active") for n in cfg["order"]], timeout)
+    now = time.time()
     for name in cfg["order"]:
         data, error = results[name]
         if error is not None:
             last_error = error
+            # 動いている pod が負荷で一時的に応答しないだけなら、直前の実行中集合を
+            # 引き継ぐ。空として扱うと、実行中のセッションが一斉に「終了」に見える。
+            # 停止中（replicas=0）の pod は本当に空なので引き継がない。
+            prev = _ACTIVE_LAST.get(name)
+            if prev and now - prev[0] <= ACTIVE_CARRY_SECONDS and not coldstart_asleep(name):
+                merged.update(prev[1])
             continue
         ok += 1
+        _ACTIVE_LAST[name] = (now, dict((data or {}).get("data") or {}))
         merged.update((data or {}).get("data") or {})
         for sid in ((data or {}).get("data") or {}):
             session_backend_note(sid, name)
