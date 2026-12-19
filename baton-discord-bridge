@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""baton-discord-bridge — Discord を baton の追加クライアントにする。
+
+- 1 Discord チャンネル = 1 baton セッション（接続表の正本は baton 側）
+- チャンネルの発言を baton の `/prompt` へ送る（発言元を metadata に残す）
+- baton の会話をポーリングして、新しい応答をチャンネルへ投稿する
+  （Discord から送った発言は metadata.origin で識別して再投稿しない）
+- スラッシュコマンド `/baton link|new|unlink|status` と、
+  プレーンテキストの `/baton ...` の両方で操作できる
+
+依存: 標準ライベルだけで動く（Discord 部分のみ discord.py を使う）。
+discord.py が無いときは起動時に方法を伝えて終了する。
+
+  uv venv ~/.local/share/baton/discord-bridge
+  uv pip install --python ~/.local/share/baton/discord-bridge/bin/python discord.py
+  ~/.local/share/baton/discord-bridge/bin/python baton-discord-bridge
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.1.0"
+HOME = Path.home()
+
+# Discord の 1 メッセージ上限。超過分は行単位で分割して送る。
+DISCORD_MESSAGE_LIMIT = 2000
+# 既読として覚えるキーの上限（チャンネルごと）。取りこぼし防止に取り合う。
+POSTED_KEEP = 500
+# 同期で取りにいく会話の件数（新しい方からこの件数）。
+SYNC_LIMIT = 100
+# 1 回の送信で渡す URL の上限（添付の転送）。
+MAX_URLS = 10
+
+
+def _xdg_base(env_name: str, home_rel: str) -> Path:
+    value = os.environ.get(env_name, "").strip()
+    return Path(value) if value else HOME / home_rel
+
+
+CONFIG_DIR = _xdg_base("XDG_CONFIG_HOME", ".config") / "baton"
+STATE_DIR = _xdg_base("XDG_STATE_HOME", ".local/state") / "baton"
+CONFIG_FILE = CONFIG_DIR / "discord-bridge.json"
+STATE_FILE = STATE_DIR / "discord-bridge-state.json"
+
+DEFAULT_CONFIG = {
+    "batonURL": "http://127.0.0.1:8788",
+    "batonToken": "",
+    "authEmail": "",
+    "authHeaders": {},
+    "token": "",
+    "pollSeconds": 3,
+    "commandPrefix": "/baton",
+}
+
+
+# ---------------------------------------------------------------------- 設定
+
+def load_config(path=None) -> dict:
+    """設定を読む。ファイルが無ければ既定値（バージョン確認だけでも動く）。"""
+    config = dict(DEFAULT_CONFIG)
+    target = Path(path) if path else CONFIG_FILE
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return config
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"discord-bridge: 設定を読めません ({target}): {error}")
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            config[key] = value
+    return config
+
+
+# ------------------------------------------------------------------ baton 側
+
+class BatonError(Exception):
+    """baton への要求が失敗した。status=0 は接続できない。"""
+
+    def __init__(self, message, status=0):
+        super().__init__(message)
+        self.status = status
+
+
+class BatonAPI:
+    """baton の HTTP API の最小クライアント（標準ライブラリだけ）。"""
+
+    def __init__(self, base, token="", timeout=30, headers=None):
+        self.base = str(base or "").rstrip("/")
+        self.token = str(token or "")
+        self.timeout = timeout
+        # baton が require_email（リバースプロキシ）で公開されているときは、
+        # 認証済みメールのヘッダーを付ける。token と require_email が両方
+        # 設定されている baton は両方を要求するため、併せて送る。
+        self.headers = {str(k): str(v) for k, v in dict(headers or {}).items()}
+
+    def request(self, method, path, body=None, timeout=None):
+        data = None
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self.token:
+            headers["X-Prompt-Token"] = self.token
+        headers.update(self.headers)
+        req = urllib.request.Request(self.base + path, data=data,
+                                     headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as res:
+                raw = res.read()
+        except urllib.error.HTTPError as error:
+            raw = error.read() if hasattr(error, "read") else b""
+            raise BatonError(_error_message(raw) or f"baton が {error.code} を返しました",
+                             error.code)
+        except (urllib.error.URLError, OSError) as error:
+            raise BatonError(f"baton に接続できません ({self.base}): {error}", 0)
+        try:
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except (UnicodeDecodeError, ValueError):
+            raise BatonError("baton の応答が JSON ではありません。", 0)
+
+    # --- 接続表（正本は baton）
+    def health(self):
+        return self.request("GET", "/health", timeout=10)
+
+    def bindings(self):
+        payload = self.request("GET", "/integrations/discord/bindings")
+        items = payload.get("bindings") if isinstance(payload, dict) else None
+        return items if isinstance(items, list) else []
+
+    def bind(self, channel_id, session_id, guild_id=None, created_by=None):
+        payload = self.request("POST", "/integrations/discord/bindings", {
+            "channelID": str(channel_id),
+            "sessionID": session_id,
+            "guildID": str(guild_id) if guild_id else None,
+            "createdBy": str(created_by) if created_by else None,
+        })
+        binding = payload.get("binding") if isinstance(payload, dict) else None
+        if not isinstance(binding, dict):
+            raise BatonError("接続の作成に失敗しました。", 0)
+        return binding
+
+    def unbind(self, binding_id):
+        return self.request("DELETE", f"/integrations/discord/bindings/{binding_id}")
+
+    # --- セッションと会話
+    def sessions(self, limit=50, search=""):
+        params = {"limit": str(max(1, min(int(limit), 50)))}
+        if search:
+            params["search"] = search
+        payload = self.request("GET", "/sessions?" + urllib.parse.urlencode(params))
+        items = payload.get("sessions") if isinstance(payload, dict) else None
+        return items if isinstance(items, list) else []
+
+    def create_session(self, title=None, directory=None):
+        body = {}
+        if title:
+            body["title"] = title
+        if directory:
+            body["directory"] = directory
+        payload = self.request("POST", "/sessions", body, timeout=120)
+        session = payload.get("session") if isinstance(payload, dict) else None
+        if not isinstance(session, dict) or not session.get("id"):
+            raise BatonError("セッションの作成に失敗しました。", 0)
+        return session
+
+    def messages(self, session_id, limit=SYNC_LIMIT):
+        """(ペイロード, 表示用の会話) を返す。tail=1 で最新 SYNC_LIMIT 件。"""
+        params = {"sessionID": session_id, "limit": str(limit), "tail": "1"}
+        payload = self.request("GET", "/messages?" + urllib.parse.urlencode(params))
+        payload = payload if isinstance(payload, dict) else {}
+        messages = payload.get("messages")
+        return payload, (messages if isinstance(messages, list) else [])
+
+    def prompt(self, body):
+        return self.request("POST", "/prompt", body, timeout=120)
+
+
+def _error_message(raw) -> str:
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001 - 応答の形は問わない
+        return str(raw[:200], "utf-8", "replace") if raw else ""
+    if isinstance(payload, dict) and payload.get("error"):
+        return str(payload["error"])[:300]
+    return ""
+
+
+# ------------------------------------------------------------ 同期カーソル側
+
+class BridgeState:
+    """チャンネルごとに「Discord へ投げた会話のキー」を覚える。
+
+    baton 側の接続表（DiscordBinding）と違い、これは橋渡しの実装詳細
+    （重複投稿の防止）。消しても接続は失われない（初回同期を既読扱いにする）。
+    """
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else STATE_FILE
+        self.data = {"channels": {}}
+        try:
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            return
+        if isinstance(loaded, dict) and isinstance(loaded.get("channels"), dict):
+            self.data = loaded
+
+    def entry(self, channel_id) -> dict:
+        key = str(channel_id)
+        entry = self.data["channels"].get(key)
+        if not isinstance(entry, dict):
+            entry = {"sessionID": None, "posted": []}
+            self.data["channels"][key] = entry
+        if entry.get("sessionID") is not None:
+            entry["sessionID"] = str(entry["sessionID"])
+        if not isinstance(entry.get("posted"), list):
+            entry["posted"] = []
+        return entry
+
+    def begin(self, channel_id, session_id):
+        """(既読キーの集合, 新規扱いか) を返す。
+
+        接続先が変わる・状態が失われたときは新規扱いにし、呼び出し側が
+        「接続前の履歴は流さない」処理（既読化）を行う。接続直後で会話が
+        0 件でも新規扱いにならないよう、記録の有無で判定する。
+        """
+        key = str(channel_id)
+        if key not in self.data["channels"]:
+            return set(), True
+        entry = self.entry(channel_id)
+        if entry.get("sessionID") != str(session_id):
+            return set(), True
+        return set(str(k) for k in entry["posted"]), False
+
+    def reset(self, channel_id, session_id):
+        entry = self.entry(channel_id)
+        entry["sessionID"] = str(session_id)
+        entry["posted"] = []
+        self.save()
+
+    def commit(self, channel_id, session_id, keys):
+        entry = self.entry(channel_id)
+        if entry.get("sessionID") != str(session_id):
+            entry["sessionID"] = str(session_id)
+            entry["posted"] = []
+        merged = list(entry["posted"]) + [str(k) for k in keys]
+        entry["posted"] = merged[-POSTED_KEEP:]
+        self.save()
+
+    def forget(self, channel_id):
+        self.data["channels"].pop(str(channel_id), None)
+        self.save()
+
+    def hint_once(self, channel_id) -> bool:
+        """未接続の注意書きをそのチャンネルで1回だけ出すための記録。"""
+        entry = self.entry(channel_id)
+        if entry.get("hinted"):
+            return False
+        entry["hinted"] = True
+        self.save()
+        return True
+
+    def save(self):
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps(self.data, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+            os.replace(temporary, self.path)
+        except OSError as error:
+            print(f"discord-bridge: 状態を書けません: {error}", file=sys.stderr)
+
+
+# ------------------------------------------------------------ 同期の中身（純粋）
+
+def message_key(message) -> str | None:
+    """会話1件の識別子。質問は1つのツール呼び出しに複数の項目が付くため
+    index を添える（無いと2問目以降が飛ぶ）。"""
+    mid = message.get("id")
+    if not mid:
+        return None
+    if message.get("role") == "question":
+        return f"{mid}#{message.get('index', 0)}"
+    return str(mid)
+
+
+def render_message(message) -> str | None:
+    """会話1件を Discord へ投稿する本文にする。投稿不要なら None。"""
+    role = message.get("role")
+    if role == "user":
+        # Discord から送った発言は baton が origin を付けている。そのまま
+        # 返すと自分の発言が二重に見えるので黙らせる（同期の重複防止）。
+        if message.get("origin") == "discord":
+            return None
+        text = str(message.get("text") or "").strip()
+        return text or None
+    if role == "assistant":
+        text = str(message.get("text") or "").strip()
+        return text or None
+    if role == "error":
+        text = str(message.get("text") or message.get("detail") or "").strip()
+        return ("⚠️ " + text) if text else None
+    if role == "question":
+        lines = []
+        header = str(message.get("header") or "").strip()
+        if header:
+            lines.append(f"**{header}**")
+        question = str(message.get("text") or "").strip()
+        if question:
+            lines.append(question)
+        if message.get("pending"):
+            for option in message.get("options") or []:
+                label = str((option or {}).get("label") or "").strip()
+                if label:
+                    lines.append(f"- {label}")
+            lines.append("（このチャンネルに選択肢の文面を送ると回答になります）")
+        elif message.get("answer"):
+            lines.append(f"回答: {message['answer']}")
+        return "\n".join(lines) or None
+    return None
+
+
+def split_discord(text, limit=DISCORD_MESSAGE_LIMIT) -> list:
+    """Discord の文字数上限に収まるように分割する（空は返さない）。"""
+    text = str(text or "")
+    if not text.strip():
+        return []
+    if len(text) <= limit:
+        return [text]
+    chunks = []
+    current = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = line if not current else current + "\n" + line
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = line
+    if current:
+        chunks.append(current)
+    return [chunk for chunk in chunks if chunk.strip()]
+
+
+# ------------------------------------------------------- 動作（Discord 非依存）
+
+class BridgeCore:
+    """Discord を介さずに完結する部分。テストはここで行う。"""
+
+    def __init__(self, baton, state=None, log=None):
+        self.baton = baton
+        self.state = state if state is not None else BridgeState()
+        self.log = log or (lambda text: print(text, file=sys.stderr))
+
+    # --- 接続管理
+    def binding(self, channel_id):
+        for item in self.baton.bindings():
+            if str(item.get("channelID")) == str(channel_id):
+                return item
+        return None
+
+    def bindings(self):
+        return self.baton.bindings()
+
+    def link(self, channel_id, session_id, guild_id=None, created_by=None):
+        """接続を作る。接続前の履歴は Discord に流さないため既読にする。
+
+        セッションの存在確認もここで行う（駄目なら接続を作らない）。
+        """
+        try:
+            _payload, messages = self.baton.messages(session_id)
+        except BatonError as error:
+            raise BatonError(f"セッションを確認できません: {error}", error.status)
+        binding = self.baton.bind(channel_id, session_id,
+                                  guild_id=guild_id, created_by=created_by)
+        self.state.reset(channel_id, session_id)
+        self.state.commit(channel_id, session_id,
+                          [key for key in map(message_key, messages) if key])
+        return binding, len(messages)
+
+    def unlink(self, channel_id):
+        binding = self.binding(channel_id)
+        if binding is None:
+            return None
+        self.baton.unbind(binding["id"])
+        self.state.forget(channel_id)
+        return binding
+
+    # --- Discord → baton
+    def should_hint(self, channel_id) -> bool:
+        """未接続チャンネルへの注意書きを、そのチャンネルで1回だけ返す。"""
+        return self.state.hint_once(channel_id)
+
+    def send_from_discord(self, channel_id, text, message_id,
+                          author_name=None, author_id=None, urls=None):
+        binding = self.binding(channel_id)
+        if binding is None:
+            return None
+        metadata = {"origin": "discord", "channelID": str(channel_id)}
+        if author_name:
+            metadata["originName"] = str(author_name)[:80]
+        if author_id:
+            metadata["userID"] = str(author_id)
+        body = {
+            "sessionID": binding["sessionID"],
+            "text": str(text or ""),
+            "pendingId": f"dsc_{message_id}",
+            "metadata": metadata,
+        }
+        item_urls = [str(u) for u in (urls or []) if u][:MAX_URLS]
+        if item_urls:
+            body["urls"] = item_urls
+        return self.baton.prompt(body)
+
+    # --- baton → Discord
+    def sync(self, binding):
+        """新しい会話を取りに行く。戻り値は SyncBatch（投稿はまだしない）。"""
+        channel_id = str(binding.get("channelID"))
+        session_id = str(binding.get("sessionID"))
+        _payload, messages = self.baton.messages(session_id)
+        posted, fresh = self.state.begin(channel_id, session_id)
+        keys = [key for key in map(message_key, messages) if key]
+        if fresh:
+            # 接続直後（または状態が失われたとき）。接続前の履歴は流さない。
+            self.state.commit(channel_id, session_id, keys)
+            return SyncBatch([], keys)
+        posts = []
+        for message, key in zip(messages, [message_key(m) for m in messages]):
+            if key is None or key in posted:
+                continue
+            text = render_message(message)
+            if text:
+                posts.append((key, text))
+        return SyncBatch(posts, keys)
+
+    def commit(self, binding, batch, sent):
+        """先頭から sent 件の投稿が成功したとして既読にする。
+
+        投稿不要だったキー（origin=discord の発言など）も必ず既読に入れる。
+        """
+        channel_id = str(binding.get("channelID"))
+        session_id = str(binding.get("sessionID"))
+        post_keys = [key for key, _text in batch.posts]
+        done = set(post_keys[:max(0, int(sent))])
+        posted_set = set(post_keys)
+        keys = [key for key in batch.keys
+                if key in done or key not in posted_set]
+        self.state.commit(channel_id, session_id, keys)
+
+
+class SyncBatch:
+    """1 回の同期の結果。posts は (キー, 本文)、keys は取りにいった全キー。"""
+
+    def __init__(self, posts, keys):
+        self.posts = posts
+        self.keys = keys
+
+
+# ------------------------------------------------------ コマンド（Discord 非依存）
+
+def command_help(prefix="/baton"):
+    return "\n".join([
+        f"`{prefix} link <セッションID>` — 既存セッションと接続（ID 省略で最近の一覧）",
+        f"`{prefix} new [タイトル]` — 新しいセッションを作って接続",
+        f"`{prefix} unlink` — 接続を解除（セッションは消しません）",
+        f"`{prefix} status` — 接続先と実行状態を表示",
+        "スラッシュコマンドの `/baton ...` でも同じ操作ができます。",
+    ])
+
+
+def command_link(core, channel_id, session_id=None, guild_id=None, created_by=None,
+                 prefix="/baton"):
+    session_id = str(session_id or "").strip()
+    if not session_id:
+        try:
+            sessions = core.baton.sessions(limit=10)
+        except BatonError as error:
+            return f"セッション一覧を取得できません: {error}"
+        if not sessions:
+            return f"セッションがありません。`{prefix} new` で作成してください。"
+        lines = ["接続するセッション ID を指定してください。最近のセッション:"]
+        for session in sessions:
+            title = str(session.get("title") or "(無題)")
+            lines.append(f"- `{session.get('id')}` {title}")
+        return "\n".join(lines)
+    try:
+        binding, history = core.link(channel_id, session_id,
+                                     guild_id=guild_id, created_by=created_by)
+    except BatonError as error:
+        return f"接続できません: {error}"
+    return (f"接続しました: `{binding['sessionID']}`"
+            f"（接続前の会話 {history} 件は Discord に流しません）")
+
+
+def command_new(core, channel_id, title=None, guild_id=None, created_by=None):
+    title = str(title or "").strip() or None
+    try:
+        session = core.baton.create_session(title=title)
+        binding, _history = core.link(channel_id, session["id"],
+                                      guild_id=guild_id, created_by=created_by)
+    except BatonError as error:
+        return f"作成できません: {error}"
+    return f"新しいセッションを作成して接続しました: `{binding['sessionID']}`" + (
+        f"（{title}）" if title else "")
+
+
+def command_unlink(core, channel_id):
+    try:
+        binding = core.unlink(channel_id)
+    except BatonError as error:
+        return f"接続を解除できません: {error}"
+    if binding is None:
+        return "このチャンネルは未接続です。"
+    return (f"接続を解除しました: `{binding.get('sessionID')}`"
+            "（セッションと会話は残しています）")
+
+
+def command_status(core, channel_id):
+    binding = core.binding(channel_id)
+    if binding is None:
+        return "このチャンネルは未接続です。"
+    session_id = str(binding.get("sessionID"))
+    try:
+        sessions = core.baton.sessions(limit=50)
+    except BatonError as error:
+        return f"接続先: `{session_id}`（一覧を取得できません: {error}）"
+    session = next((s for s in sessions if str(s.get("id")) == session_id), None)
+    if session is None:
+        return (f"接続先: `{session_id}`"
+                "（一覧に見当たりません。アーカイブ済みか、50 件より古い可能性）")
+    if session.get("active"):
+        state = "実行中"
+    elif session.get("offline"):
+        state = "停止中（pod は止まっています）"
+    else:
+        state = "待機中"
+    lines = [
+        f"接続先: `{session_id}`",
+        f"タイトル: {str(session.get('title') or '(無題)')}",
+        f"状態: {state}",
+    ]
+    model = session.get("model") or {}
+    if isinstance(model, dict) and model.get("id"):
+        provider = str(model.get("providerID") or "")
+        lines.append(f"モデル: {provider + '/' if provider else ''}{model.get('id')}")
+    if session.get("stalled"):
+        lines.append("注意: 長時間進捗がありません（固まった可能性）")
+    return "\n".join(lines)
+
+
+def parse_command(content, prefix="/baton"):
+    """/baton で始まる発言を (名前, 引数) にする。対象外なら None。"""
+    content = str(content or "").strip()
+    if content.startswith(prefix + " ") or content == prefix:
+        rest = content[len(prefix):].strip()
+        if not rest:
+            return "help", ""
+        parts = rest.split(None, 1)
+        name = parts[0].lower()
+        argument = parts[1].strip() if len(parts) > 1 else ""
+        if name in ("link", "new", "unlink", "status", "help", "open"):
+            return name, argument
+        return "unknown", parts[0]
+    return None
+
+
+def run_command(core, name, argument, channel_id, guild_id=None, created_by=None,
+                channel_name=None, prefix="/baton"):
+    """コマンドを実行して表示用のテキストを返す（Discord 非依存）。"""
+    if name == "help":
+        return command_help(prefix)
+    if name == "link":
+        return command_link(core, channel_id, argument, guild_id=guild_id,
+                            created_by=created_by, prefix=prefix)
+    if name == "new":
+        return command_new(core, channel_id, argument or channel_name,
+                           guild_id=guild_id, created_by=created_by)
+    if name == "unlink":
+        return command_unlink(core, channel_id)
+    if name == "status":
+        return command_status(core, channel_id)
+    if name == "open":
+        return "Web UI での表示はまだ対応していません（`/baton status` を使ってください）。"
+    if name == "unknown":
+        return f"未知のコマンドです: {argument}\n{command_help(prefix)}"
+    return command_help(prefix)
+
+
+# ----------------------------------------------------------- Discord 側の実装
+
+def run_bot(core, config, log=print):
+    """discord.py でボットを起動する。この中だけが discord.py に依存する。"""
+    try:
+        import discord
+        from discord import app_commands
+    except ImportError:
+        raise SystemExit(
+            "discord-bridge: discord.py がありません。次のように入れてください:\n"
+            "  uv venv ~/.local/share/baton/discord-bridge\n"
+            "  uv pip install --python "
+            "~/.local/share/baton/discord-bridge/bin/python discord.py\n"
+            "  ~/.local/share/baton/discord-bridge/bin/python baton-discord-bridge")
+
+    token = str(config.get("token") or "")
+    if not token:
+        raise SystemExit(
+            "discord-bridge: Discord の bot トークンが設定されていません。"
+            f"{CONFIG_FILE} の token を設定してください。")
+    prefix = str(config.get("commandPrefix") or "/baton")
+    interval = max(1.0, float(config.get("pollSeconds") or 3))
+    guild_ids = [int(g) for g in (config.get("commandGuildIDs") or [])
+                 if str(g).isdigit()]
+
+    intents = discord.Intents.default()
+    intents.message_content = True  # プレーンコマンドとプロンプトの読み取り用
+    intents.guilds = True
+
+    class BridgeClient(discord.Client):
+        poll_started = False
+
+        async def setup_hook(self):
+            # ギルド指定があればそのサーバーに即時反映、無ければグローバル同期
+            # （グローバルは反映に最長1時間かかる）。
+            if guild_ids:
+                for gid in guild_ids:
+                    tree.copy_global_to(guild=discord.Object(id=gid))
+                    await tree.sync(guild=discord.Object(id=gid))
+            else:
+                await tree.sync()
+
+        async def on_ready(self):
+            log(f"discord-bridge: {self.user} として接続しました")
+            if not BridgeClient.poll_started:
+                BridgeClient.poll_started = True
+                self.loop.create_task(poll_loop(self))
+
+    client = BridgeClient(intents=intents)
+    # コマンドツリーは明示的に作る（discord.Client は tree を持たない）。
+    tree = app_commands.CommandTree(client)
+
+    # ---- コマンドの実行（blocking の baton 呼び出しはスレッドへ逃がす）
+    async def send_chunks(channel, text):
+        for chunk in _chunk(text):
+            await channel.send(chunk)
+
+    async def run_text(message, name, argument):
+        try:
+            text = await asyncio.to_thread(
+                run_command, core, name, argument, message.channel.id,
+                getattr(message.guild, "id", None), str(message.author),
+                getattr(message.channel, "name", None), prefix)
+        except BatonError as error:
+            text = f"⚠️ baton と通信できません: {error}"
+        await send_chunks(message.channel, text)
+
+    @client.event
+    async def on_message(message):
+        if message.author.bot:
+            return
+        parsed = parse_command(message.content or "", prefix)
+        if parsed is not None:
+            await run_text(message, parsed[0], parsed[1])
+            return
+        channel_id = message.channel.id
+        binding = await asyncio.to_thread(core.binding, channel_id)
+        if binding is None:
+            # 未接続の注意はチャンネルごとに1回だけ（毎返信だと邪魔になる）
+            if await asyncio.to_thread(core.should_hint, channel_id):
+                await message.channel.send(
+                    f"このチャンネルは未接続です。`{prefix} link <セッションID>` で接続するか、"
+                    f"`{prefix} new` でセッションを作成してください。")
+            return
+        text = str(message.content or "").strip()
+        urls = [att.url for att in getattr(message, "attachments", []) or []]
+        if not text and not urls:
+            return
+        try:
+            await asyncio.to_thread(
+                core.send_from_discord, channel_id, text, message.id,
+                message.author.display_name, message.author.id, urls)
+        except BatonError as error:
+            await message.channel.send(f"⚠️ 送信できませんでした: {error}")
+
+    # ---- スラッシュコマンド /baton ...
+    baton_group = app_commands.Group(
+        name="baton", description="Baton のセッション操作")
+
+    async def slash(interaction, name, argument):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            text = await asyncio.to_thread(
+                run_command, core, name, argument, interaction.channel_id,
+                getattr(interaction.guild, "id", None),
+                str(interaction.user),
+                getattr(interaction.channel, "name", None), prefix)
+        except BatonError as error:
+            text = f"⚠️ baton と通信できません: {error}"
+        for chunk in _chunk(text):
+            await interaction.followup.send(chunk, ephemeral=True)
+
+    @baton_group.command(name="link", description="このチャンネルを baton セッションに接続")
+    @app_commands.describe(session="接続するセッション ID（省略時は最近のセッションを表示）")
+    async def slash_link(interaction, session: str = None):
+        await slash(interaction, "link", session or "")
+
+    @baton_group.command(name="new", description="新しい baton セッションを作って接続")
+    @app_commands.describe(title="セッションのタイトル（省略時はチャンネル名）")
+    async def slash_new(interaction, title: str = None):
+        await slash(interaction, "new", title or "")
+
+    @baton_group.command(name="unlink", description="このチャンネルの接続を解除する")
+    async def slash_unlink(interaction):
+        await slash(interaction, "unlink", "")
+
+    @baton_group.command(name="status", description="接続先と実行状態を表示する")
+    async def slash_status(interaction):
+        await slash(interaction, "status", "")
+
+    tree.add_command(baton_group)
+
+    # ---- 会話のポーリング（baton → Discord）
+    async def sync_binding(bot, binding):
+        batch = await asyncio.to_thread(core.sync, binding)
+        if not batch.posts:
+            return
+        channel_id = int(binding.get("channelID") or 0)
+        channel = bot.get_channel(channel_id)
+        if channel is None:
+            channel = await bot.fetch_channel(channel_id)
+        sent = 0
+        for _key, text in batch.posts:
+            ok = True
+            for chunk in _chunk(text):
+                try:
+                    await channel.send(chunk)
+                except discord.DiscordException as error:
+                    log(f"discord-bridge: 投稿に失敗: {error}")
+                    ok = False
+                    break
+            if not ok:
+                break
+            sent += 1
+        # 投稿できた分だけ既読にする（失敗分は次回の同期で出し直す）
+        await asyncio.to_thread(core.commit, binding, batch, sent)
+
+    async def poll_loop(bot):
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                bindings = await asyncio.to_thread(core.baton.bindings)
+            except Exception as error:  # noqa: BLE001 - ポーリングは落とさない
+                log(f"discord-bridge: 接続表の取得に失敗: {error}")
+                continue
+            for binding in bindings:
+                try:
+                    await sync_binding(bot, binding)
+                except Exception as error:  # noqa: BLE001 - 1件の失敗で止める
+                    log(f"discord-bridge: 同期に失敗 "
+                        f"({binding.get('channelID')}): {error}")
+
+    client.run(token, log_handler=None)
+
+
+def _chunk(text):
+    chunks = split_discord(text)
+    return chunks or [""]
+
+
+# ---------------------------------------------------------------------- main
+
+def verify(core, log=print) -> int:
+    """Discord を使わずに baton 側だけ確かめる（--verify）。"""
+    try:
+        health = core.baton.health()
+    except BatonError as error:
+        log(f"discord-bridge: {error}")
+        return 1
+    log(f"baton: {core.baton.base} "
+        f"(version {health.get('version', '?')}, directory {health.get('directory', '?')})")
+    try:
+        bindings = core.baton.bindings()
+    except BatonError as error:
+        log(f"discord-bridge: 接続表を読めません: {error}")
+        return 1
+    if not bindings:
+        log("接続: なし")
+    for binding in bindings:
+        log(f"接続: channel {binding.get('channelID')} -> "
+            f"{binding.get('sessionID')} (guild {binding.get('guildID') or '-'})")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="baton-discord-bridge",
+        description="Discord を baton のクライアントにする橋渡し")
+    parser.add_argument("--config", help=f"設定ファイル（既定 {CONFIG_FILE}）")
+    parser.add_argument("--verify", action="store_true",
+                        help="Discord に繋がずに baton 側の接続だけ確認する")
+    parser.add_argument("--version", action="version", version=VERSION)
+    args = parser.parse_args(argv)
+
+    config = load_config(args.config)
+    state_path = config.get("stateFile")
+    state = BridgeState(Path(state_path) if state_path else None)
+    auth_headers = dict(config.get("authHeaders") or {}) \
+        if isinstance(config.get("authHeaders"), dict) else {}
+    auth_email = str(config.get("authEmail") or "").strip()
+    if auth_email:
+        # oauth2-proxy 配下の baton（require_email）に対する認証。
+        auth_headers.setdefault("X-Auth-Request-Email", auth_email)
+        auth_headers.setdefault("X-Forwarded-Email", auth_email)
+    baton = BatonAPI(config.get("batonURL"), config.get("batonToken"),
+                     headers=auth_headers)
+    core = BridgeCore(baton, state)
+
+    if args.verify:
+        return verify(core)
+    run_bot(core, config)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

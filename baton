@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.444"
+VERSION = "0.10.445"
 HOME = Path.home()
 
 
@@ -1369,6 +1369,7 @@ _OWN_FILES = {
     "usage": "usage.json",
     "routing": "routing.json",
     "uistate": "ui-state.json",
+    "discord": "discord-bindings.json",
 }
 _LEADER = {"db": False, "since": 0.0}
 
@@ -27497,8 +27498,79 @@ def _get_secret_requests(self, query):
         (query.get("backend") or [""])[0] or None))
 
 
+# ------------------------------------------- Discord 連携（チャンネル接続の記録）
+# Discord のチャンネルと baton セッションの対応表。正本は baton で、橋渡し側
+# （baton-discord-bridge）がここで読み書きする。1 チャンネル 1 セッションとし、
+# チャンネル ID・セッション ID はどちらも一意にする。
+DISCORD_BINDING_FILE = STATE_DIR / "discord-bindings.json"
+DISCORD_BINDING_ID_RE = re.compile(r"^dcb_[0-9a-f]{16}$")
+DISCORD_CHANNEL_RE = re.compile(r"^\d{5,25}$")
+
+
+def discord_bindings_load():
+    value = own_read("discord", DISCORD_BINDING_FILE, list)
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def discord_bindings_save(items):
+    own_write("discord", DISCORD_BINDING_FILE, list(items))
+
+
+def discord_binding_view(item):
+    return {
+        "id": item.get("id"),
+        "channelID": item.get("channelID"),
+        "guildID": item.get("guildID"),
+        "sessionID": item.get("sessionID"),
+        "created": item.get("created"),
+        "createdBy": item.get("createdBy"),
+    }
+
+
+def discord_binding_create(body):
+    body = body or {}
+    channel_id = str(body.get("channelID") or "").strip()
+    session_id = str(body.get("sessionID") or "").strip()
+    if not DISCORD_CHANNEL_RE.match(channel_id):
+        raise RelayError("channelID の形式が不正です。", 400)
+    if not SESSION_RE.match(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    items = discord_bindings_load()
+    if any(item.get("channelID") == channel_id for item in items):
+        raise RelayError("このチャンネルは既に接続されています。", 409)
+    if any(item.get("sessionID") == session_id for item in items):
+        raise RelayError("このセッションは既に別のチャンネルと接続されています。", 409)
+    item = {
+        "id": "dcb_" + secrets.token_hex(8),
+        "channelID": channel_id,
+        "guildID": str(body.get("guildID") or "").strip() or None,
+        "sessionID": session_id,
+        "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "createdBy": str(body.get("createdBy") or "").strip() or None,
+    }
+    items.append(item)
+    discord_bindings_save(items)
+    return discord_binding_view(item)
+
+
+def discord_binding_delete(binding_id):
+    if not isinstance(binding_id, str) or not DISCORD_BINDING_ID_RE.match(binding_id):
+        raise RelayError("binding id の形式が不正です。", 400)
+    items = discord_bindings_load()
+    target = next((item for item in items if item.get("id") == binding_id), None)
+    if target is None:
+        raise RelayError("接続が見つかりません。", 404)
+    discord_bindings_save([item for item in items if item.get("id") != binding_id])
+    return {"ok": True, "binding": discord_binding_view(target)}
+
+
 GET_ROUTES = {
     "/shortcuts": lambda self, q: self.send_payload(200, {"shortcuts": load_shortcuts()}),
+    "/integrations/discord/bindings": lambda self, q: self.send_payload(
+        200, {"bindings": [discord_binding_view(item)
+                           for item in discord_bindings_load()]}),
     "/send-queue": lambda self, q: self.send_payload(200, list_send_queue()),
     "/sessions": lambda self, q: self.send_payload(200, self.list_sessions(q)),
     "/models": _get_models,
@@ -27644,6 +27716,8 @@ def _post_restart(self, body):
 
 POST_ROUTES = {
     "/prompt": lambda self, body: self.send_payload(200, self.prompt(body, queue_on_unavailable=True)),
+    "/integrations/discord/bindings": lambda self, body: self.send_payload(
+        200, {"binding": discord_binding_create(body)}),
     "/send-queue/cancel": lambda self, body: self.send_payload(200, cancel_send_queue(body.get("id"))),
     "/question/answer": lambda self, body: self.send_payload(200, self.answer_question_route(body or {})),
     "/sessions": lambda self, body: self.send_payload(200, self.create_session_route(body)),
@@ -27833,7 +27907,7 @@ def _render_conversation(messages):
             auto = None
             if isinstance(meta, dict) and isinstance(meta.get("autoResend"), dict):
                 auto = meta["autoResend"]
-            result.append({
+            entry = {
                 "role": "user",
                 "id": message.get("id"),
                 "text": text,
@@ -27841,7 +27915,16 @@ def _render_conversation(messages):
                 "files": len(files),
                 "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
                 "autoResend": auto,
-            })
+            }
+            # 発言元（Discord 連携など）。橋渡し側はこれで「Discord から送った
+            # 発言」を識別でき、Discord へ再投稿しない（同期の重複防止）。
+            origin = meta.get("origin") if isinstance(meta, dict) else None
+            if isinstance(origin, str) and origin:
+                entry["origin"] = origin
+                origin_name = meta.get("originName")
+                if isinstance(origin_name, str) and origin_name:
+                    entry["originName"] = origin_name[:80]
+            result.append(entry)
         elif kind == "assistant":
             text = "\n".join(
                 part.get("text") or ""
@@ -28791,6 +28874,10 @@ class Handler(BaseHTTPRequestHandler):
     def delete_param_route(self, path, query):
         # DELETE の /a/<id> 形式。処理したら True。
         parts = path.strip("/").split("/")
+        if (len(parts) == 4 and parts[0] == "integrations"
+                and parts[1] == "discord" and parts[2] == "bindings"):
+            self.send_payload(200, discord_binding_delete(parts[3]))
+            return True
         if len(parts) == 2 and parts[0] == "accounts":
             self.send_payload(200, delete_account(parts[1]))
             return True
