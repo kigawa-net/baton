@@ -1,0 +1,12 @@
+[Unit]
+Description=Baton Discord Bridge
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/baton/discord-bridge/bin/python %h/.local/bin/baton-discord-bridge
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

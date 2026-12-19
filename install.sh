@@ -17,6 +17,21 @@ cp -r "$repo/pymysql" "$bin_dir/pymysql"
 
 install -m 0644 "$repo/systemd/baton.service" "$unit_dir/baton.service"
 
+# Discord 橋渡し（任意）。本体と単位ファイルを置き、discord.py の venv は
+# uv があれば作る（無ければ README「Discord 連携」の手順に従う）。
+install -m 0755 "$repo/baton-discord-bridge" "$bin_dir/baton-discord-bridge"
+install -m 0644 "$repo/systemd/baton-discord-bridge.service" \
+  "$unit_dir/baton-discord-bridge.service"
+if [ ! -f "$config_dir/discord-bridge.json" ]; then
+  cp "$repo/examples/discord-bridge.json" "$config_dir/discord-bridge.json"
+fi
+bridge_venv="${XDG_DATA_HOME:-$HOME/.local/share}/baton/discord-bridge"
+if [ ! -x "$bridge_venv/bin/python" ] && command -v uv >/dev/null 2>&1; then
+  uv venv "$bridge_venv" >/dev/null &&
+    uv pip install --python "$bridge_venv/bin/python" discord.py >/dev/null ||
+    echo "discord.py の導入に失敗しました（README「Discord 連携」の手順で入れてください）"
+fi
+
 # 稼働確認（/health と版の比較）。リポジトリの位置を焼き込んで置く。
 sed "s#@REPO@#$repo#g" "$repo/systemd/baton-health.service" \
   > "$unit_dir/baton-health.service"
@@ -68,10 +83,13 @@ cat <<EOF
 installed:
   $bin_dir/baton
   $bin_dir/pymysql/
+  $bin_dir/baton-discord-bridge
   $config_dir/baton.json
   $config_dir/shortcuts.json
+  $config_dir/discord-bridge.json
   $unit_dir/baton.service
   $unit_dir/baton.socket
+  $unit_dir/baton-discord-bridge.service
   $unit_dir/baton-health.service
   $unit_dir/baton-health.timer
 
