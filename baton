@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.449"
+VERSION = "0.10.450"
 HOME = Path.home()
 
 
@@ -27084,8 +27084,10 @@ function uiStateQueuePut(key, value) {
   if (!uiStateSyncable(key)) return;
   if (!uiStateQueue) uiStateQueue = {};
   uiStateQueue[key] = value;
-  if (uiStateTimer) return;
-  uiStateTimer = setTimeout(() => { uiStateTimer = null; uiStateFlush(); }, 300);
+  // 打ち間を空けて送る（打鍵の最中は送らず、止まってから1回に束ねる。
+  // その場で毎回送ると、下書き入力の最中に全文書を毎秒何度も書き直す）。
+  if (uiStateTimer) clearTimeout(uiStateTimer);
+  uiStateTimer = setTimeout(() => { uiStateTimer = null; uiStateFlush(); }, 500);
 }
 
 async function uiStateFlush() {

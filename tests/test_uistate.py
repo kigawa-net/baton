@@ -92,6 +92,10 @@ class UiStateJsTest(unittest.TestCase):
         # 書き込みは呼び出し元を変えずに localStorage の経路へ足す。
         self.assertIn("proto.setItem = function (key, value)", SOURCE)
         self.assertIn("uiStateQueuePut(String(key), String(value))", SOURCE)
+        # 打ち間を空けて送る（打鍵の最中は束ねて、止まってから1回）。
+        block = function_block("uiStateQueuePut")
+        self.assertIn("clearTimeout(uiStateTimer)", block)
+        self.assertIn("}, 500);", block)
         # 起動時はサーバーの状態を取り込んでから画面を組み立てる。
         init = SOURCE[SOURCE.index("(async function init() {"):]
         self.assertLess(init.index("await safe(uiStateLoad);"),
@@ -163,6 +167,19 @@ await (async () => {
   uiStateApplyLocal((data && data.state) || {});
 })();
 check("load-applied", stored, {"baton-dir": "/srv", "baton-read": "1"});
+
+// 打ち間を空けて送る（打鍵の最中は送らず、止まってから1回に束ねる）。
+uiStateQueue = null;
+let debouncePosts = [];
+api = async (path, options) => { debouncePosts.push(JSON.parse(options.body)); return {ok: true}; };
+uiStateQueuePut("baton-dir", "/a");
+await new Promise((resolve) => setTimeout(resolve, 200));
+uiStateQueuePut("baton-dir", "/ab");
+await new Promise((resolve) => setTimeout(resolve, 200));
+uiStateQueuePut("baton-dir", "/abc");
+await new Promise((resolve) => setTimeout(resolve, 700));
+check("debounce-one-post", debouncePosts.length, 1);
+check("debounce-latest", debouncePosts[0].set, {"baton-dir": "/abc"});
 console.log("uistate OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
