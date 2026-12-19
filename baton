@@ -9542,10 +9542,17 @@ def provider_policies_save(policies):
 
 
 def provider_policy(session_id):
-    """セッションの方針。無ければ {"mode": "auto"}（従来どおりの自動選択）。"""
+    """セッションの方針。無ければ {"mode": "auto"}（従来どおりの自動選択）。
+
+    読めなくても送信は止めない（方針の取得失敗で全送信が止まる方が害が大きい）。
+    """
     if not isinstance(session_id, str) or not session_id:
         return {"mode": "auto"}
-    entry = provider_policies_load().get(session_id)
+    try:
+        entry = provider_policies_load().get(session_id)
+    except Exception as error:  # noqa: BLE001 - 読めなければ従来どおり自動選択
+        print(f"baton provider policy: {error}", file=sys.stderr)
+        return {"mode": "auto"}
     if not isinstance(entry, dict) or entry.get("mode") not in PROVIDER_POLICY_MODES:
         return {"mode": "auto"}
     return dict(entry)

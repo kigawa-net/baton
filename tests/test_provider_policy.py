@@ -112,6 +112,13 @@ class PolicyStoreTest(PolicyTestBase):
             baton.validate_provider_policy({"mode": "model-fixed",
                                             "providerId": "p2"})
 
+    def test_unreadable_store_falls_back_to_auto(self):
+        """方針が読めなくても送信は止めない（読めなければ自動選択に戻す）。"""
+        with mock.patch.object(baton, "provider_policies_load",
+                               side_effect=baton.RelayError("DB が無い", 503)):
+            self.assertEqual({"mode": "auto"}, baton.provider_policy(SID))
+            self.assertIsNone(baton._preset_model_switch(SID))
+
     def test_bad_session_id_is_rejected(self):
         with self.assertRaises(baton.RelayError) as caught:
             baton.provider_policy_save("nope", FIXED)
