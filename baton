@@ -3116,8 +3116,9 @@ def coldstart_loop():
     time.sleep(20)
     while True:
         try:
-            # 間引きで保留した起動状態の保存を出す（再起動で消えないように）。
+            # 間引きで保留した起動状態・実行中集合の保存を出す（再起動で消えないように）。
             coldstart_state_flush()
+            active_state_flush()
             # 間引きで保留した会話を確定させる（眠る直前のやり取りを残す）。
             # これは pod ローカルの処理なので全 pod で行う。休止の判定はリーダーだけ。
             message_cache_disk_flush()
@@ -4602,12 +4603,89 @@ def _merge_session_lists(cfg, method, path, body, timeout):
 
 _ACTIVE_LAST = {}  # backend -> (取得時刻, /active の data)。一時的な失敗の穴埋め用
 ACTIVE_CARRY_SECONDS = 600
+# 再起動（デプロイ・自動更新）で消えても直前の実行中集合を引き継げるようファイルに
+# 残す。全 backend が応答しないとき、これが無いと再起動直後に実行中が一斉に
+# 「終了」に見える。読むのはサーバー起動時（main）だけで、書き込みもそれを合図に
+# する（テストは実ファイルを触らない）。
+ACTIVE_STATE_FILE = STATE_DIR / "active-last.json"
+ACTIVE_STATE_INTERVAL = 5  # 秒。保存の間引き（取得のたびに走る）
+_ACTIVE_STORE = {"on": False, "at": 0.0, "dirty": False, "lock": threading.Lock()}
+
+
+def active_state_load():
+    """サーバー起動時に呼ぶ。直前の実行中集合をファイルから引き継ぐ。
+
+    まず書き込みを有効にする（ファイルが無くても以後は保存する）。戻り値は
+    引き継いだ backend が1つでもあったか。
+    """
+    with _ACTIVE_STORE["lock"]:
+        _ACTIVE_STORE.update(on=True, at=0.0, dirty=False)
+    try:
+        raw = json.loads(ACTIVE_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    entries = raw.get("entries") if isinstance(raw, dict) else None
+    if not isinstance(entries, dict):
+        return False
+    now = time.time()
+    carried = False
+    for name, item in entries.items():
+        if (not isinstance(name, str) or not isinstance(item, list) or len(item) != 2
+                or not isinstance(item[0], (int, float)) or not isinstance(item[1], dict)):
+            continue
+        if now - item[0] > ACTIVE_CARRY_SECONDS:
+            continue  # 穴埋めの期限（10分）が過ぎている
+        if name in _ACTIVE_LAST:
+            continue  # メモリにあるほうが新しい
+        _ACTIVE_LAST[name] = (item[0], item[1])
+        carried = True
+    return carried
+
+
+def active_state_save(force=False):
+    """直前の実行中集合をファイルに書き出す（5秒に1回まで間引く）。
+
+    書き込みは active_state_load()（サーバー起動）のあとだけ有効。
+    """
+    with _ACTIVE_STORE["lock"]:
+        if not _ACTIVE_STORE["on"]:
+            return False
+        now = time.time()
+        if not force and now - _ACTIVE_STORE["at"] < ACTIVE_STATE_INTERVAL:
+            _ACTIVE_STORE["dirty"] = True  # 定期タイマーの flush が出す
+            return False
+        _ACTIVE_STORE.update(at=now, dirty=False)
+    entries = {}
+    for name, item in list(_ACTIVE_LAST.items()):
+        if (isinstance(item, tuple) and len(item) == 2
+                and isinstance(item[0], (int, float)) and now - item[0] <= ACTIVE_CARRY_SECONDS
+                and isinstance(item[1], dict)):
+            entries[name] = [item[0], item[1]]
+    payload = {"savedAt": now, "entries": entries}
+    try:
+        ACTIVE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = ACTIVE_STATE_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, ACTIVE_STATE_FILE)
+    except OSError as error:
+        print(f"baton: 実行中の状態を保存できません: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+def active_state_flush():
+    """間引きで保留した保存を出す（定期タイマーから呼ぶ）。"""
+    with _ACTIVE_STORE["lock"]:
+        dirty = _ACTIVE_STORE["on"] and _ACTIVE_STORE["dirty"]
+    if dirty:
+        active_state_save(force=True)
 
 
 def _merge_active(cfg, timeout):
     merged, ok, last_error = {}, 0, None
     results = _fanout_get(cfg, [(n, "/api/session/active") for n in cfg["order"]], timeout)
     now = time.time()
+    updated = False
     for name in cfg["order"]:
         data, error = results[name]
         if error is not None:
@@ -4621,9 +4699,12 @@ def _merge_active(cfg, timeout):
             continue
         ok += 1
         _ACTIVE_LAST[name] = (now, dict((data or {}).get("data") or {}))
+        updated = True
         merged.update((data or {}).get("data") or {})
         for sid in ((data or {}).get("data") or {}):
             session_backend_note(sid, name)
+    if updated:
+        active_state_save()
     if not ok and last_error:
         raise last_error
     return {"data": merged}
@@ -29818,6 +29899,9 @@ def main(argv):
     if coldstart_state_load():
         print("baton: 前回の起動状態（waking・replicas・最終利用）を引き継ぎました",
               file=sys.stderr)
+    # 実行中（/active）の直前の集合も引き継ぐ（全 backend が応答しないときの穴埋め）。
+    if active_state_load():
+        print("baton: 前回の実行中セッションを引き継ぎました", file=sys.stderr)
     session_backend_load()
     threading.Thread(target=coldstart_loop, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
