@@ -73,10 +73,10 @@ class FeedOnTest(FeedBase):
         now = time.time()
         baton.message_feed_request(SID, 15)
         baton.message_feed_store(SID, MSGS, 15)
-        # 見ている間は1.5秒おき（取り直した直後はまだ期日でない）。
+        # 見ている間は鮮度（MESSAGE_FEED_MIN）おき（取り直した直後はまだ期日でない）。
         self.assertFalse(baton.message_feed_due(SID, now))
         with baton._MESSAGE_FEED["lock"]:
-            baton._MESSAGE_FEED["fetch"][SID] = now - 2
+            baton._MESSAGE_FEED["fetch"][SID] = now - (baton.MESSAGE_FEED_MIN + 1)
         self.assertTrue(baton.message_feed_due(SID, now))
         # ポーリングが間隔（15秒）なら、その間は取り直さない。
         with baton._MESSAGE_FEED["lock"]:

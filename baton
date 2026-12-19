@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.445"
+VERSION = "0.10.446"
 HOME = Path.home()
 
 
@@ -7172,9 +7172,13 @@ class messages_tail_gate:
 # --- 上流の定期取得と配布（tail の共有キャッシュ） ---
 # ブラウザのポーリングは baton の配布分を読むだけで、上流へは baton だけが
 # 定期的に取り直す（複数タブ・端末でも上流への取得は1本）。取り直しの間隔は
-# 見る人のペースに合わせ（1.5〜15秒）、90 秒見られなくなったら止める。
+# 見る人のペースに合わせ（3〜15秒）、90 秒見られなくなったら止める。
 # 有効になるのはサーバー起動（main）のときだけで、テストは実行しない。
-MESSAGE_FEED_MIN = 1.5        # 秒。配る結果の鮮度（これ以内なら上流を見ない）
+# 鮮度は実行中のポーリング（1.5秒×応答待ちで実効約3.8秒）より長くとる。
+# 1.5秒ではポーリングのほぼ毎回が鮮度外になり、上流（2.3秒・p90 19秒の実測）
+# を毎回見るため応答と上流負荷が膨らんでいた。3.0秒なら2回に1回は配布でき、
+# 表示の鮮度は実効3.8秒と同じで維持される（2026-12-20 実績: tail=1 の遅い行 4545件/7h）。
+MESSAGE_FEED_MIN = 3.0        # 秒。配る結果の鮮度（これ以内なら上流を見ない）
 MESSAGE_FEED_MAX = 15.0       # 秒。取り直し間隔の上限（ポーリングが間隔のとき）
 MESSAGE_FEED_WATCH = 90.0     # 秒。最後に見られてから配布を続ける
 MESSAGE_FEED_TICK = 1.0       # 秒。定期取得の巡回間隔
