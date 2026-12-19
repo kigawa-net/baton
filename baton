@@ -2300,6 +2300,15 @@ COLDSTART = {
     "waking": {},     # backend -> 起動を始めた epoch 秒
     "wakeWindow": {}, # backend -> 最後に起動指示を出した epoch 秒（上がるまで表示/作成を即 waking にする）
 }
+# 起動中/休止の状態の永続化先。再起動（デプロイ・自動更新）でメモリが消えても
+# waking・観測した replicas・最終利用時刻を引き継ぎ、起動中の fast-fail と
+# アイドル判定を途切れさせない。読むのはサーバー起動時（main）だけで、書き込みも
+# それを合図にする（テストは実ファイルを触らない）。
+COLDSTART_STATE_FILE = STATE_DIR / "coldstart.json"
+COLDSTART_STATE_MAX_AGE = 24 * 3600  # 秒。これより古い状態は引き継がない
+COLDSTART_WAKE_MAX_AGE = 600         # 秒。引き継ぐ waking の上限（起動は2〜4分）
+COLDSTART_STATE_INTERVAL = 2         # 秒。保存の間引き（利用の記録は毎リクエスト）
+_COLDSTART_STORE = {"on": False, "at": 0.0, "dirty": False, "lock": threading.Lock()}
 _COLDSTART_CONF = {"at": 0.0, "value": None}
 _WAKE_LOCAL = threading.local()
 
@@ -2373,6 +2382,7 @@ def coldstart_note(name, replicas):
         return
     with COLDSTART["lock"]:
         COLDSTART["replicas"][str(name)] = replicas
+    coldstart_state_save()
 
 
 def coldstart_mark(name):
@@ -2382,6 +2392,82 @@ def coldstart_mark(name):
     with COLDSTART["lock"]:
         COLDSTART["last"][str(name)] = time.time()
         COLDSTART["wakeWindow"].pop(str(name), None)
+    coldstart_state_save()
+
+
+def coldstart_state_load():
+    """サーバー起動時に呼ぶ。ファイルに残した起動状態をメモリに引き継ぐ。
+
+    まず書き込みを有効にする（ファイルが無くても以後は保存する）。戻り値は
+    引き継いだ状態が1つでもあったか。
+    """
+    with _COLDSTART_STORE["lock"]:
+        _COLDSTART_STORE.update(on=True, at=0.0, dirty=False)
+    try:
+        raw = json.loads(COLDSTART_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    saved = raw.get("savedAt")
+    now = time.time()
+    if not isinstance(saved, (int, float)) or now - saved > COLDSTART_STATE_MAX_AGE:
+        return False
+    carried = False
+    with COLDSTART["lock"]:
+        for key in ("replicas", "last", "waking", "wakeWindow"):
+            value = raw.get(key)
+            if not isinstance(value, dict):
+                continue
+            limit = {"waking": COLDSTART_WAKE_MAX_AGE,
+                     "wakeWindow": COLDSTART_WAKE_WINDOW}.get(key)
+            for name, item in value.items():
+                if not isinstance(name, str) or not isinstance(item, (int, float)):
+                    continue
+                if limit is not None and now - item > limit:
+                    continue  # 起動の窓が終わっている（waking は2〜4分で上がる）
+                if name in COLDSTART[key]:
+                    continue  # メモリにあるほうが新しい
+                COLDSTART[key][name] = item
+                carried = True
+    return carried
+
+
+def coldstart_state_save(force=False):
+    """起動状態をファイルに書き出す。2秒に1回まで間引く（force で即時）。
+
+    書き込みは coldstart_state_load()（サーバー起動）のあとだけ有効。
+    呼び出し側は COLDSTART["lock"] を持っていないこと。
+    """
+    with _COLDSTART_STORE["lock"]:
+        if not _COLDSTART_STORE["on"]:
+            return False
+        now = time.time()
+        if not force and now - _COLDSTART_STORE["at"] < COLDSTART_STATE_INTERVAL:
+            _COLDSTART_STORE["dirty"] = True  # 定期タイマーの flush が出す
+            return False
+        _COLDSTART_STORE.update(at=now, dirty=False)
+    with COLDSTART["lock"]:
+        payload = {"savedAt": now}
+        for key in ("replicas", "last", "waking", "wakeWindow"):
+            payload[key] = dict(COLDSTART[key])
+    try:
+        COLDSTART_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = COLDSTART_STATE_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, COLDSTART_STATE_FILE)
+    except OSError as error:
+        print(f"baton: 起動状態を保存できません: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+def coldstart_state_flush():
+    """間引きで保留した保存を出す（定期タイマーから呼ぶ）。"""
+    with _COLDSTART_STORE["lock"]:
+        dirty = _COLDSTART_STORE["on"] and _COLDSTART_STORE["dirty"]
+    if dirty:
+        coldstart_state_save(force=True)
 
 
 def coldstart_asleep(name):
@@ -2562,6 +2648,7 @@ def coldstart_wake(name, wait=None):
         with COLDSTART["lock"]:
             COLDSTART["waking"][str(name)] = time.time()
             COLDSTART["wakeWindow"][str(name)] = time.time()
+        coldstart_state_save(force=True)  # 起動の開始は即残す（再起動後も fast-fail）
         if _coldstart_scale_up(name) is None:
             return False
         if not _wait_for(lambda: coldstart_pod_up(name, timeout=2),
@@ -2572,6 +2659,7 @@ def coldstart_wake(name, wait=None):
     finally:
         with COLDSTART["lock"]:
             COLDSTART["waking"].pop(str(name), None)
+        coldstart_state_save(force=True)
         lock.release()
 
 
@@ -2606,6 +2694,7 @@ def coldstart_wake_async(name):
                 with COLDSTART["lock"]:
                     COLDSTART["waking"][key] = time.time()
                     COLDSTART["wakeWindow"][key] = time.time()
+                coldstart_state_save(force=True)  # 起動の開始は即残す
                 if _coldstart_scale_up(name) is None:
                     return
                 # 上がるまで窓（COLDSTART_WAKE_WINDOW）いっぱいまで待つ。
@@ -2625,6 +2714,7 @@ def coldstart_wake_async(name):
             with COLDSTART["lock"]:
                 COLDSTART["waking"].pop(key, None)
                 _WAKE_ASYNC.discard(key)
+            coldstart_state_save(force=True)
 
     try:
         threading.Thread(target=run, name="coldstart-wake-" + key, daemon=True).start()
@@ -3026,6 +3116,8 @@ def coldstart_loop():
     time.sleep(20)
     while True:
         try:
+            # 間引きで保留した起動状態の保存を出す（再起動で消えないように）。
+            coldstart_state_flush()
             # 間引きで保留した会話を確定させる（眠る直前のやり取りを残す）。
             # これは pod ローカルの処理なので全 pod で行う。休止の判定はリーダーだけ。
             message_cache_disk_flush()
@@ -29722,6 +29814,10 @@ def main(argv):
     threading.Thread(target=backend_warm_loop, daemon=True).start()
     # 使っていない pod backend を 0 に戻す（アクセス時に自動で起こす）。
     coldstart_config()
+    # 再起動（デプロイ・自動更新）で消える起動中/休止の状態を引き継ぐ。
+    if coldstart_state_load():
+        print("baton: 前回の起動状態（waking・replicas・最終利用）を引き継ぎました",
+              file=sys.stderr)
     session_backend_load()
     threading.Thread(target=coldstart_loop, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
