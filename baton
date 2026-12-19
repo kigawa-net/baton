@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.429"
+VERSION = "0.10.430"
 HOME = Path.home()
 
 
@@ -15537,18 +15537,6 @@ INDEX_HTML = r"""<!doctype html>
   dialog#model-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#model-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   dialog#model-dialog .muted { font-size:12px; }
-  dialog#move-dialog:not([open]) { display:none; }
-  dialog#move-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
-  dialog#move-dialog::backdrop { background:rgba(0,0,0,.5); }
-  dialog#move-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  dialog#move-dialog h3 .muted { font-weight:400; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  dialog#move-dialog label { font-size:12px; color:var(--muted); }
-  dialog#move-dialog input, dialog#move-dialog select { width:100%; }
-  #move-picker { display:grid; gap:6px; }
-  .movebar { display:flex; gap:6px; align-items:center; }
-  .movebar input { flex:1; min-width:0; }
-  .movebar button { width:auto; flex:none; }
-  #move-list { border:1px solid var(--line); border-radius:6px; max-height:36vh; overflow:auto; background:var(--input); }
   #new-list { border:1px solid var(--line); border-radius:6px; max-height:28vh; overflow:auto; background:var(--input); }
   #new-list .mrow { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:7px 9px; color:var(--fg); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #new-list .mrow:last-child { border-bottom:0; }
@@ -15556,9 +15544,6 @@ INDEX_HTML = r"""<!doctype html>
   #new-list .empty { padding:8px 9px; }
   dialog#create-dialog input, dialog#create-dialog select { width:100%; }
   dialog#create-dialog label { font-size:12px; color:var(--muted); }
-  #move-list .mrow { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:7px 9px; color:var(--fg); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #move-list .mrow:last-child { border-bottom:0; }
-  #move-list .mrow:hover, #move-list .mrow:focus-visible { background:var(--line); }
   dialog#quick-dialog:not([open]) { display:none; }
   dialog#quick-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px; width:min(520px, 92vw); display:grid; gap:10px; }
   dialog#quick-dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -15588,7 +15573,6 @@ INDEX_HTML = r"""<!doctype html>
   .oact { display:flex; align-items:flex-end; gap:2px; height:34px; padding:2px 0; }
   .oact .obar { flex:1; min-width:2px; background:var(--accent); opacity:.55; border-radius:1px 1px 0 0; }
   .oact .obar.zero { opacity:.12; }
-  #move-list .empty { padding:8px 9px; }
   dialog#inbox-dialog:not([open]) { display:none; }
   dialog#inbox-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
   dialog#inbox-dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -15658,11 +15642,6 @@ INDEX_HTML = r"""<!doctype html>
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 8px 10px; }
   .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 10px; margin:3px 0; color:var(--fg); }
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
-  .sessionrow { position:relative; }
-  .sessionrow .session { padding-right:40px; }
-  .sessionmove { position:absolute; top:50%; transform:translateY(-50%); padding:2px 7px; font-size:12px; opacity:0; transition:opacity .12s; right:6px; }
-  .sessionrow:hover .sessionmove, .sessionmove:focus, .sessionrow:focus-within .sessionmove { opacity:1; }
-  .sessionmove:focus-visible { outline:2px solid var(--accent); outline-offset:-1px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
 .sessionrow.kb-active > .session { outline:2px solid var(--accent); outline-offset:-2px; }
@@ -15997,7 +15976,7 @@ INDEX_HTML = r"""<!doctype html>
     * { -webkit-tap-highlight-color: transparent; }
     /* 縦スクロール領域で引っ張ってもページ全体のリロードに繋げない */
     .log, .sessions, #filelist, #filepreview, #schedules,
-    dialog[open], #quick-list, #move-list, #new-list {
+    dialog[open], #quick-list, #new-list {
       overscroll-behavior: contain;
     }
     /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
@@ -16007,7 +15986,7 @@ INDEX_HTML = r"""<!doctype html>
     main.term-open #termbox { border-top:0; }
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:40px; }
-    .msg .copybtn, .md pre .copybtn, .md .mermaidbox .copybtn, .inbox-item .m button, .sessionmove,
+    .msg .copybtn, .md pre .copybtn, .md .mermaidbox .copybtn, .inbox-item .m button,
     .treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
@@ -16059,7 +16038,7 @@ INDEX_HTML = r"""<!doctype html>
     .md th, .md td { padding:5px 8px; }
     .md table { max-width:100%; }
     /* タッチ端末には hover が無いので、hover で出すボタンは常時表示にする */
-    .md pre .copybtn, .md .mermaidbox .copybtn, .sessionrow .sessionmove { opacity:1; }
+    .md pre .copybtn, .md .mermaidbox .copybtn { opacity:1; }
     /* キーボード表示時もモーダルが画面内に収まるようにする */
     dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
     /* ホームインジケータの下に送信欄が隠れないようにする */
@@ -16076,7 +16055,7 @@ INDEX_HTML = r"""<!doctype html>
     /* 狭幅では分割表示を使わない（排他切替のまま）。 */
     #term-split, #file-split { display:none; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
-    dialog#move-dialog[open], dialog#inbox-dialog[open],
+    dialog#inbox-dialog[open],
     dialog#quick-dialog[open], dialog#config-detail[open] {
       width:min(520px, 94vw); padding:16px;
     }
@@ -16144,7 +16123,6 @@ INDEX_HTML = r"""<!doctype html>
           <div class="menuitems">
             <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
-            <button id="move" class="secondary" disabled title="別プロジェクト（ディレクトリ）に移す">移動</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
@@ -16514,24 +16492,6 @@ INDEX_HTML = r"""<!doctype html>
   <div class="schedrow">
     <button id="model-cancel" class="secondary">キャンセル</button>
     <button id="model-save" class="primary">変更する</button>
-  </div>
-</dialog>
-<dialog id="move-dialog">
-  <h3>セッションの移動 <span id="move-session" class="muted"></span></h3>
-  <label for="move-target">移動先プロジェクト</label>
-  <select id="move-target" title="移動先プロジェクト"></select>
-  <label for="move-dir" id="move-custom-label" style="display:none">移動先ディレクトリ</label>
-  <div id="move-picker" style="display:none">
-    <div class="movebar">
-      <button id="move-up" class="secondary" title="1つ上へ">↑ 上へ</button>
-      <input id="move-dir" placeholder="/home/kigawa/dev/repo">
-      <button id="move-browse" class="secondary" title="入力したパスを開く">開く</button>
-    </div>
-    <div id="move-list"></div>
-  </div>
-  <div class="schedrow">
-    <button id="move-cancel" class="secondary">キャンセル</button>
-    <button id="move-run" class="primary danger">移動する</button>
   </div>
 </dialog>
 <dialog id="quick-dialog">
@@ -18285,20 +18245,6 @@ function renderSessions() {
       item.addEventListener("mouseleave", hidePeek);
       item.addEventListener("focus", () => showPeek(session, item));
       item.addEventListener("blur", hidePeek);
-      const moveBtn = document.createElement("button");
-      moveBtn.type = "button";
-      moveBtn.className = "sessionmove secondary";
-      moveBtn.textContent = "↔";
-      moveBtn.title = "このセッションを別のプロジェクトへ移動";
-      moveBtn.setAttribute("aria-label", "「" + (session.title || session.id) + "」を別のプロジェクトへ移動");
-      moveBtn.onclick = (event) => {
-        event.stopPropagation();
-        event.preventDefault();
-        usageRecord(localStorage, "ui:move");
-        usageRecordServer("ui:move");
-        openMoveDialog(session);
-      };
-      row.appendChild(moveBtn);
       kids.appendChild(row);
     }
     box.appendChild(kids);
@@ -18461,7 +18407,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "move", "archive", "model", "inbox", "remove", "send", "stop", "find-open"];
+  const buttons = ["rename", "archive", "model", "inbox", "remove", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -25531,7 +25477,7 @@ $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
 // 操作の利用率を端末内に記録する（レイアウト判断の材料）。
 for (const id of ["attach", "reserve-toggle", "reserve-save", "stop",
-    "inbox", "model", "rename", "move", "archive",
+    "inbox", "model", "rename", "archive",
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
     "file-save", "file-new", "file-rename", "file-del",
@@ -25852,35 +25798,6 @@ async function changeComposerModel() {
     await syncComposerModel();
   }
 }
-let moveSource = null;
-function moveTargetOptions(session, projects) {
-  const current = (session && session.directory) || "";
-  const seen = {};
-  const options = [];
-  function push(value, label) {
-    if (!value || seen[value]) return;
-    seen[value] = true;
-    options.push({ value, label });
-  }
-  if (current) push(current, "（現在）" + current);
-  for (const p of projects || []) {
-    if (!p || !p.directory) continue;
-    push(p.directory, (p.name ? p.name + " — " : "") + p.directory);
-  }
-  push("__custom__", "その他（パスを入力…）");
-  return { current, options };
-}
-function syncMoveTarget() {
-  const custom = $("move-target").value === "__custom__";
-  $("move-picker").style.display = custom ? "" : "none";
-  $("move-custom-label").style.display = custom ? "" : "none";
-  if (!custom) return;
-  const start = moveUI.dir || moveNormalize($("move-dir").value) || "/";
-  moveUI.dir = start;
-  $("move-dir").value = start;
-  loadMoveDir(start);
-  try { $("move-dir").focus({ preventScroll: true }); } catch (error) {}
-}
 // --- move picker (shared, testable) ---
 function moveJoin(dir, name) {
   const base = String(dir || "/").replace(/\/+$/, "");
@@ -25893,106 +25810,6 @@ function moveNormalize(dir) {
   return value.replace(/\/+$/, "");
 }
 // --- /move picker ---
-const moveUI = { dir: "", seq: 0 };
-function renderMoveList(entries) {
-  const box = $("move-list");
-  box.textContent = "";
-  const dirs = (entries || []).filter((item) => item && item.dir);
-  if (!dirs.length) {
-    const empty = document.createElement("div");
-    empty.className = "empty";
-    empty.textContent = "サブディレクトリはありません";
-    box.appendChild(empty);
-    return;
-  }
-  for (const item of dirs) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "mrow";
-    btn.textContent = "📁 " + item.name;
-    btn.title = moveJoin(moveUI.dir, item.name);
-    btn.onclick = () => { loadMoveDir(moveJoin(moveUI.dir, item.name)); };
-    box.appendChild(btn);
-  }
-}
-async function loadMoveDir(dir) {
-  const target = moveNormalize(dir) || "/";
-  const seq = ++moveUI.seq;
-  const box = $("move-list");
-  box.textContent = "";
-  const loading = document.createElement("div");
-  loading.className = "empty";
-  loading.textContent = "読込中…";
-  box.appendChild(loading);
-  try {
-    const data = await api("/files?path=.&dir=" + encodeURIComponent(target));
-    if (seq !== moveUI.seq) return;  // 連続クリック時は最後の結果だけ使う
-    moveUI.dir = data.root || target;
-    $("move-dir").value = moveUI.dir;
-    renderMoveList(data.entries || []);
-  } catch (error) {
-    if (seq !== moveUI.seq) return;
-    box.textContent = "";
-    const failed = document.createElement("div");
-    failed.className = "empty";
-    failed.textContent = "開けません: " + (error && error.message ? error.message : error);
-    box.appendChild(failed);
-  }
-}
-async function openMoveDialog(source) {
-  const session = (source && source.id) ? source : state.current;
-  if (!session) return;
-  moveSource = session;
-  const picker = moveTargetOptions(session, state.projects);
-  const select = $("move-target");
-  select.textContent = "";
-  for (const item of picker.options) {
-    const opt = document.createElement("option");
-    opt.value = item.value;
-    opt.textContent = item.label;
-    select.appendChild(opt);
-  }
-  select.value = picker.current || "__custom__";
-  moveUI.dir = moveNormalize(picker.current) || "/";
-  $("move-dir").value = moveUI.dir;
-  $("move-session").textContent = session.title || session.id || "";
-  syncMoveTarget();
-  document.getElementById("move-dialog").showModal();
-  // キーボードですぐ選べるよう先頭の選択肢にフォーカスする。
-  try { select.focus(); } catch (error) {}
-}
-async function moveSession() {
-  const session = moveSource || state.current;
-  if (!session) return;
-  const selected = $("move-target").value;
-  const dir = moveNormalize(selected === "__custom__" ? ($("move-dir").value || "") : selected);
-  if (!dir) {
-    fail(new Error("移動先ディレクトリを入力してください"));
-    return;
-  }
-  if (dir === moveNormalize(session.directory)) {
-    document.getElementById("move-dialog").close();
-    moveSource = null;
-    setStatus("現在のプロジェクトと同じです");
-    return;
-  }
-  const wasActive = isActiveNow(session);
-  try {
-    setStatus("移動中…");
-    await api("/sessions/" + session.id + "/move", { method: "POST", body: JSON.stringify({ directory: dir }) });
-    document.getElementById("move-dialog").close();
-    moveSource = null;
-    setStatus("移動しました" + (wasActive ? "（実行は継続中）" : ""));
-    await loadSessions(true);
-    await loadProjects();
-    // 移動先ではサーバー側が環境の案内を足すことがある。開いている会話は取り直して揃える。
-    if (state.current && state.current.id === session.id) {
-      try { await loadMessages(); } catch (error) {}
-    }
-  } catch (error) {
-    fail(error);
-  }
-}
 // --- quick session switch ---
 let quickItems = [];
 let quickActive = 0;
@@ -26224,25 +26041,6 @@ $("file-new-session").onclick = () => {
 $("model").onclick = openModelDialog;
 $("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
-$("move").onclick = openMoveDialog;
-$("move-cancel").onclick = () => document.getElementById("move-dialog").close();
-$("move-target").onchange = syncMoveTarget;
-$("move-up").onclick = () => { loadMoveDir(parentDir(moveUI.dir || "/")); };
-$("move-browse").onclick = () => {
-  const value = moveNormalize($("move-dir").value);
-  if (value) loadMoveDir(value);
-};
-$("move-dir").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
-    event.preventDefault();
-    const value = moveNormalize($("move-dir").value);
-    if (value) loadMoveDir(value);
-  }
-});
-$("move-run").onclick = moveSession;
-document.getElementById("move-dialog").addEventListener("click", (event) => {
-  if (event.target.id === "move-dialog") event.target.close();
-});
 // 名前を入れて Enter ですぐ作れるようにする（毎回ボタンまで移動しない）。
 $("new-title").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
