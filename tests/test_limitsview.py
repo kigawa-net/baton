@@ -80,6 +80,16 @@ class UsageLimitsViewTest(unittest.TestCase):
         self.assertEqual(baton._limit_cache["limits"],
                          {"go": {"weekly": {"percent": 42}}})
 
+    def test_first_call_failure_is_stale(self):
+        # 初回に取れなければ「古い」扱いにして、クライアントに再取得させる。
+        def fake(*a, **k):
+            raise baton.RelayError("down", 503)
+        baton.oc_request = fake
+        out = baton.usage_limits_view()
+        self.assertIsNone(out["limits"])
+        self.assertTrue(out["stale"])
+        self.wait_idle()
+
     def test_failure_keeps_old_value(self):
         old = {"go": {"weekly": {"percent": 90}}}
         baton._limit_cache = {"at": time.time() - (baton.LIMIT_STATE_TTL + 5),

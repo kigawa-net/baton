@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.451"
+VERSION = "0.10.452"
 HOME = Path.home()
 
 
@@ -5569,8 +5569,11 @@ def usage_limits_view():
     if wait:
         _limits_refresh()
         with LIMIT_LOCK:
-            return {"limits": _limit_cache["limits"], "stale": False,
-                    "at": int(_limit_cache["at"])}
+            limits = _limit_cache["limits"]
+            at = int(_limit_cache["at"])
+        # 初回に取れなければ「古い」扱いにして、クライアントに再取得させる
+        # （stale で返さないと失敗したまま描かれ、次を取りに行かない）。
+        return {"limits": limits, "stale": limits is None, "at": at}
     with LIMIT_LOCK:
         cached = _limit_cache["limits"]
         at = _limit_cache["at"]
