@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.432"
+VERSION = "0.10.433"
 HOME = Path.home()
 
 
@@ -5968,18 +5968,27 @@ def message_peek_text(message):
     return ""
 
 
+PEEK_CACHE_BUDGET = 3.0  # 秒。保存済みプレビューがあるときの上流待ち（15秒待たない）
+
+
 def session_peek(session_id):
     """最新メッセージ1件だけを取ってプレビューを返す（全件は読まない）。"""
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
         raise RelayError("sessionID が不正です。", 400)
     try:
+        entry = message_cache_disk_get(session_id)
+    except Exception:  # noqa: BLE001 - 保存分の有無だけで予算を決めたい
+        entry = None
+    # 保存済みのプレビューがあるなら、上流が止まっているときでも長く待たない
+    # （プレビューは古い分で十分。15 秒待って 503 になる実測を短くする）。
+    budget = PEEK_CACHE_BUDGET if entry is not None else 15
+    try:
         data = oc_request(
             "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
-                {"limit": "1", "order": "desc"}), timeout=15)
+                {"limit": "1", "order": "desc"}), timeout=budget)
         items = list((data or {}).get("data") or [])
     except RelayError:
         # 停止中の pod は、ディスクに残した最新の1件を返す。
-        entry = message_cache_disk_get(session_id)
         if entry is None:
             raise
         items = list(entry["messages"])[:1]
