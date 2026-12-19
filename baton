@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.453"
+VERSION = "0.10.454"
 HOME = Path.home()
 
 
@@ -16412,6 +16412,8 @@ INDEX_HTML = r"""<!doctype html>
   #list-status { font-size:11px; color:var(--accent); padding:0 10px 6px; }
   #list-status:empty { display:none; }
   #list-status.danger { color:var(--danger); }
+  #list-status .listundo { margin-left:6px; padding:1px 8px; min-height:0; font-size:11px; line-height:1.4; background:transparent; border:1px solid var(--line); border-radius:4px; color:var(--fg); cursor:pointer; }
+  #list-status .listundo:hover { border-color:var(--accent); }
   #projbox { padding:0 14px 10px; }
   #projbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:2px 0; }
   #projects { display:grid; gap:6px; margin-top:6px; max-height:24vh; overflow:auto; }
@@ -17391,11 +17393,22 @@ function startBusyStatus(label, opts) {
 // 隠れているため、サイドバーの一覧の下にも出す。しばらくすると自動で消す。
 // danger=true は接続エラー等（消えるまで残す）。
 let listStatusTimer = null;
-function setListStatus(text, ms, danger) {
+function setListStatus(text, ms, danger, undo) {
   const el = $("list-status");
   if (!el) return;
   el.textContent = text || "";
   if (el.classList) el.classList.toggle("danger", !!danger && !!text);
+  // 「元に戻す」を添える（アーカイブの復元は「アーカイブ含む」を
+  // オンにしないと行が見えない＝復元導線が利用統計で0回のため）。
+  if (text && undo && typeof undo.run === "function") {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "listundo";
+    btn.textContent = undo.label || "元に戻す";
+    btn.onclick = () => { setListStatus(""); undo.run(); };
+    el.appendChild(document.createTextNode(" "));
+    el.appendChild(btn);
+  }
   if (listStatusTimer) { clearTimeout(listStatusTimer); listStatusTimer = null; }
   if (text && ms !== 0) {
     listStatusTimer = setTimeout(() => { el.textContent = ""; listStatusTimer = null; }, ms || 5000);
@@ -22102,7 +22115,11 @@ async function toggleArchive(target) {
         + (hidden ? "。一覧から隠れます（「アーカイブ含む」で表示）" : "")
       : "復元しました";
     setStatus(note);
-    setListStatus(note);
+    // 元に戻す（トグルなので、復元のあとならアーカイブへ戻せる）。
+    setListStatus(note, undefined, undefined, {
+      label: archived ? "元に戻す" : "アーカイブに戻す",
+      run: () => toggleArchive(session),
+    });
     await loadSessions(true);
     if (!wasCurrent) return;
     const all = (state.allSessions.length ? state.allSessions : state.sessions);

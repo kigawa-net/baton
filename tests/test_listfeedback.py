@@ -10,7 +10,9 @@ class ListFeedbackTest(unittest.TestCase):
         # アーカイブ・削除は一覧へ戻るため、結果を一覧側にも出す（スマホ対策）。
         idx = SOURCE.index("async function toggleArchive(target)")
         block = SOURCE[idx:idx + 1200]
-        self.assertIn("setListStatus(note);", block)
+        # 元に戻すボタンを添える（復元導線が0回のため）。
+        self.assertIn("setListStatus(note, undefined, undefined, {", block)
+        self.assertIn('label: archived ? "元に戻す" : "アーカイブに戻す",', block)
         idx = SOURCE.index("async function removeSession()")
         block = SOURCE[idx:idx + 900]
         self.assertIn('setListStatus("削除しました");', block)
