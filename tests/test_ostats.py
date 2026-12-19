@@ -92,5 +92,53 @@ class OpenCodeStatsBoxTest(unittest.TestCase):
         self.assertIn("safe(loadUsageBadge)", SOURCE)
 
 
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class OpenCodeStatsStaleTest(unittest.TestCase):
+    def run_script(self, body):
+        script = HARNESS + extract("renderOpenCodeStats") + body
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_stale_stats_is_refetched_and_rerendered(self):
+        # 古い統計を先に受け取ったら、裏の取り直しを待って描き直す
+        # （開いた瞬間の古い数字が画面に残るのを防ぐ）。
+        self.run_script(r'''
+(async () => {
+  const p = renderOpenCodeStats(0, 1);   // delayMs=1 で取り直しを早める
+  pending["/stats"].resolve({ stats: { sessions: 1 }, stale: true });
+  await tick(); await tick();
+  check("first render", renders.length === 1, renders.length);
+  pending["/usage/limits"].resolve({ limits: { go: { rolling: { percent: 42 } } } });
+  await tick(); await tick();
+  check("limits rendered", renders.length === 2, renders.length);
+  // 取り直しが走り、次の /stats を待つ。
+  await new Promise((r) => setTimeout(r, 10));
+  check("refetch requested", renders.length === 2, renders.length);
+  pending["/stats"].resolve({ stats: { sessions: 9 }, stale: false });
+  await tick(); await tick();
+  check("rerendered", renders.length === 3, renders.length);
+  check("fresh stats", renders[2].stats.sessions === 9, JSON.stringify(renders[2].stats));
+  check("limits kept", renders[2].limits.go.rolling.percent === 42);
+  await p;
+  console.log("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+''')
+
+    def test_fresh_stats_does_not_refetch(self):
+        self.run_script(r'''
+(async () => {
+  const p = renderOpenCodeStats(0, 1);
+  pending["/stats"].resolve({ stats: { sessions: 3 }, stale: false });
+  await tick(); await tick();
+  pending["/usage/limits"].resolve({ limits: { go: { rolling: { percent: 42 } } } });
+  await tick(); await tick();
+  await new Promise((r) => setTimeout(r, 10));
+  check("no extra render", renders.length === 2, renders.length);
+  await p;
+  console.log("ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+''')
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -104,12 +104,38 @@ class DiskCacheTest(OfflineBase):
         updated = [dict(MESSAGES[0], content=[{"type": "text", "text": "追記"}])] + MESSAGES[1:]
         baton.message_cache_disk_put("ses_a", updated)   # 60秒以内なので即書きはしない
         self.assertEqual(baton._MSG_DISK["pending"].keys(), {"ses_a"})
+        # 間引き中でも保留分を返す（表示が最大60秒古いままにならない）。
         got = baton.message_cache_disk_get("ses_a")
-        self.assertEqual(got["messages"][0]["content"][0]["text"], "最新の返事")
+        self.assertEqual(got["messages"][0]["content"][0]["text"], "追記")
         baton.message_cache_disk_flush()                # それでも後から書く
         got = baton.message_cache_disk_get("ses_a")
         self.assertEqual(got["messages"][0]["content"][0]["text"], "追記")
         self.assertEqual(baton._MSG_DISK["pending"], {})
+
+    def test_get_merges_pending_with_older_db_rows(self):
+        # 保留分（新しい）と DB にだけある古い分を合わせて返す。
+        older = [{"id": "m0", "type": "user", "time": {"created": 500},
+                  "text": "古い", "payload": {"text": "古い", "files": []}}]
+        baton.message_cache_disk_put("ses_a", older + MESSAGES)
+        updated = [dict(MESSAGES[0], id="m3", time={"created": 3000},
+                        content=[{"type": "text", "text": "新しい返事"}])] + MESSAGES
+        baton.message_cache_disk_put("ses_a", updated)   # 間引き → 保留
+        got = baton.message_cache_disk_get("ses_a")
+        ids = [m["id"] for m in got["messages"]]
+        self.assertEqual(ids, ["m3", "m2", "m1", "m0"])   # 新しい順、重複なし
+        self.assertEqual(got["messages"][0]["content"][0]["text"], "新しい返事")
+        self.assertGreater(got["at"], 0)
+
+    def test_pending_is_trimmed_like_db(self):
+        # 保留分は未保存の生メッセージ。保存時と同じ文字数上限を掛ける。
+        long_text = "x" * 20000
+        baton.message_cache_disk_put("ses_a", MESSAGES)
+        fat = [dict(MESSAGES[0], content=[{"type": "text", "text": long_text}])] + MESSAGES[1:]
+        baton.message_cache_disk_put("ses_a", fat)       # 間引き → 保留
+        got = baton.message_cache_disk_get("ses_a")
+        text = got["messages"][0]["content"][0]["text"]
+        self.assertLessEqual(len(text), baton.MESSAGE_DISK_TEXT + 10)
+        self.assertIn("省略", text)
 
     def test_flush_keeps_content_unchanged_out(self):
         baton.message_cache_disk_put("ses_a", MESSAGES)
