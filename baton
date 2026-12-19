@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.431"
+VERSION = "0.10.432"
 HOME = Path.home()
 
 
@@ -6630,20 +6630,21 @@ def fetch_all_sessions(params):
     """セッション一覧をカーソルで全件取る（頁数と合計時間に上限あり）。
 
     50件で切ると古い履歴が見えないため、カーソルを辿って全件取る。
-    上流が遅いとき頁ごとに20秒ずつ積み上がる（35秒の開きの実測）ため、
-    合計の予算を超えたら partial で返す。一覧は次のポーリングで取り直すので印は不要。
+    1頁ごとの待ちも予算に数える（最初の頁を予算の外に置くと、上流の滞留で
+    最初の頁だけで 20 秒以上積み上がった。毎時 :01 の実測）。超えたら partial
+    で返す。一覧は次のポーリングで取り直すので印は不要。
     """
-    data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
+    paging_started = time.time()
+    data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
     sessions = list((data or {}).get("data") or [])
     cursor = (data.get("cursor") or {}).get("next")
-    paging_started = time.time()
     for _ in range(SESSION_MAX_PAGES):
         if not cursor:
             break
         if time.time() - paging_started > SESSION_PAGING_BUDGET:
             break
         params["cursor"] = cursor
-        data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=20)
+        data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
         sessions.extend((data or {}).get("data") or [])
         cursor = (data.get("cursor") or {}).get("next")
     return sessions
