@@ -1368,6 +1368,7 @@ _OWN_FILES = {
     "history": "history.json",
     "usage": "usage.json",
     "routing": "routing.json",
+    "uistate": "ui-state.json",
 }
 _LEADER = {"db": False, "since": 0.0}
 
@@ -1493,6 +1494,50 @@ def _own_write_locked(name, path, value):
                 raise
             print(f"baton: {path.name} を書けません: {error}", file=sys.stderr)
     return value
+
+
+# ---- ブラウザの UI 状態（localStorage の baton-* キー）の置き場所 ----
+# 端末をまたいで揃え、ブラウザのデータ消去に負けないよう baton が正とする。
+# own_* で置くので DB モードでは pod 間でも共有される。
+UI_STATE_FILE = STATE_DIR / "ui-state.json"
+UI_STATE_PREFIX = "baton-"
+UI_STATE_DENY = ("baton-token",)          # 認証情報は保存しない
+UI_STATE_VALUE_MAX = 64 * 1024            # バイト。1キーの上限
+UI_STATE_TOTAL_MAX = 2 * 1024 * 1024      # バイト。全体の上限
+UI_STATE_KEYS_MAX = 500                   # キー数の上限
+
+
+def _ui_state_size(state):
+    return sum(len(str(key).encode("utf-8")) + len(str(value).encode("utf-8"))
+               for key, value in state.items())
+
+
+def ui_state_read():
+    """保存してある UI 状態（key -> 文字列）。"""
+    data = own_read("uistate", UI_STATE_FILE, dict)
+    return data if isinstance(data, dict) else {}
+
+
+def ui_state_apply(changes, removals=None):
+    """まとめて書き込む。対象外・大きすぎる値は捨てる（上限超過は古い順に落とす）。"""
+    state = dict(ui_state_read())
+    for key, value in (changes or {}).items():
+        if not isinstance(key, str) or not key.startswith(UI_STATE_PREFIX):
+            continue
+        if key in UI_STATE_DENY or not isinstance(value, str):
+            continue
+        if len(value.encode("utf-8")) > UI_STATE_VALUE_MAX:
+            continue
+        state[key] = value
+    for key in removals or []:
+        if isinstance(key, str):
+            state.pop(key, None)
+    while state and (len(state) > UI_STATE_KEYS_MAX
+                     or _ui_state_size(state) > UI_STATE_TOTAL_MAX):
+        # 保存時刻は無いので挿入順（古い方から）を落とす。
+        state.pop(next(iter(state)), None)
+    own_write("uistate", UI_STATE_FILE, state)
+    return {"ok": True, "keys": len(state)}
 
 
 def _db_become_leader():
@@ -26996,8 +27041,98 @@ $("text").addEventListener("keydown", (event) => {
   }
 });
 
+// --- ui state (shared, testable) ---
+// localStorage の baton-* キーを baton 側に持つ（端末をまたいで揃え、ブラウザの
+// データ消去に負けない）。読み書きは localStorage（端末内キャッシュ）のまま同期
+// で行い、変更だけを少し待って baton へ送る。起動時にサーバーの値を取り込む。
+const UI_STATE_PREFIX = "baton-";
+const UI_STATE_SKIP_KEYS = ["baton-token"];  // 認証情報は送らない
+let uiStateOrigSet = null;   // パッチ前の localStorage.setItem
+let uiStateQueue = null;     // key -> 値（null = 削除）
+let uiStateTimer = null;
+
+function uiStateSyncable(key) {
+  if (typeof key !== "string" || key.indexOf(UI_STATE_PREFIX) !== 0) return false;
+  return UI_STATE_SKIP_KEYS.indexOf(key) < 0;
+}
+
+function uiStateSplit(queue) {
+  const set = {};
+  const remove = [];
+  for (const key of Object.keys(queue || {})) {
+    if (!uiStateSyncable(key)) continue;
+    if (queue[key] === null || queue[key] === undefined) remove.push(key);
+    else set[key] = String(queue[key]);
+  }
+  return {set, remove};
+}
+
+function uiStateQueuePut(key, value) {
+  if (!uiStateSyncable(key)) return;
+  if (!uiStateQueue) uiStateQueue = {};
+  uiStateQueue[key] = value;
+  if (uiStateTimer) return;
+  uiStateTimer = setTimeout(() => { uiStateTimer = null; uiStateFlush(); }, 300);
+}
+
+async function uiStateFlush() {
+  const queue = uiStateQueue;
+  uiStateQueue = null;
+  if (!queue) return;
+  const split = uiStateSplit(queue);
+  if (!Object.keys(split.set).length && !split.remove.length) return;
+  try {
+    await api("/ui-state", {method: "POST", body: JSON.stringify(split)});
+  } catch (error) {
+    // 送れなくても端末内には残っている。捨てず、次の変更に混ぜて送り直す。
+    if (!uiStateQueue) uiStateQueue = {};
+    for (const key of Object.keys(queue)) {
+      if (!(key in uiStateQueue)) uiStateQueue[key] = queue[key];
+    }
+  }
+}
+
+function uiStateApplyLocal(state) {
+  for (const key of Object.keys(state || {})) {
+    const raw = state[key];
+    if (!uiStateSyncable(key) || typeof raw !== "string") continue;
+    try {
+      if (uiStateOrigSet) uiStateOrigSet.call(localStorage, key, raw);
+      else localStorage.setItem(key, raw);
+    } catch (error) {}
+  }
+}
+
+async function uiStateLoad() {
+  const data = await api("/ui-state");
+  uiStateApplyLocal((data && data.state) || {});
+}
+
+function uiStatePatchStorage() {
+  // localStorage の書き込みを baton へも流す（呼び出し元のコードは変えない）。
+  try {
+    const proto = window.localStorage.constructor.prototype;
+    const origSet = proto.setItem;
+    const origRemove = proto.removeItem;
+    proto.setItem = function (key, value) {
+      origSet.call(this, key, value);
+      if (this === window.localStorage) uiStateQueuePut(String(key), String(value));
+    };
+    proto.removeItem = function (key) {
+      origRemove.call(this, key);
+      if (this === window.localStorage) uiStateQueuePut(String(key), null);
+    };
+    uiStateOrigSet = origSet;
+  } catch (error) {}
+}
+uiStatePatchStorage();
+
+// --- /ui state ---
+
 (async function init() {
   const safe = async (fn) => { try { await fn(); } catch (error) { console.error(error); } };
+  // サーバーの UI 状態を取り込んでから、保存された設定で画面を組み立てる。
+  await safe(uiStateLoad);
   await safe(async () => { syncNotifyButton(); });
   await safe(registerServiceWorker);
   await safe(async () => { watchAppHeight(window); });
@@ -27044,6 +27179,8 @@ $("text").addEventListener("keydown", (event) => {
   setInterval(() => { if (!document.hidden && !state.poll) loadSessions(true); }, 15000);
   // タブに戻ってきたら、待たずに最新を取り直す（非表示中はポーリングを止めているため）。
   document.addEventListener("visibilitychange", () => {
+    // タブを隠す直前に保留分の UI 状態を送る（閉じる前の取りこぼしを減らす）。
+    uiStateFlush();
     if (document.hidden) return;
     loadSessions(true);
     if (state.current) loadMessages();
@@ -27378,6 +27515,10 @@ def _get_history(self, query):
     self.send_payload(200, {"history": history_get(sid)})
 
 
+def _get_ui_state(self, query):
+    self.send_payload(200, {"state": ui_state_read()})
+
+
 def _get_usage_limits(self, query):
     limits = opencode_usage_limits()
     note_usage_limits(limits)
@@ -27519,6 +27660,7 @@ GET_ROUTES = {
     "/pods": _get_pods,
     "/secrets": _get_secrets,
     "/secret-requests": _get_secret_requests,
+    "/ui-state": _get_ui_state,
 }
 
 # GET の /vendor/*。中身は定数で、送り方だけ共通なので表で持つ。
@@ -27533,6 +27675,13 @@ VENDOR_ROUTES = {
 def _post_history(self, body):
     texts = body.get("entries") if isinstance(body.get("entries"), list) else body.get("text")
     self.send_payload(200, {"history": history_append(body.get("sessionID"), texts)})
+
+
+def _post_ui_state(self, body):
+    body = body if isinstance(body, dict) else {}
+    changes = body.get("set") if isinstance(body.get("set"), dict) else {}
+    removals = body.get("remove") if isinstance(body.get("remove"), list) else []
+    self.send_payload(200, ui_state_apply(changes, removals))
 
 
 def _post_usage(self, body):
@@ -27639,6 +27788,7 @@ POST_ROUTES = {
     "/projects/order": lambda self, body: self.send_payload(200, self.set_project_order(body)),
     "/history": _post_history,
     "/usage": _post_usage,
+    "/ui-state": _post_ui_state,
     "/file": _post_file,
     "/file/move": _post_file_move,
     "/file/mkdir": _post_file_mkdir,
