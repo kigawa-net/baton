@@ -214,6 +214,7 @@ class FullGateTest(TailGateBase):
         events = []
         entered = threading.Event()
         release = threading.Event()
+        second_done = threading.Event()
 
         def worker():
             with baton.full_fetch_gate("ses_1"):
@@ -222,14 +223,24 @@ class FullGateTest(TailGateBase):
                 release.wait(5)
             events.append("first-out")
 
+        def waiter():
+            with baton.full_fetch_gate("ses_1"):
+                events.append("second")
+            second_done.set()
+
         thread = threading.Thread(target=worker)
         thread.start()
         self.assertTrue(entered.wait(5))
-        with baton.full_fetch_gate("ses_1"):
-            events.append("second")
-        release.set()
-        thread.join(5)
+        waiting = threading.Thread(target=waiter)
+        waiting.start()
         # 2 件目は 1 件目が抜けるまで待つ（上流への重複をなくす）。
+        # 待ちが済んでいないことを先に確かめてから解放する（負荷で
+        # 5 秒タイムアウトに頼ると赤くなるため、待つだけで通る形にする）。
+        self.assertFalse(second_done.wait(0.3))
+        release.set()
+        self.assertTrue(second_done.wait(5))
+        thread.join(5)
+        waiting.join(5)
         self.assertEqual(events, ["first-in", "first-out", "second"])
 
 
