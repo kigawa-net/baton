@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.438"
+VERSION = "0.10.439"
 HOME = Path.home()
 
 
@@ -9515,13 +9515,69 @@ def attachment_content(session_id, message_id, index):
     return raw, target.get("mime") or "application/octet-stream", target.get("name") or f"file{idx}"
 
 
-def question_entries(part, superseded=False):
+def _answer_value_text(value):
+    """回答らしい値を文字列にする。文字列・辞書・配列・JSON 文字列を受け付ける。"""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ""
+        if text[:1] in "[{":
+            # ツールによっては JSON のまま返す。中の回答の文字列だけを拾う。
+            # 読めても回答が無ければ空を返し、次の発言（控え）に任せる。
+            try:
+                return _answer_value_text(json.loads(text))
+            except ValueError:
+                return text
+        return text
+    if isinstance(value, dict):
+        for key in ("answer", "answers", "label", "labels", "text", "value",
+                    "response", "result", "questions", "output", "message", "content"):
+            got = _answer_value_text(value.get(key))
+            if got:
+                return got
+        return ""
+    if isinstance(value, list):
+        parts = [_answer_value_text(item) for item in value]
+        return ", ".join(part for part in parts if part)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def question_answer(state, fallback=""):
+    """質問への回答文。ツール出力を優先し、無ければ直後のユーザー発言を使う。
+
+    回答は OpenCode に steer で流れるので、会話上は直後のユーザー発言として
+    現れる。ツール出力の形は版で揃わないので、拾えたらそちらを信頼する。
+    取れなければ空（UI は「回答済み」と出す）。
+    """
+    text = ""
+    if isinstance(state, dict):
+        for source in (state.get("output"), (state.get("metadata") or {}).get("output")
+                       if isinstance(state.get("metadata"), dict) else None):
+            text = _answer_value_text(source)
+            if text:
+                break
+    if not text:
+        text = str(fallback or "").strip()
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    if len(text) > QUESTION_ANSWER_LIMIT:
+        text = text[:QUESTION_ANSWER_LIMIT - 1] + "…"
+    return text
+
+
+def question_entries(part, superseded=False, next_user=""):
     """OpenCode の question ツール呼び出しを表示用に整形する。戻り値はリスト。
 
     superseded が真のとき（この質問より後にユーザーの発言があるとき）は、
     回答・割込・別件送信のどれで会話が進んだ場合も「回答済み」扱いにする。
     OpenCode 側の part は running のまま残ることがあるため、
     放置された質問が一覧の先頭に居座るのを防ぐ。
+
+    next_user はこの質問より後の最初のユーザー発言。回答の控えとして添える
+    （過去の質問を見返せるようにするため）。
     """
     if not isinstance(part, dict):
         return []
@@ -9544,6 +9600,8 @@ def question_entries(part, superseded=False):
     if not isinstance(questions, list):
         return []
     pending = (state.get("status") or "") == "running" and not part.get("executed") and not superseded
+    # 回答済みの質問も見返せるように、回答の控えを添える（未回答なら空）。
+    answer = "" if pending else question_answer(state, next_user)
     out = []
     for index, raw in enumerate(questions):
         if not isinstance(raw, dict):
@@ -9563,6 +9621,7 @@ def question_entries(part, superseded=False):
             "multiple": bool(first.get("multiple")),
             "options": options,
             "pending": pending,
+            "answer": answer,
         })
     return out
 
@@ -16002,6 +16061,10 @@ INDEX_HTML = r"""<!doctype html>
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
   .qopts button { width:auto; font-size:12px; }
   .qopts button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); background:#2b352b; }
+  /* 回答済みの質問に残す選択肢（押せない・見た目だけの控え） */
+  .qopts.answered { margin:6px 0 4px; }
+  .qopts .qopt { font-size:12px; padding:3px 8px; border:1px solid var(--line); border-radius:10px; color:var(--muted); }
+  .qanswer { font-size:12px; color:var(--muted); word-break:break-word; }
   .qfree { display:flex; gap:6px; margin-top:6px; }
   .qfree input { flex:1; min-width:0; font-size:12px; padding:4px 8px; }
   .qfree button { width:auto; font-size:12px; flex:none; }
@@ -17763,7 +17826,7 @@ function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, 
 }
 function messagesSig(messages, active, limit) {
   return (active ? "1" : "0") + "|" + String(limit || 0) + "\n" + (messages || []).map(
-    (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length].join("|")).join("\n");
+    (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length, m.answer || ""].join("|")).join("\n");
 }
 function messagesContentSig(messages) {
   // 発言の中身（役割・ID・本文）だけの署名。pending や options の変化は含めない。
@@ -17938,6 +18001,7 @@ function msgDivSig(m, group, resent) {
   return (resent ? "resent:1\n" : "") + list.map((q) => [q.role, q.id, q.index == null ? "" : q.index, q.header || "", q.text || "",
     q.pending ? "1" : "0", q.retryable ? "1" : "0", q.hint || "",
     ((q.options || []).map((o) => o.label || "")).join(","),
+    q.answer || "",
     q.files || 0, ((q.attachments || []).map((a) => (a.name || "") + ":" + (a.mime || "") + ":" + (a.size || 0))).join(",")
   ].join("|")).join("\n");
 }
@@ -20255,9 +20319,27 @@ function appendQuestionUI(box, qmsg, defer) {
     free.appendChild(sendBtn);
     box.appendChild(free);
   } else {
+    // 回答済みでも、何を聞かれて何と答えたのか見返せるように選択肢と回答を残す。
+    if (qmsg.options && qmsg.options.length) {
+      const opts = document.createElement("div");
+      opts.className = "qopts answered";
+      for (const opt of qmsg.options) {
+        const chip = document.createElement("span");
+        chip.className = "qopt";
+        chip.textContent = opt.label || "(無題)";
+        chip.title = opt.description || "";
+        opts.appendChild(chip);
+      }
+      box.appendChild(opts);
+    }
     const done = document.createElement("div");
-    done.className = "muted";
-    done.textContent = "回答済み";
+    if (qmsg.answer) {
+      done.className = "qanswer";
+      done.textContent = "回答: " + qmsg.answer;
+    } else {
+      done.className = "muted";
+      done.textContent = "回答済み";
+    }
     box.appendChild(done);
   }
 }
@@ -27104,6 +27186,8 @@ def listen_server(host, port):
 SLOW_REQUEST_SECONDS = 1.0
 # 質問への回答で、保留かどうかの確認に取る最新メッセージの件数。
 QUESTION_LOOKUP_TAIL = 50
+# 回答の控えに出す最大文字数（長い自由回答でも1行に収める）。
+QUESTION_ANSWER_LIMIT = 160
 
 
 # ------------------------------------------------------------- ルート表
@@ -27517,12 +27601,21 @@ def _render_conversation(messages):
     # あれば、その質問はもう有効でない（回答・割込・別件送信のいずれかで会話が
     # 進んでいる）。
     later_user = [False] * len(messages)
+    next_user_text = [""] * len(messages)
     seen_user = False
+    following_user_text = ""
     for i in range(len(messages) - 1, -1, -1):
         later_user[i] = seen_user
+        next_user_text[i] = following_user_text
         m = messages[i]
         if isinstance(m, dict) and m.get("type") == "user":
             seen_user = True
+            # 回答はそのままユーザー発言として流れる。質問の直後の発言を控えにする。
+            payload = m.get("payload") or {}
+            text = m.get("text")
+            if text is None:
+                text = payload.get("text") or ""
+            following_user_text = str(text or "")
     result = []
     for index, message in enumerate(messages):
         kind = message.get("type")
@@ -27562,7 +27655,8 @@ def _render_conversation(messages):
             if text.strip():
                 result.append({"role": "assistant", "id": message.get("id"), "text": text, "time": created})
             for part in message.get("content") or []:
-                for entry in question_entries(part, superseded=later_user[index]):
+                for entry in question_entries(part, superseded=later_user[index],
+                                              next_user=next_user_text[index]):
                     entry["time"] = created
                     result.append(entry)
             entry = error_entry(message)
