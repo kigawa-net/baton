@@ -12,30 +12,37 @@ def function_block(name):
 
 
 class WakingQuietTest(unittest.TestCase):
-    """pod 起動待ちは帯を出さず、静かなステータス表示に留める（起動の隠蔽）。"""
+    """pod 起動中は、帯もステータスも出さない（起動の隠蔽）。"""
 
-    def test_waking_banner_does_not_touch_banner(self):
-        # 帯（err-banner）は使わない。内容はキャッシュ表示が担う。
-        block = function_block("showWakingBanner")
-        self.assertNotIn("err-banner", block)
-        self.assertIn("setStatus(", block)
+    def test_no_waking_status_display(self):
+        # 自動再試行の間の静かな表示も止めた（表示関数ごと消す）。
+        self.assertNotIn("showWakingBanner", SOURCE)
+        self.assertNotIn("hideWakingStatus", SOURCE)
+        self.assertNotIn("起動したら自動で表示します", SOURCE)
 
-    def test_success_hides_waking_status(self):
-        # 起動が完了したら静かな表示を消す（ほかのステータスは壊さない）。
-        idx = SOURCE.index("state.apiFails = 0;\n    state.errDismissed = false;")
-        block = SOURCE[idx:idx + 120]
-        self.assertIn("hideWakingStatus()", block)
+    def test_retry_still_runs_silently(self):
+        # 静かになっても自動再試行はそのまま（10分上限・2.5秒間隔）。
+        idx = SOURCE.index("wakingRetryAllowed(wakingStartedAt, Date.now())")
+        block = SOURCE[idx:idx + 240]
+        self.assertIn("setTimeout(resolve, 2500)", block)
+        self.assertNotIn("setStatus(", block)
 
-    def test_offline_bar_is_accurate_while_waking(self):
-        # 起動待ちの間は「停止中・送信すると起動」ではなく、起動後の自動更新を伝える。
+    def test_offline_bar_hidden_while_waking(self):
+        # 起動中はオフライン帯も出さない（保存した会話はそのまま見える）。
         block = function_block("showOfflineBar")
         self.assertIn("data.waking", block)
-        self.assertIn("起動後に自動で更新します", block)
+        self.assertIn('bar.style.display = "none";', block)
+        self.assertNotIn("起動後に自動で更新します", block)
 
-    def test_waking_retry_keeps_auto_retry(self):
-        # 静かになっても自動再試行はそのまま（10分上限）。
-        self.assertIn("showWakingBanner(error.message)", SOURCE)
-        self.assertIn("wakingRetryAllowed(wakingStartedAt, Date.now())", SOURCE)
+    def test_session_list_has_no_offline_tag(self):
+        # 一覧・クイック切替の「💤 停止中」は出さない。
+        self.assertNotIn('tail.push("💤 停止中")', SOURCE)
+        self.assertNotIn('session.offline ? " · 💤 停止中"', SOURCE)
+
+    def test_queued_send_is_not_announced(self):
+        # 送信待ちの予告は出さず、通常の送信と同じ表示にする。
+        self.assertNotIn("停止中のため送信待ちに入れました", SOURCE)
+        self.assertNotIn("showQueuedPrompt", SOURCE)
 
 
 if __name__ == "__main__":
