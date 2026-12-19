@@ -20,7 +20,7 @@ def extract(name):
 @unittest.skipUnless(shutil.which("node"), "node is required")
 class SendErrorUiTest(unittest.TestCase):
     def test_failure_paths(self):
-        script = extract("send") + extract("refreshAfterSendError") + extract("showQueuedPrompt") + r'''
+        script = extract("send") + extract("refreshAfterSendError") + r'''
 function lines(value) { return String(value || "").split("\n").map((s) => s.trim()).filter(Boolean); }
 const els = {
   text: { value: "本文", style: {} },
@@ -124,16 +124,18 @@ function check(name, actual, expected) {
   check("refresh-fail-polled", polled, 1);
   check("refresh-fail-cleared", [els.text.value, clearedDraft], ["", 1]);
 
-  // 5) 停止中の送信待ち: 本文と再送用の ID を維持して、復帰を待つ。
+  // 5) 停止中の送信待ち: 起動中は予告せず、通常の送信と同じ表示にする。
+  //    本文は送信済みとして消し、ID も新しくする（内容はポーリングが自動で更新）。
   statusText = ""; polled = 0; clearedDraft = 0;
   els.text.value = "停止中の本文";
   promptResult = Promise.resolve({queued: true, queueID: "queue-1", sessionID: "ses_1"});
   const queuedId = state.pendingId;
   await send();
-  check("queued-status", statusText, "停止中のため送信待ちに入れました(復帰後に自動送信)");
-  check("queued-draft-kept", [els.text.value, clearedDraft], ["停止中の本文", 0]);
-  check("queued-id-kept", state.pendingId, queuedId);
+  check("queued-status", statusText, "送信しました");
+  check("queued-cleared", [els.text.value, clearedDraft], ["", 1]);
+  check("queued-new-id", state.pendingId !== queuedId, true);
   check("queued-polled", polled, 1);
+  check("queued-no-reload", statusText.includes("表示の更新に失敗"), false);
 
   console.log("send-error-ui OK");
 })().catch((e) => { console.error("FAILED: " + (e && e.stack || e)); process.exit(1); });

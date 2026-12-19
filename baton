@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.437"
+VERSION = "0.10.438"
 HOME = Path.home()
 
 
@@ -16962,20 +16962,6 @@ function showErrBanner(error) {
   // スマホの一覧画面ではチャット側の帯が見えないため、一覧の下にも出す。
   setListStatus(text, 0, true);
 }
-function showWakingBanner(text) {
-  // pod 起動待ちは裏側で自動再試行する。帯は出さず、ステータス行の静かな
-  // 表示だけに留める（画面の内容はキャッシュ表示が担い、起動完了は
-  // 自動で反映される。利用者に起動を意識させないため）。
-  if (state.errDismissed) return;
-  state.wakingStatus = "💤 " + (text || "pod を起動しています…（起動したら自動で表示します）");
-  setStatus(state.wakingStatus);
-}
-function hideWakingStatus() {
-  // 起動待ちの静かな表示を消す（自分で出したものだけ。ほかの表示は壊さない）。
-  if (!state.wakingStatus) return;
-  state.wakingStatus = null;
-  setStatus("");
-}
 function hideErrBanner() {
   $("err-banner").style.display = "none";
   const el = $("list-status");
@@ -16983,9 +16969,10 @@ function hideErrBanner() {
 }
 function showOfflineBar(data) {
   // 停止中の pod の会話を、ディスクに残した内容で表示している間の案内。
+  // 起動中は出さない（起動は裏側で進み、完了はポーリングが自動で反映する）。
   const bar = $("offline-bar");
   if (!bar) return;
-  if (!(data && data.offline)) {
+  if (!(data && data.offline) || data.waking) {
     bar.style.display = "none";
     return;
   }
@@ -16993,15 +16980,9 @@ function showOfflineBar(data) {
   if (label) {
     // cachedAt は epoch 秒（サーバー側）。JS の Date はミリ秒なので直す。
     const at = data.cachedAt ? new Date(data.cachedAt * 1000).toLocaleString("ja-JP") : "";
-    if (data.waking) {
-      // 起動待ちの間も保存した会話を見せている。起動を促さない（もう起動中）。
-      // 起動完了はポーリングで自動反映される。
-      label.textContent = "💤 保存した会話を表示しています（起動後に自動で更新します）";
-    } else {
-      label.textContent = at
-        ? "💤 停止中: " + at + " 時点の保存した会話を表示しています（送信すると起動します）"
-        : "💤 停止中: この会話はまだ保存していません（「起動して読み込む」で読めます）";
-    }
+    label.textContent = at
+      ? "💤 停止中: " + at + " 時点の保存した会話を表示しています（送信すると起動します）"
+      : "💤 停止中: この会話はまだ保存していません（「起動して読み込む」で読めます）";
   }
   bar.style.display = "";
 }
@@ -17055,7 +17036,8 @@ async function api(path, options, timeoutMs) {
       return await apiOnce(path, options, timeoutMs);
     } catch (error) {
       if (error && error.waking && wakingRetryAllowed(wakingStartedAt, Date.now())) {
-        showWakingBanner(error.message);
+        // 起動中は黙って再試行する（帯もステータスも出さない。画面はキャッシュ
+        // 表示が担い、起動完了はポーリングが自動で反映する）。
         await new Promise((resolve) => setTimeout(resolve, 2500));
         continue;
       }
@@ -17091,7 +17073,6 @@ async function apiOnce(path, options, timeoutMs) {
     state.apiFails = 0;
     state.errDismissed = false;
     hideErrBanner();
-    hideWakingStatus();
     return data;
   } catch (error) {
     if (!(error && error.waking)) {
@@ -18421,8 +18402,6 @@ function renderSessions() {
       }
       const tail = [];
       if (session.archived) tail.push("アーカイブ");
-      // 停止中の pod のセッション（開くと自動で起動する）。
-      if (session.offline) tail.push("💤 停止中");
       // 開いたまま送っていない下書きが残っている（入力欄の中身は見えないため）。
       if (!(state.current && state.current.id === session.id)
           && hasDraftText(loadDraftFor(session.id))) tail.push("下書き");
@@ -21663,21 +21642,21 @@ async function retryLastPrompt(errorMsg, button) {
     // 確認できないときも、もう一度押せば同じ送信としてまとまる（二重にならない）。
     if (/^[A-Za-z0-9_-]{8,64}$/.test(errorMsg.id || "")) payload.pendingId = errorMsg.id;
     const data = await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
-    if (data && data.queued) {
-      showQueuedPrompt();
-      return;
-    }
     usageRecord(localStorage, "ui:retry");
     usageRecordServer("ui:retry");
     setStatus("再送しました");
     state.jumpToBottom = true;
     // 送信は完了済み。表示の取り直しの失敗を「失敗」と出さない
     // （失敗と出るともう一度送って二重になる）。
-    try {
-      await loadMessages();
-      syncComposerModel();
-    } catch (error) {
-      setStatus("再送しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+    // 停止中 pod 宛の送信待ち（queued）は読み込みを通さない
+    // （起動中は取得が待ちになる。更新はポーリングが担う）。
+    if (!(data && data.queued)) {
+      try {
+        await loadMessages();
+        syncComposerModel();
+      } catch (error) {
+        setStatus("再送しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+      }
     }
     startPolling();
   } catch (error) {
@@ -21685,11 +21664,6 @@ async function retryLastPrompt(errorMsg, button) {
   } finally {
     button.disabled = false;
   }
-}
-
-function showQueuedPrompt() {
-  setStatus("停止中のため送信待ちに入れました(復帰後に自動送信)");
-  startPolling();
 }
 
 async function send(quickText) {
@@ -21741,10 +21715,9 @@ async function send(quickText) {
       body: JSON.stringify(payload),
     });
     delivered = true;
-    if (data && data.queued) {
-      showQueuedPrompt();
-      return;
-    }
+    // 停止中の pod 宛は baton の送信待ち（send-queue）に預かり、上がったとき
+    // に自動で送る。起動中であることは予告せず、通常の送信と同じ表示にする。
+    const queued = !!(data && data.queued);
     if (!quick) {
       $("text").value = "";
       $("text").style.height = "auto";
@@ -21764,7 +21737,10 @@ async function send(quickText) {
       renderRecent(state.hist);
     }
     const switchedTo = switchedMessage(data.modelSwitched);
-    if (data.steered) {
+    if (queued) {
+      // 読み込みは通さない（起動中は取得が待ちになる）。更新はポーリングが担う。
+      setStatus("送信しました");
+    } else if (data.steered) {
       setStatus(switchedTo + "実行中のセッションに割り込みました");
     } else if (state.current.active && !delivery) {
       setStatus(switchedTo + "送信しました。実行中のため、返答は現在の実行が終わってから出ます（すぐ割り込むなら「割り込む」）");
@@ -21777,11 +21753,13 @@ async function send(quickText) {
     if (!isNarrowScreen()) focusComposer();
     // 送信は完了済み。表示の取り直しに失敗しても「失敗」と出さない
     // （失敗と出ると送り直して二重になる）。
-    try {
-      await loadMessages();
-      syncComposerModel();
-    } catch (error) {
-      setStatus("送信は完了しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+    if (!queued) {
+      try {
+        await loadMessages();
+        syncComposerModel();
+      } catch (error) {
+        setStatus("送信は完了しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+      }
     }
     // 次の入力は新しい送信。ID を引き継がない。
     resetPendingId();
@@ -26083,7 +26061,6 @@ function renderQuickList() {
     const draft = !(currentId === session.id) && hasDraftText(loadDraftFor(session.id));
     meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
       + (draft ? " · 下書き" : "")
-      + (session.offline ? " · 💤 停止中" : "")
       + (isScheduledNow(session) ? " · 🕐 予約" : "");
     item.appendChild(title);
     item.appendChild(meta);
