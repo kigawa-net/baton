@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.435"
+VERSION = "0.10.436"
 HOME = Path.home()
 
 
@@ -2664,7 +2664,8 @@ def clone_source_for(directory):
     path = os.path.normpath(str(directory or ""))
     if not path.startswith(POD_DEV_ROOT + "/") or path != str(directory).rstrip("/"):
         return None
-    if not os.path.isdir(os.path.join(path, ".git")):
+    # worktree では .git はファイル。リポジトリ本体と同じく対象にする。
+    if not os.path.exists(os.path.join(path, ".git")):
         return None
     for remote in ("github", "origin"):
         try:
@@ -2692,11 +2693,20 @@ def ensure_pod_directory(name, directory):
     if source is None:
         return False
     remote, url = source
+    branch = ""
+    try:
+        proc = subprocess.run(["git", "-C", str(directory), "symbolic-ref", "--short", "HEAD"],
+                              capture_output=True, timeout=10)
+        branch = (proc.stdout or b"").decode("utf-8", "replace").strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # worktree は、そのブランチがリモートにあればそれで clone する（無ければ既定ブランチ）。
     script = ('if [ -d "$2" ]; then exit 0; fi; mkdir -p "$(dirname "$2")" && '
-              'git clone -q -o "$3" -- "$1" "$2"')
+              '{ [ -n "$4" ] && git clone -q -o "$3" -b "$4" -- "$1" "$2" 2>/dev/null; } || '
+              '{ rm -rf "$2"; git clone -q -o "$3" -- "$1" "$2"; }')
     try:
         kubectl_run(["exec", "deploy/" + pod_full_of(name), "--", "sh", "-c", script,
-                     "sh", url, str(directory), remote], timeout=300)
+                     "sh", url, str(directory), remote, branch], timeout=300)
     except RelayError as error:
         print(f"baton: {name} に {directory} を clone できません: {error}", file=sys.stderr)
         return False
