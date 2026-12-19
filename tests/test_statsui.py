@@ -17,34 +17,6 @@ def extract(name):
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
-class QuickFilterTest(unittest.TestCase):
-    def test_filter_sort_limit(self):
-        script = extract("quickFilter") + r'''
-function check(name, actual, expected) {
-  const a = JSON.stringify(actual);
-  const e = JSON.stringify(expected);
-  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
-}
-const sessions = [
-  { id: "s1", title: "Baton UI", directory: "/dev/baton", updated: 100 },
-  { id: "s2", title: "Infra", directory: "/dev/infra", updated: 300 },
-  { id: "s3", title: "Baton docs", directory: "/dev/site", updated: 200 },
-];
-check("all-sorted", quickFilter(sessions, "", 10).map((s) => s.id), ["s2", "s3", "s1"]);
-check("title", quickFilter(sessions, "baton", 10).map((s) => s.id), ["s3", "s1"]);
-check("path", quickFilter(sessions, "/dev/infra", 10).map((s) => s.id), ["s2"]);
-check("multi-term", quickFilter(sessions, "baton ui", 10).map((s) => s.id), ["s1"]);
-check("limit", quickFilter(sessions, "", 2).map((s) => s.id), ["s2", "s3"]);
-check("no-match", quickFilter(sessions, "zzz", 10).map((s) => s.id), []);
-check("empty", quickFilter(null, "", 10), []);
-console.log("quickfilter OK");
-'''
-        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("quickfilter OK", result.stdout)
-
-
-@unittest.skipUnless(shutil.which("node"), "node is required")
 class UsagePercentTest(unittest.TestCase):
     def test_percent(self):
         script = extract("usagePercent") + r'''
@@ -64,16 +36,13 @@ console.log("usagepercent OK");
 
 class StatsUiWiringTest(unittest.TestCase):
     def test_elements_present(self):
-        for marker in ('id="quick-open"', 'id="quick-dialog"', 'id="quick-input"',
-                       'id="quick-list"',
-                       'id="search"', 'kbMoveIndex', 'paintKbActive',
+        for marker in ('kbMoveIndex', 'paintKbActive',
                        'moveKbSelection', 'activateKbSelection', 'ui:listkey',
                        '.sessionrow.kb-active', '"kb-active"',
                        'baton-keys-hint', 'j/k で移動'):
             self.assertIn(marker, SOURCE)
         self.assertIn('"ui:listkey": "一覧のキー操作"', SOURCE)
         self.assertIn("usagerow", SOURCE)
-        self.assertIn("openQuickSwitch", SOURCE)
         # collapse-all/expand-all（全プロジェクト閉じる/開く）と setAllCollapsed は
         # 5日間で未使用のため削除済み（v0.10.416）。見出しクリックの開閉は残る。
 

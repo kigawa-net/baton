@@ -7,7 +7,7 @@ SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 
 class ArchiveHintTest(unittest.TestCase):
     def test_archive_explains_hidden_from_list(self):
-        idx = SOURCE.index("async function toggleArchive()")
+        idx = SOURCE.index("async function toggleArchive(target)")
         block = SOURCE[idx:idx + 900]
         self.assertIn('const hidden = archived && !$("archived").checked;', block)
         self.assertIn("一覧から隠れます（「アーカイブ含む」で表示）", block)

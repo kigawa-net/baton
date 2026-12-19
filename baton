@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.440"
+VERSION = "0.10.443"
 HOME = Path.home()
 
 
@@ -16168,11 +16168,6 @@ INDEX_HTML = r"""<!doctype html>
   #new-list .empty { padding:8px 9px; }
   dialog#create-dialog input, dialog#create-dialog select { width:100%; }
   dialog#create-dialog label { font-size:12px; color:var(--muted); }
-  dialog#quick-dialog:not([open]) { display:none; }
-  dialog#quick-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px; width:min(520px, 92vw); display:grid; gap:10px; }
-  dialog#quick-dialog::backdrop { background:rgba(0,0,0,.5); }
-  dialog#quick-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  dialog#quick-dialog h3 .muted { font-weight:400; font-size:12px; }
   dialog#keys-dialog:not([open]) { display:none; }
   dialog#keys-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px 18px; width:min(420px, 92vw); display:grid; gap:10px; }
   dialog#keys-dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -16180,12 +16175,6 @@ INDEX_HTML = r"""<!doctype html>
   #keys-dialog .krow { display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:13px; }
   #keys-dialog .krow kbd { flex:none; background:var(--input); border:1px solid var(--line); border-radius:4px; padding:1px 8px; font-size:12px; font-family:inherit; white-space:nowrap; }
   #keys-dialog .krow span { color:var(--muted); text-align:right; }
-  #quick-list { display:grid; gap:2px; max-height:50vh; overflow:auto; }
-  .quick-item { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
-  .quick-item:hover, .quick-item.active { background:var(--input); }
-  .quick-item.selected { outline:1px solid var(--line); }
-  .quick-item .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .quick-item .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .usagerow { position:relative; border-radius:4px; overflow:hidden; margin:1px 0; }
   .usagebar { position:absolute; top:0; bottom:0; left:0; background:var(--accent); opacity:.16; }
   .usagelabel { position:relative; display:block; padding:1px 5px; font-size:12px; }
@@ -16219,11 +16208,6 @@ INDEX_HTML = r"""<!doctype html>
   .orphan-bar { margin:0 0 8px; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font-size:12px; display:flex; gap:8px; align-items:center; justify-content:space-between; }
   .orphan-bar button { flex:none; width:auto; font-size:12px; padding:4px 10px; }
   .filter { padding:0 14px 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  .filter input { flex:1; min-width:0; }
-  .searchwrap { position:relative; flex:1 1 160px; min-width:0; display:flex; }
-  .searchwrap input { flex:1; min-width:0; padding-right:28px; }
-  #search-clear { position:absolute; right:4px; top:50%; transform:translateY(-50%); width:auto; min-height:0; padding:2px 8px; font-size:13px; background:transparent; border:0; color:var(--muted); cursor:pointer; border-radius:4px; }
-  #search-clear:hover { color:var(--fg); background:var(--input); }
   #filter-count { flex:none; font-size:11px; color:var(--muted); white-space:nowrap; }
   /* 絞り込みの各種はラッパーごと畳めるようにする。広い画面では
      display:contents で透過して、従来どおり1行に並ぶ。 */
@@ -16264,13 +16248,16 @@ INDEX_HTML = r"""<!doctype html>
   .proj .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .check { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap; }
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 8px 10px; }
+  .sessionrow { position:relative; }
+  .rowact { position:absolute; right:6px; top:50%; transform:translateY(-50%); width:32px; min-height:32px; padding:0; font-size:14px; line-height:1; background:var(--panel); border:1px solid var(--line); border-radius:6px; color:var(--muted); cursor:pointer; opacity:0; z-index:2; }
+  .rowact:hover { color:var(--fg); border-color:var(--accent); }
+  .sessionrow:hover .rowact, .sessionrow:focus-within .rowact, .rowact:focus-visible { opacity:1; }
   .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 10px; margin:3px 0; color:var(--fg); }
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
 .sessionrow.kb-active > .session { outline:2px solid var(--accent); outline-offset:-2px; }
   .session .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .session mark.hit { background:var(--accent); color:var(--bg); border-radius:2px; padding:0 1px; }
   .schedbadge { font-size:10px; color:var(--accent); border:1px solid var(--line); border-radius:4px; padding:0 4px; margin-left:5px; }
   .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .session .snippet { color:var(--fg); opacity:.75; }
@@ -16604,7 +16591,7 @@ INDEX_HTML = r"""<!doctype html>
     * { -webkit-tap-highlight-color: transparent; }
     /* 縦スクロール領域で引っ張ってもページ全体のリロードに繋げない */
     .log, .sessions, #filelist, #filepreview, #schedules,
-    dialog[open], #quick-list, #new-list {
+    dialog[open], #new-list {
       overscroll-behavior: contain;
     }
     /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
@@ -16626,9 +16613,8 @@ INDEX_HTML = r"""<!doctype html>
     .actions details.menu > summary { padding:7px 8px; font-size:14px; min-height:40px; display:flex; align-items:center; }
     .actions .menuitems { min-width:min(220px, 80vw); }
     .filter { flex-wrap:wrap; }
-    .filter input { flex:1 1 100%; }
-    /* 絞り込み（チェック6種＋すべて既読）は折りたたむ。常時出していると
-       検索欄の下に2〜3行消費し、一覧そのものが見えなくなる。 */
+    /* 絞り込み（チェック5種＋すべて既読）は折りたたむ。常時出していると
+       2〜3行消費し、一覧そのものが見えなくなる。 */
     #filter-toggle { display:inline-block; min-height:36px; }
     #filter-opts { display:none; flex:1 1 100%; flex-wrap:wrap; gap:8px; align-items:center; }
     #filter-opts.open { display:flex; }
@@ -16636,6 +16622,10 @@ INDEX_HTML = r"""<!doctype html>
     .session { padding:11px 10px; min-width:0; }
     .session .t { font-size:14px; }
     .sessionrow { min-width:0; }
+    /* タップで確実に押せるよう、行のアーカイブボタンは常時表示する。
+       押す領域を確保するため本文の右に余白を取る（重なり防止）。 */
+    .rowact { opacity:1; width:36px; min-height:36px; }
+    .session { padding-right:46px; }
     /* 長いコードや表はページごと横に広げず、ブロック内で横スクロールさせる */
     .md pre { overflow-x:auto; }
     body { overflow-x:hidden; }
@@ -16683,8 +16673,7 @@ INDEX_HTML = r"""<!doctype html>
     /* 狭幅では分割表示を使わない（排他切替のまま）。 */
     #term-split, #file-split { display:none; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
-    dialog#inbox-dialog[open],
-    dialog#quick-dialog[open], dialog#config-detail[open] {
+    dialog#inbox-dialog[open], dialog#config-detail[open] {
       width:min(520px, 94vw); padding:16px;
     }
   }
@@ -16701,8 +16690,6 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="filter">
-      <span class="searchwrap"><input id="search" type="text" placeholder="タイトル・パスで検索（/）" title="Enterで先頭を開く・×/Escでクリア" autocomplete="off"><button id="search-clear" type="button" title="検索をクリア" aria-label="検索をクリア" style="display:none">×</button></span>
-      <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
       <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
       <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示（スマホでは折りたたみ）">絞り込み</button>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
@@ -16712,7 +16699,6 @@ INDEX_HTML = r"""<!doctype html>
         <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
         <label class="check" title="実行中のセッションを一覧から隠す（開いているセッションは残す）"><input id="hide-running" type="checkbox"> 実行中除く</label>
         <label class="check"><input id="unread" type="checkbox"> 未読</label>
-        <label class="check" title="並び順をひっくり返す（回答待ち・未読が下、更新が古いものが上）"><input id="reverse" type="checkbox"> 逆順</label>
         <button id="mark-read" class="secondary" title="未読をすべて既読にする（回答待ちは除く）">すべて既読</button>
       </div>
     </div>
@@ -17122,22 +17108,11 @@ INDEX_HTML = r"""<!doctype html>
     <button id="model-save" class="primary">変更する</button>
   </div>
 </dialog>
-<dialog id="quick-dialog">
-  <h3>セッション切替 <span class="muted"><span id="quick-count"></span> Ctrl/⌘+K</span></h3>
-  <input id="quick-input" placeholder="タイトル・パスで絞り込み" autocomplete="off">
-  <div id="quick-list"></div>
-  <div class="schedrow">
-    <span class="muted">↑↓ 移動 · Enter 開く · Esc 閉じる</span>
-    <button id="quick-close" class="secondary">閉じる</button>
-  </div>
-</dialog>
 <dialog id="keys-dialog">
   <h3>キーボードショートカット</h3>
   <div class="krow"><kbd>j / k</kbd><span>セッションを移動</span></div>
   <div class="krow"><kbd>Home / End</kbd><span>一覧の先頭 / 最後へ移動</span></div>
   <div class="krow"><kbd>Enter</kbd><span>選んだセッションを開く</span></div>
-  <div class="krow"><kbd>/</kbd><span>検索に移動（Enter で先頭を開く）</span></div>
-  <div class="krow"><kbd>Ctrl/⌘ + K</kbd><span>セッション切替</span></div>
   <div class="krow"><kbd>Ctrl/⌘ + F</kbd><span>会話内を検索</span></div>
   <div class="krow"><kbd>Enter / Shift + Enter</kbd><span>検索欄で次 / 前の一致へ</span></div>
   <div class="krow"><kbd>Ctrl/⌘ + S</kbd><span>ファイルパネルの編集を保存</span></div>
@@ -17172,7 +17147,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -17582,9 +17557,8 @@ async function loadSessions(quiet) {
     const data = await api("/sessions?" + params.toString());
     const fetched = data.sessions || [];
     const finished = detectFinished(state.allSessions.length ? state.allSessions : state.sessions, fetched);
-    // 検索は取得済みの一覧に対してその場で絞る（パス・ID も対象。入力ごとの再取得を避ける）。
     state.allSessions = fetched;
-    state.sessions = filterSessionsByQuery(state.allSessions, $("search").value.trim());
+    state.sessions = state.allSessions;
     if (finished.length) {
       const byId = {};
       for (const s of state.allSessions) { if (s && s.id) byId[s.id] = s; }
@@ -17916,7 +17890,7 @@ function sessionRank(isPending, isUnread, isActive) {
   if (isActive) return 3;
   return isUnread ? 1 : 2;
 }
-function sortSessionsVisible(sessions, flagFn, reverse) {
+function sortSessionsVisible(sessions, flagFn) {
   // 安定ソート。同ランク内は元の順序（更新日時の新しい順）を保つ。
   const list = (sessions || []).slice();
   list.sort((a, b) => {
@@ -17925,8 +17899,6 @@ function sortSessionsVisible(sessions, flagFn, reverse) {
     return sessionRank(!!fa.pending, fa.unread, fa.active)
       - sessionRank(!!fb.pending, fb.unread, fb.active);
   });
-  // 逆順のときは並べた結果をひっくり返す（回答待ち・未読が下へ）。
-  if (reverse) list.reverse();
   return list;
 }
 // --- /session sort ---
@@ -17973,15 +17945,6 @@ function setHideRunning(on) {
     else localStorage.removeItem("baton-hide-running");
   } catch (error) {}
 }
-function isReverseSort() {
-  try { return localStorage.getItem("baton-reverse") === "1"; } catch (error) { return false; }
-}
-function setReverseSort(on) {
-  try {
-    if (on) localStorage.setItem("baton-reverse", "1");
-    else localStorage.removeItem("baton-reverse");
-  } catch (error) {}
-}
 function isArchivedView() {
   try { return localStorage.getItem("baton-archived") === "1"; } catch (error) { return false; }
 }
@@ -18007,18 +17970,6 @@ function saveDeliveryPref(storage, value) {
   } catch (error) {}
 }
 // --- /send prefs ---
-// --- quick session switch (shared, testable) ---
-function quickFilter(sessions, query, limit) {
-  const q = (query || "").trim().toLowerCase();
-  const parts = q ? q.split(/\s+/) : [];
-  const out = (sessions || []).filter((s) => {
-    if (!s) return false;
-    const hay = ((s.title || "") + " " + (s.id || "") + " " + (s.directory || "")).toLowerCase();
-    return parts.every((part) => hay.includes(part));
-  });
-  out.sort((a, b) => (b.updated || 0) - (a.updated || 0));
-  return typeof limit === "number" && limit >= 0 ? out.slice(0, limit) : out;
-}
 function kbMoveIndex(ids, at, delta) {
   // 一覧のキーボード移動。行の id 配列と現在の添字から次を返す（端で止める）。
   const n = (ids || []).length;
@@ -18051,7 +18002,6 @@ function switchedMessage(switched) {
   }
   return text;
 }
-// --- /quick session switch ---
 // --- running filter (shared, testable) ---
 function countActive(sessions, isActive) {
   let n = 0;
@@ -18155,8 +18105,8 @@ function fmtElapsed(ms) {
 
 
 // --- render skip (shared, testable) ---
-function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, searching, unreadOnly, hideRunning, reverse) {
-  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", searching ? "1" : "0", unreadOnly ? "1" : "0", hideRunning ? "1" : "0", reverse ? "1" : "0"];
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, unreadOnly, hideRunning) {
+  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", unreadOnly ? "1" : "0", hideRunning ? "1" : "0"];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
   parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory,
@@ -18357,41 +18307,21 @@ function filterCountText(visible, total) {
   if (v === t) return t + "件";
   return v + "件 / 全" + t + "件";
 }
-function listEmptyKind(total, searching, runningOnly, unreadOnly, hideRunning) {
+function listEmptyKind(total, runningOnly, unreadOnly, hideRunning) {
   if (!total) return "none";
-  if (searching) return "search";
   if (unreadOnly) return "unread";
   if (runningOnly) return "running";
   if (hideRunning) return "hide-running";
   return "none";
 }
-function listEmptyText(kind, query) {
-  if (kind === "search") {
-    const q = String(query || "").trim();
-    return q ? "「" + q + "」に一致するセッションがありません" : "条件に合うセッションがありません";
-  }
+function listEmptyText(kind) {
   if (kind === "unread") return "未読のセッションはありません";
   if (kind === "running") return "実行中のセッションはありません";
   if (kind === "hide-running") return "実行中以外のセッションはありません";
   return "セッションがありません";
 }
-function hasListFilter(searching, runningOnly, unreadOnly, hideRunning) {
-  return !!(searching || runningOnly || unreadOnly || hideRunning);
-}
-// 一覧の検索。タイトル・ディレクトリ・ID を空白区切りの語で絞る（すべて含む）。
-// サーバーへ問い合わせ直さず、取得済みの一覧をその場で絞る（入力に即応する）。
-function sessionMatchesQuery(session, query) {
-  const parts = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (!parts.length) return true;
-  const hay = (((session && session.title) || "") + " "
-    + ((session && session.directory) || "") + " "
-    + ((session && session.id) || "")).toLowerCase();
-  return parts.every((part) => hay.indexOf(part) >= 0);
-}
-function filterSessionsByQuery(sessions, query) {
-  const list = sessions || [];
-  if (!String(query || "").trim()) return list.slice();
-  return list.filter((s) => sessionMatchesQuery(s, query));
+function hasListFilter(runningOnly, unreadOnly, hideRunning) {
+  return !!(runningOnly || unreadOnly || hideRunning);
 }
 // 検索語の一致位置を求める（大文字小文字は無視し、重なりはまとめる）。
 function highlightRanges(text, query) {
@@ -18415,40 +18345,6 @@ function highlightRanges(text, query) {
     else merged.push(range.slice());
   }
   return merged;
-}
-function highlightSegments(text, query) {
-  const src = String(text || "");
-  const ranges = highlightRanges(src, query);
-  if (!ranges.length) return [{ text: src, hit: false }];
-  const out = [];
-  let at = 0;
-  for (const range of ranges) {
-    if (range[0] > at) out.push({ text: src.slice(at, range[0]), hit: false });
-    out.push({ text: src.slice(range[0], range[1]), hit: true });
-    at = range[1];
-  }
-  if (at < src.length) out.push({ text: src.slice(at), hit: false });
-  return out;
-}
-// 一致部分だけを <mark> で強調して要素へ入れる（一致が無ければ普通のテキスト）。
-function fillHighlight(el, text, query) {
-  const segments = highlightSegments(text, query);
-  if (!segments.some((seg) => seg.hit)) {
-    el.textContent = text;
-    return el;
-  }
-  el.textContent = "";
-  for (const seg of segments) {
-    if (!seg.hit) {
-      el.appendChild(document.createTextNode(seg.text));
-      continue;
-    }
-    const mark = document.createElement("mark");
-    mark.className = "hit";
-    mark.textContent = seg.text;
-    el.appendChild(mark);
-  }
-  return el;
 }
 function sessionAriaLabel(session, flags) {
   const title = (session && (session.title || session.id)) || "";
@@ -18479,10 +18375,8 @@ function renderSessions() {
   const flat = isFlatView();
   const runningOnly = isRunningOnly();
   const hideRunning = isHideRunning();
-  const reverse = isReverseSort();
   const unreadOnly = isUnreadOnly();
-  const searching = !!$("search").value.trim();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching, unreadOnly, hideRunning, reverse);
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, unreadOnly, hideRunning);
   if (sig === state.sessionsSig) {
     if (state.revealOnRender) {
       const only = state.revealOnRender;
@@ -18501,10 +18395,6 @@ function renderSessions() {
   if (countEl && countEl.textContent !== undefined) {
     countEl.textContent = filterCountText(0, 0); // 一旦消し、後で確定値を入れる
   }
-  const clearBtn = $("search-clear");
-  if (clearBtn && clearBtn.style) {
-    clearBtn.style.display = searching ? "" : "none";
-  }
   const markBtn = $("mark-read");
   if (markBtn) {
     const unreadTotal = countUnread(state.allSessions.length ? state.allSessions : state.sessions, readState, currentId);
@@ -18521,10 +18411,10 @@ function renderSessions() {
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
   if (countEl) countEl.textContent = filterCountText(visible.length, totalCount);
   if (!visible.length) {
-    const kind = listEmptyKind(totalCount, searching, runningOnly, unreadOnly, hideRunning);
+    const kind = listEmptyKind(totalCount, runningOnly, unreadOnly, hideRunning);
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = listEmptyText(kind, $("search").value);
+    empty.textContent = listEmptyText(kind);
     box.appendChild(empty);
     if (!totalCount) {
       // 初回起動など、まだ1件も無いときはここから作成できるようにする。
@@ -18540,13 +18430,13 @@ function renderSessions() {
       };
       box.appendChild(create);
     }
-    if (hasListFilter(searching, runningOnly, unreadOnly, hideRunning) && totalCount) {
+    if (hasListFilter(runningOnly, unreadOnly, hideRunning) && totalCount) {
       const clear = document.createElement("button");
       clear.type = "button";
       clear.className = "secondary";
       clear.textContent = "条件をクリア";
       clear.style.marginTop = "8px";
-      clear.onclick = () => clearListFilters(true);
+      clear.onclick = () => clearListFilters();
       box.appendChild(clear);
     }
     document.title = "Baton";
@@ -18558,7 +18448,7 @@ function renderSessions() {
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
   let groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat);
-  if (!flat && !searching && !reverse && groups.length >= 2) {
+  if (!flat && groups.length >= 2) {
     // グループ表示の先頭に「最新」（全体で更新が新しい順）を出し、どのプロジェクトが
     // 動いたかはフラットへ切り替えなくても分かるようにする。逆順のときは出さない。
     const recents = recentSessions(visible, RECENT_SESSIONS_MAX);
@@ -18569,7 +18459,7 @@ function renderSessions() {
   // 「最新」は更新の新しい順のまま（未読などを優先しない）。
   groups = groups.map((group) => ({ ...group, sessions: group.id === "__recent"
     ? group.sessions.slice()
-    : sortSessionsVisible(group.sessions, flagsOf, reverse) }));
+    : sortSessionsVisible(group.sessions, flagsOf) }));
   if (!flat) {
     const orphans = groups.filter((g) => g.id === "__other" || String(g.id || "").startsWith("d:"));
     if (orphans.length) {
@@ -18591,7 +18481,7 @@ function renderSessions() {
     }
   }
   for (const group of groups) {
-    const collapsed = !searching && !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
+    const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     // 「最新」は各プロジェクトと同じ行が重複するため、合計の集計には数えない。
     const dup = group.id === "__recent";
     const unread = countUnread(group.sessions, readState, currentId);
@@ -18774,8 +18664,8 @@ function renderSessions() {
       if (state.current && state.current.id === session.id) item.setAttribute("aria-current", "true");
       const title = document.createElement("div");
       title.className = "t";
-      fillHighlight(title, (flags.pending ? "❓ " : "") + (unread ? "● " : "")
-        + (flags.active ? "▶ " : "") + (session.title || session.id), $("search").value);
+      title.textContent = (flags.pending ? "❓ " : "") + (unread ? "● " : "")
+        + (flags.active ? "▶ " : "") + (session.title || session.id);
       if (isScheduledNow(session)) {
         const badge = document.createElement("span");
         badge.className = "schedbadge";
@@ -18787,7 +18677,7 @@ function renderSessions() {
       meta.className = "d";
       const active = flags.active;
       const dirText = document.createElement("span");
-      fillHighlight(dirText, shortDir(session.directory), $("search").value);
+      dirText.textContent = shortDir(session.directory);
       meta.appendChild(dirText);
       meta.appendChild(document.createTextNode(" · "));
       const when = document.createElement("span");
@@ -18849,6 +18739,25 @@ function renderSessions() {
       row.className = "sessionrow";
       row.dataset.key = "s:" + session.id;
       row.appendChild(item);
+      // アーカイブはメニュー経由が最多（利用統計: メニュー直後の69%）なので行へ出す。
+      const arch = document.createElement("button");
+      arch.type = "button";
+      arch.className = "rowact";
+      arch.textContent = session.archived ? "↩" : "🗂";
+      arch.title = session.archived
+        ? "復元して一覧に戻す"
+        : "アーカイブして一覧から隠す（「アーカイブ含む」で表示できます）";
+      arch.setAttribute("aria-label",
+        (session.archived ? "復元: " : "アーカイブ: ") + (session.title || session.id));
+      arch.onclick = (event) => {
+        // 行そのものを開かないようにする（開くは行の本体クリック）。
+        event.preventDefault();
+        event.stopPropagation();
+        usageRecord(localStorage, "ui:archive");
+        usageRecordServer("ui:archive");
+        toggleArchive(session);
+      };
+      row.appendChild(arch);
       item.addEventListener("mouseenter", () => showPeek(session, item));
       item.addEventListener("mouseleave", hidePeek);
       item.addEventListener("focus", () => showPeek(session, item));
@@ -19390,9 +19299,6 @@ function restoreListScroll(box, top) {
 }
 function backToList() {
   clearSelection();
-  // スマホで検索欄にフォーカスするとキーボードが出て一覧が隠れるため、広い画面だけにする。
-  if (isNarrowScreen()) return;
-  try { document.getElementById("search").focus({ preventScroll: true }); } catch (error) {}
 }
 // キーボード表示中は visualViewport の高さ（キーボードを除く）に合わせる。
 // ピンチズーム中（scale > 1）はアプリを縮めない。
@@ -19435,10 +19341,10 @@ window.addEventListener("popstate", () => {
 });
 // --- /mobile view ---
 // --- filter toggle (shared, testable) ---
-// スマホでは絞り込み（チェック6種＋すべて既読）を折りたたむ。
+// スマホでは絞り込み（チェック5種＋すべて既読）を折りたたむ。
 // 有効な絞り込みが隠れて分からなくならないよう、ボタンに件数と色を出す。
 function filterActiveCount(prefs) {
-  return ["archived", "flat", "running", "hide-running", "unread", "reverse"].filter((key) => !!(prefs && prefs[key])).length;
+  return ["archived", "flat", "running", "hide-running", "unread"].filter((key) => !!(prefs && prefs[key])).length;
 }
 function filterToggleLabel(count) {
   return count > 0 ? "絞り込み (" + count + ")" : "絞り込み";
@@ -21735,7 +21641,6 @@ async function createSession() {
       setStatus("ディレクトリを作成しました: " + directory);
     }
     $("new-title").value = "";
-    $("search").value = "";
     if (body.directory) localStorage.setItem("baton-dir", body.directory);
     setStatus((statusText() ? statusText() + " / " : "") + "作成しました: " + (data.session.title || data.session.id));
     document.getElementById("create-dialog").close();
@@ -21759,7 +21664,7 @@ function ensureSessionListed(item) {
   if (!(state.allSessions || []).some((s) => s && s.id === item.id)) {
     state.allSessions = [item].concat(state.allSessions || []);
   }
-  state.sessions = filterSessionsByQuery(state.allSessions, $("search").value.trim());
+  state.sessions = state.allSessions;
 }
 function isMissingDirectoryError(error) {
   return !!(error && /directory が存在しません/.test(error.message || ""));
@@ -21969,12 +21874,16 @@ function pickNextAfterArchive(pool, excludeId, directory) {
 }
 // --- /archive next pick ---
 
-async function toggleArchive() {
-  if (!state.current) return;
-  const id = state.current.id;
-  const dir = state.current.directory || "";
-  const archived = !state.current.archived;
-  const active = isActiveNow(state.current);
+// target は一覧の行ボタンから渡すセッション（省略時は開いているセッション）。
+async function toggleArchive(target) {
+  const session = (target && target.id && !target.type) ? target : state.current;
+  if (!session) return;
+  const id = session.id;
+  const dir = session.directory || "";
+  const archived = !session.archived;
+  const active = isActiveNow(session);
+  // 行のボタンでアーカイブしたときは、いま開いているセッションのときだけ次を開く。
+  const wasCurrent = !!(state.current && state.current.id === id);
   if (archived && active && !confirm("実行中です。アーカイブしますか？（実行は続きます）")) return;
   try {
     await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({archived})});
@@ -21987,6 +21896,7 @@ async function toggleArchive() {
     setStatus(note);
     setListStatus(note);
     await loadSessions(true);
+    if (!wasCurrent) return;
     const all = (state.allSessions.length ? state.allSessions : state.sessions);
     if (all.some((s) => s.id === id)) await selectSession(id);
     else {
@@ -23585,9 +23495,9 @@ const USAGE_LABELS = {
   "ui:file-del": "ファイル削除", "ui:file-attach": "添付に追加", "ui:file-preview": "HTMLプレビュー切替", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
   "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
-  "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
+  "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
-  "ui:hide-running": "実行中除くフィルタ", "ui:reverse-sort": "逆順切替",
+  "ui:hide-running": "実行中除くフィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
@@ -23598,7 +23508,7 @@ const USAGE_LABELS = {
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
-  "ui:quick": "セッション切替(⌘K)", "ui:listkey": "一覧のキー操作",
+  "ui:listkey": "一覧のキー操作",
   "ui:collapse-all": "全プロジェクト閉じる",
   "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
@@ -26131,10 +26041,6 @@ $("log").addEventListener("click", (event) => {
   usageRecordServer("ui:session-create");
   openCreateModal();
 });
-$("search").addEventListener("change", () => {
-  usageRecord(localStorage, "ui:search");
-  usageRecordServer("ui:search");
-});
 $("file-jump").addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     usageRecord(localStorage, "ui:file-jump");
@@ -26285,7 +26191,7 @@ $("log").addEventListener("scroll", () => {
 window.addEventListener("resize", updateLogBottomBtn);
 window.addEventListener("resize", syncChatVisibility);
 $("rename").onclick = renameSession;
-$("archive").onclick = toggleArchive;
+$("archive").onclick = () => toggleArchive();
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
 $("title").ondblclick = () => { if (state.current) renameSession(); };
 // --- model switch ---
@@ -26435,86 +26341,11 @@ function moveNormalize(dir) {
   return value.replace(/\/+$/, "");
 }
 // --- /move picker ---
-// --- quick session switch ---
-let quickItems = [];
-let quickActive = 0;
-function openQuickSwitch() {
-  quickActive = 0;
-  $("quick-input").value = "";
-  renderQuickList();
-  const dialog = $("quick-dialog");
-  if (!dialog.open) dialog.showModal();
-  $("quick-input").focus();
-  usageRecord(localStorage, "ui:quick");
-  usageRecordServer("ui:quick");
-}
-function renderQuickList() {
-  const list = $("quick-list");
-  list.textContent = "";
-  quickItems = quickFilter(state.allSessions.length ? state.allSessions : state.sessions, $("quick-input").value, 60);
-  const countEl = $("quick-count");
-  if (countEl) {
-    const total = (state.allSessions.length ? state.allSessions : state.sessions || []).length;
-    countEl.textContent = filterCountText(quickItems.length, total)
-      ? filterCountText(quickItems.length, total) + " · " : "";
-  }
-  if (!quickItems.length) {
-    const empty = document.createElement("div");
-    empty.className = "empty";
-    empty.textContent = "一致するセッションがありません";
-    list.appendChild(empty);
-    return;
-  }
-  if (quickActive >= quickItems.length) quickActive = quickItems.length - 1;
-  if (quickActive < 0) quickActive = 0;
-  const readState = loadReadState(localStorage);
-  const currentId = state.current ? state.current.id : null;
-  quickItems.forEach((session, index) => {
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "quick-item" + (index === quickActive ? " active" : "")
-      + (state.current && state.current.id === session.id ? " selected" : "");
-    const unread = isUnread(session, readState[session.id], currentId);
-    const title = document.createElement("div");
-    title.className = "t";
-    // 一覧と同じく、固定 📌・回答待ち ❓・実行中 ▶・未読 ● を先頭に出す。
-    title.textContent = (isPendingQ(session.id) ? "❓ " : "")
-      + (isActiveNow(session) ? "▶ " : "") + (unread ? "● " : "") + (session.title || session.id);
-    const meta = document.createElement("div");
-    meta.className = "d";
-    const draft = !(currentId === session.id) && hasDraftText(loadDraftFor(session.id));
-    meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
-      + (draft ? " · 下書き" : "")
-      + (isScheduledNow(session) ? " · 🕐 予約" : "");
-    item.appendChild(title);
-    item.appendChild(meta);
-    // 省略されたタイトル・パスと正確な更新時刻をツールチップで補う。
-    item.title = (session.title || session.id)
-      + (session.directory ? "\n" + session.directory : "")
-      + (session.updated ? "\n最終更新: " + new Date(session.updated).toLocaleString("ja-JP") : "");
-    item.onclick = () => chooseQuick(session.id);
-    list.appendChild(item);
-  });
-  const active = list.querySelector(".quick-item.active");
-  if (active && active.scrollIntoView) active.scrollIntoView({block: "nearest"});
-}
-function chooseQuick(id) {
-  if (!id) return;
-  $("quick-dialog").close();
-  usageRecord(localStorage, "ui:session-select");
-  usageRecordServer("ui:session-select");
-  selectSession(id, {reveal: true});
-}
 function openKeysHelp() {
   const dialog = $("keys-dialog");
   if (!dialog.open) dialog.showModal();
   usageRecord(localStorage, "ui:keys-help");
   usageRecordServer("ui:keys-help");
-}
-function moveQuick(delta) {
-  if (!quickItems.length) return;
-  quickActive = (quickActive + delta + quickItems.length) % quickItems.length;
-  renderQuickList();
 }
 async function openModelDialog() {
   if (!state.current) return;
@@ -26697,37 +26528,6 @@ $("new-project").addEventListener("change", () => {
 $("new-backend").addEventListener("change", () => {
   updateNewBackendNote();
 });
-$("quick-open").onclick = openQuickSwitch;
-$("quick-close").onclick = () => document.getElementById("quick-dialog").close();
-$("quick-input").addEventListener("input", () => {
-  quickActive = 0;
-  renderQuickList();
-});
-$("quick-input").addEventListener("keydown", (event) => {
-  if (event.key === "ArrowDown") {
-    event.preventDefault();
-    moveQuick(1);
-  } else if (event.key === "ArrowUp") {
-    event.preventDefault();
-    moveQuick(-1);
-  } else if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
-    event.preventDefault();
-    const session = quickItems[quickActive];
-    if (session) chooseQuick(session.id);
-  } else if (event.key === "Escape") {
-    $("quick-dialog").close();
-  }
-});
-document.getElementById("quick-dialog").addEventListener("click", (event) => {
-  if (event.target.id === "quick-dialog") event.target.close();
-});
-document.getElementById("quick-dialog").addEventListener("keydown", (event) => {
-  // 一覧項目はボタンなので、フォーカスが入力欄から外れても Esc で閉じられるようにする。
-  if (event.key === "Escape") {
-    event.preventDefault();
-    $("quick-dialog").close();
-  }
-});
 $("keys-open").onclick = openKeysHelp;
 $("keys-close").onclick = () => document.getElementById("keys-dialog").close();
 document.getElementById("keys-dialog").addEventListener("click", (event) => {
@@ -26782,11 +26582,6 @@ function activateKbSelection() {
   return false;
 }
 document.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "k") {
-    event.preventDefault();
-    openQuickSwitch();
-    return;
-  }
   if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "f") {
     // 会話が開いているときは会話内検索を優先する（それ以外はブラウザの検索に任せる）。
     if (state.current && logVisible()) {
@@ -26831,10 +26626,7 @@ document.addEventListener("keydown", (event) => {
       return;
     }
   }
-  if (event.key === "/") {
-    event.preventDefault();
-    $("search").focus();
-  } else if (event.key === "?") {
+  if (event.key === "?") {
     event.preventDefault();
     openKeysHelp();
   } else if (event.key === "j") {
@@ -26982,23 +26774,7 @@ $("filetext").addEventListener("input", () => {
 });
 $("file-close").onclick = closeFiles;
 $("term-close").onclick = closeTerminal;
-$("search").addEventListener("input", () => {
-  clearTimeout(state.searchTimer);
-  const clearBtn = $("search-clear");
-  if (clearBtn && clearBtn.style) clearBtn.style.display = $("search").value ? "" : "none";
-  state.searchTimer = setTimeout(() => applySessionSearch(), 120);
-});
-// 取得済みの一覧を検索語で絞り直す（通信しない）。
-function applySessionSearch() {
-  state.sessions = filterSessionsByQuery(state.allSessions.length ? state.allSessions : state.sessions,
-    $("search").value.trim());
-  state.sessionsSig = null;
-  renderSessions();
-}
-function clearListFilters(focusSearch) {
-  try { $("search").value = ""; } catch (error) {}
-  const clearBtn = $("search-clear");
-  if (clearBtn && clearBtn.style) clearBtn.style.display = "none";
+function clearListFilters() {
   try {
     if ($("running").checked) { $("running").checked = false; setRunningOnly(false); }
     if ($("hide-running").checked) { $("hide-running").checked = false; setHideRunning(false); }
@@ -27007,36 +26783,7 @@ function clearListFilters(focusSearch) {
   state.sessionsSig = null;
   renderSessions();
   loadSessions(true);
-  if (focusSearch) {
-    try { $("search").focus({ preventScroll: true }); } catch (error) {}
-  }
 }
-// 検索語だけを消す（未読・実行中などの絞り込みは残す）。
-function clearSearchText(focusSearch) {
-  try { $("search").value = ""; } catch (error) {}
-  const clearBtn = $("search-clear");
-  if (clearBtn && clearBtn.style) clearBtn.style.display = "none";
-  state.sessionsSig = null;
-  applySessionSearch();
-  if (focusSearch) {
-    try { $("search").focus({ preventScroll: true }); } catch (error) {}
-  }
-}
-// 消したあとすぐ打ち直せるよう、検索欄へフォーカスを戻す。
-$("search-clear").onclick = () => clearSearchText(true);
-$("search").addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && $("search").value) {
-    event.preventDefault();
-    clearSearchText(false);
-  } else if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
-    // 検索したらすぐ開ける。表示中の先頭（未読・選択肢つきが上）を開く。
-    const row = document.querySelector('#sessions [data-key^="s:"] > button.session');
-    if (row) {
-      event.preventDefault();
-      row.click();
-    }
-  }
-});
 $("archived").addEventListener("change", () => {
   setArchivedView($("archived").checked);
   loadSessions(true);
@@ -27074,19 +26821,13 @@ $("unread").addEventListener("change", () => {
   syncFilterToggle();
   renderSessions();
 });
-$("reverse").addEventListener("change", () => {
-  setReverseSort($("reverse").checked);
-  usageRecord(localStorage, "ui:reverse-sort");
-  usageRecordServer("ui:reverse-sort");
-  renderSessions();
-});
 // スマホでは折りたたんだ絞り込みのボタンに、有効件数と色を出す。
 // チェックは他の経路（初期化・URL 引数）でも変わるため change とは別に全再描画時に合わせる。
 function syncFilterToggle() {
   const btn = document.getElementById("filter-toggle");
   if (!btn) return;
   const prefs = {};
-  for (const id of ["archived", "flat", "running", "hide-running", "unread", "reverse"]) {
+  for (const id of ["archived", "flat", "running", "hide-running", "unread"]) {
     const el = document.getElementById(id);
     prefs[id] = !!(el && el.checked);
   }
@@ -27266,7 +27007,6 @@ uiStatePatchStorage();
   await safe(async () => { $("hide-running").checked = isHideRunning(); });
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
   await safe(async () => { $("archived").checked = isArchivedView(); });
-  await safe(async () => { $("reverse").checked = isReverseSort(); });
   await safe(async () => { syncFilterToggle(); });
   await safe(async () => { $("delivery").value = loadDeliveryPref(localStorage); });
   await safe(loadHealth);
