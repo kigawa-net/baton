@@ -198,7 +198,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `GET` | `/integrations/discord/bindings` | Discord チャンネルとセッションの接続一覧 |
 | `POST` | `/integrations/discord/bindings` | 接続の作成（`channelID`, `sessionID`, `guildID?`, `createdBy?`。channelID と sessionID は一意） |
 | `DELETE` | `/integrations/discord/bindings/{id}` | 接続の解除（セッションは消さない） |
-| `GET` | `/integrations/events` | 連携イベントの SSE 配信（`since` で再開。付けないと初回で `reset`。v0.10.447） |
+| `GET` | `/integrations/events` | 連携イベントの SSE 配信（`since` で再開。付けないと初回で `reset`。v0.10.448） |
 
 ## プロジェクト（v0.9.0、ツリー表示は v0.9.1、未読表示は v0.10.8）
 
@@ -778,7 +778,7 @@ oauth2-proxy を使う構成も残せるが、その場合は `--set-xauthreques
 - ufw で 8788 に届けるのはリバースプロキシの送信元だけにする
 - 直接公開する場合も `token` か OIDC を必ず設定する
 
-## Discord 連携（v0.10.447）
+## Discord 連携（v0.10.448）
 
 Discord のチャンネルを baton のセッションに接続して、Discord からエージェントを
 操作できます（**1 チャンネル = 1 セッション**）。
@@ -848,7 +848,7 @@ uv pip install --python ~/.local/share/baton/discord-bridge/bin/python discord.p
 スラッシュコマンドと、チャンネルへのプレーンテキスト（`/baton status`）の両方で
 動きます。未接続チャンネルへの接続方法の返信は、チャンネルごとに1回だけです。
 
-### イベント配信（v0.10.447）
+### イベント配信（v0.10.448）
 
 baton は接続中のセッションを2秒おきに巡回し、会話の変化を
 `GET /integrations/events`（SSE）で配ります。橋渡しはこれを購読して、
