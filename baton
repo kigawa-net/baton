@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.448"
+VERSION = "0.10.449"
 HOME = Path.home()
 
 
@@ -26393,6 +26393,15 @@ function noteModelInfoReachable(sid, nowMs) {
 }
 // --- /model info cache ---
 async function refreshModelInfo(sid) {
+  // 停止中の pod は上流に繋がらず失敗するだけなので取りに行かない
+  // （特定セッションの /model 500 が 355件/24h の実測）。一覧で停止中と
+  // 分かっている間は最後に知っているモデルを返す。会話が取れたら
+  // noteModelInfoReachable が失敗を消すので、復帰後は自動で取り直す。
+  const listed = (state.allSessions || []).find((s) => s && s.id === sid);
+  if (listed && listed.offline) {
+    const held = modelInfoCache[sid];
+    return held ? held.model : null;
+  }
   // 同じセッションの取り直しは1つにまとめる（連続した select で重ねない）。
   if (modelInfoInflight[sid]) {
     const busy = modelInfoCache[sid];
