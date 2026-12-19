@@ -304,6 +304,20 @@ python3 scripts/health.py --strict        # opencode に繋がらないときも
 | --- | --- |
 | 0 | 正常（opencode に繋がらないときは警告だけ） |
 | 1 | 応答がない・応答が壊れている（opencode の異常時は `--strict` で 1） |
+
+## 利用統計の監査（v0.10.453）
+
+`scripts/audit-usage.py` が UI の操作記録（`~/.config/baton/usage.json`）を監査して、
+**削除候補と改善材料**を出します。窓の日別推移、上位操作の「直後30秒の遷移」（フローの把握）、
+`USAGE_LABELS` のうち窓内で0回のキー（削除候補の一次リスト）、1〜9回の低使用キーを並べます。
+0回でも「ラベルが残っているだけ」の機能（既に削除済みのもの）は別出力に分かれるので、
+切り分けは表示を読んで行います。
+
+```bash
+ssh kigawa@<host> "cat ~/.config/baton/usage.json" > /tmp/usage.json
+python3 scripts/audit-usage.py /tmp/usage.json          # 既定はリポジトリ直下の baton からラベルを読む
+python3 scripts/audit-usage.py /tmp/usage.json --baton /path/to/baton
+```
 | 2 | 版がずれている（自動更新待ち、または更新後の再起動待ち） |
 
 15分ごとの確認は systemd のタイマーで行います。`install.sh` がユニットを置くので、次で有効にします。
