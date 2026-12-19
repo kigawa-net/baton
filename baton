@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.454"
+VERSION = "0.10.455"
 HOME = Path.home()
 
 
@@ -16890,6 +16890,7 @@ INDEX_HTML = r"""<!doctype html>
       <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
       <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示（スマホでは折りたたみ）">絞り込み</button>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
+      <button id="next-session" class="secondary" title="一覧の次のセッションを開く（未読・回答待ちが上、実行中が下）">次へ →</button>
       <div id="filter-opts">
         <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
         <label class="check"><input id="flat" type="checkbox"> フラット</label>
@@ -23733,7 +23734,7 @@ const USAGE_LABELS = {
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
-  "ui:listkey": "一覧のキー操作",
+  "ui:listkey": "一覧のキー操作", "ui:next": "一覧の次へ",
   "ui:collapse-all": "全プロジェクト閉じる",
   "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
@@ -26842,7 +26843,7 @@ function paintKbActive(box) {
   const row = root.querySelector('[data-key="s:' + state.kbId + '"]');
   if (row) row.classList.add("kb-active");
 }
-function moveKbSelection(delta) {
+function moveKbSelection(delta, recordKey = true) {
   const rows = Array.from(document.querySelectorAll('#sessions [data-key^="s:"]'));
   const ids = rows.map((row) => row.dataset.key.slice(2));
   if (!ids.length) return;
@@ -26850,8 +26851,11 @@ function moveKbSelection(delta) {
   paintKbActive();
   const row = document.querySelector('[data-key="s:' + state.kbId + '"]');
   if (row && row.scrollIntoView) row.scrollIntoView({block: "nearest"});
-  usageRecord(localStorage, "ui:listkey");
-  usageRecordServer("ui:listkey");
+  // 「次へ」ボタン（マウス）から呼んだときはキーボード操作として数えない。
+  if (recordKey) {
+    usageRecord(localStorage, "ui:listkey");
+    usageRecordServer("ui:listkey");
+  }
 }
 function activateKbSelection() {
   if (!state.kbId) return false;
@@ -26862,6 +26866,14 @@ function activateKbSelection() {
   }
   return false;
 }
+// 「送ったら次へ」（利用統計で最多のフロー）をマウスで1クリックに。
+// キーボード（j/k）は利用統計で0回なので、一覧の上にボタンを出す。
+$("next-session").onclick = () => {
+  usageRecord(localStorage, "ui:next");
+  usageRecordServer("ui:next");
+  moveKbSelection(1, false);
+  activateKbSelection();
+};
 document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "f") {
     // 会話が開いているときは会話内検索を優先する（それ以外はブラウザの検索に任せる）。
