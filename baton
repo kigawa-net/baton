@@ -7138,35 +7138,6 @@ class full_fetch_gate:
     def __exit__(self, *exc):
         self._lock.release()
         return False
-_MESSAGES_TAIL_INFLIGHT = {}
-_MESSAGES_TAIL_LOCK = threading.Lock()
-
-
-class messages_tail_gate:
-    """同じ会話の tail 取り直しを 1 つにまとめる。
-
-    上流が遅いとき、1.5 秒おきのポーリングが取り直しの完了を待たずに
-    重なって待ち行列になる（5 秒 × 同時 4 件の実測）。2 件目以降は
-    保存済みの内容ですぐ返すので、リクエストが詰まらない。
-    """
-
-    def __init__(self, session_id):
-        self.session_id = session_id
-        self.leader = False
-
-    def __enter__(self):
-        with _MESSAGES_TAIL_LOCK:
-            if _MESSAGES_TAIL_INFLIGHT.get(self.session_id):
-                return False
-            _MESSAGES_TAIL_INFLIGHT[self.session_id] = True
-        self.leader = True
-        return True
-
-    def __exit__(self, *exc):
-        if self.leader:
-            with _MESSAGES_TAIL_LOCK:
-                _MESSAGES_TAIL_INFLIGHT.pop(self.session_id, None)
-        return False
 
 
 # --- 上流の定期取得と配布（tail の共有キャッシュ） ---
