@@ -182,6 +182,76 @@ class OidcHealthTest(unittest.TestCase):
         self.assertIn("版ずれ", health.describe(result))
         self.assertIn("OIDC 有効", health.describe(result))
 
+    def _oidc_baton_routes(self):
+        return {
+            "/health": (200, {"Content-Type": "application/json"},
+                        {"ok": True, "version": "1.2.3",
+                         "opencode": {"ok": True, "version": "9"}}),
+            "/auth/status": (200, {"Content-Type": "application/json"}, {"oidc": True}),
+            "/auth/login": (302, {"Location": "https://idp.example/auth?client_id=baton&redirect_uri=x"}, b""),
+        }
+
+    def test_idp_wellknown_ok(self):
+        # IdP の well-known が設定の issuer で応答すれば成功。
+        idp_routes = {}
+        idp_base, idp_stop = routed_server(idp_routes)
+        idp_routes["/.well-known/openid-configuration"] = (
+            200, {"Content-Type": "application/json"}, {"issuer": idp_base})
+        base, stop = routed_server(self._oidc_baton_routes())
+        try:
+            code, result = health.check(base + "/health", "1.2.3", 3,
+                                        oidc_expected=True, oidc_issuer=idp_base)
+        finally:
+            stop()
+            idp_stop()
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result["oidc"]["ok"])
+        self.assertTrue(result["oidc"]["idp"]["ok"])
+
+    def test_idp_down_is_failure(self):
+        # Keycloak の実体が死んでいても baton の 302 は成功するので、
+        # well-known の疎通で検知できること。
+        base, stop = routed_server(self._oidc_baton_routes())
+        try:
+            code, result = health.check(base + "/health", "1.2.3", 3,
+                                        oidc_expected=True,
+                                        oidc_issuer="http://127.0.0.1:1")
+        finally:
+            stop()
+        self.assertEqual(code, 1)
+        self.assertEqual(result["status"], "oidc-broken")
+        self.assertIn("well-known", result["oidc"]["error"])
+
+    def test_idp_issuer_mismatch_is_failure(self):
+        # well-known の issuer が設定と違う = 別の IdP を指している。
+        idp_base, idp_stop = routed_server({
+            "/.well-known/openid-configuration": (
+                200, {"Content-Type": "application/json"},
+                {"issuer": "https://other.example"}),
+        })
+        base, stop = routed_server(self._oidc_baton_routes())
+        try:
+            code, result = health.check(base + "/health", "1.2.3", 3,
+                                        oidc_expected=True, oidc_issuer=idp_base)
+        finally:
+            stop()
+            idp_stop()
+        self.assertEqual(code, 1)
+        self.assertIn("違います", result["oidc"]["error"])
+
+    def test_config_oidc_issuer(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "baton.json"
+            path.write_text(json.dumps(
+                {"oidc": {"issuer": "https://idp.example/"}}), encoding="utf-8")
+            self.assertEqual(health.config_oidc_issuer(path), "https://idp.example")
+            path.write_text(json.dumps({"oidc": {"client_id": "x"}}), encoding="utf-8")
+            self.assertEqual(health.config_oidc_issuer(path), "")
+            path.write_text("{", encoding="utf-8")
+            self.assertEqual(health.config_oidc_issuer(path), "")
+
     def test_oidc_broken_login_is_failure(self):
         base, stop = routed_server({
             "/health": (200, {"Content-Type": "application/json"}, self.health_payload()),
