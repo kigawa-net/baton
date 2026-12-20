@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.467"
+VERSION = "0.10.468"
 HOME = Path.home()
 
 
@@ -19451,7 +19451,9 @@ function updateHeader() {
 
 // --- background notify (browser) ---
 function notifyEnabled() {
-  try { return localStorage.getItem("baton-notify") === "1"; } catch (error) { return false; }
+  // 未設定なら ON。実行完了・質問の通知を「まず ON にする」よう求めていたことが
+  // 利用統計で0回だった原因（v0.10.468）。OFF は "0" で明示する。
+  try { return localStorage.getItem("baton-notify") !== "0"; } catch (error) { return true; }
 }
 function syncNotifyButton() {
   const on = notifyEnabled();
@@ -19467,7 +19469,7 @@ async function toggleNotify() {
     return;
   }
   if (notifyEnabled()) {
-    try { localStorage.removeItem("baton-notify"); } catch (error) {}
+    try { localStorage.setItem("baton-notify", "0"); } catch (error) {}
     syncNotifyButton();
     setStatus("バックグラウンド通知をオフにしました");
     return;
@@ -19475,7 +19477,7 @@ async function toggleNotify() {
   let perm = "default";
   try { perm = await Notification.requestPermission(); } catch (error) {}
   if (perm !== "granted") { setStatus("通知が許可されませんでした"); return; }
-  try { localStorage.setItem("baton-notify", "1"); } catch (error) {}
+  try { localStorage.removeItem("baton-notify"); } catch (error) {}
   syncNotifyButton();
   setStatus("バックグラウンド通知をオンにしました（タブ非表示中の完了・質問を通知）");
 }
@@ -19483,7 +19485,14 @@ function sendBackgroundNotification(title, body) {
   try {
     if (typeof document === "undefined" || document.hidden !== true) return;
     if (!notifyEnabled()) return;
-    if (!("Notification" in window) || Notification.permission !== "granted") return;
+    if (!("Notification" in window)) return;
+    // 初回の許可はここで取る（タブ非表示中の完了・質問のタイミング）。
+    // 拒否済みなら何もしない（ブラウザの設定で戻せる）。
+    if (Notification.permission === "default") {
+      try { Notification.requestPermission(); } catch (error) {}
+      return;
+    }
+    if (Notification.permission !== "granted") return;
     const n = new Notification(title, {body: body || "", tag: "baton-" + title});
     n.onclick = () => {
       try { window.focus(); } catch (error) {}

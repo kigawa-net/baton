@@ -10,6 +10,8 @@ class NotifyJumpTest(unittest.TestCase):
         self.assertIn("function jumpToLatestLog()", SOURCE)
         idx = SOURCE.index("function sendBackgroundNotification(title, body)")
         block = SOURCE[idx:idx + 900]
+        # 初回の許可は通知のタイミングで取る（デフォルトONのため）。
+        self.assertIn('if (Notification.permission === "default") {', block)
         self.assertIn("jumpToLatestLog();", block)
         self.assertIn("window.focus();", block)
 
