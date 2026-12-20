@@ -239,8 +239,31 @@ def load_backends():
     return value
 
 
+class BackendConn(tuple):
+    """`(url, username, password)` として unpack でき、追加ヘッダも持つ。
+
+    既存の `url, username, password = conn` はそのまま動く。Coder のアプリ
+    プロキシは `Coder-Session-Token` がないとアプリに届かずダッシュボードの
+    SPA（200, title=Coder）を返す（実機2026-12-20 確認。share=public でも同じ）。
+    トークンが無いときは token_error を持ち、送信前に 503 で明示的に失敗する。
+    （tuple のサブクラスは __slots__ を持てないため、属性は __dict__ に入れる）
+    """
+
+    def __new__(cls, url, username, password, headers=None, token_error=None):
+        self = super().__new__(cls, (url, username, password))
+        self.headers = dict(headers or {})
+        self.token_error = token_error
+        return self
+
+
 def backend_conn(backend):
-    """バックエンド定義から (url, username, password)。url が無ければ従来の read_service()。"""
+    """バックエンド定義から (url, username, password[, 追加ヘッダ])。
+
+    url が無ければ従来の read_service()。`coder` ブロック付きの backend は
+    Coder のアプリプロキシに必要な `Coder-Session-Token` を付ける（無いと
+    アプリではなくダッシュボードの SPA が返る。実機2026-12-20 確認）。
+    トークンが無いときは 503 で明示する（黙って SPA と殴り合わないため）。
+    """
     url = str(backend.get("url") or "").rstrip("/")
     if not url:
         return read_service()
@@ -257,7 +280,17 @@ def backend_conn(backend):
             password = str(info.get("password") or "") if isinstance(info, dict) else text.strip()
         except ValueError:
             password = text.strip()  # service.json 以外は、パスワードだけの平文ファイル
-    return url, username, password
+    block = backend.get("coder")
+    if not isinstance(block, dict):
+        return url, username, password
+    token = coder_token(coder_settings_for(block))
+    if not token:
+        raise RelayError(
+            f"Coder のトークンがありません（{backend['name']}）。"
+            "MCP の put_secret（name=coder-token、backend=main）か "
+            "CODER_SESSION_TOKEN で設定してください。", 503)
+    return BackendConn(url, username, password,
+                       {"Coder-Session-Token": token})
 
 
 def _normalize_backend_dir(value):
@@ -2392,9 +2425,15 @@ def pod_set_running(short, running):
 # Coder（Coder OSS）のワークスペースを backend の実行場所にする、Pod 機能の
 # Coder 版。kubectl で Deployment/Service を作る代わりに Coder の REST API で
 # ワークスペースを作成・起動・停止・削除する。OpenCode はワークスペースが公開
-# するアプリ（sharing_level: public の app）の URL 経由で叩き、その URL を
-# backends.json の url に登録する。登録してしまえばセッションの読み書き・
-# コールドスタート・一覧は従来の backend と全く同じ経路を通る。
+# するアプリの URL 経由で叩き、その URL を backends.json の url に登録する。
+# 登録してしまえばセッションの読み書き・コールドスタート・一覧は従来の
+# backend と全く同じ経路を通る。
+#
+#   アプリの sharing_level は owner でよい（public は要らない）。Coder の
+#   アプリプロキシは Coder-Session-Token が無いとアプリに届かず、ダッシュボード
+#   の SPA を 200 で返す（実機2026-12-20 確認。share=public でも同じ）。
+#   そのため backend_conn は coder ブロック付きのときトークンをヘッダに載せ、
+#   トークンが無ければ送信前に 503 で断る。
 #
 #   baton.json {"coder": {"url": "https://coder.kigawa.net",
 #                         "tokenFile": "~/.config/baton/coder-token",
@@ -2512,6 +2551,23 @@ def coder_token(settings=None):
     return _coder_normalize_token(text)
 
 
+def coder_settings_for(block=None):
+    """backend エントリの coder ブロックで全体設定を上書きした設定。"""
+    s = coder_settings()
+    if not isinstance(block, dict):
+        return s
+    s = dict(s)
+    for key in ("url", "user", "app", "template"):
+        if block.get(key):
+            s[key] = str(block[key]).rstrip("/") if key == "url" else str(block[key])
+    if block.get("tokenFile"):
+        s["tokenFile"] = str(block["tokenFile"])
+        s["token"] = ""
+    if block.get("token"):
+        s["token"] = str(block["token"])
+    return s
+
+
 def coder_configured(settings=None):
     """url とトークンが揃っているか（Coder 版 Pod が使えるか）。"""
     s = settings or coder_settings()
@@ -2544,7 +2600,8 @@ def coder_api(method, path, body=None, timeout=30.0, settings=None,
     try:
         raw = _urlopen_total(request, timeout)
     except urllib.error.HTTPError as error:
-        if error.code == 404 and not_found_ok:
+        # 削除済みワークスペースの取得は 404 ではなく **410 Gone**（実機2026-12-20）。
+        if error.code in (404, 410) and not_found_ok:
             return None
         try:
             payload = error.read()
@@ -2581,7 +2638,10 @@ def coder_workspace_name(short):
 
 
 def coder_workspaces(settings=None, refresh=False):
-    """自分のワークスペース一覧を {名前: workspace} で返す。"""
+    """自分のワークスペース一覧を {名前: workspace} で返す。
+
+    一覧は `GET /api/v2/workspaces`（`/users/{user}/workspaces` は GET 不在で405）。
+    """
     s = settings or coder_settings()
     now = time.time()
     key = json.dumps([s.get("url"), s.get("user"), coder_token(s)], sort_keys=True)
@@ -2589,11 +2649,12 @@ def coder_workspaces(settings=None, refresh=False):
             and _CODER_LIST_CACHE.get("key") == key \
             and now - _CODER_LIST_CACHE["at"] < CODER_LIST_TTL_S:
         return _CODER_LIST_CACHE["value"]
-    user = str(s.get("user") or "").strip() or "me"
-    data = coder_api("GET", f"/api/v2/users/{urllib.parse.quote(user)}/workspaces",
+    owner = str(s.get("user") or "").strip() or "me"
+    data = coder_api("GET", f"/api/v2/workspaces?owner={urllib.parse.quote(owner)}",
                      settings=s, timeout=30) or {}
+    items = data.get("workspaces") if isinstance(data, dict) else data
     out = {}
-    for item in (data.get("workspaces") or []):
+    for item in (items or []):
         if isinstance(item, dict) and item.get("name"):
             out[str(item["name"])] = item
     _CODER_LIST_CACHE.update(at=now, value=out, key=key)
@@ -2673,22 +2734,27 @@ def coder_app_url(workspace, settings=None, short=None):
 
 
 def coder_template_id(name, settings=None):
+    """テンプレート名から ID を引く。
+
+    `GET /api/v2/templates` の応答はオブジェクトではなく**配列**（実機2026-12-20 確認）。
+    """
     s = settings or coder_settings()
-    data = coder_api("GET", "/api/v2/templates", settings=s, timeout=30) or {}
-    for tpl in (data.get("templates") or []):
+    data = coder_api("GET", "/api/v2/templates", settings=s, timeout=30)
+    items = data.get("templates") if isinstance(data, dict) else data
+    for tpl in (items or []):
         if isinstance(tpl, dict) and str(tpl.get("name")) == str(name):
             return tpl.get("id")
     raise RelayError(f"Coder のテンプレートがありません: {name}", 404)
 
 
-def _coder_wait(workspace_id, wait_s, settings, what="build"):
-    """build の完了を待つ。完了した workspace を返す。"""
+def _coder_wait(workspace_id, wait_s, settings, what="build", gone_ok=False):
+    """build の完了を待つ。完了した workspace を返す（gone_ok で削除完了は None）。"""
     deadline = time.time() + max(1, int(wait_s or 0))
     while True:
         ws = coder_api("GET", f"/api/v2/workspaces/{workspace_id}",
                        settings=settings, timeout=30, not_found_ok=True)
         if ws is None:
-            if what == "delete":
+            if gone_ok:
                 return None
             raise RelayError("Coder のワークスペースが消えました。", 502)
         build = coder_build(ws)
@@ -2779,7 +2845,8 @@ def coder_workspace_delete(short, wait_s=CODER_BUILD_WAIT_S, settings=None):
               settings=s, timeout=60)
     coder_workspaces_invalidate()
     if wait_s:
-        _coder_wait(ws["id"], wait_s, s, "削除")
+        # 削除完了は 410 Gone（= None）で返る。
+        _coder_wait(ws["id"], wait_s, s, "削除", gone_ok=True)
 
 
 def coder_backend_block(short):
@@ -2866,12 +2933,7 @@ def coder_cli_config(token=None, settings=None):
 
 def coder_exec_argv(short, directory):
     """Coder ワークスペース内でシェルを開く argv（coder ssh）。"""
-    s = coder_settings()
-    block = coder_backend_block(short) or {}
-    for key in ("url", "user", "app"):
-        if block.get(key):
-            s = dict(s)
-            s[key] = str(block[key])
+    s = coder_settings_for(coder_backend_block(short))
     if not coder_configured(s):
         raise RelayError("Coder の url / トークンがありません（ターミナルは使えません）。",
                          503)
@@ -3327,9 +3389,12 @@ def coldstart_pod_up(name, timeout=3.0):
         return True
     except RelayError as error:
         if pod_provider(str(name or "")) == "coder":
-            # Coder のアプリプロキシは、停止中のワークスペースや OpenCode が
-            # まだ起きていない間 404/502 を返す。ここも「起きていない」にする。
-            return error.status not in (404, 502, 503, 504)
+            # Coder のアプリプロキシは、停止中のワークスペースだと **400
+            # （"Workspace Offline" の HTML、実機2026-12-20 確認）**、OpenCode が
+            # まだ起きていない・アプリが無いときは 502/503/404 を返す。
+            # どれも「起きていない」にする（400 を起きているとみなすと、
+            # 停止中の backend が二度と起こらない）。
+            return error.status not in (400, 404, 502, 503, 504)
         return error.status != 503
 
 
@@ -5778,13 +5843,21 @@ def _urlopen_total(request, timeout):
 
 def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120.0):
     """指定の接続先 (url, username, password) へ送る。conn が None なら従来の read_service()。"""
-    url, username, password = conn if conn else read_service()
+    target = conn if conn else read_service()
+    err = getattr(target, "token_error", None)
+    if err:
+        # トークン無しで送ると Coder は 200 でダッシュボードの SPA を返し、
+        # 「アプリが壊れた」ように見える。先に断る。
+        raise RelayError(err, 503)
+    url, username, password = target
     data = None
     headers = {
         "Accept": "application/json",
         "Authorization": auth_header(username, password),
         "User-Agent": f"baton/{VERSION}",
     }
+    # Coder のアプリプロキシに渡すヘッダ（BackendConn のみ保持）。
+    headers.update(getattr(target, "headers", None) or {})
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"

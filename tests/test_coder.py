@@ -222,6 +222,26 @@ class TransitionTest(unittest.TestCase):
                 baton.coder_workspace_transition("kodel", "stop")
         self.assertEqual(ctx.exception.status, 404)
 
+    def test_delete_wait_treats_gone_as_done(self):
+        # 削除完了は 410 Gone → None（gone_ok のときだけ。build 中の消失はエラー）。
+        with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
+                mock.patch.object(baton, "coder_api", return_value=None):
+            self.assertIsNone(baton._coder_wait("ws-1", 5, SETTINGS, "削除",
+                                               gone_ok=True))
+            with self.assertRaises(baton.RelayError):
+                baton._coder_wait("ws-1", 5, SETTINGS, "build")
+
+    def test_delete_passes_gone_ok(self):
+        ws = make_ws(name="kodel")
+        with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
+                mock.patch.object(baton, "coder_workspaces",
+                                  return_value={"kodel": ws}), \
+                mock.patch.object(baton, "coder_api", return_value={"id": "b1"}), \
+                mock.patch.object(baton, "coder_workspaces_invalidate"), \
+                mock.patch.object(baton, "_coder_wait") as wait:
+            baton.coder_workspace_delete("kodel", wait_s=10)
+        self.assertEqual(wait.call_args.kwargs.get("gone_ok"), True)
+
 
 class PodLifecycleTest(unittest.TestCase):
     def setUp(self):
@@ -439,15 +459,18 @@ class ColdstartTest(unittest.TestCase):
 
     def test_pod_up_treats_proxy_errors_as_down(self):
         self._register()
-        down = baton.RelayError("OpenCode GET /api/info が 502 を返しました", 502)
-        with mock.patch.object(baton, "_oc_request_to", side_effect=down):
-            self.assertFalse(baton.coldstart_pod_up("kodel", timeout=1))
-        not_found = baton.RelayError("OpenCode GET /api/info が 404 を返しました", 404)
-        with mock.patch.object(baton, "_oc_request_to", side_effect=not_found):
-            self.assertFalse(baton.coldstart_pod_up("kodel", timeout=1))
-        refused = baton.RelayError("OpenCode に接続できません", 503)
-        with mock.patch.object(baton, "_oc_request_to", side_effect=refused):
-            self.assertFalse(baton.coldstart_pod_up("kodel", timeout=1))
+        # 停止中のワークスペースは 400（"Workspace Offline"）を返す（実機確認）。
+        for code in (400, 404, 502, 503, 504):
+            with self.subTest(code=code):
+                err = baton.RelayError(f"OpenCode GET /api/info が {code} を返しました", code)
+                with mock.patch.object(baton, "_oc_request_to", side_effect=err):
+                    self.assertFalse(baton.coldstart_pod_up("kodel", timeout=1))
+        # OpenCode 側の拒否（401/403）は「動いている」とみなす。
+        for code in (401, 403):
+            with self.subTest(code=code):
+                err = baton.RelayError(f"OpenCode GET /api/info が {code} を返しました", code)
+                with mock.patch.object(baton, "_oc_request_to", side_effect=err):
+                    self.assertTrue(baton.coldstart_pod_up("kodel", timeout=1))
 
     def test_idle_tick_stops_idle_coder_backend(self):
         self._register()
@@ -521,6 +544,63 @@ class TerminalTest(unittest.TestCase):
         self.assertIn("deploy/opencode-backend-docs", argv)
 
 
+class ApiShapeTest(unittest.TestCase):
+    """実機（coder.kigawa.net, 2026-12-20）で確認した応答形に合わせる。"""
+
+    def test_templates_response_is_a_list(self):
+        # GET /api/v2/templates は {"templates": [...]} ではなく配列で返る。
+        with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
+                mock.patch.object(baton, "coder_api",
+                                  return_value=[{"name": "kubernetes", "id": "tpl-1"},
+                                                {"name": "keruta", "id": "tpl-2"}]):
+            self.assertEqual(baton.coder_template_id("keruta", SETTINGS), "tpl-2")
+
+    def test_templates_response_object_form_still_works(self):
+        with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
+                mock.patch.object(baton, "coder_api",
+                                  return_value={"templates": [{"name": "kubernetes",
+                                                              "id": "tpl-1"}]}):
+            self.assertEqual(baton.coder_template_id("kubernetes", SETTINGS), "tpl-1")
+
+    def test_templates_missing_is_404(self):
+        with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
+                mock.patch.object(baton, "coder_api", return_value=[]):
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton.coder_template_id("nope", SETTINGS)
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_workspaces_uses_list_endpoint(self):
+        # /api/v2/users/{user}/workspaces は GET 不在（405）。一覧は /api/v2/workspaces。
+        seen = {}
+
+        def fake_api(method, path, **kw):
+            seen.update(method=method, path=path)
+            return {"count": 1, "workspaces": [{"name": "kodel"}]}
+
+        baton.coder_workspaces_invalidate()
+        with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
+                mock.patch.dict("os.environ", {"CODER_SESSION_TOKEN": "t"}), \
+                mock.patch.object(baton, "coder_api", side_effect=fake_api):
+            out = baton.coder_workspaces(SETTINGS, refresh=True)
+        self.assertEqual(seen["path"], "/api/v2/workspaces?owner=kigawa")
+        self.assertEqual(out["kodel"]["name"], "kodel")
+
+    def test_workspaces_defaults_to_me(self):
+        seen = {}
+        settings = dict(SETTINGS, user="")
+
+        def fake_api(method, path, **kw):
+            seen["path"] = path
+            return {"workspaces": []}
+
+        baton.coder_workspaces_invalidate()
+        with mock.patch.object(baton, "coder_settings", return_value=settings), \
+                mock.patch.dict("os.environ", {"CODER_SESSION_TOKEN": "t"}), \
+                mock.patch.object(baton, "coder_api", side_effect=fake_api):
+            baton.coder_workspaces(settings, refresh=True)
+        self.assertEqual(seen["path"], "/api/v2/workspaces?owner=me")
+
+
 class ApiErrorTest(unittest.TestCase):
     def setUp(self):
         # トークンの経路を閉じる（このホストのシークレット・環境変数に依存しない）。
@@ -549,11 +629,13 @@ class ApiErrorTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 502)
 
     def test_not_found_ok_returns_none(self):
-        with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
-                mock.patch.object(baton, "_urlopen_total",
-                                  side_effect=self._http_error(404)):
-            self.assertIsNone(baton.coder_api("GET", "/api/v2/workspaces/x",
-                                             not_found_ok=True))
+        for code in (404, 410):  # 削除済みは 410 Gone（実機）
+            with self.subTest(code=code):
+                with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
+                        mock.patch.object(baton, "_urlopen_total",
+                                          side_effect=self._http_error(code)):
+                    self.assertIsNone(baton.coder_api("GET", "/api/v2/workspaces/x",
+                                                      not_found_ok=True))
 
     def test_not_found_raises_without_flag(self):
         with mock.patch.object(baton, "coder_settings", return_value=SETTINGS), \
@@ -666,6 +748,112 @@ class SettingsTest(unittest.TestCase):
             s = baton.coder_settings()
         self.assertEqual(s["app"], "opencode")
         self.assertEqual(s["url"], "")
+
+
+class BackendConnTest(unittest.TestCase):
+    """アプリプロキシは Coder-Session-Token が無いと SPA を返す（実機確認）。"""
+
+    def test_coder_backend_carries_session_token(self):
+        backend = {"name": "d1", "url": "https://c.example/@kigawa/d1/apps/opencode",
+                   "coder": {"workspace": "d1"}}
+        with mock.patch.object(baton, "coder_token", return_value="tok-1"):
+            conn = baton.backend_conn(backend)
+        self.assertEqual(conn.headers["Coder-Session-Token"], "tok-1")
+        # 既存コードの unpack が壊れないこと
+        url, username, password = conn
+        self.assertEqual(url, "https://c.example/@kigawa/d1/apps/opencode")
+        self.assertEqual(username, "opencode")
+
+    def test_plain_backend_has_no_headers(self):
+        conn = baton.backend_conn({"name": "m", "url": "http://x:1"})
+        self.assertEqual(getattr(conn, "headers", None), None)
+        self.assertEqual(conn, ("http://x:1", "opencode", ""))
+
+    def test_missing_token_fails_loudly(self):
+        backend = {"name": "d1", "url": "https://c.example/a", "coder": {}}
+        with mock.patch.object(baton, "coder_token", return_value=""):
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton.backend_conn(backend)
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertIn("coder-token", str(ctx.exception))
+
+    def test_token_error_aborts_before_sending(self):
+        # トークン無しだと Coder は 200 でダッシュボード HTML を返し、
+        # 「OpenCode が壊れた」に見える。送信前に断る。
+        conn = baton.BackendConn("https://c.example/a", "opencode", "",
+                                 {}, "no token")
+        with mock.patch.object(baton, "_urlopen_total") as urlopen:
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton._oc_request_to(conn, "GET", "/api/info", None, 5)
+        self.assertEqual(ctx.exception.status, 503)
+        urlopen.assert_not_called()
+
+    def test_headers_reach_the_request(self):
+        conn = baton.BackendConn("https://c.example/a", "opencode", "",
+                                 {"Coder-Session-Token": "tok-9"})
+        seen = {}
+
+        def fake_urlopen(request, timeout):
+            seen.update(headers=dict(request.header_items()))
+            return b'{"ok": true}'
+
+        with mock.patch.object(baton, "_urlopen_total", side_effect=fake_urlopen):
+            baton._oc_request_to(conn, "GET", "/api/info", None, 5)
+        self.assertEqual(seen["headers"]["Coder-session-token"], "tok-9")
+        self.assertIn("Authorization", seen["headers"])
+
+
+class BackendConnTest(unittest.TestCase):
+    """アプリプロキシは Coder-Session-Token が無いと SPA を返す（実機確認）。"""
+
+    def test_coder_backend_carries_session_token(self):
+        backend = {"name": "d1", "url": "https://c.example/@kigawa/d1/apps/opencode",
+                   "coder": {"workspace": "d1"}}
+        with mock.patch.object(baton, "coder_token", return_value="tok-1"):
+            conn = baton.backend_conn(backend)
+        self.assertEqual(conn.headers["Coder-Session-Token"], "tok-1")
+        # 既存コードの unpack が壊れないこと
+        url, username, password = conn
+        self.assertEqual(url, "https://c.example/@kigawa/d1/apps/opencode")
+        self.assertEqual(username, "opencode")
+
+    def test_plain_backend_has_no_headers(self):
+        conn = baton.backend_conn({"name": "m", "url": "http://x:1"})
+        self.assertEqual(getattr(conn, "headers", None), None)
+        self.assertEqual(conn, ("http://x:1", "opencode", ""))
+
+    def test_missing_token_fails_loudly(self):
+        backend = {"name": "d1", "url": "https://c.example/a", "coder": {}}
+        with mock.patch.object(baton, "coder_token", return_value=""):
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton.backend_conn(backend)
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertIn("coder-token", str(ctx.exception))
+
+    def test_token_error_aborts_before_sending(self):
+        # トークン無しだと Coder は 200 でダッシュボード HTML を返し、
+        # 「OpenCode が壊れた」に見える。送信前に断る。
+        conn = baton.BackendConn("https://c.example/a", "opencode", "",
+                                 {}, "no token")
+        with mock.patch.object(baton, "_urlopen_total") as urlopen:
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton._oc_request_to(conn, "GET", "/api/info", None, 5)
+        self.assertEqual(ctx.exception.status, 503)
+        urlopen.assert_not_called()
+
+    def test_headers_reach_the_request(self):
+        conn = baton.BackendConn("https://c.example/a", "opencode", "",
+                                 {"Coder-Session-Token": "tok-9"})
+        seen = {}
+
+        def fake_urlopen(request, timeout):
+            seen.update(headers=dict(request.header_items()))
+            return b'{"ok": true}'
+
+        with mock.patch.object(baton, "_urlopen_total", side_effect=fake_urlopen):
+            baton._oc_request_to(conn, "GET", "/api/info", None, 5)
+        self.assertEqual(seen["headers"]["Coder-session-token"], "tok-9")
+        self.assertIn("Authorization", seen["headers"])
 
 
 if __name__ == "__main__":

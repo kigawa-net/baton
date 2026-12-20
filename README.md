@@ -1159,15 +1159,21 @@ Service の NodePort は自動採番し、読み戻した URL と
 
 Coder（Coder OSS）のワークスペースを実行場所にできます。kubectl で
 Deployment/Service を作る代わりに Coder の REST API でワークスペースを
-作成・起動・停止・削除し、OpenCode はワークスペースが公開するアプリ
-（`sharing_level: public` の app）の URL 経由で叩きます。その URL を
-`backends.json` に登録してしまえば、セッションの読み書き・コールドスタート・
-一覧・シークレットは従来の backend と全く同じ経路を通ります。
+作成・起動・停止・削除し、OpenCode はワークスペースが公開するアプリの
+URL 経由で叩きます。その URL を `backends.json` に登録してしまえば、
+セッションの読み書き・コールドスタート・一覧・シークレットは従来の
+backend と全く同じ経路を通ります。
 
 - **前提**: (1) Coder の url とセッショントークン、(2) OpenCode を起動し、
   同じポートを `opencode`（変更可）という slug のアプリとして公開する
-  テンプレート、(3) そのアプリが認証なしで読めること
-  （`sharing_level: public`。Coder のセッションが要るアプリは baton から届きません）
+  テンプレート
+- **アプリの `sharing_level` は `owner` でかまいません（`public` は要りません）**。
+  Coder のアプリプロキシは `Coder-Session-Token` が無いとアプリに届かず、
+  ダッシュボードの SPA を 200 で返します（実機 2026-12-20 確認。`share=public`
+  でも未認証では同じ）。baton は `backends.json` の `coder` ブロック付きの
+  backend へこのトークンをヘッダとして載せるので、`share=owner` のアプリにも
+  届きます。トークンが無いときは送信前に `503` で断ります（黙って SPA と
+  毆り合わないため）
 - **トークンはシークレットで管理します（正本は MCP）**。`mcp-secrets` の
   `put_secret`（`name: "coder-token"`、`backend` 省略＝main）で入れると
   `~/.local/state/opencode/pods/main/secrets/coder-token` に保存され、baton は
