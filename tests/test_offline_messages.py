@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
+import sqlite3
 import sys
 import tempfile
 import time
@@ -12,10 +13,13 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))  # 同梱の pymysql を import できるように
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # fake_cache
 loader = importlib.machinery.SourceFileLoader("baton_offline", str(ROOT / "baton"))
 spec = importlib.util.spec_from_loader("baton_offline", loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
+
+import fake_cache  # noqa: E402 - baton の読み込みの後
 
 CFG = {
     "default": "main",
@@ -34,6 +38,9 @@ MESSAGES = [
 
 
 class OfflineBase(unittest.TestCase):
+    # 保存先の擬似物を使う（MariaDB に繋がってはいけない）。
+    use_store = True
+
     def setUp(self):
         self.d = tempfile.TemporaryDirectory()
         self.addCleanup(self.d.cleanup)
@@ -42,15 +49,22 @@ class OfflineBase(unittest.TestCase):
         self.backends = self.cfgdir / "backends.json"
         self.backends.write_text(json.dumps(CFG), encoding="utf-8")
         self.db = self.cfgdir / "cache.db"
+        self.store = fake_cache.FakeCacheStore(baton)
         patches = [
             mock.patch.object(baton, "BACKENDS_FILE", self.backends),
             mock.patch.object(baton, "CONFIG_DIR", self.cfgdir),
             mock.patch.object(baton, "CACHE_DB_FILE", self.db),
             mock.patch.object(baton, "load_config", return_value={}),
             # kubectl が使える環境では Secret から本物の接続先が取れてしまうので、
-            # テストは必ず SQLite/メモリに落とす。
+            # テストは必ず接続先なし（＝保存先の擬似物）に落とす。
             mock.patch.object(baton, "cache_dsn", return_value=None),
         ]
+        if self.use_store:
+            # 保存先は本物の MariaDBCache の代わりに dict の擬似物。
+            # backends.json が設定外のときは本物と同じく無効（_cache_db_enabled）。
+            patches.append(mock.patch.object(
+                baton, "mariadb",
+                side_effect=lambda: self.store if baton._cache_db_enabled() else None))
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -62,10 +76,9 @@ class OfflineBase(unittest.TestCase):
         baton.SESSION_BACKEND.clear()
         baton.SESSION_BACKEND["ses_a"] = "b"
         baton._INDEX.update(key=None, loaded=False, map={})
-        baton._CACHE.update(key=None, sessions={}, projects={})
         baton._MARIADB_STORE.update(at=0.0, store=None, enabled=None)
         baton._MARIADB_CONF.update(at=0.0, dsn=None)
-        baton._close_cache_db()
+        baton._cache_store_reset()
 
 
 class DiskCacheTest(OfflineBase):
@@ -74,7 +87,7 @@ class DiskCacheTest(OfflineBase):
         got = baton.message_cache_disk_get("ses_a")
         self.assertEqual([m["id"] for m in got["messages"]], ["m2", "m1"])
         self.assertTrue(got["at"] > 0)
-        self.assertTrue(self.db.is_file())
+        self.assertIn("ses_a", self.store._messages)
 
     def test_missing_is_none(self):
         self.assertIsNone(baton.message_cache_disk_get("ses_zzz"))
@@ -174,6 +187,9 @@ class DiskCacheTest(OfflineBase):
 
 
 class MariaDBStoreTest(OfflineBase):
+    # mariadb() 自身の挙動を試すので擬似保存先は使わない。
+    use_store = False
+
     def test_no_dsn_is_retried_later(self):
         baton._MARIADB_STORE.update(at=0.0, store=None, enabled=None)
         with mock.patch.object(baton, "cache_dsn", return_value=None):
@@ -256,6 +272,17 @@ class MariaDBWriteTest(OfflineBase):
         self.assertEqual(kinds[0], "many")
         self.assertEqual(store.conn.commits, 1)
 
+    def test_messages_put_accepts_trimmed_pairs(self):
+        # 実際の書き込みは _stored_messages() の出力（(message, payload) の組、
+        # 文字数上限で切り詰めたもの）を渡す。dict だけを見ると全件捨てられ
+        # MariaDB に一行も入らなかった（v0.10.330 から潜んだ不具合。SQLite が
+        # 拾っていたため気づけず、2026-12-21 に会話が更新されないのを確認）。
+        store = self._store()
+        store.messages_put("ses_a", baton._stored_messages(MESSAGES), 10)
+        rows = store.conn.log[0][2]
+        self.assertEqual([row[1] for row in rows], ["m2", "m1"])
+        self.assertEqual(store.conn.commits, 1)
+
     def test_single_row_and_reads_use_execute(self):
         store = self._store()
         store.session_backend_note("ses_a", "b")
@@ -263,13 +290,49 @@ class MariaDBWriteTest(OfflineBase):
 
 
 class SqliteMigrationTest(OfflineBase):
+    """旧 cache.db（SQLite）を MariaDB へ一度だけ移す経路（移行期間中だけ残す）。"""
+
+    # 旧 SQLite のスキーマ。移行の相手なので、ここに写しておく。
+    LEGACY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+  backend TEXT NOT NULL, id TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL, PRIMARY KEY (backend, id));
+CREATE TABLE IF NOT EXISTS projects (
+  backend TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (backend, id));
+CREATE TABLE IF NOT EXISTS session_backend (
+  session_id TEXT PRIMARY KEY, backend TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS messages (
+  session_id TEXT NOT NULL, id TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL, PRIMARY KEY (session_id, id));
+CREATE TABLE IF NOT EXISTS message_at (
+  session_id TEXT PRIMARY KEY, at INTEGER NOT NULL DEFAULT 0);
+"""
+
+    def _write_legacy_db(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.executescript(self.LEGACY_SCHEMA)
+            conn.execute(
+                "INSERT INTO sessions(backend, id, updated, payload) VALUES(?,?,?,?)",
+                ("b", "ses_a", 5,
+                 json.dumps({"id": "ses_a", "title": "T", "time": {"updated": 5}})))
+            conn.execute("INSERT INTO projects(backend, id, payload) VALUES(?,?,?)",
+                         ("b", "prj_1", json.dumps({"id": "prj_1", "name": "P"})))
+            conn.execute("INSERT INTO session_backend(session_id, backend, seen) VALUES(?,?,?)",
+                         ("ses_a", "b", 1))
+            for message in MESSAGES:
+                conn.execute(
+                    "INSERT INTO messages(session_id, id, created, payload) VALUES(?,?,?,?)",
+                    ("ses_a", message["id"], message["time"]["created"],
+                     json.dumps(message, ensure_ascii=False)))
+            conn.execute("INSERT INTO message_at(session_id, at) VALUES(?,?)", ("ses_a", 10))
+            conn.commit()
+        finally:
+            conn.close()
+
     def test_sqlite_rows_move_to_mariadb(self):
-        conn = baton._cache_db()
-        baton._db_put_sessions(conn, "b", [
-            {"id": "ses_a", "title": "T", "time": {"updated": 5}}])
-        baton._db_put_messages(conn, "ses_a", MESSAGES, 10)
-        baton._db_put_projects(conn, "b", [{"id": "prj_1", "name": "P"}])
-        baton._sqlite_session_backend_note("ses_a", "b")
+        self._write_legacy_db()
         self.assertTrue(self.db.is_file())
 
         class FakeDB:
@@ -289,9 +352,8 @@ class SqliteMigrationTest(OfflineBase):
         self.assertFalse(self.db.exists())
         self.assertTrue(pathlib.Path(str(self.db) + ".migrated").exists())
 
-    def test_migration_failure_keeps_sqlite(self):
-        conn = baton._cache_db()
-        baton._db_put_sessions(conn, "b", [{"id": "ses_a", "time": {"updated": 5}}])
+    def test_migration_failure_keeps_file(self):
+        self._write_legacy_db()
 
         class BrokenDB:
             def _run(self, statements, reads=False):
@@ -299,30 +361,6 @@ class SqliteMigrationTest(OfflineBase):
 
         baton._sqlite_to_mariadb(BrokenDB())
         self.assertTrue(self.db.exists())
-
-
-class MigrationTest(OfflineBase):
-    def test_legacy_json_is_migrated(self):
-        (self.cfgdir / "session-cache.json").write_text(json.dumps({
-            "sessions": {"b": [{"id": "ses_a", "title": "旧", "time": {"updated": 3}}]},
-            "projects": {"b": [{"id": "prj_1", "name": "P"}]},
-        }), encoding="utf-8")
-        (self.cfgdir / "session-backends.json").write_text(
-            json.dumps({"ses_a": "b"}), encoding="utf-8")
-        messages = self.cfgdir / "messages"
-        messages.mkdir()
-        (messages / "ses_a.json").write_text(json.dumps(
-            {"sessionID": "ses_a", "at": 123, "messages": MESSAGES}), encoding="utf-8")
-        baton._close_cache_db()
-        baton._INDEX.update(key=None, loaded=False, map={})
-        self.assertEqual(baton.session_backend_load(), {"ses_a": "b"})
-        got = baton.session_cache_sessions("b")
-        self.assertEqual([item["title"] for item in got], ["旧"])
-        self.assertEqual([p["id"] for p in baton.session_cache_projects("b")], ["prj_1"])
-        entry = baton.message_cache_disk_get("ses_a")
-        self.assertEqual([m["id"] for m in entry["messages"]], ["m2", "m1"])
-        self.assertFalse((self.cfgdir / "session-cache.json").exists())
-        self.assertFalse(messages.exists())
 
 
 class ListMessagesOfflineTest(OfflineBase):
