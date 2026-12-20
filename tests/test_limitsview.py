@@ -90,6 +90,28 @@ class UsageLimitsViewTest(unittest.TestCase):
         self.assertTrue(out["stale"])
         self.wait_idle()
 
+    def test_recent_failure_does_not_block_next_call(self):
+        # 失敗の直後は cached が None のままでも待たない。
+        # 待つと上流の 20 秒タイムアウトがその場の全リクエストに連鎖する
+        # （2026-12-21 の本番実測: /usage/limits の 20 秒が連続）。
+        calls = []
+
+        def fake(*a, **k):
+            calls.append(1)
+            raise baton.RelayError("down", 503)
+        baton.oc_request = fake
+        out = baton.usage_limits_view()  # 初回は待つ（失敗する）
+        self.assertTrue(out["stale"])
+        self.wait_idle()
+        self.assertEqual(len(calls), 1)
+
+        started = time.time()
+        out2 = baton.usage_limits_view()  # 直後の2回目は待たない
+        elapsed = time.time() - started
+        self.assertTrue(out2["stale"])
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(len(calls), 1)  # 取り直しも走らせない
+
     def test_failure_keeps_old_value(self):
         old = {"go": {"weekly": {"percent": 90}}}
         baton._limit_cache = {"at": time.time() - (baton.LIMIT_STATE_TTL + 5),
