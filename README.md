@@ -320,6 +320,10 @@ python3 scripts/health.py --strict        # opencode に繋がらないときも
 ssh kigawa@<host> "cat ~/.config/baton/usage.json" > /tmp/usage.json
 python3 scripts/audit-usage.py /tmp/usage.json          # 既定はリポジトリ直下の baton からラベルを読む
 python3 scripts/audit-usage.py /tmp/usage.json --baton /path/to/baton
+
+# 効果測定: 作業の前に保存して、次に比較する（新機能の初使用が ★ で出る）
+python3 scripts/audit-usage.py /tmp/usage.json --save /tmp/usage-snap.json
+python3 scripts/audit-usage.py /tmp/usage.json --compare /tmp/usage-snap.json
 ```
 | 2 | 版がずれている（自動更新待ち、または更新後の再起動待ち） |
 

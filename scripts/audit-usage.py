@@ -3,6 +3,8 @@
 
 使い方:
     scripts/audit-usage.py [usage.json のパス] [--baton バトンのパス]
+    scripts/audit-usage.py usage.json --save snap.json     # 現在を保存
+    scripts/audit-usage.py usage.json --compare snap.json  # 前回と比較（効果測定）
 
 出力:
   - 窓（期間・件数）
@@ -45,6 +47,10 @@ def main(argv: list[str]) -> int:
                         help="usage.json のパス")
     parser.add_argument("--baton", default=None,
                         help="baton 本体のパス（USAGE_LABELS 抽出用。既定はリポジトリ直下）")
+    parser.add_argument("--save", metavar="SNAP",
+                        help="現在の usage をスナップショットとして保存する")
+    parser.add_argument("--compare", metavar="SNAP",
+                        help="前回のスナップショットと比較する（新機能の初使用・増減が分かる）")
     args = parser.parse_args(argv)
 
     usage_path = Path(args.usage)
@@ -103,6 +109,29 @@ def main(argv: list[str]) -> int:
     orphan = [k for k in total if k not in labels]
     if orphan:
         print(f"\nラベルなしで記録が残るキー: {', '.join(sorted(orphan))}")
+
+    # --- スナップショット（効果測定のための前回分） ---
+    if args.save:
+        Path(args.save).write_text(usage_path.read_text(encoding="utf-8"), encoding="utf-8")
+        print(f"\nスナップショットを保存: {args.save}")
+
+    # --- 前回比（新機能の初使用と増減） ---
+    if args.compare:
+        prev_path = Path(args.compare)
+        if not prev_path.exists():
+            print(f"前回スナップショットがありません: {prev_path}", file=sys.stderr)
+            return 1
+        prev_items = json.loads(prev_path.read_text(encoding="utf-8"))
+        prev_counts = collections.Counter(x["k"] for x in prev_items)
+        deltas = [(key, prev_counts.get(key, 0), total.get(key, 0))
+                  for key in sorted(set(prev_counts) | set(total))
+                  if prev_counts.get(key, 0) != total.get(key, 0)]
+        print(f"\n前回比（{prev_path.name}: {len(prev_items)}件 → {len(items)}件）:")
+        if not deltas:
+            print("  変化なし")
+        for key, before, after in sorted(deltas, key=lambda kv: -(kv[2] - kv[1])):
+            mark = "★初使用" if before == 0 else "  "
+            print(f"  {mark} {key:<26} {before:4d} → {after:4d}  (+{after - before})")
     return 0
 
 
