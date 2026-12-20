@@ -17509,6 +17509,17 @@ INDEX_HTML = r"""<!doctype html>
   <select id="model-select" title="モデル"></select>
   <p id="model-limit-row" class="muted" style="display:none">上限中で選べないモデルがあります。
     <button id="model-clear-limit" class="secondary">上限の記録を消す</button></p>
+  <div id="policy-row" class="muted">方針: 読込中…</div>
+  <div class="schedrow">
+    <select id="policy-mode" title="プロバイダー方針">
+      <option value="auto">自動（自動選択）</option>
+      <option value="provider-fixed">プロバイダー固定</option>
+      <option value="model-fixed">モデル固定</option>
+    </select>
+    <select id="policy-provider" title="固定するプロバイダー" hidden></select>
+    <select id="policy-model" title="固定するモデル" hidden></select>
+    <button id="policy-save" class="secondary">方針を保存</button>
+  </div>
   <div class="schedrow">
     <button id="model-cancel" class="secondary">キャンセル</button>
     <button id="model-save" class="primary">変更する</button>
@@ -26782,6 +26793,122 @@ function noteModelInfoReachable(sid, nowMs) {
   if (state.current && state.current.id === sid) syncComposerModel();
 }
 // --- /model info cache ---
+// --- provider policy (shared, testable) ---
+const PROVIDER_POLICY_TTL_MS = 30000;
+function policyLabel(policy) {
+  // server の policy_label と同じ文言（Discord の describe_policy とも一致）
+  const mode = (policy && policy.mode) || "auto";
+  if (mode === "provider-fixed") return "プロバイダー固定: " + policy.providerId;
+  if (mode === "model-fixed") {
+    return "モデル固定: " + policy.providerId + "/" + policy.modelId;
+  }
+  return "自動（プロバイダー・モデルは自動選択）";
+}
+function policyAllows(policy, providerID, id) {
+  // server の policy_allows と同じ判定（auto は全て許可）
+  const mode = (policy && policy.mode) || "auto";
+  if (mode === "provider-fixed") return providerID === policy.providerId;
+  if (mode === "model-fixed") {
+    return providerID === policy.providerId && id === policy.modelId;
+  }
+  return true;
+}
+function filterModelsByPolicy(models, policy) {
+  // 方針の外のモデルを選択肢に残さない（選んでも 409 で止まるため）
+  const mode = (policy && policy.mode) || "auto";
+  if (mode === "auto") return models || [];
+  return (models || []).filter((m) => policyAllows(policy, m.providerID, m.id));
+}
+function policyPatchBody(policy) {
+  const mode = (policy && policy.mode) || "auto";
+  if (mode === "provider-fixed") return { mode: mode, providerId: policy.providerId };
+  if (mode === "model-fixed") {
+    return { mode: mode, providerId: policy.providerId, modelId: policy.modelId };
+  }
+  return { mode: "auto" };
+}
+function policyProviderIds(models) {
+  const order = [];
+  const seen = {};
+  for (const m of models || []) {
+    if (!m || !m.providerID || seen[m.providerID]) continue;
+    seen[m.providerID] = true;
+    order.push(m.providerID);
+  }
+  return order;
+}
+// --- /provider policy ---
+// 方針の取得（30秒のキャッシュと取り込み中の重複排除）。取れなければ null
+// （＝絞り込まない。送信時の 409 が最後の砦）。
+const providerPolicyCache = {};
+const policyInflight = {};
+async function sessionPolicy(sid) {
+  if (!sid) return null;
+  const cached = providerPolicyCache[sid];
+  if (cached && Date.now() - cached.at < PROVIDER_POLICY_TTL_MS) return cached.policy;
+  if (policyInflight[sid]) return cached ? cached.policy : null;
+  policyInflight[sid] = true;
+  try {
+    const data = await api("/sessions/" + sid + "/provider-policy");
+    const policy = (data && data.policy) || { mode: "auto" };
+    providerPolicyCache[sid] = { policy: policy, at: Date.now() };
+    return policy;
+  } catch (error) {
+    return cached ? cached.policy : null;
+  } finally {
+    delete policyInflight[sid];
+  }
+}
+function invalidatePolicy(sid) {
+  delete providerPolicyCache[sid];
+}
+// --- model dialog の方針セクション ---
+let dialogPolicy = { mode: "auto" };
+let dialogModels = [];
+function fillPolicyProviders(models, providerId) {
+  const sel = $("policy-provider");
+  const want = providerId || sel.value || "";
+  sel.textContent = "";
+  for (const pid of policyProviderIds(models)) {
+    const opt = document.createElement("option");
+    opt.value = pid;
+    opt.textContent = pid;
+    sel.appendChild(opt);
+  }
+  if (want && !Array.from(sel.options).some((o) => o.value === want)) {
+    const opt = document.createElement("option");
+    opt.value = want;
+    opt.textContent = want;
+    sel.appendChild(opt);
+  }
+  sel.value = want || (sel.options[0] ? sel.options[0].value : "");
+}
+function fillPolicyModels(models, providerId, modelId) {
+  const sel = $("policy-model");
+  const want = modelId || sel.value || "";
+  sel.textContent = "";
+  for (const m of models || []) {
+    if (m.providerID !== providerId) continue;
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.name || m.id;
+    sel.appendChild(opt);
+  }
+  if (want && !Array.from(sel.options).some((o) => o.value === want)) {
+    const opt = document.createElement("option");
+    opt.value = want;
+    opt.textContent = want;
+    sel.appendChild(opt);
+  }
+  sel.value = want || (sel.options[0] ? sel.options[0].value : "");
+}
+function syncPolicyControls() {
+  const mode = $("policy-mode").value || "auto";
+  $("policy-provider").hidden = mode === "auto";
+  $("policy-model").hidden = mode !== "model-fixed";
+  // 行に書くのは保存済みの方針（未保存の選択は保存ボタンを押すまで反映しない）
+  $("policy-row").textContent = "方針: " + policyLabel(dialogPolicy);
+}
 async function refreshModelInfo(sid) {
   // 停止中の pod は上流に繋がらず失敗するだけなので取りに行かない
   // （特定セッションの /model 500 が 355件/24h の実測）。一覧で停止中と
@@ -26844,7 +26971,8 @@ async function syncComposerModel() {
     if (cur && cur.id && !models.some((m) => m.providerID === cur.providerID && m.id === cur.id)) {
       models = await loadModels(true);
     }
-    fillModelSelect(sel, models, cur || {});
+    const policy = await sessionPolicy(state.current.id);
+    fillModelSelect(sel, filterModelsByPolicy(models, policy), cur || {});
     if (!sel.value && sel.options.length) sel.selectedIndex = 0;
   } catch (error) {
     /* 一覧の取得失敗は送信欄に影響させない */
@@ -26889,17 +27017,69 @@ async function openModelDialog() {
   if (!state.current) return;
   try {
     setStatus("読込中…");
-    const [models, current] = await Promise.all([loadModels(true), api("/sessions/" + state.current.id + "/model")]);
+    const sid = state.current.id;
+    const [models, current, policyData] = await Promise.all([
+      loadModels(true),
+      api("/sessions/" + sid + "/model"),
+      api("/sessions/" + sid + "/provider-policy").catch(() => null),
+    ]);
     const cur = current.model || {};
+    dialogPolicy = (policyData && policyData.policy) || { mode: "auto" };
+    providerPolicyCache[sid] = { policy: dialogPolicy, at: Date.now() };
+    dialogModels = models;
     $("model-current").textContent = cur.id
       ? ("現在: " + cur.providerID + "/" + cur.id
          + (cur.deprecated ? "（廃止）" : (cur.limited ? "（上限中）" : "")))
       : "現在: 不明";
-    fillModelSelect($("model-select"), models, cur);
+    fillModelSelect($("model-select"), filterModelsByPolicy(models, dialogPolicy), cur);
     $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
+    $("policy-mode").value = dialogPolicy.mode || "auto";
+    fillPolicyProviders(models, dialogPolicy.providerId || "");
+    fillPolicyModels(models, dialogPolicy.providerId || "", dialogPolicy.modelId || "");
+    syncPolicyControls();
     setStatus("");
     document.getElementById("model-dialog").showModal();
     try { $("model-select").focus(); } catch (error) {}
+  } catch (error) {
+    fail(error);
+  }
+}
+async function savePolicy() {
+  if (!state.current) return;
+  const mode = $("policy-mode").value || "auto";
+  const pending = { mode: mode };
+  if (mode !== "auto") {
+    pending.providerId = $("policy-provider").value;
+    if (!pending.providerId) {
+      fail(new Error("固定するプロバイダーを選んでください"));
+      return;
+    }
+    if (mode === "model-fixed") {
+      pending.modelId = $("policy-model").value;
+      if (!pending.modelId) {
+        fail(new Error("固定するモデルを選んでください"));
+        return;
+      }
+    }
+  }
+  try {
+    setStatus("方針を保存中…");
+    const sid = state.current.id;
+    const data = await api("/sessions/" + sid + "/provider-policy",
+      { method: "PATCH", body: JSON.stringify(policyPatchBody(pending)) });
+    dialogPolicy = (data && data.policy) || pending;
+    providerPolicyCache[sid] = { policy: dialogPolicy, at: Date.now() };
+    $("policy-row").textContent = "方針: " + policyLabel(dialogPolicy);
+    // 明示切替の選択肢も方針に合わせて絞る（外は 409 で止まるため）
+    const models = await loadModels(true);
+    dialogModels = models;
+    const current = await api("/sessions/" + sid + "/model");
+    fillModelSelect($("model-select"), filterModelsByPolicy(models, dialogPolicy),
+      current.model || {});
+    $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
+    setStatus("方針を保存しました: " + policyLabel(dialogPolicy));
+    await syncComposerModel();
+    await loadSessions(true);
   } catch (error) {
     fail(error);
   }
@@ -26930,7 +27110,9 @@ async function clearLimitRecords() {
     const res = await api("/limits/clear", { method: "POST", body: "{}" });
     const cleared = (res && res.cleared) || [];
     const models = await loadModels(true);
-    fillModelSelect($("model-select"), models, (await currentModel()) || {});
+    dialogModels = models;
+    fillModelSelect($("model-select"), filterModelsByPolicy(models, dialogPolicy),
+      (await currentModel()) || {});
     $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
     setStatus(cleared.length
       ? "上限の記録を消しました（" + cleared.join(", ") + "）"
@@ -27209,6 +27391,14 @@ document.getElementById("inbox-dialog").addEventListener("click", (event) => {
 $("model-cancel").onclick = () => document.getElementById("model-dialog").close();
 $("model-save").onclick = saveModel;
 $("model-clear-limit").onclick = clearLimitRecords;
+$("policy-save").onclick = savePolicy;
+$("policy-mode").onchange = () => syncPolicyControls();
+$("policy-provider").onchange = () => {
+  // 固定モデルはプロバイダー配下から選ぶので、替えたら選択肢を作り直す
+  if (($("policy-mode").value || "") === "model-fixed") {
+    fillPolicyModels(dialogModels, $("policy-provider").value, "");
+  }
+};
 document.getElementById("model-dialog").addEventListener("click", (event) => {
   if (event.target.id === "model-dialog") event.target.close();
 });
