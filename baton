@@ -3680,15 +3680,22 @@ def ensure_pod_directory(name, directory):
 
 
 def coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True):
-    """送信し、作業ディレクトリが pod に無い 404 なら clone して1回だけ再送する。"""
+    """送信し、作業ディレクトリが pod に無い 404 なら clone して1回だけ再送する。
+
+    結果を死活の記憶に反映する（成功か、接続できない 503 か。v0.10.433）。
+    """
     try:
-        return _coldstart_request(name, conn, method, path, body, timeout, wake)
+        data = _coldstart_request(name, conn, method, path, body, timeout, wake)
     except RelayError as error:
+        if getattr(error, "status", 0) == 503:
+            backend_mark_bad(name)
         directory = missing_location(error)
         if (directory is None or method == "GET" or not coldstart_is_target(name)
                 or not ensure_pod_directory(name, directory)):
             raise
-        return _coldstart_request(name, conn, method, path, body, timeout, wake)
+        data = _coldstart_request(name, conn, method, path, body, timeout, wake)
+    backend_mark_ok(name)
+    return data
 
 
 def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True):
@@ -5047,10 +5054,13 @@ def backend_for_new(cfg, directory):
         return best
     if str(cfg["backends"][best].get("url") or "").strip():
         return best
-    for cand in cfg["order"]:
-        if str(cfg["backends"][cand].get("url") or "").strip():
+    pods = [c for c in cfg["order"]
+            if str(cfg["backends"][c].get("url") or "").strip()]
+    # 直近で繋がらない pod は避け、使える pod に作る（単一の pod に依存しない）。
+    for cand in pods:
+        if not backend_down(cand):
             return cand
-    return best
+    return pods[0] if pods else best
 
 
 def backend_for_session(cfg, session_id):
@@ -5419,6 +5429,46 @@ def credential_sync_loop():
 
 _BACKEND_UP = {}
 WARM_INTERVAL = 10
+# 要求の途中で分かった死活（warm loop より速い）。接続できない 503 を見たら
+# TTL のあいだ「悪い」とみなして既定の選択から外す。
+_BACKEND_BAD = {}
+_BACKEND_BAD_TTL = 120.0
+
+
+def backend_mark_bad(name):
+    """接続できなかった接続先を短時間「悪い」と記憶する（v0.10.433）。"""
+    _BACKEND_BAD[name] = time.time()
+
+
+def backend_mark_ok(name):
+    _BACKEND_BAD.pop(name, None)
+    _BACKEND_UP[name] = True
+
+
+def backend_down(name):
+    """接続先が直近で使えないと分かっているか（未知は使えるとみなす）。"""
+    if _BACKEND_UP.get(name) is False:
+        return True
+    ts = _BACKEND_BAD.get(name)
+    return bool(ts and time.time() - ts < _BACKEND_BAD_TTL)
+
+
+def default_pick(cfg):
+    """既定として使う接続先。単一の pod に依存しないための選択（v0.10.433）。
+
+    既定が直近で繋がらない（warm loop か要求で失敗した）ときは、url 付きの
+    他の接続先へ寄せる。既定が url 無し（main）のときは pod が候補に加わる。
+    全部悪いときは既定を返す（コールドスタートが起こす）。
+    """
+    d = cfg["default"]
+    cands = [d]
+    for n in cfg["order"]:
+        if n != d and str(cfg["backends"][n].get("url") or "").strip():
+            cands.append(n)
+    for c in cands:
+        if not backend_down(c):
+            return c
+    return d
 
 
 def warm_backends():
@@ -5490,12 +5540,27 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
             session_backend_note(sid, name)
         return data
     m = _SESSION_PATH_RE.match(base)
-    name = backend_for_session(cfg, m.group(1)) if m else cfg["default"]
+    name = backend_for_session(cfg, m.group(1)) if m else default_pick(cfg)
     # セッションを開く・操作するときに、止まっていれば起こす。
     # GET はブラウザからの閲覧（wake_wanted）だけ。一覧の裏検査では起こさない。
     wake = method != "GET" or wake_wanted()
-    return coldstart_request(name, backend_conn(cfg["backends"][name]), method, path,
-                              body, timeout, wake=wake)
+    try:
+        return coldstart_request(name, backend_conn(cfg["backends"][name]), method, path,
+                                 body, timeout, wake=wake)
+    except RelayError as error:
+        # 既定の pod に繋がらないときは他の pod で代用する（単一の pod に依存しない。
+        # v0.10.433）。セッションの操作は持ち主が決まっているので代用しない。
+        # 書き込みは届いたか分からないため、自動で切り替えるのは GET だけ。
+        if (m or method != "GET" or getattr(error, "status", 0) != 503
+                or len(cfg["order"]) < 2):
+            raise
+        alt = next((c for c in cfg["order"] if c != name and c != cfg["default"]
+                    and str(cfg["backends"][c].get("url") or "").strip()
+                    and not backend_down(c)), None)
+        if not alt:
+            raise
+        return coldstart_request(alt, backend_conn(cfg["backends"][alt]), method, path,
+                                 body, timeout, wake=wake)
 
 
 def _urlopen_total(request, timeout):
