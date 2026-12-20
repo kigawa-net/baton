@@ -52,11 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-<<<<<<< HEAD
-VERSION = "0.10.480"
-=======
-VERSION = "0.10.479"
->>>>>>> dep/main
+VERSION = "0.10.481"
 HOME = Path.home()
 
 
