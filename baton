@@ -6776,6 +6776,16 @@ def session_inbox_cached(session_id):
     return data
 
 
+def session_inbox_nowait(session_id):
+    """直近の送信待ちを、上流へ聞かずに返す（上流が遅いときの tail 用）。
+
+    見たことが無ければ None（件数なし。件数はおまけなので次のポーリングで直る）。"""
+    entry = _INBOX_CACHE.get(session_id)
+    if entry and entry["fn"] is oc_request:
+        return entry["data"]
+    return None
+
+
 def delete_inbox_item(session_id, item_id):
     """送信待ちを1件取り消す。"""
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
@@ -7095,6 +7105,7 @@ SESSION_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial�
 MESSAGE_MAX_PAGES = 30
 MESSAGE_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial 保存（次回の開きで全件再取得）
 TAIL_TIMEOUT = 12.0  # 秒。tail ポーリングの上流待ち（表示は失敗時に古いままで再試行）
+TAIL_SLOW_FETCH_SECONDS = 4.0  # 秒。これ以上かかった会話取得は「遅い」とみなす（active/inbox を待たない）
 MESSAGE_ALL_MAX = 3000
 # OpenCode の 1 ページあたりの上限。これを超えると 400 になる
 # （opencode 2.3.0 で limit=200 は 200、201 以上は
@@ -8017,6 +8028,14 @@ def active_session_ids():
     ids = frozenset(str(key) for key in active)
     _ACTIVE_CACHE.update(at=now, fn=fn, ids=ids)
     return ids
+
+
+def active_session_ids_nowait():
+    """直近の実行中集合を、上流へ聞かずに返す（上流が遅いときの tail 用）。
+
+    会話の取得が遅い（停滞の兆候）ときは、active の取得（最長10秒）を待たず
+    直近の値で十分とする。次のポーリングで直る。"""
+    return _ACTIVE_CACHE["ids"]
 
 
 def message_time(message):
@@ -30677,8 +30696,13 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("sessionID が不正です。", 400)
         limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
+        fetch_started = time.time()
         messages, offline, waking_now, cached_at = _fetch_conversation(
             session_id, limit, tail)
+        # 会話の取得が遅い＝上流が停滞の兆候。tail の場合、このあとに続く
+        # active（最長10秒）・inbox（最長15秒）の直列待ちで 10-30 秒になる
+        # （夕方帯の実測 45 件/時）ので、直近の値で代替する。
+        slow_tail = tail and (time.time() - fetch_started >= TAIL_SLOW_FETCH_SECONDS)
         seen = set()
         unique = []
         for m in messages:
@@ -30698,6 +30722,12 @@ class Handler(BaseHTTPRequestHandler):
         if offline:
             running = False
             inbox_count = None
+        elif slow_tail:
+            # 上流が遅いときは待たない（直近の値で十分。次のポーリングで直る）。
+            running = session_id in active_session_ids_nowait()
+            inbox_data = session_inbox_nowait(session_id)
+            inbox_count = len(inbox_data.get("inbox") or []) \
+                if isinstance(inbox_data, dict) else None
         else:
             running = session_id in active_session_ids()
             try:

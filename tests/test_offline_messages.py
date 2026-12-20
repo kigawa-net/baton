@@ -436,6 +436,40 @@ class ListMessagesOfflineTest(OfflineBase):
         self.assertEqual(calls, [])  # 上流へは行かない
         self.assertIsNone(out["inbox"])
 
+    def test_slow_tail_does_not_wait_for_active_or_inbox(self):
+        # 会話の取得が遅い（上流停滞の兆候）ときは、active（最長10秒）・
+        # inbox（最長15秒）を待たず直近の値で代替する（10-30 秒の tail 対策）。
+        calls = []
+
+        def rec_active():
+            calls.append("active")
+            return set()
+
+        def rec_inbox(*args, **kwargs):
+            calls.append("inbox")
+            return {"inbox": []}
+
+        with mock.patch.object(baton, "TAIL_SLOW_FETCH_SECONDS", 0.0), \
+                mock.patch.object(baton, "active_session_ids", side_effect=rec_active), \
+                mock.patch.object(baton, "session_inbox", side_effect=rec_inbox), \
+                mock.patch.object(baton, "oc_request", return_value={"data": []}):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_a"], "limit": ["50"], "tail": ["1"]})
+        self.assertEqual(calls, [])  # active/inbox は待たない
+        self.assertFalse(out["running"])
+        self.assertIsNone(out["inbox"])
+
+    def test_fast_tail_still_checks_active(self):
+        # 速い取得（健全なとき）は従来どおり active を正とする。
+        with mock.patch.object(baton, "active_session_ids",
+                               return_value=frozenset({"ses_a"})), \
+                mock.patch.object(baton, "session_inbox",
+                                  return_value={"inbox": []}), \
+                mock.patch.object(baton, "oc_request", return_value={"data": []}):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_a"], "limit": ["50"], "tail": ["1"]})
+        self.assertTrue(out["running"])
+
     def test_peek_short_budget_when_cached(self):
         # 保存済みプレビューがあるときは短い予算で切り上げ、保存分を返す
         # （プレビューが上流停止で 15 秒待って 503 になるのを防ぐ）。
