@@ -5074,8 +5074,8 @@ def backends_status():
         targets = coldstart_targets()
     except RelayError:
         targets = {}
-    out = []
-    for name, backend in entries:
+    def probe(entry):
+        name, backend = entry
         # url 無しの接続先（main = ホスト直結）は廃止予定。新規セッションは
         # pod（url 付き）へ寄せられる（v0.10.419）。UI は deprecated で示す。
         item = {"name": name, "default": name == default,
@@ -5098,7 +5098,12 @@ def backends_status():
             item["host"] = (data or {}).get("hostname")
         except RelayError as error:
             item["error"] = str(error)[:200]
-        out.append(item)
+        return item
+
+    # 接続確認は直列だと「5秒 × 接続先の数」で 10-30 秒になる（実測）。
+    # 並列に探して、待ちは最悪でも1接続分（5秒）にする。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(entries))) as pool:
+        out = list(pool.map(probe, entries))
     return {"backends": out, "default": default, "managed": cfg is not None,
             "newSessionsToPods": new_sessions_to_pods_enabled()}
 
