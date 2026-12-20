@@ -299,6 +299,40 @@ def _validate_backend_entry(item):
             normed.append(nd)
     if normed:
         out["directories"] = normed
+    if item.get("coder") is not None:
+        out["coder"] = _validate_coder_block(item.get("coder"), name)
+    return out
+
+
+def _validate_coder_block(block, name):
+    """backend エントリの coder ブロック（Coder 管理の backend である印）を検証する。
+
+    coder ブロックが付いている backend は pod_provider が "coder" を返し、
+    起動・停止・削除・コールドスタートが Coder API 経由になる。
+    """
+    if not isinstance(block, dict):
+        raise RelayError(f"coder はオブジェクトで指定してください（{name}）。", 400)
+    out = {}
+    ws = str(block.get("workspace") or "").strip()
+    if ws:
+        if not CODER_WORKSPACE_RE.match(ws):
+            raise RelayError(f"coder.workspace の形式が不正です: {ws}", 400)
+        out["workspace"] = ws
+    for key in ("url", "user", "app", "template", "passwordParameter"):
+        value = str(block.get(key) or "").strip()
+        if value:
+            out[key] = value.rstrip("/") if key == "url" else value
+    pfile = str(block.get("tokenFile") or "").strip()
+    if pfile:
+        out["tokenFile"] = pfile
+    params = block.get("parameters")
+    if params is not None:
+        if not isinstance(params, dict):
+            raise RelayError(f"coder.parameters はオブジェクトで指定してください"
+                             f"（{name}）。", 400)
+        out["parameters"] = {str(k): v for k, v in params.items()}
+    if not out:
+        raise RelayError(f"coder ブロックが空です（{name}）。", 400)
     return out
 
 
@@ -383,13 +417,17 @@ def create_backend_entry(body):
     names = [b["name"] for b in raw["backends"] if isinstance(b, dict)]
     if name in names:
         raise RelayError(f"同名の backend があります: {name}", 409)
-    entry = _validate_backend_entry({
+    entry_body = {
         "name": name, "url": body.get("url") or "",
         "username": body.get("username") or "",
         "password": body.get("password") or "",
         "password_file": body.get("password_file") or "",
         "directories": body.get("directories") or [],
-    })
+    }
+    if body.get("coder") is not None:
+        # Coder 管理の backend（Pod 機能の Coder 版）である印を渡す。
+        entry_body["coder"] = body.get("coder")
+    entry = _validate_backend_entry(entry_body)
     raw["backends"].append(entry)
     if body.get("makeDefault") or body.get("default"):
         raw["default"] = name
@@ -427,6 +465,12 @@ def update_backend_entry(name, body):
         merged["password_file"] = str(body.get("password_file") or "")
     if "directories" in body:
         merged["directories"] = body.get("directories") or []
+    if "coder" in body:
+        # null は削除、オブジェクトは丸ごと入れ替え（部分更新はしない）。
+        if body.get("coder") is None:
+            merged.pop("coder", None)
+        else:
+            merged["coder"] = body.get("coder")
     raw["backends"][idx] = _validate_backend_entry(merged)
     # newName のときは directories の持ち主も追従する（名前で持つ SESSION_BACKEND）。
     if new_name != name:
@@ -1724,6 +1768,8 @@ def terminal_pty_argv(backend_name, directory):
     cfg = load_backends()
     if not cfg or name not in (cfg.get("backends") or {}):
         raise RelayError(f"backend がありません: {name}", 404)
+    if pod_provider(name) == "coder":
+        return coder_exec_argv(name, directory)
     return pod_exec_argv(name, directory)
 
 
@@ -1959,16 +2005,24 @@ def pod_service_url(node_port):
 def pods_list(refresh=False):
     """Deployment/Service/Pod を束ねて返す。backends.json の登録状況付き。
 
-    kubectl 呼び出しは短時間キャッシュする。"""
+    kubectl 呼び出しは短時間キャッシュする。Coder 管理の backend は Coder の
+    ワークスペース状態を合わせて返す（kubectl が無い環境でも Coder 分は出る）。"""
     now = time.time()
     if not refresh and PODS_CACHE["data"] is not None and now - PODS_CACHE["at"] <= PODS_CACHE_TTL:
         return PODS_CACHE["data"]
+    k8s_error = None
+    deploys = services = pods = {"items": []}
     try:
         deploys = json.loads(kubectl_run(["get", "deploy", "-o", "json"], timeout=30))
         services = json.loads(kubectl_run(["get", "svc", "-o", "json"], timeout=30))
         pods = json.loads(kubectl_run(["get", "pods", "-o", "json"], timeout=30))
     except ValueError:
         raise RelayError("kubectl の応答が JSON ではありません。", 502)
+    except RelayError as error:
+        k8s_error = error
+    coder_entries = coder_backend_entries()
+    if k8s_error is not None and not coder_entries:
+        raise k8s_error
     raw = read_backends_raw()
     registered = {b["name"] for b in (raw.get("backends") or []) if isinstance(b, dict)}
     svc_by_name = {s.get("metadata", {}).get("name"): s
@@ -2014,7 +2068,7 @@ def pods_list(refresh=False):
         cluster_ip = (svc.get("spec") or {}).get("clusterIP") or ""
         run = running_by_deploy.get(full) or {"total": 0, "running": 0}
         out.append({
-            "name": full, "short": short,
+            "name": full, "short": short, "provider": "k8s",
             "exists": True, "desired": desired, "ready": ready,
             "running": run["running"], "pods": run["total"],
             "state": ("running" if ready else
@@ -2024,6 +2078,7 @@ def pods_list(refresh=False):
                         "url": pod_service_url(node_port)},
             "backend": {"registered": short in registered},
         })
+    out.extend(_coder_pod_rows(coder_entries))
     out.sort(key=lambda x: x["short"])
     data = {"pods": out, "namespace": PODS_NAMESPACE,
             "nodeHost": POD_NODE_HOST, "refDefault": POD_REF_DEFAULT}
@@ -2173,16 +2228,32 @@ def _pod_register_backend(short, url, password_file):
 
 
 def pod_create(short, from_short=None, image=None, start=True, node_port=None,
-               wait_ready_s=120, wait_password_s=120):
+               wait_ready_s=None, wait_password_s=None, provider=None,
+               template=None, parameters=None):
     """pod 一式を作成し backends.json に登録する。
 
     - from_short の Deployment/Service/PVC を複製する（無ければ内蔵テンプレート）。
     - Service の nodePort は自動採番（node_port 指定があればそれを使う）。
     - 待ち（起動・パスワード）は期限切れでも作成自体は残し、warnings で返す。
+    - provider="coder"（または Coder が設定済みで provider の指定が無い）の
+      ときは Coder のワークスペースを作成する（Pod 機能の Coder 版）。
+      ワークスペースは作ると同時に build が走るため start は効かない。
     """
     short = str(short or "")
     if not BACKEND_NAME_RE.match(short) or short == "main":
         raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
+    provider = str(provider or "").strip() or (
+        "coder" if coder_configured() and coder_settings().get("template") else "k8s")
+    if provider == "coder":
+        return pod_create_coder(
+            short, template=template, parameters=parameters,
+            wait_ready_s=(CODER_BUILD_WAIT_S if wait_ready_s is None
+                          else wait_ready_s),
+            wait_password_s=60 if wait_password_s is None else wait_password_s)
+    if provider != "k8s":
+        raise RelayError(f"不明な provider です: {provider}", 400)
+    wait_ready_s = 120 if wait_ready_s is None else wait_ready_s
+    wait_password_s = 120 if wait_password_s is None else wait_password_s
     full = pod_full_of(short)
     from_short = str(from_short or POD_REF_DEFAULT or "baton")
     if kubectl_get("deploy", full) is not None:
@@ -2237,6 +2308,8 @@ def pod_delete(short, keep_pvc=True, unregister=True):
     short = str(short or "")
     if not BACKEND_NAME_RE.match(short) or short == "main":
         raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
+    if pod_provider(short) == "coder":
+        return pod_delete_coder(short, unregister=unregister)
     full = pod_full_of(short)
     deploy = kubectl_get("deploy", full)
     if deploy is None and kubectl_get("svc", full) is None:
@@ -2283,6 +2356,8 @@ def pod_delete(short, keep_pvc=True, unregister=True):
 
 def pod_set_running(short, running):
     short = str(short or "")
+    if pod_provider(short) == "coder":
+        return pod_set_running_coder(short, running)
     full = pod_full_of(short)
     deploy = kubectl_get("deploy", full)
     if deploy is None:
@@ -2311,6 +2386,608 @@ def pod_set_running(short, running):
         coldstart_mark(short)
     return {"name": full, "short": short, "running": bool(running),
             "message": msg, "notes": notes}
+
+
+# ------------------------------------------------------------ Coder backend
+# Coder（Coder OSS）のワークスペースを backend の実行場所にする、Pod 機能の
+# Coder 版。kubectl で Deployment/Service を作る代わりに Coder の REST API で
+# ワークスペースを作成・起動・停止・削除する。OpenCode はワークスペースが公開
+# するアプリ（sharing_level: public の app）の URL 経由で叩き、その URL を
+# backends.json の url に登録する。登録してしまえばセッションの読み書き・
+# コールドスタート・一覧は従来の backend と全く同じ経路を通る。
+#
+#   baton.json {"coder": {"url": "https://coder.kigawa.net",
+#                         "tokenFile": "~/.config/baton/coder-token",
+#                         "user": "kigawa",
+#                         "template": "kubernetes",
+#                         "app": "opencode",
+#                         "passwordParameter": "opencode-password",
+#                         "parameters": {"repo": "..."}}}
+#
+#   backends.json {"name": "kodel",
+#                  "url": "https://coder.kigawa.net/@kigawa/kodel/apps/opencode",
+#                  "password_file": "...", "directories": [...],
+#                  "coder": {"workspace": "kodel", "url": "https://coder.kigawa.net",
+#                            "user": "kigawa", "app": "opencode"}}
+#
+# coder ブロックが付いた backend は Coder 管理（pod_provider が "coder"）と
+# 見なされ、起動・停止・削除・コールドスタートが Coder API 経由になる。
+CODER_APP_DEFAULT = "opencode"
+CODER_WORKSPACE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+CODER_BIN = os.environ.get("CODER_BIN") or "coder"
+# coder ssh（ターミナル）が読く設定ディレクトリ。baton が都度書き換える。
+CODER_CONFIG_DIR = (os.environ.get("BATON_CODER_CONFIG_DIR")
+                    or str(CONFIG_DIR / "coder-cli"))
+CODER_BUILD_POLL_S = 3.0     # 秒。build の確認間隔
+CODER_BUILD_WAIT_S = 300.0   # 秒。build を待つ上限
+CODER_LIST_TTL_S = 5.0       # 秒。ワークスペース一覧の間引き
+_CODER_LIST_CACHE = {"at": 0.0, "value": None}
+
+
+def coder_settings():
+    """baton.json の coder ブロックと環境変数を合わせた設定。"""
+    try:
+        conf = load_config().get("coder") or {}
+    except RelayError:
+        conf = {}
+    if not isinstance(conf, dict):
+        conf = {}
+
+    def pick(env, key, default=""):
+        return (os.environ.get(env) or str(conf.get(key) or default)).strip()
+
+    params = conf.get("parameters")
+    return {
+        "url": pick("CODER_URL", "url").rstrip("/"),
+        "token": (os.environ.get("CODER_SESSION_TOKEN")
+                  or str(conf.get("token") or "")).strip(),
+        "tokenFile": pick("CODER_TOKEN_FILE", "tokenFile",
+                          str(CONFIG_DIR / "coder-token")),
+        "user": pick("CODER_USER", "user"),
+        "template": pick("CODER_TEMPLATE", "template"),
+        "app": pick("CODER_APP", "app", CODER_APP_DEFAULT),
+        "passwordParameter": pick("CODER_PASSWORD_PARAMETER", "passwordParameter"),
+        "parameters": params if isinstance(params, dict) else {},
+    }
+
+
+def coder_token(settings=None):
+    """Coder のセッショントークン。平文ファイル、または JSON（session/sessionToken）。"""
+    s = settings or coder_settings()
+    token = str(s.get("token") or "").strip()
+    if token:
+        return token
+    path = Path(str(s.get("tokenFile") or "")).expanduser()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    except OSError as error:
+        raise RelayError(f"Coder のトークンファイルを読めません: {error}", 503)
+    text = text.strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            text = str(data.get("session") or data.get("sessionToken")
+                       or data.get("token") or "")
+        except ValueError:
+            return ""
+    return text.strip()
+
+
+def coder_configured(settings=None):
+    """url とトークンが揃っているか（Coder 版 Pod が使えるか）。"""
+    s = settings or coder_settings()
+    return bool(s.get("url")) and bool(coder_token(s))
+
+
+def coder_api(method, path, body=None, timeout=30.0, settings=None,
+              not_found_ok=False):
+    """Coder の REST API を呼ぶ。JSON を返し、失敗は RelayError。
+
+    not_found_ok のときは 404 を None にする（存在チェック用）。
+    """
+    s = settings or coder_settings()
+    base = str(s.get("url") or "").rstrip("/")
+    if not base:
+        raise RelayError("Coder の url がありません"
+                         "（baton.json の coder.url / 環境変数 CODER_URL）。", 503)
+    token = coder_token(s)
+    if not token:
+        raise RelayError("Coder のトークンがありません"
+                         "（baton.json の coder.tokenFile に配置してください）。", 503)
+    headers = {"Accept": "application/json", "User-Agent": f"baton/{VERSION}",
+               "Coder-Session-Token": token}
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(base + path, data=data, method=method,
+                                     headers=headers)
+    try:
+        raw = _urlopen_total(request, timeout)
+    except urllib.error.HTTPError as error:
+        if error.code == 404 and not_found_ok:
+            return None
+        try:
+            payload = error.read()
+        except OSError:
+            payload = b""
+        detail = (payload or b"").decode("utf-8", "replace")[:300]
+        try:
+            detail = json.loads(payload).get("message") or detail
+        except (ValueError, AttributeError, TypeError):
+            pass
+        if error.code in (401, 403):
+            raise RelayError(f"Coder の認証が通りません（トークンを確認）: {detail}", 502)
+        raise RelayError(f"Coder {method} {path} が {error.code} を返しました: {detail}",
+                         502)
+    except (urllib.error.URLError, ConnectionError, TimeoutError,
+            http.client.HTTPException) as error:
+        reason = getattr(error, "reason", error)
+        raise RelayError(f"Coder に接続できません（{base}）: {reason}", 503)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RelayError("Coder の応答が JSON ではありません。", 502)
+
+
+def coder_workspace_name(short):
+    """backend 名を Coder のワークスペース名へ（小文字・ハイフン・32 文字）。"""
+    name = re.sub(r"-{2,}", "-",
+                  re.sub(r"[^a-z0-9-]+", "-", str(short or "").lower())).strip("-")
+    if not name or not name[0].isalnum():
+        name = "ws" + name
+    return name[:32]
+
+
+def coder_workspaces(settings=None, refresh=False):
+    """自分のワークスペース一覧を {名前: workspace} で返す。"""
+    s = settings or coder_settings()
+    now = time.time()
+    key = json.dumps([s.get("url"), s.get("user"), coder_token(s)], sort_keys=True)
+    if not refresh and _CODER_LIST_CACHE["value"] is not None \
+            and _CODER_LIST_CACHE.get("key") == key \
+            and now - _CODER_LIST_CACHE["at"] < CODER_LIST_TTL_S:
+        return _CODER_LIST_CACHE["value"]
+    user = str(s.get("user") or "").strip() or "me"
+    data = coder_api("GET", f"/api/v2/users/{urllib.parse.quote(user)}/workspaces",
+                     settings=s, timeout=30) or {}
+    out = {}
+    for item in (data.get("workspaces") or []):
+        if isinstance(item, dict) and item.get("name"):
+            out[str(item["name"])] = item
+    _CODER_LIST_CACHE.update(at=now, value=out, key=key)
+    return out
+
+
+def coder_workspaces_invalidate():
+    _CODER_LIST_CACHE.update(at=0.0, value=None)
+
+
+def coder_workspace_of(short, settings=None, refresh=True):
+    """名前のワークスペースを引く。無ければ None。"""
+    return coder_workspaces(settings, refresh=refresh).get(
+        coder_workspace_name(short))
+
+
+def coder_build(workspace):
+    return (workspace or {}).get("latest_build") or {}
+
+
+def coder_build_status(workspace):
+    """(status, transition)。status は provisioner job のものを優先する。
+
+    job.status（pending/running/succeeded/failed/canceled）が本物で、
+    build.status はワークスペース側の見かけ（stopped/deleted 等）も混ざる。
+    """
+    build = coder_build(workspace)
+    job = build.get("job") if isinstance(build.get("job"), dict) else {}
+    return (str(job.get("status") or build.get("status") or ""),
+            str(build.get("transition") or ""))
+
+
+CODER_BUILD_DONE = ("succeeded", "stopped", "deleted")
+CODER_BUILD_FAILED = ("failed", "canceled")
+
+
+def coder_workspace_state(workspace):
+    """missing / stopped / starting / running / failed / deleting。"""
+    if not isinstance(workspace, dict) or not workspace.get("id"):
+        return "missing"
+    status, transition = coder_build_status(workspace)
+    if transition == "delete":
+        return "deleting"
+    if transition != "start":
+        return "stopped"
+    if status in CODER_BUILD_DONE:
+        return "running"
+    if status in CODER_BUILD_FAILED:
+        return "failed"
+    return "starting"
+
+
+def coder_workspace_running(workspace):
+    """起動中（build の transition=start かつ未完了でない）か。"""
+    return coder_workspace_state(workspace) in ("starting", "running")
+
+
+def coder_app_url(workspace, settings=None, short=None):
+    """アプリ（OpenCode）の公開 URL。app が見つからなければ None。"""
+    s = settings or coder_settings()
+    slug = str(s.get("app") or CODER_APP_DEFAULT)
+    base = str(s.get("url") or "").rstrip("/")
+    parsed = urllib.parse.urlparse(base)
+    ws_name = str((workspace or {}).get("name") or coder_workspace_name(short or ""))
+    owner = str((workspace or {}).get("owner_name") or s.get("user") or "")
+    for res in (coder_build(workspace).get("resources") or []):
+        for agent in ((res or {}).get("agents") or []):
+            for app in ((agent or {}).get("apps") or []):
+                if not isinstance(app, dict) or str(app.get("slug") or "") != slug:
+                    continue
+                if app.get("subdomain") and app.get("subdomain_name"):
+                    return f"{parsed.scheme or 'https'}://{app['subdomain_name']}" \
+                           f".{parsed.netloc}/"
+                return f"{base}/@{urllib.parse.quote(owner)}" \
+                       f"/{urllib.parse.quote(ws_name)}/apps/{urllib.parse.quote(slug)}"
+    return None
+
+
+def coder_template_id(name, settings=None):
+    s = settings or coder_settings()
+    data = coder_api("GET", "/api/v2/templates", settings=s, timeout=30) or {}
+    for tpl in (data.get("templates") or []):
+        if isinstance(tpl, dict) and str(tpl.get("name")) == str(name):
+            return tpl.get("id")
+    raise RelayError(f"Coder のテンプレートがありません: {name}", 404)
+
+
+def _coder_wait(workspace_id, wait_s, settings, what="build"):
+    """build の完了を待つ。完了した workspace を返す。"""
+    deadline = time.time() + max(1, int(wait_s or 0))
+    while True:
+        ws = coder_api("GET", f"/api/v2/workspaces/{workspace_id}",
+                       settings=settings, timeout=30, not_found_ok=True)
+        if ws is None:
+            if what == "delete":
+                return None
+            raise RelayError("Coder のワークスペースが消えました。", 502)
+        build = coder_build(ws)
+        status, _transition = coder_build_status(ws)
+        if status in CODER_BUILD_DONE:
+            return ws
+        if status in CODER_BUILD_FAILED:
+            job = build.get("job") or {}
+            raise RelayError(f"Coder の {what} に失敗しました: "
+                             f"{job.get('error') or status}", 502)
+        if time.time() >= deadline:
+            raise RelayError(f"Coder の {what} が {int(wait_s)} 秒で完了しませんでした"
+                             "（裏で進行中です。少し待って再試行してください）。", 503)
+        time.sleep(CODER_BUILD_POLL_S)
+
+
+def coder_workspace_create(short, template=None, parameters=None, password=None,
+                           wait_s=CODER_BUILD_WAIT_S, settings=None):
+    """ワークスペースを作り、build の完了を待つ。workspace を返す。"""
+    s = settings or coder_settings()
+    ws_name = coder_workspace_name(short)
+    tpl = str(template or s.get("template") or "")
+    if not tpl:
+        raise RelayError("Coder のテンプレートが指定されていません"
+                         "（baton.json の coder.template）。", 400)
+    if coder_workspace_of(short, s) is not None:
+        raise RelayError(f"同名の Coder ワークスペースがあります: {ws_name}", 409)
+    body = {"name": ws_name, "template_id": coder_template_id(tpl, s)}
+    merged_params = dict(s.get("parameters") or {})
+    if isinstance(parameters, dict):
+        merged_params.update(parameters)
+    values = []
+    for key, value in merged_params.items():
+        if isinstance(value, bool):
+            value = "true" if value else "false"
+        values.append({"name": str(key), "value": str(value)})
+    if password and s.get("passwordParameter"):
+        values.append({"name": s["passwordParameter"], "value": password})
+    if values:
+        body["rich_parameter_values"] = values
+    created = coder_api("POST", "/api/v2/users/me/workspaces", body,
+                        settings=s, timeout=60) or {}
+    coder_workspaces_invalidate()
+    workspace_id = created.get("id")
+    if not workspace_id:
+        raise RelayError("Coder のワークスペース作成に失敗しました（id が無い）。", 502)
+    if wait_s:
+        return _coder_wait(workspace_id, wait_s, s, "作成")
+    return created
+
+
+def coder_workspace_transition(short, transition, wait_s=CODER_BUILD_WAIT_S,
+                               settings=None):
+    """start / stop を投げ、完了を待つ。workspace を返す（停止時は停止後）。"""
+    s = settings or coder_settings()
+    ws = coder_workspace_of(short, s)
+    if ws is None:
+        raise RelayError(f"Coder のワークスペースがありません: "
+                         f"{coder_workspace_name(short)}", 404)
+    version = (coder_build(ws).get("template_version_id")
+               or ws.get("template_active_version_id"))
+    if not version:
+        raise RelayError("Coder のテンプレート版が取得できません。", 502)
+    if transition == "start" and coder_workspace_state(ws) == "running":
+        return ws
+    coder_api("POST", f"/api/v2/workspaces/{ws['id']}/builds",
+              {"template_version_id": version, "transition": transition},
+              settings=s, timeout=60)
+    coder_workspaces_invalidate()
+    if not wait_s:
+        return coder_workspace_of(short, s)
+    return _coder_wait(ws["id"], wait_s, s, transition)
+
+
+def coder_workspace_delete(short, wait_s=CODER_BUILD_WAIT_S, settings=None):
+    """ワークスペースを削除する（build の delete 完了まで待つ）。"""
+    s = settings or coder_settings()
+    ws = coder_workspace_of(short, s)
+    if ws is None:
+        raise RelayError(f"Coder のワークスペースがありません: "
+                         f"{coder_workspace_name(short)}", 404)
+    version = (coder_build(ws).get("template_version_id")
+               or ws.get("template_active_version_id"))
+    body = {"transition": "delete"}
+    if version:
+        body["template_version_id"] = version
+    coder_api("POST", f"/api/v2/workspaces/{ws['id']}/builds", body,
+              settings=s, timeout=60)
+    coder_workspaces_invalidate()
+    if wait_s:
+        _coder_wait(ws["id"], wait_s, s, "削除")
+
+
+def coder_backend_block(short):
+    """backend エントリの coder ブロック。無ければ None。"""
+    try:
+        cfg = load_backends()
+    except RelayError:
+        return None
+    if not cfg:
+        return None
+    entry = (cfg.get("backends") or {}).get(str(short or ""))
+    block = entry.get("coder") if isinstance(entry, dict) else None
+    return block if isinstance(block, dict) else None
+
+
+def coder_backend_entries():
+    """backends.json の Coder 管理 backend（{名前: エントリ}）。"""
+    try:
+        cfg = load_backends()
+    except RelayError:
+        return {}
+    out = {}
+    for name, entry in ((cfg or {}).get("backends") or {}).items():
+        if isinstance(entry, dict) and isinstance(entry.get("coder"), dict):
+            out[name] = entry
+    return out
+
+
+def pod_provider(short):
+    """backend の実行場所（"coder" | "k8s"）。coder ブロックがあれば Coder。"""
+    return "coder" if str(short or "") in coder_backend_entries() else "k8s"
+
+
+def _coder_pod_rows(entries=None):
+    """Coder 管理の backend を pods_list の行に整形する。"""
+    entries = coder_backend_entries() if entries is None else entries
+    if not entries:
+        return []
+    try:
+        workspaces = coder_workspaces()
+        failure = None
+    except RelayError as error:
+        workspaces, failure = {}, str(error)
+    rows = []
+    for name, entry in entries.items():
+        block = entry.get("coder") or {}
+        ws_name = str(block.get("workspace") or coder_workspace_name(name))
+        ws = workspaces.get(ws_name)
+        state = coder_workspace_state(ws)
+        if failure is not None:
+            state = "unknown"
+        running = 1 if state in ("starting", "running") else 0
+        coldstart_note(name, running)
+        rows.append({
+            "name": ws_name, "short": name, "provider": "coder",
+            "exists": ws is not None, "workspace": ws_name,
+            "desired": 0 if state in ("stopped", "missing", "unknown") else 1,
+            "ready": running, "running": running, "pods": running,
+            "state": state,
+            "service": {"exists": bool(entry.get("url")), "clusterIP": "",
+                        "nodePort": None, "url": str(entry.get("url") or "")},
+            "backend": {"registered": True},
+            **({"error": failure} if failure else {}),
+        })
+    return rows
+
+
+def coder_cli_config(token=None, settings=None):
+    """coder ssh が読む設定ディレクトリを用意する（トークンを平文で置く）。"""
+    s = settings or coder_settings()
+    value = str(token or coder_token(s))
+    if not value:
+        raise RelayError("Coder のトークンがありません（ターミナルは使えません）。", 503)
+    directory = Path(CODER_CONFIG_DIR)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "config.json"
+    payload = {"url": str(s.get("url") or ""), "session": value}
+    tmp = path.with_name(path.name + f".tmp-{secrets.token_hex(4)}")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return str(directory)
+
+
+def coder_exec_argv(short, directory):
+    """Coder ワークスペース内でシェルを開く argv（coder ssh）。"""
+    s = coder_settings()
+    block = coder_backend_block(short) or {}
+    for key in ("url", "user", "app"):
+        if block.get(key):
+            s = dict(s)
+            s[key] = str(block[key])
+    if not coder_configured(s):
+        raise RelayError("Coder の url / トークンがありません（ターミナルは使えません）。",
+                         503)
+    if not shutil.which(CODER_BIN):
+        raise RelayError(f"{CODER_BIN} がありません（Coder のターミナルには "
+                         "coder CLI が必要です）。", 503)
+    config_dir = coder_cli_config(settings=s)
+    target = str(directory or "")
+    inner = "if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi"
+    if target:
+        inner = ("mkdir -p " + shlex.quote(target) + " && cd "
+                 + shlex.quote(target) + " && " + inner)
+    return ["env", f"CODER_CONFIG_DIR={config_dir}", CODER_BIN, "ssh",
+            coder_workspace_name(short), "--", "/bin/sh", "-c", inner]
+
+
+def _coder_register_backend(short, url, password_file, workspace, settings=None):
+    """backends.json へ Coder backend として登録（url・password・coder ブロック）。"""
+    s = settings or coder_settings()
+    entry = {"name": short, "url": url, "password_file": password_file,
+             "coder": {"workspace": str(workspace or coder_workspace_name(short)),
+                       "url": str(s.get("url") or ""),
+                       "user": str(s.get("user") or ""),
+                       "app": str(s.get("app") or CODER_APP_DEFAULT)}}
+    try:
+        raw = read_backends_raw()
+        names = [b["name"] for b in (raw.get("backends") or [])] if raw else []
+        if short in names:
+            update_backend_entry(short, entry)
+        else:
+            create_backend_entry(entry)
+        return None
+    except RelayError as error:
+        return f"backends.json 登録に失敗: {error}"
+
+
+def pod_create_coder(short, template=None, parameters=None, wait_ready_s=CODER_BUILD_WAIT_S,
+                     wait_password_s=60):
+    """Coder のワークスペースを作り backends.json に登録する（Pod作成の Coder 版）。
+
+    - ワークスペースは作ると同時に build（=起動）が走るため start は常に True。
+    - OpenCode のパスワードは main 側で生成し、テンプレートの
+      coder.passwordParameter に渡す（password_file は従来どおり登録する）。
+    """
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
+    s = coder_settings()
+    if not s.get("url"):
+        raise RelayError("Coder の url がありません（baton.json の coder.url）。", 503)
+    raw = read_backends_raw()
+    names = [b["name"] for b in (raw.get("backends") or [])] if raw else []
+    if short in names:
+        raise RelayError(f"同名の backend があります: {short}", 409)
+    warnings = []
+    try:
+        ensure_pod_password(short)
+    except RelayError as error:
+        warnings.append(str(error))
+    password_file = pod_password_file(short)
+    ws = coder_workspace_create(short, template=template, parameters=parameters,
+                                password=_read_pod_password(short),
+                                wait_s=wait_ready_s, settings=s)
+    workspace_name = str((ws or {}).get("name") or coder_workspace_name(short))
+    url = coder_app_url(ws, s, short)
+    if not url:
+        warnings.append(f"アプリ {s.get('app') or CODER_APP_DEFAULT} が見つかりません"
+                        "（テンプレートの app を確認してください）")
+    else:
+        warning = _coder_register_backend(short, url, password_file, workspace_name, s)
+        if warning:
+            warnings.append(warning)
+    if wait_password_s and not Path(password_file).is_file():
+        warnings.append("パスワードファイルがありません（作成に失敗した可能性）")
+    pods_invalidate()
+    result = {"name": workspace_name, "short": short, "url": url,
+              "passwordFile": password_file, "started": True,
+              "provider": "coder", "workspace": workspace_name,
+              "state": coder_workspace_state(ws), "warnings": warnings}
+    return result
+
+
+def _read_pod_password(short):
+    path = Path(pod_password_file(short))
+    try:
+        return path.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def pod_delete_coder(short, unregister=True):
+    """Coder のワークスペースを削除し、backends.json から外す。"""
+    short = str(short or "")
+    ws = None
+    try:
+        ws = coder_workspace_of(short)
+    except RelayError as error:
+        raise RelayError(f"Coder のワークスペース一覧が取得できません: {error}", 502)
+    registered = coder_backend_block(short) is not None
+    if ws is None and not registered:
+        raise RelayError(f"Coder のワークスペースがありません: "
+                         f"{coder_workspace_name(short)}", 404)
+    notes = []
+    if ws is not None:
+        try:
+            coder_workspace_delete(short)
+            notes.append("Coder のワークスペースを削除しました")
+        except RelayError as error:
+            notes.append(f"ワークスペースの削除に失敗: {error}")
+    else:
+        notes.append("ワークスペースは既にありません")
+    if unregister and registered:
+        try:
+            delete_backend_entry(short)
+            notes.append(f"backends.json から {short} を外しました")
+        except RelayError as error:
+            notes.append(f"backends.json 解除に失敗: {error}")
+    pods_invalidate()
+    coder_workspaces_invalidate()
+    return {"name": coder_workspace_name(short), "short": short,
+            "provider": "coder", "notes": notes}
+
+
+def pod_set_running_coder(short, running):
+    """Coder のワークスペースを起動・停止する（build の指示だけ、待たない）。"""
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError("pod名は英数・_-(main 除外)で指定してください。", 400)
+    ws = coder_workspace_of(short)
+    if ws is None:
+        raise RelayError(f"Coder のワークスペースがありません: "
+                         f"{coder_workspace_name(short)}", 404)
+    state = coder_workspace_state(ws)
+    notes = []
+    if running and state in ("stopped", "failed"):
+        coder_workspace_transition(short, "start", wait_s=0)
+        notes.append("起動を指示しました")
+    elif not running and state in ("starting", "running", "failed"):
+        coder_workspace_transition(short, "stop", wait_s=0)
+        notes.append("停止を指示しました")
+    elif running:
+        notes.append("起動済みです")
+    else:
+        notes.append("停止済みです")
+    pods_invalidate()
+    coder_workspaces_invalidate()
+    coldstart_note(short, 1 if running else 0)
+    if running:
+        coldstart_mark(short)
+    return {"name": coder_workspace_name(short), "short": short,
+            "provider": "coder", "running": bool(running),
+            "state": coder_workspace_state(coder_workspace_of(short) or ws),
+            "message": "", "notes": notes}
 
 
 # ---------------------------------------------------------- コールドスタート
@@ -2612,6 +3289,10 @@ def coldstart_pod_up(name, timeout=3.0):
         _oc_request_to(conn, "GET", "/api/info", None, timeout)
         return True
     except RelayError as error:
+        if pod_provider(str(name or "")) == "coder":
+            # Coder のアプリプロキシは、停止中のワークスペースや OpenCode が
+            # まだ起きていない間 404/502 を返す。ここも「起きていない」にする。
+            return error.status not in (404, 502, 503, 504)
         return error.status != 503
 
 
@@ -2643,6 +3324,8 @@ def coldstart_pod_up_cached(name):
 
 def _coldstart_scale_up(name):
     """Deployment を 1 に戻す。True=起動した, False=起動済み, None=対象外/不明。"""
+    if pod_provider(name) == "coder":
+        return _coldstart_scale_up_coder(name)
     full = pod_full_of(name)
     try:
         deploy = kubectl_get("deploy", full)
@@ -2672,6 +3355,37 @@ def _coldstart_scale_up(name):
     pods_invalidate()
     coldstart_note(name, 1)
     print(f"baton coldstart: {name} ({full}) を起動します", file=sys.stderr)
+    return True
+
+
+def _coldstart_scale_up_coder(name):
+    """Coder のワークスペースを起動する（build の指示だけ、待ちは HTTP側の責務）。
+
+    True=起動した, False=起動済み, None=対象外/不明。
+    """
+    try:
+        ws = coder_workspace_of(name)
+    except RelayError as error:
+        # Coder に繋がれない環境では何もしない（ワークスペースが動いていれば繋がる）。
+        print(f"baton coldstart: {name} の状態を取れません: {error}", file=sys.stderr)
+        return None
+    if ws is None:
+        coldstart_note(name, None)
+        return None
+    state = coder_workspace_state(ws)
+    coldstart_note(name, 1 if state in ("starting", "running") else 0)
+    if state in ("starting", "running"):
+        return False
+    try:
+        coder_workspace_transition(name, "start", wait_s=0)
+    except RelayError as error:
+        print(f"baton coldstart: {name} を起動できません: {error}", file=sys.stderr)
+        raise _waking_error(name)
+    pods_invalidate()
+    coder_workspaces_invalidate()
+    coldstart_note(name, 1)
+    print(f"baton coldstart: {name} ({coder_workspace_name(name)}) を起動します",
+          file=sys.stderr)
     return True
 
 
@@ -3077,7 +3791,7 @@ def coldstart_flush_messages(name, sessions=10):
 
 
 def coldstart_idle_tick(now=None):
-    """アイドルの pod backend を replicas=0 にする。止めた backend 名を返す。"""
+    """アイドルの pod backend を replicas=0（Coder は停止）にする。止めた名前を返す。"""
     cfg = load_backends()
     conf = coldstart_config()
     if not cfg or not conf["enabled"]:
@@ -3086,31 +3800,56 @@ def coldstart_idle_tick(now=None):
     if not targets:
         return []
     idle_s = conf["idleMinutes"] * 60
-    try:
-        items = json.loads(kubectl_run(["get", "deploy", "-o", "json"], timeout=30)).get("items") or []
-    except (RelayError, ValueError, AttributeError):
-        return []
+    coder_names = [name for name in targets if pod_provider(name) == "coder"]
+    k8s_targets = {name: full for name, full in targets.items()
+                   if name not in coder_names}
+    items = []
+    if k8s_targets:
+        # kubectl が無い環境でも Coder 側の停止は続けられるようにする。
+        try:
+            items = json.loads(kubectl_run(["get", "deploy", "-o", "json"],
+                                           timeout=30)).get("items") or []
+        except (RelayError, ValueError, AttributeError):
+            items = []
     by_name = {}
     for item in items:
         if isinstance(item, dict):
             by_name[(item.get("metadata") or {}).get("name") or ""] = item
+    coder_ws = {}
+    if coder_names:
+        try:
+            coder_ws = coder_workspaces()
+        except RelayError as error:
+            print(f"baton coldstart: Coder の一覧が取れません: {error}", file=sys.stderr)
+            coder_ws = {}
     now = now or time.time()
     stopped = []
     for name, full in targets.items():
-        deploy = by_name.get(full)
-        if deploy is None:
-            coldstart_note(name, None)
-            continue
-        replicas = (deploy.get("spec") or {}).get("replicas", 1)
-        replicas = 1 if replicas is None else int(replicas)
-        coldstart_note(name, replicas)
-        if replicas == 0:
-            continue
-        if not int((deploy.get("status") or {}).get("readyReplicas") or 0):
-            # 起動途中（ContainerCreating 等）の pod は止めない。止めると、
-            # 遅い volume のマウントが毎回最初からになり、起動し切れない。
-            coldstart_mark(name)
-            continue
+        is_coder = name in coder_names
+        if is_coder:
+            state = coder_workspace_state(coder_ws.get(coder_workspace_name(name)))
+            coldstart_note(name, 1 if state in ("starting", "running") else 0)
+            if state in ("stopped", "missing", "deleting", "failed"):
+                continue
+            if state == "starting":
+                # build の途中は止めない（殺すと最初からやり直しになる）。
+                coldstart_mark(name)
+                continue
+        else:
+            deploy = by_name.get(full)
+            if deploy is None:
+                coldstart_note(name, None)
+                continue
+            replicas = (deploy.get("spec") or {}).get("replicas", 1)
+            replicas = 1 if replicas is None else int(replicas)
+            coldstart_note(name, replicas)
+            if replicas == 0:
+                continue
+            if not int((deploy.get("status") or {}).get("readyReplicas") or 0):
+                # 起動途中（ContainerCreating 等）の pod は止めない。止めると、
+                # 遅い volume のマウントが毎回最初からになり、起動し切れない。
+                coldstart_mark(name)
+                continue
         if coldstart_inflight(name) or coldstart_waking(name):
             continue
         with COLDSTART["lock"]:
@@ -3148,13 +3887,19 @@ def coldstart_idle_tick(now=None):
             print(f"baton coldstart: {name} の会話の保存に失敗しました: {error}",
                   file=sys.stderr)
         try:
-            kubectl_scale(full, 0)
+            if is_coder:
+                coder_workspace_transition(name, "stop", wait_s=0)
+            else:
+                kubectl_scale(full, 0)
         except RelayError as error:
             print(f"baton coldstart: {name} を停止できません: {error}", file=sys.stderr)
             continue
         pods_invalidate()
+        if is_coder:
+            coder_workspaces_invalidate()
         coldstart_note(name, 0)
-        print(f"baton coldstart: {name} ({full}) を停止しました"
+        print(f"baton coldstart: {name} "
+              f"({coder_workspace_name(name) if is_coder else full}) を停止しました"
               f"（{conf['idleMinutes']}分アイドル）", file=sys.stderr)
         stopped.append(name)
     return stopped
@@ -17340,14 +18085,22 @@ INDEX_HTML = r"""<!doctype html>
         <div class="schedrow">
           <button id="cfg-backend-create" class="secondary">接続先を追加</button>
         </div>
-        <h4>Pod (Kubernetes)</h4>
-        <div class="muted">Deployment/Service を作り、backends.json へ自動登録します。名前は backend 名と同じにします（main を除く）。作成は既存 pod の定義を複製します。</div>
+        <h4>Pod（Kubernetes / Coder）</h4>
+        <div class="muted">実行場所を作り、backends.json へ自動登録します。名前は backend 名と同じにします（main を除く）。Kubernetes は既存 pod の定義を複製、Coder はワークスペースを作ります（Coder の url・トークン・テンプレートは baton.json の coder）。</div>
         <div id="cfg-pods" class="muted">読込中…</div>
         <label>名前（英数・_-。例: docs）</label>
         <input id="cfg-pod-new-name" placeholder="例: docs">
-        <label>複製元（既定: baton）</label>
+        <label>実行場所</label>
+        <select id="cfg-pod-new-provider">
+          <option value="">自動（Coder が設定済みなら Coder）</option>
+          <option value="coder">Coder ワークスペース</option>
+          <option value="k8s">Kubernetes</option>
+        </select>
+        <label>テンプレート（Coder のとき。空なら baton.json の coder.template）</label>
+        <input id="cfg-pod-new-template" placeholder="kubernetes">
+        <label>複製元（Kubernetes のとき。既定: baton）</label>
         <input id="cfg-pod-new-from" placeholder="baton">
-        <label>イメージ（空なら複製元と同じ）</label>
+        <label>イメージ（Kubernetes のとき。空なら複製元と同じ）</label>
         <input id="cfg-pod-new-image" placeholder="harbor.kigawa.net/private/opencode-backend:main-xxx">
         <div class="schedrow">
           <label class="check"><input id="cfg-pod-new-start" type="checkbox" checked> 作成後に起動する</label>
@@ -26424,6 +27177,7 @@ function podStateLabel(pod) {
   if (!pod) return "不明";
   if (pod.state === "running") return "● 起動中";
   if (pod.state === "stopped") return "○ 停止中";
+  if (pod.state === "unknown") return "？ 状態不明";
   return "◌ " + (pod.state || "作成中");
 }
 async function loadPods() {
@@ -26451,12 +27205,15 @@ async function loadPods() {
       card.className = "cfgsec";
       const head = document.createElement("div");
       head.textContent = podStateLabel(pod) + " " + pod.short
+        + (pod.provider === "coder" ? " [Coder]" : "")
         + (pod.backend && pod.backend.registered ? "（登録済み）" : "（未登録）");
       const info = document.createElement("div");
       info.className = "muted";
       const svc = pod.service || {};
       info.textContent = (svc.url || "(URL未確定)")
-        + " ・ replicas " + (pod.desired ?? "?") + " / ready " + (pod.ready ?? "?");
+        + (pod.provider === "coder"
+          ? " ・ workspace " + (pod.workspace || pod.name || "?")
+          : " ・ replicas " + (pod.desired ?? "?") + " / ready " + (pod.ready ?? "?"));
       card.append(head, info);
       const row = document.createElement("div");
       row.className = "schedrow";
@@ -26482,7 +27239,11 @@ async function loadPods() {
       delBtn.className = "secondary danger";
       delBtn.textContent = "削除";
       delBtn.onclick = async () => {
-        if (!confirm("Pod「" + pod.short + "」を削除しますか？（PVC は残し、backends.json から外します）")) return;
+        if (!confirm("Pod「" + pod.short + "」を削除しますか？（"
+            + (pod.provider === "coder"
+              ? "Coder のワークスペースを削除し、"
+              : "PVC は残し、")
+            + "backends.json から外します）")) return;
         try {
           podsStatus("削除中…" + pod.short);
           await api("/pods/" + encodeURIComponent(pod.short), {method: "DELETE"});
@@ -26512,6 +27273,8 @@ async function createPodFromPanel() {
   const name = ($("cfg-pod-new-name") || {}).value.trim();
   const from = ($("cfg-pod-new-from") || {}).value.trim() || "baton";
   const image = ($("cfg-pod-new-image") || {}).value.trim();
+  const provider = ($("cfg-pod-new-provider") || {}).value || undefined;
+  const template = ($("cfg-pod-new-template") || {}).value.trim() || undefined;
   const start = !(($("cfg-pod-new-start") || {}).checked === false);
   if (!name) {
     podsStatus("名前を入力してください");
@@ -26520,9 +27283,12 @@ async function createPodFromPanel() {
   const unlock = lockButton($("cfg-pod-create"), "作成中…");
   if (!unlock) return;
   try {
-    podsStatus("作成中…" + name + "（起動待ちあり。数分かかることがあります）");
+    podsStatus("作成中…" + name + (provider === "coder"
+      ? "（Coder の build を待つ。数分かかることがあります）"
+      : "（起動待ちあり。数分かかることがあります）"));
     const res = await api("/pods", {method: "POST",
-      body: JSON.stringify({name, from, image: image || undefined, start})});
+      body: JSON.stringify({name, from, image: image || undefined, start,
+        provider, template})});
     const warns = ((res.pod || {}).warnings || []);
     podsStatus("作成しました: " + name + " " + ((res.pod || {}).url || "")
       + (warns.length ? "（注意: " + warns.join(" / ") + "）" : ""));
@@ -28886,15 +29652,23 @@ def _post_backend_migrate_main(self, body):
 
 
 def _post_pods(self, body):
+    body = body or {}
     self.send_payload(200, {"ok": True,
                             "pod": pod_create(
-                                (body or {}).get("name"),
-                                from_short=(body or {}).get("from"),
-                                image=(body or {}).get("image"),
-                                start=bool((body or {}).get("start", True)),
-                                node_port=(body or {}).get("nodePort"),
-                                wait_ready_s=int((body or {}).get("waitReadyS", 120) or 0),
-                                wait_password_s=int((body or {}).get("waitPasswordS", 120) or 0)),
+                                body.get("name"),
+                                from_short=body.get("from"),
+                                image=body.get("image"),
+                                start=bool(body.get("start", True)),
+                                node_port=body.get("nodePort"),
+                                provider=body.get("provider"),
+                                template=body.get("template"),
+                                parameters=body.get("parameters"),
+                                wait_ready_s=(int(body["waitReadyS"])
+                                              if body.get("waitReadyS") is not None
+                                              else None),
+                                wait_password_s=(int(body["waitPasswordS"])
+                                                 if body.get("waitPasswordS") is not None
+                                                 else None)),
                             "pods": pods_list(refresh=True)})
 
 
