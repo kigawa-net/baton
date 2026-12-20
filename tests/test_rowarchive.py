@@ -33,6 +33,17 @@ class RowArchiveWiringTest(unittest.TestCase):
         i_rename = SOURCE.index('<button id="rename"')
         self.assertLess(i_archive, i_rename)
 
+    def test_archived_badge_makes_restore_visible(self):
+        # アーカイブ55回に対し「アーカイブ含む」は7日間0回＝消えた先が分からない。
+        # 件数を押せるボタンとして出して、「アーカイブ含む」へ導く。
+        self.assertIn('id="archived-jump"', SOURCE)
+        self.assertIn('"ui:archived-badge": "アーカイブ件数から表示",', SOURCE)
+        idx = SOURCE.index('$("archived-jump").onclick')
+        block = SOURCE[idx:idx + 400]
+        self.assertIn('usageRecord(localStorage, "ui:archived-badge");', block)
+        self.assertIn("cb.checked = true;", block)
+        self.assertIn('cb.dispatchEvent(new Event("change"));', block)
+
     def test_toggle_takes_target_session(self):
         idx = SOURCE.index("async function toggleArchive(target)")
         block = SOURCE[idx:idx + 1800]

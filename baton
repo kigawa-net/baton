@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.470"
+VERSION = "0.10.471"
 HOME = Path.home()
 
 
@@ -16633,6 +16633,7 @@ INDEX_HTML = r"""<!doctype html>
   .orphan-bar button { flex:none; width:auto; font-size:12px; padding:4px 10px; }
   .filter { padding:0 14px 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   #filter-count { flex:none; font-size:11px; color:var(--muted); white-space:nowrap; }
+  #archived-jump { flex:none; font-size:11px; padding:2px 7px; }
   /* 絞り込みの各種はラッパーごと畳めるようにする。広い画面では
      display:contents で透過して、従来どおり1行に並ぶ。 */
   #filter-opts { display:contents; }
@@ -17122,6 +17123,7 @@ INDEX_HTML = r"""<!doctype html>
       <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
       <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示（スマホでは折りたたみ）">絞り込み</button>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
+      <button id="archived-jump" class="secondary" hidden>アーカイブ</button>
       <button id="next-session" class="secondary" title="一覧の次のセッションを開く（未読・回答待ちが上、実行中が下）">次へ →</button>
       <div id="filter-opts">
         <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
@@ -18891,6 +18893,20 @@ function renderSessions() {
   if (hideRunning) visible = filterHideRunning(visible, isActiveNow, currentId);
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
   if (countEl) countEl.textContent = filterCountText(visible.length, totalCount);
+  // アーカイブしたセッションは「アーカイブ含む」をオンにしないと一覧から消える。
+  // どこへ消えたか分かるように、件数を押せるボタンとして出す（利用統計:
+  // アーカイブ55回に対し「アーカイブ含む」0回＝復元導線が構造的に届いていなかった）。
+  const archBtn = $("archived-jump");
+  if (archBtn) {
+    const archTotal = (state.allSessions.length ? state.allSessions : state.sessions)
+      .filter((s) => s && s.archived).length;
+    const showing = !!( $("archived") && $("archived").checked);
+    archBtn.hidden = !archTotal || showing;
+    archBtn.textContent = "アーカイブ (" + archTotal + ")";
+    archBtn.title = archTotal
+      ? "アーカイブした " + archTotal + "件を一覧に表示する（「アーカイブ含む」にチェック）"
+      : "アーカイブはありません";
+  }
   if (!visible.length) {
     const kind = listEmptyKind(totalCount, runningOnly, unreadOnly, hideRunning);
     const empty = document.createElement("div");
@@ -24096,7 +24112,7 @@ const USAGE_LABELS = {
   "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替",
-  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
+  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:archived-badge": "アーカイブ件数から表示", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
   "ui:hide-running": "実行中除くフィルタ",
   "ui:msg-copy": "発言コピー",
   "ui:recent-select": "最新から選択",
@@ -26716,6 +26732,17 @@ $("usage-reset").onclick = async () => {
   try { await api("/usage", {method: "DELETE"}); } catch (error) {}
   renderUsage();
   setStatus("利用状況をリセットしました");
+};
+$("archived-jump").onclick = () => {
+  // 導線ごとに別キーで数える（チェックの ui:archived とは分ける）。
+  usageRecord(localStorage, "ui:archived-badge");
+  usageRecordServer("ui:archived-badge");
+  const cb = $("archived");
+  if (!cb) return;
+  cb.checked = true;
+  // プログラムでの変更では change が起きないので、既存の絞り込み処理を呼ぶ。
+  cb.dispatchEvent(new Event("change"));
+  setStatus("アーカイブしたセッションを表示しています");
 };
 $("send").onclick = () => send();
 // 「進めて」: 下書きを上書きせず、その場で「進めて」だけを送る。
