@@ -1371,6 +1371,7 @@ _OWN_FILES = {
     "uistate": "ui-state.json",
     "discord": "discord-bindings.json",
     "policy": "provider-policies.json",
+    "token_usage": "token-usage.json",
 }
 _LEADER = {"db": False, "since": 0.0}
 
@@ -11023,6 +11024,170 @@ def usage_stats():
     }
 
 
+# ------------------------------------------------- Gateway のトークン利用量（v0.10.460）
+# anthropic-gateway の /usage（リクエストごとの入出力トークン）を定期的に
+# 取り込んで永続集計する。gateway側はリング500件のメモリだけなので、
+# baton 側で日別・モデル別に積む。requestID で重複を取り除く（同じエントリが
+# 連続ポーリングに二度現れるため）。lastAt より古い requestID 無しの行は数えない。
+TOKEN_USAGE_FILE = CONFIG_DIR / "token-usage.json"
+TOKEN_USAGE_LOCK = threading.Lock()
+TOKEN_USAGE_SEEN_MAX = 2000
+GATEWAY_USAGE_TICK = 30.0  # 秒
+
+
+def load_token_usage():
+    if db_enabled():
+        value = own_read("token_usage", TOKEN_USAGE_FILE, dict)
+        return value if isinstance(value, dict) else {}
+    try:
+        data = json.loads(TOKEN_USAGE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_token_usage(data):
+    own_write("token_usage", TOKEN_USAGE_FILE, data)
+
+
+def token_usage_merge(entries, data=None):
+    """gateway の usage エントリを永続集計へ足す。戻りは (data, 追加件数)。"""
+    data = load_token_usage() if data is None else data
+    seen = data.get("seen") if isinstance(data.get("seen"), dict) else {}
+    days = data.get("days") if isinstance(data.get("days"), dict) else {}
+    models = data.get("models") if isinstance(data.get("models"), dict) else {}
+    last_at = data.get("lastAt") if isinstance(data.get("lastAt"), int) else 0
+    added = 0
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        at = entry.get("at")
+        if not isinstance(at, int) or at <= 0:
+            continue
+        request_id = entry.get("requestID")
+        request_id = request_id if isinstance(request_id, str) and request_id else None
+        if request_id:
+            if request_id in seen:
+                continue
+        elif at <= last_at:
+            # 目印の無い行は「最終取得より新しい時刻」だけ数える。
+            continue
+        try:
+            input_tokens = int(entry.get("inputTokens") or 0)
+            output_tokens = int(entry.get("outputTokens") or 0)
+        except (TypeError, ValueError):
+            continue
+        if input_tokens < 0:
+            input_tokens = 0
+        if output_tokens < 0:
+            output_tokens = 0
+        if not input_tokens and not output_tokens:
+            continue
+        day = datetime.datetime.fromtimestamp(
+            at / 1000, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+        model = entry.get("model") if isinstance(entry.get("model"), str) else ""
+        model = model or "(不明)"
+        for bucket, key in ((days, day), (models, model)):
+            item = bucket.get(key) if isinstance(bucket.get(key), dict) else {}
+            item["requests"] = int(item.get("requests") or 0) + 1
+            item["inputTokens"] = int(item.get("inputTokens") or 0) + input_tokens
+            item["outputTokens"] = int(item.get("outputTokens") or 0) + output_tokens
+            bucket[key] = item
+        if request_id:
+            seen[request_id] = at
+        if at > last_at:
+            last_at = at
+        added += 1
+    if len(seen) > TOKEN_USAGE_SEEN_MAX:
+        # 古い目印から捨てる（gateway のリングは500件なので余裕で足りる）。
+        for key in sorted(seen, key=seen.get)[:len(seen) - TOKEN_USAGE_SEEN_MAX]:
+            seen.pop(key, None)
+    data.update({"seen": seen, "days": days, "models": models, "lastAt": last_at})
+    return data, added
+
+
+def token_usage_stats():
+    """GET /usage の tokens 部分。"""
+    data = load_token_usage()
+
+    def totals(bucket):
+        return {
+            "requests": sum(int(v.get("requests") or 0)
+                            for v in bucket.values() if isinstance(v, dict)),
+            "inputTokens": sum(int(v.get("inputTokens") or 0)
+                               for v in bucket.values() if isinstance(v, dict)),
+            "outputTokens": sum(int(v.get("outputTokens") or 0)
+                                for v in bucket.values() if isinstance(v, dict)),
+        }
+
+    days = data.get("days") if isinstance(data.get("days"), dict) else {}
+    models = data.get("models") if isinstance(data.get("models"), dict) else {}
+    return {
+        "total": totals(days),
+        "byDay": sorted(
+            ((d, v) for d, v in days.items() if isinstance(v, dict)),
+            key=lambda kv: kv[0], reverse=True)[:14],
+        "byModel": sorted(
+            ((m, v) for m, v in models.items() if isinstance(v, dict)),
+            key=lambda kv: -(int(kv[1].get("inputTokens") or 0)
+                             + int(kv[1].get("outputTokens") or 0))),
+        "lastPoll": data.get("lastPoll") if isinstance(data.get("lastPoll"), int) else None,
+        "lastError": str(data.get("lastError") or "") or None,
+    }
+
+
+def gateway_usage_fetch(url, token="", timeout=10):
+    """anthropic-gateway の /usage を取る。listenToken は Bearer で渡す。"""
+    request = urllib.request.Request(str(url).rstrip("/") + "/usage")
+    if token:
+        request.add_header("Authorization", "Bearer " + str(token))
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("usage 応答がオブジェクトではありません")
+    return payload
+
+
+def _record_gateway_error(message):
+    with TOKEN_USAGE_LOCK:
+        data = load_token_usage()
+        text = str(message)[:200]
+        if str(data.get("lastError") or "") == text:
+            return  # 同じ失敗を書き直さない（ファイルを増やさない）
+        data["lastError"] = text
+        save_token_usage(data)
+
+
+def gateway_usage_tick():
+    """1 回分の取得と取り込み。URL 未設定なら None、成功 True / 失敗 False。"""
+    config = load_config()
+    url = str(config.get("anthropic_gateway_url") or "").strip()
+    if not url:
+        return None
+    token = str(config.get("anthropic_gateway_token") or "")
+    try:
+        payload = gateway_usage_fetch(url, token)
+        entries = payload.get("usage") if isinstance(payload.get("usage"), list) else []
+        with TOKEN_USAGE_LOCK:
+            data, _added = token_usage_merge(entries)
+            data["lastPoll"] = int(time.time() * 1000)
+            data["lastError"] = ""
+            save_token_usage(data)
+        return True
+    except Exception as error:  # noqa: BLE001 - 巡回の失敗で止めない
+        _record_gateway_error(error)
+        return False
+
+
+def gateway_usage_loop():
+    while True:
+        time.sleep(GATEWAY_USAGE_TICK)
+        try:
+            gateway_usage_tick()
+        except Exception as error:  # noqa: BLE001 - 巡回の失敗で止めない
+            print(f"baton gateway usage: {error}", file=sys.stderr)
+
+
 def apply_project_order(projects, order):
     rank = {pid: index for index, pid in enumerate(order)}
     known = [p for p in projects if p.get("id") in rank]
@@ -15237,7 +15402,7 @@ def load_config():
 CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
     "auto_update", "update_interval_minutes", "repo", "default_model", "oidc",
-    "git_name", "git_email",
+    "git_name", "git_email", "anthropic_gateway_url", "anthropic_gateway_token",
 )
 
 
@@ -15249,6 +15414,9 @@ def sanitize_config(data):
             continue
         if key == "token":
             out["tokenSet"] = bool(data.get("token"))
+        elif key == "anthropic_gateway_token":
+            # listenToken はシークレットなので有無だけ返す。
+            out["anthropicGatewayTokenSet"] = bool(data.get(key))
         elif key == "oidc":
             oidc = data.get("oidc")
             if isinstance(oidc, dict):
@@ -15343,6 +15511,21 @@ def validate_config_update(body):
         if email and ("@" not in email or len(email) > GIT_EMAIL_MAX):
             raise RelayError("git_email はメールアドレス形式で指定してください。", 400)
         data["git_email"] = email
+    if "anthropic_gateway_url" in body:
+        url = body["anthropic_gateway_url"] or ""
+        if not isinstance(url, str):
+            raise RelayError("anthropic_gateway_url は文字列で指定してください。", 400)
+        url = url.strip().rstrip("/")
+        if url and not url.startswith(("http://", "https://")):
+            raise RelayError(
+                "anthropic_gateway_url は http:// か https:// で始まる URL で"
+                "指定してください（空で解除）。", 400)
+        data["anthropic_gateway_url"] = url
+    if "anthropic_gateway_token" in body:
+        token = body["anthropic_gateway_token"]
+        if token is not None and not isinstance(token, str):
+            raise RelayError("anthropic_gateway_token は文字列で指定してください。", 400)
+        data["anthropic_gateway_token"] = (token or "").strip()
     if "oidc" in body:
         data["oidc"] = normalize_oidc_config(body.get("oidc"))
     if not data:
@@ -17071,6 +17254,11 @@ INDEX_HTML = r"""<!doctype html>
         <input id="cfg-directory" placeholder="/home/kigawa/dev">
         <label>既定モデル（新規セッション用。例: opencode/claude-sonnet。空ならOpenCode既定）</label>
         <input id="cfg-model" placeholder="例: opencode/claude-sonnet">
+        <h4>Anthropic Gateway（トークン利用量の取得元。空で無効）</h4>
+        <label>Gateway の URL</label>
+        <input id="cfg-gateway-url" placeholder="http://127.0.0.1:8789">
+        <label>listenToken（gateway の /health 以外で必要な場合）</label>
+        <input id="cfg-gateway-token" type="password" autocomplete="off" placeholder="未設定">
         <h4>Git（コミットの識別情報。サーバーと各 pod の ~/.gitconfig に反映）</h4>
         <label>ユーザー名（user.name）</label>
         <input id="cfg-git-name" placeholder="例: Kigawa Taro">
@@ -22969,6 +23157,10 @@ async function loadConfigBasic() {
     $("cfg-cors").value = (config.cors || []).join(", ");
     $("cfg-repo").value = config.repo || "";
     $("cfg-model").value = config.default_model || "";
+    $("cfg-gateway-url").value = config.anthropic_gateway_url || "";
+    $("cfg-gateway-token").value = "";
+    $("cfg-gateway-token").placeholder = config.anthropicGatewayTokenSet
+      ? "設定済み（上書きする場合のみ入力）" : "未設定";
     $("cfg-git-name").value = config.git_name || "";
     $("cfg-git-email").value = config.git_email || "";
     cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
@@ -24022,6 +24214,37 @@ function renderUsageStats(box, stats, source) {
     box.appendChild(recent);
   }
 }
+function renderTokenUsage(box, tokens) {
+  const div = document.createElement("div");
+  div.className = "muted";
+  div.style.marginTop = "6px";
+  const total = (tokens && tokens.total) || {};
+  const fmt = (n) => Number(n || 0).toLocaleString();
+  if (!total.requests) {
+    div.textContent = tokens && tokens.lastError
+      ? "トークン利用: 取得失敗（" + tokens.lastError + "）"
+      : "トークン利用: まだ記録がありません";
+    box.appendChild(div);
+    return;
+  }
+  div.textContent = "トークン: 入力 " + fmt(total.inputTokens)
+    + " / 出力 " + fmt(total.outputTokens)
+    + "（" + fmt(total.requests) + "件）";
+  box.appendChild(div);
+  if (Array.isArray(tokens.byModel) && tokens.byModel.length) {
+    const models = document.createElement("div");
+    models.className = "muted";
+    models.textContent = "モデル別: " + tokens.byModel.slice(0, 5).map(([m, v]) =>
+      m + " 入" + fmt(v.inputTokens) + "/出" + fmt(v.outputTokens)).join(" / ");
+    box.appendChild(models);
+  }
+  if (tokens.lastError) {
+    const err = document.createElement("div");
+    err.className = "muted";
+    err.textContent = "Gateway 取得失敗: " + tokens.lastError;
+    box.appendChild(err);
+  }
+}
 async function renderUsage() {
   const box = $("cfg-usage");
   if (!box) return;
@@ -24030,6 +24253,7 @@ async function renderUsage() {
     const data = await api("/usage");
     if (data && data.usage && typeof data.usage.total === "number") {
       renderUsageStats(box, data.usage, "サーバー集計");
+      if (data.tokens) renderTokenUsage(box, data.tokens);
       return;
     }
   } catch (error) {}
@@ -24068,6 +24292,10 @@ function collectConfig(restart) {
   if ($("cfg-cors").value.trim()) body.cors = $("cfg-cors").value.trim();
   put("repo", $("cfg-repo").value.trim());
   body["default_model"] = $("cfg-model").value.trim();
+  // Gateway の URL は空でも送る（空＝解除）。トークンは入力したときだけ
+  // 送る（シークレットは画面に返さないため、空は「変更なし」の意味）。
+  body["anthropic_gateway_url"] = $("cfg-gateway-url").value.trim();
+  if ($("cfg-gateway-token").value) body.anthropic_gateway_token = $("cfg-gateway-token").value;
   // Git の識別情報は変わったときだけ送る（保存のたびに pod へ書きに行かない）。
   const gitName = $("cfg-git-name").value.trim();
   const gitEmail = $("cfg-git-email").value.trim();
@@ -26330,7 +26558,7 @@ document.addEventListener("click", (event) => {
 });
 $("usage-reset").onclick = async () => {
   // 端末内とサーバーの記録をまとめて消すため、誤クリックで失わないよう確認する。
-  if (!confirm("利用状況の記録をリセットしますか？（端末内とサーバーの集計が消えます。元に戻せません）")) return;
+  if (!confirm("利用状況の記録をリセットしますか？（端末内とサーバーの集計、トークン利用量が消えます。元に戻せません）")) return;
   usageReset(localStorage);
   try { localStorage.removeItem("baton-usage-migrated"); } catch (error) {}
   try { await api("/usage", {method: "DELETE"}); } catch (error) {}
@@ -28181,7 +28409,8 @@ GET_ROUTES = {
     "/mcps": lambda self, q: self.send_payload(200, list_mcp()),
     "/projects": lambda self, q: self.send_payload(200, self.list_projects_route()),
     "/history": _get_history,
-    "/usage": lambda self, q: self.send_payload(200, {"usage": usage_stats()}),
+    "/usage": lambda self, q: self.send_payload(
+        200, {"usage": usage_stats(), "tokens": token_usage_stats()}),
     "/usage/limits": _get_usage_limits,
     "/stats": lambda self, q: self.send_payload(200, opencode_stats_view()),
     "/messages": _get_messages,
@@ -28375,6 +28604,9 @@ def _delete_file(self, query):
 def _delete_usage(self, query):
     with USAGE_LOCK:
         save_usage_log([])
+    # 「リセット」はトークン利用量も消す（利用状況ペイン全体の初期化）。
+    with TOKEN_USAGE_LOCK:
+        save_token_usage({})
     self.send_payload(200, {"ok": True, "total": 0})
 
 
@@ -30722,6 +30954,7 @@ def main(argv):
     threading.Thread(target=message_feed_loop, daemon=True).start()
     # 連携（Discord）中のセッションの変化をイベントとして配る（SSE）。
     threading.Thread(target=integration_events_loop, daemon=True).start()
+    threading.Thread(target=gateway_usage_loop, daemon=True).start()
     session_backend_load()
     threading.Thread(target=coldstart_loop, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)
