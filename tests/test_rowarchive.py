@@ -21,8 +21,9 @@ class RowArchiveWiringTest(unittest.TestCase):
         block = SOURCE[idx:idx + 400]
         self.assertIn("event.preventDefault();", block)
         self.assertIn("event.stopPropagation();", block)
-        # 同じ操作なので同じ計測キー（メニューの archive ボタンと同じ）。
-        self.assertIn('usageRecord(localStorage, "ui:archive");', block)
+        # 効果測定のため、メニューの archive と別のキーで数える。
+        self.assertIn('usageRecord(localStorage, "ui:row-archive");', block)
+        self.assertIn('"ui:row-archive": "行のアーカイブ",', SOURCE)
         self.assertIn("toggleArchive(session);", block)
 
     def test_toggle_takes_target_session(self):

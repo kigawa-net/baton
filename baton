@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.456"
+VERSION = "0.10.457"
 HOME = Path.home()
 
 
@@ -18972,8 +18972,9 @@ function renderSessions() {
         // 行そのものを開かないようにする（開くは行の本体クリック）。
         event.preventDefault();
         event.stopPropagation();
-        usageRecord(localStorage, "ui:archive");
-        usageRecordServer("ui:archive");
+        // 行ボタンはメニューの「アーカイブ」と分けて数える（442の効果測定のため）。
+        usageRecord(localStorage, "ui:row-archive");
+        usageRecordServer("ui:row-archive");
         toggleArchive(session);
       };
       row.appendChild(arch);
@@ -23735,6 +23736,7 @@ const USAGE_LABELS = {
   "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
   "ui:listkey": "一覧のキー操作", "ui:next": "一覧の次へ",
+  "ui:row-archive": "行のアーカイブ",
   "ui:collapse-all": "全プロジェクト閉じる",
   "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
