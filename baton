@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.468"
+VERSION = "0.10.469"
 HOME = Path.home()
 
 
@@ -24084,8 +24084,7 @@ function mcpDelete(server, button) {
 const USAGE_LABELS = {
   "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
   "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "待機一覧", "ui:model": "モデル変更",
-  "ui:rename": "名前変更", "ui:move": "移動",
-  "ui:copy-id": "IDコピー", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
+  "ui:rename": "名前変更", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
   "ui:notify": "通知切替", "ui:settings": "設定", "ui:remove": "削除",
   "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
@@ -24095,20 +24094,17 @@ const USAGE_LABELS = {
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
   "ui:hide-running": "実行中除くフィルタ",
-  "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
+  "ui:msg-copy": "発言コピー",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
-  "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信", "ui:merge-send": "「マージ」送信", "ui:row-merge": "行から「マージ」", "ui:row-advance": "行から「進めて」",
-  "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:pin": "先頭に固定", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
-  "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:term-font": "ターミナル文字サイズ", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
+  "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信", "ui:merge-send": "「マージ」送信",
+  "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
   "ui:listkey": "一覧のキー操作", "ui:next": "一覧の次へ", "ui:next-send": "送信欄の次へ",
-  "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す",
-  "ui:collapse-all": "全プロジェクト閉じる",
-  "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
+  "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
 };
 function usageRecordServer(key) {

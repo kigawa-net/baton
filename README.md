@@ -316,6 +316,11 @@ python3 scripts/health.py --strict        # opencode に繋がらないときも
 0回でも「ラベルが残っているだけ」の機能（既に削除済みのもの）は別出力に分かれるので、
 切り分けは表示を読んで行います。
 
+ラベルと実装（`usageRecord` の呼び出し）の対応は `tests/test_usagelabels.py` が毎回検証します（v0.10.469）。
+2026-12-20 の監査で、ラベル81件のうち**13件が実装側に存在しない残骸**（移動・引用・先頭に固定・
+発言フォーク・行のマージ／進めて・ターミナル接続／クリア／文字サイズ・全プロジェクト開閉・IDコピー）と
+分かりました。これらは「未使用」ではなく「未実装」だったので、0回リストから外してラベルごと削除しました。
+
 ```bash
 ssh kigawa@<host> "cat ~/.config/baton/usage.json" > /tmp/usage.json
 python3 scripts/audit-usage.py /tmp/usage.json          # 既定はリポジトリ直下の baton からラベルを読む
