@@ -18,11 +18,24 @@ class NextButtonWiringTest(unittest.TestCase):
         self.assertNotIn("filter-opts", block[:block.index("next-session")])
 
     def test_click_moves_and_opens(self):
-        idx = SOURCE.index('$("next-session").onclick')
+        idx = SOURCE.index("function goNextSession(key) {")
         block = SOURCE[idx:idx + 300]
-        self.assertIn('usageRecord(localStorage, "ui:next");', block)
+        self.assertIn("usageRecord(localStorage, key);", block)
         self.assertIn("moveKbSelection(1, false);", block)
         self.assertIn("activateKbSelection();", block)
+        # 一覧の上と送信欄の 2 箇所から同じ処理を呼ぶ。
+        self.assertIn('$("next-session").onclick = () => goNextSession("ui:next");', SOURCE)
+
+    def test_send_row_has_next_too(self):
+        # 送信直後に次へ（利用統計で最多のフロー）なので、送信欄にも置く。
+        self.assertIn('<button id="next-after-send" class="secondary"', SOURCE)
+        idx = SOURCE.index("$('next-after-send').onclick".replace("'", '"'))
+        block = SOURCE[idx:idx + 120]
+        self.assertIn('goNextSession("ui:next-send");', block)
+        # 導線ごとに分けて数える（一覧の上とは別キー）。
+        self.assertIn('"ui:next-send": "送信欄の次へ",', SOURCE)
+        # 処理は共通の関数。
+        self.assertIn("function goNextSession(key) {", SOURCE)
 
     def test_keyboard_counter_not_polluted(self):
         # ボタン経由ではキーボード操作（ui:listkey）を数えない（監査の純度）。
