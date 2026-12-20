@@ -735,6 +735,8 @@ def delete_secret(name, backend=None):
 SECRET_REQUEST_REASON_MAX = 1000
 # 依頼したプロジェクトのディレクトリ。会話への表示をそのプロジェクトに限るために使う。
 SECRET_REQUEST_DIR_MAX = 500
+# 依頼元のセッションID。会話への表示をその会話に限るために使う（v0.10.475）。
+SECRET_REQUEST_SESSION_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
 
 
 def secret_requests_path(short):
@@ -791,6 +793,9 @@ def create_secret_request(body):
         directory = directory.rstrip("/")[:SECRET_REQUEST_DIR_MAX] or "/"
     else:
         directory = ""
+    session_id = body.get("sessionID")
+    session_id = session_id if isinstance(session_id, str) and \
+        SECRET_REQUEST_SESSION_RE.match(session_id) else ""
     if (secret_base_dir(short) / key).is_file():
         # 既にあるものは依頼にしない（GUI の編集・MCP の put_secret で更新する）。
         return {"ok": True, "alreadyExists": True, "backend": short,
@@ -802,11 +807,15 @@ def create_secret_request(body):
             item.update({"reason": reason, "requestedBy": by, "requestedAt": now})
             if directory:
                 item["directory"] = directory
+            if session_id:
+                item["sessionID"] = session_id
             _write_secret_requests(short, items)
             _push_secret_requests_pod(short)
             return {"ok": True, "updated": True, "backend": short, "request": item}
     item = {"name": key, "reason": reason, "requestedBy": by,
             "directory": directory, "requestedAt": now}
+    if session_id:
+        item["sessionID"] = session_id
     items.append(item)
     items.sort(key=lambda entry: entry["name"])
     _write_secret_requests(short, items)
@@ -885,12 +894,16 @@ def _parse_secret_requests(raw):
         reason = item.get("reason")
         by = item.get("requestedBy")
         directory = item.get("directory")
+        session_id = item.get("sessionID")
         out.append({
             "name": name,
             "reason": reason[:SECRET_REQUEST_REASON_MAX] if isinstance(reason, str) else "",
             "requestedBy": by[:200] if isinstance(by, str) else "",
             "directory": directory[:SECRET_REQUEST_DIR_MAX]
             if isinstance(directory, str) and directory.startswith("/") else "",
+            "sessionID": session_id
+            if isinstance(session_id, str)
+            and SECRET_REQUEST_SESSION_RE.match(session_id) else "",
             "requestedAt": int(item.get("requestedAt") or 0),
         })
     return out
@@ -1634,6 +1647,10 @@ def export_state(directory):
 
 PODS_NAMESPACE = os.environ.get("BATON_POD_NAMESPACE") or "kigawa-net-opencode"
 POD_NAME_PREFIX = "opencode-backend-"
+# main pod（opencode-backend Deployment）は 2026-12-20 に廃止（k8s 側の
+# Deployment/Service 削除、履歴はホストの opencode.db へ移行済み）。
+# 「main」backend 名との名前対応はロールバック互換のため残す（実在の
+# Deployment が無いため pod 管理系の呼び出しには当たらない）。
 POD_MAIN_NAME = "opencode-backend"
 POD_REF_DEFAULT = os.environ.get("BATON_POD_REF") or "baton"
 KUBECTL_BIN = os.environ.get("BATON_KUBECTL") or "kubectl"
@@ -1795,17 +1812,16 @@ def kubectl_scale(deploy, replicas):
 
 
 def pod_base_image():
-    """project pod が追従する image。設定 > 従来の base pod > 複製元既定 pod。
+    """project pod が追従する image。設定 > 複製元既定 pod。
 
-    main pod（opencode-backend Deployment）を段階的に廃止するため、追従先を
+    main pod（opencode-backend Deployment）は 2026-12-20 に廃止済み（k8s 側の
+    Deployment/Service 削除、履歴はホストの opencode.db へ移行）。追従先を
     順に解決する:
     1. baton.json の {"pod": {"image": "..."}}（環境変数 BATON_POD_IMAGE で上書き）。
        明示指定。CI のタグ更新を待らず特定 image で揃えたいときに使う。
-    2. 従来の base（opencode-backend、CI が deployment.yaml のタグを更新）の
-       live image。main pod の Deployment が無ければ自動で 3 へ落ちる。
-    3. 複製元既定 pod（POD_REF_DEFAULT、git 管理で CI がタグ更新）の live image。
-       main pod 廃止後の正規の追従先。
-    どこにも無ければ None（image の追従をしない。既存 image のまま起動する）。
+    2. 複製元既定 pod（POD_REF_DEFAULT、git 管理で CI がタグ更新）の live image。
+       通常はこちら（main pod 廃止後の正規の追従先）。
+    見つからなければ None（image の追従をしない。既存 image のまま起動する）。
     """
     env = (os.environ.get("BATON_POD_IMAGE") or "").strip()
     if env:
@@ -1819,17 +1835,12 @@ def pod_base_image():
         image = str(section.get("image") or "").strip()
         if image:
             return image
-    names = list(dict.fromkeys(
-        [POD_MAIN_NAME, pod_full_of(POD_REF_DEFAULT)]))
-    for full in names:
-        deploy = kubectl_get("deploy", full)
-        spec = (((deploy or {}).get("spec") or {}).get("template")
-                or {}).get("spec") or {}
-        containers = spec.get("containers") or []
-        if containers and isinstance(containers[0], dict):
-            image = containers[0].get("image")
-            if image:
-                return image
+    deploy = kubectl_get("deploy", pod_full_of(POD_REF_DEFAULT))
+    spec = (((deploy or {}).get("spec") or {}).get("template")
+            or {}).get("spec") or {}
+    containers = spec.get("containers") or []
+    if containers and isinstance(containers[0], dict):
+        return containers[0].get("image") or None
     return None
 
 
@@ -3921,8 +3932,13 @@ def _seed_pod_spec(short, image):
                      "labels": {"app": full + "-seed"}},
         "spec": {
             "restartPolicy": "Never",
+            # fsGroupChangePolicy が無いと kubelet がマウントのたびに
+            # ボリューム全体を再帰 chown し、巨大な workspace で
+            # pod worker の2分デッドラインを超えて固まる
+            # (2026-12-18 実測)。ルート所有者が合えば全走査を省く。
             "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
-                                "fsGroup": 1000},
+                                "fsGroup": 1000,
+                                "fsGroupChangePolicy": "OnRootMismatch"},
             "imagePullSecrets": [{"name": "harbor-registry"}],
             "containers": [{
                 "name": "seed",
@@ -4011,7 +4027,8 @@ def _pod_template_spec(short, node_port=None):
                     "metadata": {"labels": {"app": full}},
                     "spec": {
                         "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
-                                            "fsGroup": 1000},
+                                            "fsGroup": 1000,
+                                            "fsGroupChangePolicy": "OnRootMismatch"},
                         "imagePullSecrets": [{"name": "harbor-registry"}],
                         "serviceAccountName": POD_SERVICE_ACCOUNT,
                         "containers": [{
@@ -6774,6 +6791,8 @@ def make_dirs(root, rel):
     return {"path": norm}
 SESSION_MAX_PAGES = 10
 SESSION_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial（一覧は次のポーリングで取り直す）
+SESSION_LIVE_WORK_BUDGET = 3.0  # 秒。一覧内の「実行中か」検査の合計予算（停滞時は1件目で打ち切る）
+SESSIONS_SLOW_FETCH_SECONDS = 4.0  # 秒。一覧取得がこれ以上かかったら上流停滞とみなす（active を待たない）
 MESSAGE_MAX_PAGES = 30
 MESSAGE_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial 保存（次回の開きで全件再取得）
 TAIL_TIMEOUT = 12.0  # 秒。tail ポーリングの上流待ち（表示は失敗時に古いままで再試行）
@@ -7756,7 +7775,8 @@ def session_has_live_work(session_id):
     """未完了のツール実行があるか（質問への回答待ちは除く）。一覧用の軽量検査。"""
     try:
         params = urllib.parse.urlencode({"limit": "5", "order": "desc"})
-        data = oc_request("GET", f"/api/session/{session_id}/message?" + params, timeout=15)
+        # 軽量検査なので待ちは短い（5件だけ取る。15 秒待つと一覧全体が詰まる）。
+        data = oc_request("GET", f"/api/session/{session_id}/message?" + params, timeout=5)
     except RelayError:
         return False
     for message in (data or {}).get("data") or []:
@@ -15021,6 +15041,7 @@ CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
     "auto_update", "update_interval_minutes", "repo", "default_model", "oidc",
     "git_name", "git_email", "anthropic_gateway_url", "anthropic_gateway_token",
+    "discord_client_id",
 )
 
 
@@ -15144,6 +15165,17 @@ def validate_config_update(body):
         if token is not None and not isinstance(token, str):
             raise RelayError("anthropic_gateway_token は文字列で指定してください。", 400)
         data["anthropic_gateway_token"] = (token or "").strip()
+    if "discord_client_id" in body:
+        client_id = body["discord_client_id"] or ""
+        if not isinstance(client_id, str):
+            raise RelayError("discord_client_id は文字列で指定してください。", 400)
+        client_id = client_id.strip()
+        # Discord の snowflake。空で解除（無ければ token からの導出に任せる）。
+        if client_id and not (client_id.isdigit() and 15 <= len(client_id) <= 25):
+            raise RelayError(
+                "discord_client_id は Discord のアプリ ID（15〜25桁の数字）で"
+                "指定してください（空で解除）。", 400)
+        data["discord_client_id"] = client_id
     if "oidc" in body:
         data["oidc"] = normalize_oidc_config(body.get("oidc"))
     if not data:
@@ -16232,7 +16264,6 @@ INDEX_HTML = r"""<!doctype html>
   .orphan-bar button { flex:none; width:auto; font-size:12px; padding:4px 10px; }
   .filter { padding:0 14px 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   #filter-count { flex:none; font-size:11px; color:var(--muted); white-space:nowrap; }
-  #archived-jump { flex:none; font-size:11px; padding:2px 7px; }
   /* 絞り込みの各種はラッパーごと畳めるようにする。広い画面では
      display:contents で透過して、従来どおり1行に並ぶ。 */
   #filter-opts { display:contents; }
@@ -16722,10 +16753,9 @@ INDEX_HTML = r"""<!doctype html>
       <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
       <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示（スマホでは折りたたみ）">絞り込み</button>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
-      <button id="archived-jump" class="secondary" hidden>アーカイブ</button>
       <button id="next-session" class="secondary" title="一覧の次のセッションを開く（未読・回答待ちが上、実行中が下）">次へ →</button>
       <div id="filter-opts">
-        <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
+        <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む<span id="archived-count"></span></label>
         <label class="check"><input id="flat" type="checkbox"> フラット</label>
         <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
         <label class="check" title="実行中のセッションを一覧から隠す（開いているセッションは残す）"><input id="hide-running" type="checkbox"> 実行中除く</label>
@@ -16844,6 +16874,7 @@ INDEX_HTML = r"""<!doctype html>
         <button type="button" class="cfgtab" data-tab="models" role="tab">モデル</button>
         <button type="button" class="cfgtab" data-tab="accounts" role="tab">アカウント</button>
         <button type="button" class="cfgtab" data-tab="mcp" role="tab">MCP</button>
+        <button type="button" class="cfgtab" data-tab="discord" role="tab">Discord</button>
         <button type="button" class="cfgtab" data-tab="usage" role="tab">利用状況</button>
       </div>
       <section class="cfgpane" data-pane="basic">
@@ -16989,6 +17020,19 @@ INDEX_HTML = r"""<!doctype html>
         <h3><span>MCPサーバー</span><button id="mcp-reload" class="secondary">再読込</button></h3>
         <input id="cfg-mcp-filter" class="cfgfilter" placeholder="絞り込み（名前）">
         <div id="cfg-mcp" class="muted">読込中…</div>
+      </section>
+      <section class="cfgpane" data-pane="discord" hidden>
+        <h3><span>Discord 連携</span></h3>
+        <div id="discord-invite" class="muted">読込中…</div>
+        <div class="schedrow">
+          <button id="discord-invite-open" class="secondary" disabled>招待リンクを開く</button>
+        </div>
+        <div class="muted">ボットをサーバーに招待してから baton-discord-bridge を起動してください。
+          招待画面で「Bot」と「applications.commands」が要求されます（スラッシュコマンド用）。</div>
+        <h4>接続中のチャンネル</h4>
+        <div id="discord-bindings" class="muted">読込中…</div>
+        <h4>アプリ ID（任意）</h4>
+        <input id="cfg-discord-client-id" inputmode="numeric" placeholder="15〜25桁の数字。空なら bot トークンから自動で導出">
       </section>
       <section class="cfgpane" data-pane="usage" hidden>
         <h3><span>利用状況</span><button id="usage-reset" class="secondary">リセット</button></h3>
@@ -18501,16 +18545,14 @@ function renderSessions() {
   // アーカイブしたセッションは「アーカイブ含む」をオンにしないと一覧から消える。
   // どこへ消えたか分かるように、件数を押せるボタンとして出す（利用統計:
   // アーカイブ55回に対し「アーカイブ含む」0回＝復元導線が構造的に届いていなかった）。
-  const archBtn = $("archived-jump");
-  if (archBtn) {
+  // アーカイブ件数を「アーカイブ含む」の隣に出す（デスクトップでは絞り込みが
+  // 常時表示なので、そこに出れば常に見える。独立ボタンは使われず0回だった
+  // v0.10.471 → v0.10.475 で統合）。
+  const archCountEl = $("archived-count");
+  if (archCountEl) {
     const archTotal = (state.allSessions.length ? state.allSessions : state.sessions)
       .filter((s) => s && s.archived).length;
-    const showing = !!( $("archived") && $("archived").checked);
-    archBtn.hidden = !archTotal || showing;
-    archBtn.textContent = "アーカイブ (" + archTotal + ")";
-    archBtn.title = archTotal
-      ? "アーカイブした " + archTotal + "件を一覧に表示する（「アーカイブ含む」にチェック）"
-      : "アーカイブはありません";
+    archCountEl.textContent = archTotal ? " (" + archTotal + ")" : "";
   }
   if (!visible.length) {
     const kind = listEmptyKind(totalCount, runningOnly, unreadOnly, hideRunning);
@@ -22893,7 +22935,7 @@ $("update-now").onclick = () => {
   location.reload();
 };
 function configStatus(text) { $("config-status").textContent = text || ""; }
-const CONFIG_TABS = ["basic", "projects", "backends", "secrets", "models", "accounts", "mcp", "usage"];
+const CONFIG_TABS = ["basic", "projects", "backends", "secrets", "models", "accounts", "mcp", "discord", "usage"];
 const cfgLoaded = {};
 const cfgFilters = {projects: "", accounts: "", mcp: "", secrets: ""};
 function cfgFilter(key) {
@@ -22940,6 +22982,7 @@ async function loadConfigBasic() {
       ? "設定済み（上書きする場合のみ入力）" : "未設定";
     $("cfg-git-name").value = config.git_name || "";
     $("cfg-git-email").value = config.git_email || "";
+    $("cfg-discord-client-id").value = config.discord_client_id || "";
     cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
     $("cfg-auto").checked = !!config.auto_update;
     $("cfg-interval").value = config.update_interval_minutes || "";
@@ -23415,6 +23458,39 @@ function mcpConfigSummary(server) {
   if (cfg.type === "remote") return "remote: " + (cfg.url || "");
   return cfg.type || "";
 }
+// --- 設定画面: Discord（bot 招待と接続表） ---
+let discordInvite = null;
+async function loadDiscordPanel() {
+  const box = $("discord-invite");
+  const bindingsBox = $("discord-bindings");
+  try {
+    const [invite, bindings] = await Promise.all([
+      api("/integrations/discord/invite"),
+      api("/integrations/discord/bindings"),
+    ]);
+    discordInvite = invite || null;
+    box.textContent = invite && invite.appId
+      ? "bot のアプリ ID: " + invite.appId
+      : "招待リンクがありません";
+    $("discord-invite-open").disabled = !(invite && invite.url);
+    const list = (bindings && bindings.bindings) || [];
+    bindingsBox.textContent = list.length
+      ? list.length + " 件接続中（チャンネル " +
+        list.slice(0, 5).map((b) => b.channelID).join(", ") +
+        (list.length > 5 ? " ほか" : "") + "）"
+      : "接続中のチャンネルはありません";
+  } catch (error) {
+    discordInvite = null;
+    $("discord-invite-open").disabled = true;
+    box.textContent = "招待リンクを作れません: " + error.message;
+    bindingsBox.textContent = "—";
+  }
+}
+$("discord-invite-open").onclick = () => {
+  if (discordInvite && discordInvite.url) {
+    window.open(discordInvite.url, "_blank", "noopener");
+  }
+};
 async function loadMcpPanel() {
   const box = $("cfg-mcp");
   if (!cfgMcp) box.textContent = "読込中…";
@@ -23717,7 +23793,7 @@ const USAGE_LABELS = {
   "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替",
-  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:archived-badge": "アーカイブ件数から表示", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
+  "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
   "ui:hide-running": "実行中除くフィルタ",
   "ui:msg-copy": "発言コピー",
   "ui:recent-select": "最新から選択",
@@ -24069,6 +24145,8 @@ function collectConfig(restart) {
   // 送る（シークレットは画面に返さないため、空は「変更なし」の意味）。
   body["anthropic_gateway_url"] = $("cfg-gateway-url").value.trim();
   if ($("cfg-gateway-token").value) body.anthropic_gateway_token = $("cfg-gateway-token").value;
+  // Discord のアプリ ID は空でも送る（空＝解除、token からの導出に戻す）
+  body["discord_client_id"] = $("cfg-discord-client-id").value.trim();
   // Git の識別情報は変わったときだけ送る（保存のたびに pod へ書きに行かない）。
   const gitName = $("cfg-git-name").value.trim();
   const gitEmail = $("cfg-git-email").value.trim();
@@ -25575,11 +25653,13 @@ function secretsStatus(text) {
 function secretPodPath(short, name) {
   return "/data/opencode/state/pods/" + short + "/secrets/" + name;
 }
-// 依頼をどの会話に出すか。別の接続先（pod）や別プロジェクトの会話には出さない。
-// 依頼にディレクトリが無い（古い依頼・GUI から作成）ときは、同じ接続先の会話にだけ出す。
+// 依頼をどの会話に出すか。依頼元のセッションIDがあるときはその会話にだけ出す
+// （v0.10.475）。無いとき（古い依頼・GUI から作成）は従来どおり、同じ接続先の
+// 同じプロジェクトの会話に出す。別接続先（pod）や別プロジェクトの会話には出さない。
 function secretRequestVisible(item, session) {
   if (!item || !session) return false;
   if (session.backend && item.backend && item.backend !== session.backend) return false;
+  if (item.sessionID) return item.sessionID === session.id;
   const dir = String(item.directory || "").replace(/\/+$/, "");
   if (!dir) return true;
   const target = String(session.directory || "").replace(/\/+$/, "");
@@ -26164,6 +26244,10 @@ function showConfigTab(name) {
     cfgLoaded.mcp = true;
     pending = loadMcpPanel();
   }
+  if (name === "discord") {
+    // 招待リンクと接続表は開くたびに取り直す（bridge の起動・接続は後から変わる）
+    pending = loadDiscordPanel();
+  }
   if (name === "usage" && !cfgLoaded.usage) {
     cfgLoaded.usage = true;
     renderUsage();
@@ -26337,17 +26421,6 @@ $("usage-reset").onclick = async () => {
   try { await api("/usage", {method: "DELETE"}); } catch (error) {}
   renderUsage();
   setStatus("利用状況をリセットしました");
-};
-$("archived-jump").onclick = () => {
-  // 導線ごとに別キーで数える（チェックの ui:archived とは分ける）。
-  usageRecord(localStorage, "ui:archived-badge");
-  usageRecordServer("ui:archived-badge");
-  const cb = $("archived");
-  if (!cb) return;
-  cb.checked = true;
-  // プログラムでの変更では change が起きないので、既存の絞り込み処理を呼ぶ。
-  cb.dispatchEvent(new Event("change"));
-  setStatus("アーカイブしたセッションを表示しています");
 };
 $("send").onclick = () => send();
 // 「進めて」: 下書きを上書きせず、その場で「進めて」だけを送る。
@@ -28041,6 +28114,36 @@ def discord_bindings_load():
     return [item for item in value if isinstance(item, dict)]
 
 
+def discord_invite_info():
+    """Discord の bot 招待 URL と app_id（トークンは渡さない）。
+
+    app_id の出所は2つ。baton.json の discord_client_id（トークンを baton に
+    置かない運用）を優先し、無ければ discord-bridge.json の token 先頭を
+    base64 で解いて取る（bot のユーザー ID が入っている。invite URL は
+    公開情報なので app_id だけ返す）。
+    """
+    config = load_config()
+    app_id = str(config.get("discord_client_id") or "").strip()
+    if not app_id:
+        try:
+            raw = json.loads(
+                (CONFIG_DIR / "discord-bridge.json").read_text(encoding="utf-8"))
+            token = str(raw.get("token") or "") if isinstance(raw, dict) else ""
+            head = token.split(".", 1)[0]
+            app_id = base64.urlsafe_b64decode(
+                head + "=" * (-len(head) % 4)).decode("ascii", "ignore").strip()
+        except (OSError, ValueError, TypeError):
+            app_id = ""
+    if not app_id.isdigit() or not 15 <= len(app_id) <= 25:
+        raise RelayError(
+            "bot の client_id が見つかりません。discord-bridge.json の token "
+            "か baton.json の discord_client_id を設定してください。", 400)
+    # applications.commands が無いとスラッシュコマンド（/baton）が使えない。
+    url = ("https://discord.com/oauth2/authorize?client_id=" + app_id
+           + "&scope=bot%20applications.commands")
+    return {"appId": app_id, "url": url}
+
+
 def discord_bindings_save(items):
     own_write("discord", DISCORD_BINDING_FILE, list(items))
 
@@ -28375,6 +28478,8 @@ GET_ROUTES = {
     "/integrations/discord/bindings": lambda self, q: self.send_payload(
         200, {"bindings": [discord_binding_view(item)
                            for item in discord_bindings_load()]}),
+    "/integrations/discord/invite": lambda self, q: self.send_payload(
+        200, discord_invite_info()),
     "/integrations/events": _get_integration_events,
     "/send-queue": lambda self, q: self.send_payload(200, list_send_queue()),
     "/sessions": lambda self, q: self.send_payload(200, self.list_sessions(q)),
@@ -29831,8 +29936,14 @@ class Handler(BaseHTTPRequestHandler):
         if archived in ("true", "false"):
             params["archived"] = archived
 
+        fetch_started = time.time()
         sessions = fetch_all_sessions(params)
-        active = active_session_ids()
+        # 一覧の取得が遅い＝上流が停滞の兆候。active の取得（最長10秒）は待たず
+        # 直近の値を使う（/sessions が 94 秒になった実測の一部を防ぐ）。
+        if time.time() - fetch_started >= SESSIONS_SLOW_FETCH_SECONDS:
+            active = active_session_ids_nowait()
+        else:
+            active = active_session_ids()
         now_ms = int(time.time() * 1000)
         with SCHED_LOCK:
             scheduled = load_schedules()
@@ -29846,6 +29957,9 @@ class Handler(BaseHTTPRequestHandler):
         out = []
         procs = None
         owners = None
+        # 「実行中か」の検査はセッションごとに上流への往復（最長5秒）。直列だと
+        # 件数×待ちで 94 秒になった（実測）。合計予算で打ち切る。
+        live_work_deadline = time.time() + SESSION_LIVE_WORK_BUDGET
         for session in sessions:
             running = session_is_running(session, active, now_ms)
             # OpenCode が完了を記録済みなら裏付け検査をしない
@@ -29857,6 +29971,7 @@ class Handler(BaseHTTPRequestHandler):
                               and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000)
                 # 最近更新の停止中セッションだけ軽量検査する（sleep待機等の取りこぼし対策）。
                 if recent_msg and not session.get("offline") \
+                        and time.time() < live_work_deadline \
                         and session_has_live_work(session.get("id")):
                     running = True
                 if not running and recent_msg:
