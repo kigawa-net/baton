@@ -874,6 +874,23 @@ uv pip install --python ~/.local/share/baton/discord-bridge/bin/python discord.p
 スラッシュコマンドと、チャンネルへのプレーンテキスト（`/baton status`）の両方で
 動きます。未接続チャンネルへの接続方法の返信は、チャンネルごとに1回だけです。
 
+### 権限制御（v0.10.461）
+
+`discord-bridge.json` の `allowedUserIDs` / `allowedRoleIDs` で、**コマンドを
+使えるユーザーを限定**できます（既定はどちらも空＝全員許可。既存の挙動は変わりません）。
+
+```json
+{
+  "allowedUserIDs": ["123456789012345678"],
+  "allowedRoleIDs": ["987654321098765432"]
+}
+```
+
+- userID が一致するか、持っているロールが `allowedRoleIDs` のどれかに一致すれば許可
+- 効くのは `/baton ...` コマンド（プレーンとスラッシュの両方）だけです。
+  通常のメッセージ送信は Discord のチャンネル権限が境界になります
+- 拒否されたときは、プレーンはチャンネルに一言、スラッシュは ephemeral で返します
+
 ### プロバイダー・モデルの固定（v0.10.451）
 
 セッションごとにプロバイダー／モデルを固定できます（正本は baton、
@@ -1003,6 +1020,21 @@ Pod が持ち込んでも `Authorization` / `X-Api-Key` は取り除かれます
 - `GET /health` — 設定・JWT の残り時間・アクセストークンの状態（認証不要）
 - `GET /usage` — リクエストごとの入出力トークン（認証あり。トークン自体は残さない）
 - 応答は SSE をそのまま流します（途中からでも使える）
+
+### 利用量の取り込み（baton 側、v0.10.461）
+
+baton は Gateway の `/usage` を30秒おきに取り込み、**トークン利用量を永続集計**します
+（Gateway 側はリング500件のメモリだけなので、baton 側で日別・モデル別に積みます）。
+`requestID` で重複を取り除くので、連続ポーリングに同じエントリが二度現れても
+二重計上されません。
+
+- 設定: Web UI の設定 →「Anthropic Gateway」で URL と `listenToken` を指定
+  （キーは `anthropic_gateway_url` / `anthropic_gateway_token`。URL を空にするで解除）
+- 表示: 設定 →「利用状況」にトークン合計・モデル別・取得失敗の理由が出ます
+- `GET /usage` の応答に `tokens`（`total` / `byDay` / `byModel` / `lastPoll` /
+  `lastError`）が付きます
+- 「リセット」は操作利用率とトークン利用量の両方を消します
+- 取得失敗は `lastError` に残り（同じ失敗の書き直しはしません）、次回成功で消えます
 
 ## 開発
 
