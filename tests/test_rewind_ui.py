@@ -20,13 +20,22 @@ class RewindWiringTest(unittest.TestCase):
     def test_menu_button_and_dialog(self):
         # ︙メニューから開け、ダイアログで発言を選ぶ。
         self.assertIn(
-            '<button id="rewind" class="secondary" disabled title="この会話を途中の発言まで巻き戻す">巻き戻し</button>',
+            '<button id="rewind" class="secondary" disabled title="この会話を途中の発言の手前まで巻き戻す">巻き戻し</button>',
             SOURCE)
         self.assertIn('<dialog id="rewind-dialog">', SOURCE)
         self.assertIn('dialog#rewind-dialog:not([open]) { display:none; }', SOURCE)
         self.assertIn('dialog#rewind-dialog[open],', SOURCE)
         # セッションが無いときは押せない。
         self.assertIn('"rename", "archive", "rewind", "model"', SOURCE)
+
+    def test_labels_match_actual_behavior(self):
+        # OpenCode の revert は「選んだ発言とその先」を消し、手前だけ残す（実測:
+        # A/B/C の3発言で B を選ぶと A だけ残る）。文言はそれに合わせる。
+        self.assertIn(
+            'label.textContent = "この発言の手前まで戻す: "', SOURCE)
+        self.assertIn("選んだ発言と、その先を消します（手前の発言は残る）", SOURCE)
+        # 「ここまで戻す」という、残る側を指す表現は残さない。
+        self.assertNotIn('"ここまで戻す: "', SOURCE)
 
     def test_wiring(self):
         self.assertIn('$("rewind").onclick = openRewind;', SOURCE)
