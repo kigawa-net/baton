@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.478"
+VERSION = "0.10.479"
 HOME = Path.home()
 
 
@@ -6042,7 +6042,7 @@ def refresh_limit_state(force=False):
 
 # 期限順ルーティング用の上限キャッシュ。refresh_limit_state が送信のたびに
 # （最大60秒間隔で）更新する。長く送信が無ければここで取り直す。
-_limit_cache = {"at": 0.0, "limits": None}
+_limit_cache = {"at": 0.0, "limits": None, "miss_at": 0.0}
 LIMIT_CACHE_TTL = 300  # 秒
 
 
@@ -6077,10 +6077,14 @@ def _limits_refresh():
         limits = opencode_usage_limits()
     except Exception:  # noqa: BLE001 - バッジはおまけ。取れなくても会話は動く
         limits = None
-    if limits is not None:
-        with LIMIT_LOCK:
+    with LIMIT_LOCK:
+        if limits is not None:
             _limit_cache["at"] = time.time()
             _limit_cache["limits"] = limits
+        # 失敗の試行も刻む。刻まないと cached が None のまま毎回
+        # 同期待ち（上流の 20 秒タイムアウト）に全押しされる。
+        _limit_cache["miss_at"] = time.time()
+    if limits is not None:
         note_usage_limits(limits)
     with _LIMITS_COND:
         _LIMITS_REFRESHING = False
@@ -6105,12 +6109,18 @@ def usage_limits_view():
     with _LIMITS_COND:
         if not _LIMITS_REFRESHING:
             _LIMITS_REFRESHING = True
-            if cached is None:
+            miss_recent = now - _limit_cache.get("miss_at", 0.0) <= LIMIT_STATE_TTL
+            if cached is None and not miss_recent:
                 # 初回だけ待ちに行く（空のバッジを先に見せないため）。
                 wait = True
-            else:
+            elif cached is not None:
                 # 古い値を先に返し、裏で取り直す。
                 threading.Thread(target=_limits_refresh, daemon=True).start()
+            if cached is None and miss_recent:
+                # 直近に失敗したなら、待たずに stale を返すだけ（取り直しも
+                # 走らせない）。その場の全リクエストが上流の 20 秒タイムアウトに
+                # 連鎖するのを防ぐ。次の取り直しは TTL を過ぎてから。
+                _LIMITS_REFRESHING = False
     if wait:
         _limits_refresh()
         with LIMIT_LOCK:
