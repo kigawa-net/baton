@@ -40,8 +40,11 @@ class RowArchiveWiringTest(unittest.TestCase):
 
     def test_css(self):
         self.assertIn(".sessionrow { position:relative; }", SOURCE)
-        # デスクホバー/フォーカス時だけ出し、スマホは常時表示＋本文の右に余白。
-        self.assertIn(".sessionrow:hover .rowact, .sessionrow:focus-within .rowact, .rowact:focus-visible { opacity:1; }", SOURCE)
+        # 常時表示（ホバー時表示の行ボタンは428・430・442と全て0回だったため）。
+        self.assertNotIn("opacity:0; z-index:2", SOURCE)  # 非表示指定が消えている
+        self.assertIn(".rowact:hover { color:var(--fg); border-color:var(--accent); }", SOURCE)
+        # 本文がボタンの下に潜らないよう右に余白（デスクトップ・スマホ）。
+        self.assertIn("padding:9px 40px 9px 10px", SOURCE)
         self.assertIn(".rowact { opacity:1; width:36px; min-height:36px; }", SOURCE)
         self.assertIn(".session { padding-right:46px; }", SOURCE)
 
