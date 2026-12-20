@@ -26,6 +26,13 @@ class RowArchiveWiringTest(unittest.TestCase):
         self.assertIn('"ui:row-archive": "行のアーカイブ",', SOURCE)
         self.assertIn("toggleArchive(session);", block)
 
+    def test_menu_archive_is_first(self):
+        # メニューの「アーカイブ」はメニュー操作の65%（menu 85回中 archive 55回）で
+        # 最頻出。先頭に置いて1クリック目で当たるようにする（v0.10.470）。
+        i_archive = SOURCE.index('<button id="archive"')
+        i_rename = SOURCE.index('<button id="rename"')
+        self.assertLess(i_archive, i_rename)
+
     def test_toggle_takes_target_session(self):
         idx = SOURCE.index("async function toggleArchive(target)")
         block = SOURCE[idx:idx + 1800]
