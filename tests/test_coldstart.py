@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
+import sys
 import tempfile
 import threading
 import time
@@ -10,6 +11,8 @@ import unittest
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+import fake_cache  # noqa: E402
 loader = importlib.machinery.SourceFileLoader("baton_cold", str(ROOT / "baton"))
 spec = importlib.util.spec_from_loader("baton_cold", loader)
 baton = importlib.util.module_from_spec(spec)
@@ -32,10 +35,14 @@ class ColdBase(unittest.TestCase):
         self.addCleanup(self.d.cleanup)
         self.backends = pathlib.Path(self.d.name) / "backends.json"
         self.backends.write_text(json.dumps(CFG), encoding="utf-8")
+        self.real_cache_dsn = baton.cache_dsn  # 本体の条件を試すため差し替え前に取る
+        self.store = fake_cache.FakeCacheStore(baton)
         self.patches = [
             mock.patch.object(baton, "BACKENDS_FILE", self.backends),
             mock.patch.object(baton, "load_config", return_value={}),
             mock.patch.object(baton, "cache_dsn", return_value=None),
+            # 保存先は dict の擬似物（本物の MariaDB へは繋がない）。
+            mock.patch.object(baton, "mariadb", return_value=self.store),
         ]
         for p in self.patches:
             p.start()
@@ -52,14 +59,13 @@ class ColdBase(unittest.TestCase):
         baton.TERMINALS_OPEN["count"].clear()
         baton._COLDSTART_CONF.update(at=0.0, value=None)
         baton.wake_context(False)
-        baton._CACHE.update(key=None, sessions={}, projects={})
         baton._INDEX.update(key=None, loaded=False, map={})
         baton._MARIADB_STORE.update(at=0.0, store=None, enabled=None)
         baton._MARIADB_CONF.update(at=0.0, dsn=None)
         baton._MSG_DISK["seen"].clear()
         baton._MSG_DISK["pending"].clear()
         baton._MSG_DISK["pruned"] = 0.0
-        baton._close_cache_db()
+        baton._cache_store_reset()
 
 
 class ConfigTest(ColdBase):
@@ -563,53 +569,39 @@ class SessionCacheTest(ColdBase):
         self.assertEqual(
             [i["id"] for i in baton.session_cache_sessions("b", {"archived": "false"})], ["ses_a"])
 
-    def test_archive_flag_persists_in_db(self):
-        cfgdir = pathlib.Path(self.d.name) / "cfg3"
-        cfgdir.mkdir()
-        backends = cfgdir / "backends.json"
-        backends.write_text(json.dumps(CFG), encoding="utf-8")
-        db = cfgdir / "cache.db"
-        with mock.patch.object(baton, "BACKENDS_FILE", backends), \
-                mock.patch.object(baton, "CONFIG_DIR", cfgdir), \
-                mock.patch.object(baton, "CACHE_DB_FILE", db):
-            baton._close_cache_db()
-            baton._INDEX.update(key=None, loaded=False, map={})
-            baton.session_backend_note("ses_x", "c")
-            baton.session_cache_put_sessions(
-                "c", [{"id": "ses_x", "title": "T", "time": {"updated": 5}}])
-            baton.session_cache_note_archived("ses_x", True)
-            self.assertEqual(
-                [i["id"] for i in baton.session_cache_sessions("c", {"archived": "false"})], [])
-            baton.session_cache_note_archived("ses_x", False)
-            self.assertEqual(
-                [i["id"] for i in baton.session_cache_sessions("c", {"archived": "false"})], ["ses_x"])
+    def test_archive_flag_persists_in_store(self):
+        baton._INDEX.update(key=None, loaded=False, map={})
+        baton.session_backend_note("ses_x", "c")
+        baton.session_cache_put_sessions(
+            "c", [{"id": "ses_x", "title": "T", "time": {"updated": 5}}])
+        baton.session_cache_note_archived("ses_x", True)
+        self.assertEqual(
+            [i["id"] for i in baton.session_cache_sessions("c", {"archived": "false"})], [])
+        baton.session_cache_note_archived("ses_x", False)
+        self.assertEqual(
+            [i["id"] for i in baton.session_cache_sessions("c", {"archived": "false"})], ["ses_x"])
 
-    def test_cache_does_not_use_db_outside_config_dir(self):
+    def test_cache_dsn_not_searched_outside_config_dir(self):
+        # 既定以外の backends.json では接続先を探さない（kubectl も叩かない）。
+        # 保存先が無くても、索引はメモリ（_INDEX）に残る。
         baton.session_cache_put_sessions("b", [{"id": "ses_a", "time": {"updated": 1}}])
         baton.session_backend_note("ses_a", "b")
-        self.assertIsNone(baton._cache_db())
+        self.assertFalse(baton._cache_db_enabled())
+        baton._MARIADB_CONF.update(at=0.0, dsn=None)
+        self.assertIsNone(self.real_cache_dsn())
         self.assertEqual(baton.session_backend_load(), {"ses_a": "b"})
 
-    def test_index_and_sessions_persist_in_db(self):
-        cfgdir = pathlib.Path(self.d.name) / "cfg2"
-        cfgdir.mkdir()
-        backends = cfgdir / "backends.json"
-        backends.write_text(json.dumps(CFG), encoding="utf-8")
-        db = cfgdir / "cache.db"
-        with mock.patch.object(baton, "BACKENDS_FILE", backends), \
-                mock.patch.object(baton, "CONFIG_DIR", cfgdir), \
-                mock.patch.object(baton, "CACHE_DB_FILE", db):
-            baton._close_cache_db()
-            baton._INDEX.update(key=None, loaded=False, map={})
-            baton.session_backend_note("ses_x", "c")
-            baton.session_cache_put_sessions(
-                "c", [{"id": "ses_x", "title": "T", "time": {"updated": 5}}])
-            self.assertTrue(db.is_file())
-            baton._INDEX.update(key=None, loaded=False, map={})
-            self.assertEqual(baton.session_backend_load(), {"ses_x": "c"})
-            items = baton.session_cache_sessions("c")
-            self.assertEqual([item["id"] for item in items], ["ses_x"])
-            self.assertEqual(items[0]["title"], "T")
+    def test_index_and_sessions_persist_in_store(self):
+        baton._INDEX.update(key=None, loaded=False, map={})
+        baton.session_backend_note("ses_x", "c")
+        baton.session_cache_put_sessions(
+            "c", [{"id": "ses_x", "title": "T", "time": {"updated": 5}}])
+        self.assertIn("ses_x", self.store.index)
+        baton._INDEX.update(key=None, loaded=False, map={})
+        self.assertEqual(baton.session_backend_load(), {"ses_x": "c"})
+        items = baton.session_cache_sessions("c")
+        self.assertEqual([item["id"] for item in items], ["ses_x"])
+        self.assertEqual(items[0]["title"], "T")
 
 
 class HealthTest(ColdBase):
