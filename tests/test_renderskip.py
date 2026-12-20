@@ -107,6 +107,7 @@ const sessions = [{id: "read"}, {id: "active"}, {id: "pending"}, {id: "unread"}]
 const flags = {read: {}, unread: {unread: true}, active: {active: true}, pending: {pending: true, unread: true, active: true}};
 const sorted = sortSessionsVisible(sessions, (s) => flags[s.id]).map((s) => s.id);
 check("order", sorted, ["pending", "unread", "read", "active"]);
+check("no-mutate", sessions.map((s) => s.id), ["read", "active", "pending", "unread"]);
 const sticky = [{id: "a"}, {id: "b"}, {id: "c"}];
 const stickyFlags = {a: {unread: true}, b: {}, c: {unread: true}};
 check("sticky-unread-order", sortSessionsVisible(sticky, (s) => stickyFlags[s.id]).map((s) => s.id), ["a", "c", "b"]);
