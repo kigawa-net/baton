@@ -1160,8 +1160,83 @@ Service の NodePort は自動採番し、読み戻した URL と
 
 - 設定の「接続先」→「Pod」で一覧（起動状態・replicas・NodePort・登録状況）と起動/停止・削除ができます。削除は既定で PVC を残し、`backends.json` から外します。
 - 環境変数で変更可: `BATON_POD_NAMESPACE`（既定 `kigawa-net-opencode`）、`BATON_KUBECTL`（既定 `kubectl`）、`BATON_KUBECTL_CONTEXT`（既定 `prod`）、`BATON_NODE_HOST`（既定 `192.168.1.242`）、`BATON_POD_PASSWORD_BASE`、`BATON_POD_REF`（既定の複製元 `baton`）。
-- kubectl が無い環境では Pod 欄だけ取得失敗になります（接続先の管理は使えます）。
+- kubectl が無い環境では Pod 欄は取得失敗ですが、Coder backend の一覧・起動・停止・削除は動きます（接続先の管理は使えます）。
 - API: `GET /pods`、`POST /pods`（`name`, `from?`, `image?`, `start?=true`, `nodePort?`, `waitReadyS?`, `waitPasswordS?`）、`POST /pods/{name}/start|/stop`、`DELETE /pods/{name}?keepPvc=1&keepBackend=0`。
+
+### Coder backend（Pod 機能の Coder 版）
+
+Coder（Coder OSS）のワークスペースを実行場所にできます。kubectl で
+Deployment/Service を作る代わりに Coder の REST API でワークスペースを
+作成・起動・停止・削除し、OpenCode はワークスペースが公開するアプリの
+URL 経由で叩きます。その URL を `backends.json` に登録してしまえば、
+セッションの読み書き・コールドスタート・一覧・シークレットは従来の
+backend と全く同じ経路を通ります。
+
+- **前提**: (1) Coder の url とセッショントークン、(2) OpenCode を起動し、
+  同じポートを `opencode`（変更可）という slug のアプリとして公開する
+  テンプレート
+- **アプリの `sharing_level` は `owner` でかまいません（`public` は要りません）**。
+  Coder のアプリプロキシは `Coder-Session-Token` が無いとアプリに届かず、
+  ダッシュボードの SPA を 200 で返します（実機 2026-12-20 確認。`share=public`
+  でも未認証では同じ）。baton は `backends.json` の `coder` ブロック付きの
+  backend へこのトークンをヘッダとして載せるので、`share=owner` のアプリにも
+  届きます。トークンが無いときは送信前に `503` で断ります（黙って SPA と
+  毆り合わないため）
+- **トークンはシークレットで管理します（正本は MCP）**。`mcp-secrets` の
+  `put_secret`（`name: "coder-token"`、`backend` 省略＝main）で入れると
+  `~/.local/state/opencode/pods/main/secrets/coder-token` に保存され、baton は
+  毎回そこから読み直します（設定画面の「シークレット」からも同じ）。
+  優先順は (1) 環境変数 `CODER_SESSION_TOKEN`、(2) **このシークレット**、
+  (3) `baton.json` の `coder.token`、(4) `coder.tokenFile`（平文ファイル・後方互換）
+- 設定（`~/.config/baton/baton.json` の `coder` ブロック。環境変数でも同じ名前で
+  上書き可: `CODER_URL` / `CODER_SESSION_TOKEN` / `CODER_TOKEN_FILE` /
+  `CODER_USER` / `CODER_TEMPLATE` / `CODER_APP` / `CODER_PASSWORD_PARAMETER`）:
+
+```json
+{
+  "coder": {
+    "url": "https://coder.kigawa.net",
+    "user": "kigawa",
+    "template": "kubernetes",
+    "app": "opencode",
+    "passwordParameter": "opencode-password",
+    "parameters": {"repo": "kigawa-net/baton"}
+  }
+}
+```
+
+| フィールド | 内容 |
+| --- | --- |
+| `url` | Coder の URL（必須） |
+| `user` | ワークスペースの所有者（既定はトークンの持ち主 `me`） |
+| `template` | 使うテンプレート名（作成時に必須） |
+| `app` | OpenCode を公開しているアプリの slug（既定 `opencode`） |
+| `passwordParameter` | ワークスペース作成時に渡すリッチパラメータ名。OpenCode のパスワードが入る |
+| `parameters` | 作成時に渡すリッチパラメータ（`{名前: 値}`） |
+| `token` | トークンの予備。**シークレットが無いときだけ**使われます（平文なので非推奨） |
+| `tokenFile` | さらに予備の平文ファイル。`{"session": "..."}` の JSON も可（既定 `~/.config/baton/coder-token`） |
+
+- 作成: `POST /pods`（`provider: "coder"`, `template?`, `parameters?`）。
+  ワークスペースは作ると同時に build が走るため `start` は効きません。
+  build の完了を待ってからアプリ URL を決め、`password_file`（従来どおり
+  `~/.local/state/opencode/pods/<名前>/opencode/pod.password`）と
+  `coder` ブロック付きで `backends.json` へ登録します
+- **`backends.json` の `coder` ブロックが Coder 管理の印**です（`workspace` /
+  `url` / `user` / `app` / `template` / `tokenFile` / `parameters`）。
+  付いている backend は `POST /pods/{name}/start|/stop`・削除・コールドスタート
+  が Coder API 経由になり、`GET /pods` の行は `provider: "coder"` になります
+- 既定の provider は「Coder が設定済みなら Coder、無ければ Kubernetes」。
+  設定画面の「実行場所」で個別に選べます
+- コールドスタートは `replicas=0` の代わりにワークスペースの `transition: stop`
+  を送ります。起動も同様に `transition: start` を投げ、OpenCode の応答を待つ
+  従来の待ちに合流します（build の途中は止めません）
+- ターミナルは `coder ssh`（`CODER_CONFIG_DIR` は
+  `~/.config/baton/coder-cli` に baton が用意）を開きます。**`coder` CLI が
+  必要**で、無いときは 503 で分かりやすく失敗します
+- kubectl が無い環境でも Coder backend の一覧・起動・停止・削除は動きます
+  （`GET /pods` は kubectl 失敗を黙って Coder 分だけ返します）
+- 削除: `DELETE /pods/{name}` はワークスペースを削除し、`backends.json` から外します
+  （PVC の概念はありません）。`keepBackend=1` で登録は残せます
 
 ### コールドスタート（未使用の pod を自動で止める、v0.10.294）
 
