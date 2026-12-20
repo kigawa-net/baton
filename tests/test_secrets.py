@@ -210,6 +210,22 @@ class SecretRequestTest(unittest.TestCase):
         reqs = {r["name"]: r for r in baton.list_secret_requests("main")["requests"]}
         self.assertEqual(reqs["B"]["directory"], "")
 
+    def test_request_session_recorded(self):
+        # 依頼元のセッションIDを保存し、会話への表示をその会話に限れるようにする。
+        out = baton.create_secret_request(
+            {"backend": "main", "name": "A", "sessionID": "ses_x1"})
+        self.assertEqual(out["request"]["sessionID"], "ses_x1")
+        self.assertEqual(baton.list_secret_requests("main")["requests"][0]["sessionID"],
+                         "ses_x1")
+        # 不正な sessionID は保存しない
+        baton.create_secret_request({"backend": "main", "name": "B", "sessionID": "a b"})
+        reqs = {r["name"]: r for r in baton.list_secret_requests("main")["requests"]}
+        self.assertEqual(reqs["B"]["sessionID"], "")
+        # 更新で sessionID 指定が無ければ、記録済みの値を残す
+        baton.create_secret_request({"backend": "main", "name": "A", "reason": "r"})
+        reqs = {r["name"]: r for r in baton.list_secret_requests("main")["requests"]}
+        self.assertEqual(reqs["A"]["sessionID"], "ses_x1")
+
     def test_routes_wired(self):
         self.assertIn('"/secret-requests": lambda', SOURCE)
         self.assertIn("list_secret_requests(", SOURCE)
@@ -249,6 +265,8 @@ class SecretRequestTest(unittest.TestCase):
         self.assertIn("function secretRequestVisible(", SOURCE)
         self.assertIn("visibleSecretRequests(secretRequestsAll, state.current)", SOURCE)
         self.assertIn('"backend": session.get("backend")', SOURCE)
+        # 依頼元のセッションIDがあるときは、その会話にだけ出す（v0.10.475）。
+        self.assertIn("if (item.sessionID) return item.sessionID === session.id;", SOURCE)
 
 
 class SecretsRouteTest(unittest.TestCase):
@@ -296,6 +314,12 @@ check("sreq-dir-match", secretRequestVisible(
   {backend: "docs", directory: "/w/x", name: "A"}, {backend: "docs", directory: "/w/x/"}), true);
 check("sreq-dir-other", secretRequestVisible(
   {backend: "docs", directory: "/w/x", name: "A"}, {backend: "docs", directory: "/w/y"}), false);
+check("sreq-session-match", secretRequestVisible(
+  {backend: "docs", name: "A", sessionID: "ses_1"}, {backend: "docs", id: "ses_1", directory: "/w"}), true);
+check("sreq-session-other", secretRequestVisible(
+  {backend: "docs", name: "A", sessionID: "ses_1"}, {backend: "docs", id: "ses_2", directory: "/w"}), false);
+check("sreq-session-beats-dir", secretRequestVisible(
+  {backend: "docs", name: "A", sessionID: "ses_1", directory: "/w/x"}, {backend: "docs", id: "ses_1", directory: "/w/y"}), true);
 check("sreq-single-backend", secretRequestVisible(
   {backend: "main", directory: "/w/x", name: "A"}, {directory: "/w/x/"}), true);
 check("sreq-no-session", secretRequestVisible({backend: "main", name: "A"}, null), false);

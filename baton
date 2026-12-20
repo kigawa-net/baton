@@ -735,6 +735,8 @@ def delete_secret(name, backend=None):
 SECRET_REQUEST_REASON_MAX = 1000
 # 依頼したプロジェクトのディレクトリ。会話への表示をそのプロジェクトに限るために使う。
 SECRET_REQUEST_DIR_MAX = 500
+# 依頼元のセッションID。会話への表示をその会話に限るために使う（v0.10.475）。
+SECRET_REQUEST_SESSION_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
 
 
 def secret_requests_path(short):
@@ -791,6 +793,9 @@ def create_secret_request(body):
         directory = directory.rstrip("/")[:SECRET_REQUEST_DIR_MAX] or "/"
     else:
         directory = ""
+    session_id = body.get("sessionID")
+    session_id = session_id if isinstance(session_id, str) and \
+        SECRET_REQUEST_SESSION_RE.match(session_id) else ""
     if (secret_base_dir(short) / key).is_file():
         # 既にあるものは依頼にしない（GUI の編集・MCP の put_secret で更新する）。
         return {"ok": True, "alreadyExists": True, "backend": short,
@@ -802,11 +807,15 @@ def create_secret_request(body):
             item.update({"reason": reason, "requestedBy": by, "requestedAt": now})
             if directory:
                 item["directory"] = directory
+            if session_id:
+                item["sessionID"] = session_id
             _write_secret_requests(short, items)
             _push_secret_requests_pod(short)
             return {"ok": True, "updated": True, "backend": short, "request": item}
     item = {"name": key, "reason": reason, "requestedBy": by,
             "directory": directory, "requestedAt": now}
+    if session_id:
+        item["sessionID"] = session_id
     items.append(item)
     items.sort(key=lambda entry: entry["name"])
     _write_secret_requests(short, items)
@@ -885,12 +894,16 @@ def _parse_secret_requests(raw):
         reason = item.get("reason")
         by = item.get("requestedBy")
         directory = item.get("directory")
+        session_id = item.get("sessionID")
         out.append({
             "name": name,
             "reason": reason[:SECRET_REQUEST_REASON_MAX] if isinstance(reason, str) else "",
             "requestedBy": by[:200] if isinstance(by, str) else "",
             "directory": directory[:SECRET_REQUEST_DIR_MAX]
             if isinstance(directory, str) and directory.startswith("/") else "",
+            "sessionID": session_id
+            if isinstance(session_id, str)
+            and SECRET_REQUEST_SESSION_RE.match(session_id) else "",
             "requestedAt": int(item.get("requestedAt") or 0),
         })
     return out
@@ -25982,11 +25995,13 @@ function secretsStatus(text) {
 function secretPodPath(short, name) {
   return "/data/opencode/state/pods/" + short + "/secrets/" + name;
 }
-// 依頼をどの会話に出すか。別の接続先（pod）や別プロジェクトの会話には出さない。
-// 依頼にディレクトリが無い（古い依頼・GUI から作成）ときは、同じ接続先の会話にだけ出す。
+// 依頼をどの会話に出すか。依頼元のセッションIDがあるときはその会話にだけ出す
+// （v0.10.475）。無いとき（古い依頼・GUI から作成）は従来どおり、同じ接続先の
+// 同じプロジェクトの会話に出す。別接続先（pod）や別プロジェクトの会話には出さない。
 function secretRequestVisible(item, session) {
   if (!item || !session) return false;
   if (session.backend && item.backend && item.backend !== session.backend) return false;
+  if (item.sessionID) return item.sessionID === session.id;
   const dir = String(item.directory || "").replace(/\/+$/, "");
   if (!dir) return true;
   const target = String(session.directory || "").replace(/\/+$/, "");
