@@ -2451,8 +2451,53 @@ def coder_settings():
     }
 
 
+CODER_SECRET_NAME = "coder-token"   # シークレット store での名前（MCP の put_secret）
+
+
+def coder_secret_path():
+    """Coder トークンのシークレット置き場（main ホストの secrets/）。
+
+    MCP の `put_secret`（`mcp-secrets`、backend 省略＝main）や設定画面の
+    シークレットでここに入れる。baton はリクストごとにここから読み直す。
+    """
+    return Path(secret_base_dir("main")) / CODER_SECRET_NAME
+
+
+def _coder_normalize_token(text):
+    """トークン文字列を整える（平文、または {"session": "..."} の JSON）。"""
+    text = str(text or "").strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            text = str(data.get("session") or data.get("sessionToken")
+                       or data.get("token") or "")
+        except ValueError:
+            return ""
+    return text.strip()
+
+
+def coder_secret_token():
+    """シークレット store のトークン。無ければ ""。"""
+    try:
+        return _coder_normalize_token(
+            coder_secret_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+
+
 def coder_token(settings=None):
-    """Coder のセッショントークン。平文ファイル、または JSON（session/sessionToken）。"""
+    """Coder のセッショントークン。
+
+    優先順: 環境変数 `CODER_SESSION_TOKEN` → **シークレット store の
+    `coder-token`（MCP の `put_secret` で管理。ここが正本）** →
+    baton.json の `coder.token` → `coder.tokenFile`（平文ファイル・後方互換）。
+    """
+    env_token = str(os.environ.get("CODER_SESSION_TOKEN") or "").strip()
+    if env_token:
+        return env_token
+    secret_token = coder_secret_token()
+    if secret_token:
+        return secret_token
     s = settings or coder_settings()
     token = str(s.get("token") or "").strip()
     if token:
@@ -2464,15 +2509,7 @@ def coder_token(settings=None):
         return ""
     except OSError as error:
         raise RelayError(f"Coder のトークンファイルを読めません: {error}", 503)
-    text = text.strip()
-    if text.startswith("{"):
-        try:
-            data = json.loads(text)
-            text = str(data.get("session") or data.get("sessionToken")
-                       or data.get("token") or "")
-        except ValueError:
-            return ""
-    return text.strip()
+    return _coder_normalize_token(text)
 
 
 def coder_configured(settings=None):

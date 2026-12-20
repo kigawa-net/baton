@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import tempfile
 import time
@@ -521,6 +522,19 @@ class TerminalTest(unittest.TestCase):
 
 
 class ApiErrorTest(unittest.TestCase):
+    def setUp(self):
+        # トークンの経路を閉じる（このホストのシークレット・環境変数に依存しない）。
+        self.patches = [
+            mock.patch.dict(os.environ, {"CODER_SESSION_TOKEN": ""}),
+            mock.patch.object(baton, "coder_secret_token", return_value=""),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+
     def _http_error(self, code, payload=b'{"message":"nope"}'):
         return urllib.error.HTTPError("https://coder.example.com/api", code,
                                       "err", {}, io.BytesIO(payload))
@@ -571,6 +585,67 @@ class ApiErrorTest(unittest.TestCase):
             self.assertEqual(token, "abc")
         finally:
             d.cleanup()
+
+
+class CoderSecretTest(unittest.TestCase):
+    """トークンの正本はシークレット store（MCP の put_secret で入れる）。"""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.base = pathlib.Path(self.d.name) / "pods"
+        self.patches = [
+            mock.patch.object(baton, "POD_PASSWORD_BASE", self.base),
+            mock.patch.dict(os.environ, {"CODER_SESSION_TOKEN": ""}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.d.cleanup()
+
+    def _write(self, value):
+        path = baton.coder_secret_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value, encoding="utf-8")
+
+    def test_path_is_main_scope(self):
+        # MCP の put_secret（backend 省略＝main）が書く場所と一致する。
+        self.assertEqual(baton.coder_secret_path(),
+                         self.base / "main" / "secrets" / "coder-token")
+
+    def test_reads_plain_and_json(self):
+        self.assertEqual(baton.coder_secret_token(), "")
+        self._write("abc\n")
+        self.assertEqual(baton.coder_secret_token(), "abc")
+        self._write(json.dumps({"session": "xyz"}))
+        self.assertEqual(baton.coder_secret_token(), "xyz")
+
+    def test_env_wins_over_secret(self):
+        self._write("from-secret")
+        with mock.patch.dict(os.environ, {"CODER_SESSION_TOKEN": "from-env"}):
+            self.assertEqual(baton.coder_token(SETTINGS), "from-env")
+
+    def test_secret_wins_over_config_and_file(self):
+        self._write("from-secret")
+        self.assertEqual(
+            baton.coder_token(dict(SETTINGS, token="from-config",
+                                   tokenFile="/no/such")),
+            "from-secret")
+
+    def test_config_wins_over_file(self):
+        self.assertEqual(
+            baton.coder_token(dict(SETTINGS, token="from-config",
+                                   tokenFile="/no/such")),
+            "from-config")
+
+    def test_file_is_last_resort(self):
+        path = pathlib.Path(self.d.name) / "coder-token"
+        path.write_text(json.dumps({"session": "from-file"}), encoding="utf-8")
+        self.assertEqual(
+            baton.coder_token(dict(SETTINGS, token="", tokenFile=str(path))),
+            "from-file")
 
 
 class SettingsTest(unittest.TestCase):

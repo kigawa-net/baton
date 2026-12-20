@@ -1168,6 +1168,12 @@ Deployment/Service を作る代わりに Coder の REST API でワークスペ�
   同じポートを `opencode`（変更可）という slug のアプリとして公開する
   テンプレート、(3) そのアプリが認証なしで読めること
   （`sharing_level: public`。Coder のセッションが要るアプリは baton から届きません）
+- **トークンはシークレットで管理します（正本は MCP）**。`mcp-secrets` の
+  `put_secret`（`name: "coder-token"`、`backend` 省略＝main）で入れると
+  `~/.local/state/opencode/pods/main/secrets/coder-token` に保存され、baton は
+  毎回そこから読み直します（設定画面の「シークレット」からも同じ）。
+  優先順は (1) 環境変数 `CODER_SESSION_TOKEN`、(2) **このシークレット**、
+  (3) `baton.json` の `coder.token`、(4) `coder.tokenFile`（平文ファイル・後方互換）
 - 設定（`~/.config/baton/baton.json` の `coder` ブロック。環境変数でも同じ名前で
   上書き可: `CODER_URL` / `CODER_SESSION_TOKEN` / `CODER_TOKEN_FILE` /
   `CODER_USER` / `CODER_TEMPLATE` / `CODER_APP` / `CODER_PASSWORD_PARAMETER`）:
@@ -1176,7 +1182,6 @@ Deployment/Service を作る代わりに Coder の REST API でワークスペ�
 {
   "coder": {
     "url": "https://coder.kigawa.net",
-    "tokenFile": "~/.config/baton/coder-token",
     "user": "kigawa",
     "template": "kubernetes",
     "app": "opencode",
@@ -1189,13 +1194,13 @@ Deployment/Service を作る代わりに Coder の REST API でワークスペ�
 | フィールド | 内容 |
 | --- | --- |
 | `url` | Coder の URL（必須） |
-| `tokenFile` | セッショントークンのファイル。平文、または `{"session": "..."}` の JSON（既定 `~/.config/baton/coder-token`） |
-| `token` | トークンを直接書く（`tokenFile` より優先） |
 | `user` | ワークスペースの所有者（既定はトークンの持ち主 `me`） |
 | `template` | 使うテンプレート名（作成時に必須） |
 | `app` | OpenCode を公開しているアプリの slug（既定 `opencode`） |
 | `passwordParameter` | ワークスペース作成時に渡すリッチパラメータ名。OpenCode のパスワードが入る |
 | `parameters` | 作成時に渡すリッチパラメータ（`{名前: 値}`） |
+| `token` | トークンの予備。**シークレットが無いときだけ**使われます（平文なので非推奨） |
+| `tokenFile` | さらに予備の平文ファイル。`{"session": "..."}` の JSON も可（既定 `~/.config/baton/coder-token`） |
 
 - 作成: `POST /pods`（`provider: "coder"`, `template?`, `parameters?`）。
   ワークスペースは作ると同時に build が走るため `start` は効きません。
