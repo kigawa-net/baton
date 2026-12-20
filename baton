@@ -15427,6 +15427,7 @@ CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
     "auto_update", "update_interval_minutes", "repo", "default_model", "oidc",
     "git_name", "git_email", "anthropic_gateway_url", "anthropic_gateway_token",
+    "discord_client_id",
 )
 
 
@@ -15550,6 +15551,17 @@ def validate_config_update(body):
         if token is not None and not isinstance(token, str):
             raise RelayError("anthropic_gateway_token は文字列で指定してください。", 400)
         data["anthropic_gateway_token"] = (token or "").strip()
+    if "discord_client_id" in body:
+        client_id = body["discord_client_id"] or ""
+        if not isinstance(client_id, str):
+            raise RelayError("discord_client_id は文字列で指定してください。", 400)
+        client_id = client_id.strip()
+        # Discord の snowflake。空で解除（無ければ token からの導出に任せる）。
+        if client_id and not (client_id.isdigit() and 15 <= len(client_id) <= 25):
+            raise RelayError(
+                "discord_client_id は Discord のアプリ ID（15〜25桁の数字）で"
+                "指定してください（空で解除）。", 400)
+        data["discord_client_id"] = client_id
     if "oidc" in body:
         data["oidc"] = normalize_oidc_config(body.get("oidc"))
     if not data:
@@ -17250,6 +17262,7 @@ INDEX_HTML = r"""<!doctype html>
         <button type="button" class="cfgtab" data-tab="models" role="tab">モデル</button>
         <button type="button" class="cfgtab" data-tab="accounts" role="tab">アカウント</button>
         <button type="button" class="cfgtab" data-tab="mcp" role="tab">MCP</button>
+        <button type="button" class="cfgtab" data-tab="discord" role="tab">Discord</button>
         <button type="button" class="cfgtab" data-tab="usage" role="tab">利用状況</button>
       </div>
       <section class="cfgpane" data-pane="basic">
@@ -17395,6 +17408,19 @@ INDEX_HTML = r"""<!doctype html>
         <h3><span>MCPサーバー</span><button id="mcp-reload" class="secondary">再読込</button></h3>
         <input id="cfg-mcp-filter" class="cfgfilter" placeholder="絞り込み（名前）">
         <div id="cfg-mcp" class="muted">読込中…</div>
+      </section>
+      <section class="cfgpane" data-pane="discord" hidden>
+        <h3><span>Discord 連携</span></h3>
+        <div id="discord-invite" class="muted">読込中…</div>
+        <div class="schedrow">
+          <button id="discord-invite-open" class="secondary" disabled>招待リンクを開く</button>
+        </div>
+        <div class="muted">ボットをサーバーに招待してから baton-discord-bridge を起動してください。
+          招待画面で「Bot」と「applications.commands」が要求されます（スラッシュコマンド用）。</div>
+        <h4>接続中のチャンネル</h4>
+        <div id="discord-bindings" class="muted">読込中…</div>
+        <h4>アプリ ID（任意）</h4>
+        <input id="cfg-discord-client-id" inputmode="numeric" placeholder="15〜25桁の数字。空なら bot トークンから自動で導出">
       </section>
       <section class="cfgpane" data-pane="usage" hidden>
         <h3><span>利用状況</span><button id="usage-reset" class="secondary">リセット</button></h3>
@@ -23299,7 +23325,7 @@ $("update-now").onclick = () => {
   location.reload();
 };
 function configStatus(text) { $("config-status").textContent = text || ""; }
-const CONFIG_TABS = ["basic", "projects", "backends", "secrets", "models", "accounts", "mcp", "usage"];
+const CONFIG_TABS = ["basic", "projects", "backends", "secrets", "models", "accounts", "mcp", "discord", "usage"];
 const cfgLoaded = {};
 const cfgFilters = {projects: "", accounts: "", mcp: "", secrets: ""};
 function cfgFilter(key) {
@@ -23346,6 +23372,7 @@ async function loadConfigBasic() {
       ? "設定済み（上書きする場合のみ入力）" : "未設定";
     $("cfg-git-name").value = config.git_name || "";
     $("cfg-git-email").value = config.git_email || "";
+    $("cfg-discord-client-id").value = config.discord_client_id || "";
     cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
     $("cfg-auto").checked = !!config.auto_update;
     $("cfg-interval").value = config.update_interval_minutes || "";
@@ -23821,6 +23848,39 @@ function mcpConfigSummary(server) {
   if (cfg.type === "remote") return "remote: " + (cfg.url || "");
   return cfg.type || "";
 }
+// --- 設定画面: Discord（bot 招待と接続表） ---
+let discordInvite = null;
+async function loadDiscordPanel() {
+  const box = $("discord-invite");
+  const bindingsBox = $("discord-bindings");
+  try {
+    const [invite, bindings] = await Promise.all([
+      api("/integrations/discord/invite"),
+      api("/integrations/discord/bindings"),
+    ]);
+    discordInvite = invite || null;
+    box.textContent = invite && invite.appId
+      ? "bot のアプリ ID: " + invite.appId
+      : "招待リンクがありません";
+    $("discord-invite-open").disabled = !(invite && invite.url);
+    const list = (bindings && bindings.bindings) || [];
+    bindingsBox.textContent = list.length
+      ? list.length + " 件接続中（チャンネル " +
+        list.slice(0, 5).map((b) => b.channelID).join(", ") +
+        (list.length > 5 ? " ほか" : "") + "）"
+      : "接続中のチャンネルはありません";
+  } catch (error) {
+    discordInvite = null;
+    $("discord-invite-open").disabled = true;
+    box.textContent = "招待リンクを作れません: " + error.message;
+    bindingsBox.textContent = "—";
+  }
+}
+$("discord-invite-open").onclick = () => {
+  if (discordInvite && discordInvite.url) {
+    window.open(discordInvite.url, "_blank", "noopener");
+  }
+};
 async function loadMcpPanel() {
   const box = $("cfg-mcp");
   if (!cfgMcp) box.textContent = "読込中…";
@@ -24475,6 +24535,8 @@ function collectConfig(restart) {
   // 送る（シークレットは画面に返さないため、空は「変更なし」の意味）。
   body["anthropic_gateway_url"] = $("cfg-gateway-url").value.trim();
   if ($("cfg-gateway-token").value) body.anthropic_gateway_token = $("cfg-gateway-token").value;
+  // Discord のアプリ ID は空でも送る（空＝解除、token からの導出に戻す）
+  body["discord_client_id"] = $("cfg-discord-client-id").value.trim();
   // Git の識別情報は変わったときだけ送る（保存のたびに pod へ書きに行かない）。
   const gitName = $("cfg-git-name").value.trim();
   const gitEmail = $("cfg-git-email").value.trim();
@@ -26570,6 +26632,10 @@ function showConfigTab(name) {
     cfgLoaded.mcp = true;
     pending = loadMcpPanel();
   }
+  if (name === "discord") {
+    // 招待リンクと接続表は開くたびに取り直す（bridge の起動・接続は後から変わる）
+    pending = loadDiscordPanel();
+  }
   if (name === "usage" && !cfgLoaded.usage) {
     cfgLoaded.usage = true;
     renderUsage();
@@ -28447,6 +28513,36 @@ def discord_bindings_load():
     return [item for item in value if isinstance(item, dict)]
 
 
+def discord_invite_info():
+    """Discord の bot 招待 URL と app_id（トークンは渡さない）。
+
+    app_id の出所は2つ。baton.json の discord_client_id（トークンを baton に
+    置かない運用）を優先し、無ければ discord-bridge.json の token 先頭を
+    base64 で解いて取る（bot のユーザー ID が入っている。invite URL は
+    公開情報なので app_id だけ返す）。
+    """
+    config = load_config()
+    app_id = str(config.get("discord_client_id") or "").strip()
+    if not app_id:
+        try:
+            raw = json.loads(
+                (CONFIG_DIR / "discord-bridge.json").read_text(encoding="utf-8"))
+            token = str(raw.get("token") or "") if isinstance(raw, dict) else ""
+            head = token.split(".", 1)[0]
+            app_id = base64.urlsafe_b64decode(
+                head + "=" * (-len(head) % 4)).decode("ascii", "ignore").strip()
+        except (OSError, ValueError, TypeError):
+            app_id = ""
+    if not app_id.isdigit() or not 15 <= len(app_id) <= 25:
+        raise RelayError(
+            "bot の client_id が見つかりません。discord-bridge.json の token "
+            "か baton.json の discord_client_id を設定してください。", 400)
+    # applications.commands が無いとスラッシュコマンド（/baton）が使えない。
+    url = ("https://discord.com/oauth2/authorize?client_id=" + app_id
+           + "&scope=bot%20applications.commands")
+    return {"appId": app_id, "url": url}
+
+
 def discord_bindings_save(items):
     own_write("discord", DISCORD_BINDING_FILE, list(items))
 
@@ -28781,6 +28877,8 @@ GET_ROUTES = {
     "/integrations/discord/bindings": lambda self, q: self.send_payload(
         200, {"bindings": [discord_binding_view(item)
                            for item in discord_bindings_load()]}),
+    "/integrations/discord/invite": lambda self, q: self.send_payload(
+        200, discord_invite_info()),
     "/integrations/events": _get_integration_events,
     "/send-queue": lambda self, q: self.send_payload(200, list_send_queue()),
     "/sessions": lambda self, q: self.send_payload(200, self.list_sessions(q)),

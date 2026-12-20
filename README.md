@@ -832,6 +832,9 @@ Discord のチャンネルを baton のセッションに接続して、Discord 
 1. Discord Developer Portal でボットを作り、**Message Content Intent** を有効にする
    （プレーンコマンドとプロンプトの読み取りに必要）
 2. サーバーにボットを招待し、`/baton` スラッシュコマンドを使う権限を付ける
+   **Web UI の設定 →「Discord」→「招待リンクを開く」** でも開けます
+   （アプリ ID は `discord-bridge.json` の token から自動で導出。設定の
+   「アプリ ID」に直接指定すると token なしでも作れます）
 3. discord.py を venv に入れる
 
 ```bash
