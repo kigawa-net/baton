@@ -15,6 +15,11 @@
 
 usage.json の取得（ホスト側）:
     ssh kigawa@<host> "cat ~/.config/baton/usage.json" > /tmp/usage.json
+
+最終更新が古いときは:
+    警告が出る。journal で `grep -c 'tail=1'` を見て、ポーリングが動いていれば
+    「ブラウザは開いているが操作していない」、止まっていれば「UI 未使用」。
+    両方動いていても記録が止まるなら usage の記録経路の障害。
 """
 from __future__ import annotations
 
@@ -70,6 +75,14 @@ def main(argv: list[str]) -> int:
     total = collections.Counter(x["k"] for x in items)
     print(f"窓: {jst(items[0]['t']):%m/%d %H:%M} → {jst(items[-1]['t']):%m/%d %H:%M}"
           f"  ({len(items)}件, {len(total)}キー)")
+    # 記録が止まっていないか（UI 未使用／記録障害の切り分け材料）
+    age_min = (datetime.datetime.now(JST)
+               - datetime.datetime.fromtimestamp(items[-1]["t"] / 1000, JST)).total_seconds() / 60
+    if age_min >= 30:
+        print(f"⚠ 最終記録から {age_min:.0f} 分経過（操作が止まっている。"
+              "journal の tail=1 の有無で UI 未使用か記録障害かを切り分ける）")
+    else:
+        print(f"最終記録: {age_min:.0f} 分前")
 
     # --- 日別推移（直近 FOCUS_DAYS 日） ---
     days: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
