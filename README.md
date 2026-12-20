@@ -185,6 +185,9 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `DELETE` | `/mcps/{name}` | MCPサーバーの削除 |
 | `POST` | `/mcps/{name}/connect` | MCPサーバーの接続（ランタイム＋有効化） |
 | `POST` | `/mcps/{name}/disconnect` | MCPサーバーの切断（ランタイム＋無効化） |
+| `POST` | `/mcps/{name}/auth` | OAuth サインインの試行開始（認証 URL を返す。v0.10.479） |
+| `GET` | `/mcps/{name}/auth/{attemptID}` | サインイン試行の状態（`pending` / `complete` / `failed` / `expired`。v0.10.479） |
+| `POST` | `/mcps/{name}/auth/{attemptID}` | サインインの完了（`code` にリダイレクト URL。v0.10.479） |
 | `POST` | `/mcp` | リモートMCPのエンドポイント（Streamable HTTP。baton 自身のツールを tools/call で出す。v0.10.412） |
 | `GET` | `/git` | Git の識別情報の現在値（全体・ホスト・プロジェクト別） |
 | `PATCH` | `/git` | 全体の Git 識別情報を保存して全環境に反映（`name`, `email`） |
@@ -434,9 +437,11 @@ Baton は `main` ブランチの更新を定期的に取り込んで自分を更
 - 一覧は設定ファイル＋稼働状態（`connected` / `failed` / `disabled` 等）を合わせて表示。失敗時はエラー文も出す
 - 「有効にする／無効にする」で `disabled` を切り替え（ファイルに保存＋ランタイム反映）
 - 「再接続／切断」はランタイム操作（切断すると `disabled: true` として保存）
+- **「サインイン」で OAuth をブラウザ認証できる**（v0.10.479）。OpenCode の TUI が無い環境（headless・ブラウザ UI）でも、試行を開始して認証 URL を新しいタブで開き、リダイレクト先の URL を貼り付けて完了する。同じマシンのブラウザなら状態のポーリングで自動完了する。認証後は自動で再接続する
 - 新規追加・編集・削除・リネーム（編集時の名前変更）に対応。`local` は `command`（1行1引数）・`cwd`・`environment`（`KEY=VALUE`）、`remote` は `url`・`headers`（`KEY=VALUE`）を編集。`oauth` は保持のみ（OpenCode 側で設定）
 - 保存前に既存ファイルは `.bak` に退避。JSONC のコメントは除去されて JSON として保存される
 - API: `GET /mcps`、`POST /mcps`（`{name, config}`）、`PATCH /mcps/{name}`（`{config, newName}`）、`DELETE /mcps/{name}`、`POST /mcps/{name}/connect`、`POST /mcps/{name}/disconnect`（v0.10.412 で `/mcp` から `/mcps` に移した。`/mcp` は下記のリモートMCPエンドポイント）
+- API（サインイン、v0.10.479）: `POST /mcps/{name}/auth`（試行開始。認証 URL を返す）、`GET /mcps/{name}/auth/{attemptID}`（状態）、`POST /mcps/{name}/auth/{attemptID}`（`{code}` で完了。リダイレクト URL 全体を受け付ける）
 
 ### Git の識別情報（v0.10.362）
 

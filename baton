@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.478"
+VERSION = "0.10.479"
 HOME = Path.home()
 
 
@@ -8578,6 +8578,89 @@ def mcp_connect(name, connect=True):
     except RelayError:
         pass
     return {"ok": True, "name": name, "action": action}
+
+
+# MCP の OAuth サインイン。OpenCode の integration API（開始・状態確認・完了）を
+# 中継する。TUI の /mcps が無い環境（headless・ブラウザ UI）から認証するため。
+MCP_ATTEMPT_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _mcp_integration_id(name):
+    """稼働中の OpenCode から name の integrationID を得る。無ければ None。"""
+    data = oc_request("GET", "/api/mcp", timeout=20)
+    items = (data or {}).get("data") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return None
+    for item in items:
+        if isinstance(item, dict) and item.get("name") == name:
+            iid = item.get("integrationID")
+            if iid:
+                return str(iid)
+    return None
+
+
+def _mcp_integration_base(name):
+    _check_mcp_name(name)
+    iid = _mcp_integration_id(name)
+    if not iid:
+        # 未接続のサーバーは integration が無い。先に接続して作り直す。
+        mcp_connect(name, True)
+        iid = _mcp_integration_id(name)
+    if not iid:
+        raise RelayError(
+            "OpenCode の実行時に見つかりません。先に「再接続」を押してください。", 404)
+    return "/api/integration/" + urllib.parse.quote(iid, safe="")
+
+
+def _mcp_attempt_id(value):
+    attempt_id = str(value or "").strip()
+    if not MCP_ATTEMPT_RE.match(attempt_id):
+        raise RelayError("試行 ID が不正です。", 400)
+    return attempt_id
+
+
+def mcp_auth_start(name):
+    """サインイン用の OAuth 試行を開始し、認証 URL を返す。"""
+    base = _mcp_integration_base(name)
+    info = oc_request("GET", base, timeout=20)
+    methods = ((info or {}).get("data") or {}).get("methods") or []
+    oauth = next((m for m in methods
+                  if isinstance(m, dict) and m.get("type") == "oauth"
+                  and m.get("id")), None)
+    if not oauth:
+        raise RelayError("OAuth で認証できるサーバーではありません。", 400)
+    attempt = oc_request("POST", base + "/connect/oauth",
+                         {"methodID": oauth["id"]}, timeout=30)
+    payload = ((attempt or {}).get("data")) or {}
+    if not payload.get("attemptID") or not payload.get("url"):
+        raise RelayError("認証を始められませんでした。", 502)
+    return {"ok": True, "name": name, **payload}
+
+
+def mcp_auth_status(name, attempt_id):
+    """試行の状態を返す（pending / complete / failed / expired）。"""
+    base = _mcp_integration_base(name)
+    data = oc_request("GET", f"{base}/connect/oauth/{_mcp_attempt_id(attempt_id)}",
+                      timeout=20)
+    return {"ok": True, "name": name, **(((data or {}).get("data")) or {})}
+
+
+def mcp_auth_complete(name, attempt_id, code):
+    """ブラウザで得たリダイレクト URL（または code）で試行を完了し、接続する。"""
+    code = str(code or "").strip()
+    if not code:
+        raise RelayError("リダイレクト先の URL を指定してください。", 400)
+    base = _mcp_integration_base(name)
+    oc_request("POST", f"{base}/connect/oauth/{_mcp_attempt_id(attempt_id)}/complete",
+               {"code": code}, timeout=30)
+    # 認証済みの状態で繋ぎ直す（失敗しても認証は保存済み）。
+    connected = True
+    try:
+        oc_request("POST", f"/api/experimental/mcp/"
+                   f"{urllib.parse.quote(name, safe='')}/connect", timeout=15)
+    except RelayError:
+        connected = False
+    return {"ok": True, "name": name, "connected": connected}
 
 
 # ---------------------------------------------------------------------------
@@ -23431,7 +23514,7 @@ function mcpStatusLabel(server) {
   if (status === "disabled") return "無効";
   if (status === "failed") return "失敗";
   if (status === "pending") return "接続中…";
-  if (status === "needs-auth") return "認証待ち";
+  if (status === "needs-auth" || status === "needs_auth") return "認証待ち";
   return status;
 }
 function parseKeyValueLines(text) {
@@ -23528,6 +23611,7 @@ function renderMcpPanel() {
   for (const server of shown) {
     box.appendChild(mcpRow(server));
   }
+  if (mcpAuthing) box.appendChild(mcpAuthBox());
   box.appendChild(mcpForm(null));
 }
 function mcpRow(server) {
@@ -23570,6 +23654,14 @@ function mcpRow(server) {
     disconnect.textContent = "切断";
     disconnect.onclick = () => mcpConnect(server, false, disconnect);
     buttons.appendChild(disconnect);
+    if (server.type === "remote" && (server.config || {}).oauth) {
+      const signin = document.createElement("button");
+      signin.type = "button";
+      signin.className = "secondary";
+      signin.textContent = "サインイン";
+      signin.onclick = () => mcpSignIn(server, signin);
+      buttons.appendChild(signin);
+    }
   }
   const edit = document.createElement("button");
   edit.type = "button";
@@ -23766,6 +23858,127 @@ async function mcpConnect(server, connect, button) {
     configStatus("失敗: " + error.message);
     button.disabled = false;
   }
+}
+// --- MCP の OAuth サインイン ---
+// 試行を開始して認証 URL を新しいタブで開き、リダイレクト先の URL を貼り付けて
+// 完了する。ブラウザが OpenCode と同じマシンなら自動で完了するので、状態を
+// ポーリングして先に終わることもある。
+let mcpAuthing = null; // {name, attemptID, url, timer}
+function mcpAuthStop() {
+  if (mcpAuthing && mcpAuthing.timer) clearInterval(mcpAuthing.timer);
+  mcpAuthing = null;
+}
+async function mcpSignIn(server, button) {
+  button.disabled = true;
+  try {
+    const data = await api("/mcps/" + encodeURIComponent(server.name) + "/auth", { method: "POST", body: "{}" });
+    usageRecordServer("ui:mcp-signin");
+    mcpAuthStop();
+    mcpAuthing = { name: server.name, attemptID: data.attemptID, url: data.url, timer: null,
+                   redirect: ((server.config || {}).oauth || {}).redirect_uri || "" };
+    if (data.url) window.open(data.url, "_blank", "noopener");
+    configStatus(server.name + " の認証を始めました。ブラウザで認証してください。");
+    renderMcpPanel();
+    mcpAuthing.timer = setInterval(mcpAuthPoll, 2000);
+    mcpAuthPoll();
+  } catch (error) {
+    configStatus("サインインを始められません: " + error.message);
+    button.disabled = false;
+  }
+}
+async function mcpAuthPoll() {
+  const auth = mcpAuthing;
+  if (!auth) return;
+  try {
+    const data = await api("/mcps/" + encodeURIComponent(auth.name) + "/auth/" + encodeURIComponent(auth.attemptID));
+    if (data.status === "complete") {
+      mcpAuthStop();
+      configStatus(auth.name + " のサインインが完了しました");
+      await loadMcpPanel();
+    } else if (data.status === "failed" || data.status === "expired") {
+      mcpAuthStop();
+      configStatus(auth.name + " の認証が" + (data.status === "expired" ? "期限切れ" : "失敗") + "しました" +
+        (data.message ? ": " + data.message : ""));
+      renderMcpPanel();
+    } else {
+      mcpAuthStatusLine("認証中…（ブラウザで認証を終えてください）");
+    }
+  } catch (error) {
+    mcpAuthStatusLine("状態を取得できません: " + error.message);
+  }
+}
+function mcpAuthStatusLine(text) {
+  const line = document.getElementById("mcp-auth-status");
+  if (line) line.textContent = text;
+}
+async function mcpAuthFinish(codeInput) {
+  const code = codeInput.value.trim();
+  if (!code) { configStatus("リダイレクト先の URL を貼り付けてください"); codeInput.focus(); return; }
+  const auth = mcpAuthing;
+  if (!auth) return;
+  codeInput.disabled = true;
+  try {
+    const data = await api("/mcps/" + encodeURIComponent(auth.name) + "/auth/" + encodeURIComponent(auth.attemptID),
+      { method: "POST", body: JSON.stringify({ code }) });
+    mcpAuthStop();
+    configStatus(auth.name + " のサインインが完了しました" + (data.connected ? "" : "（接続は手動で再接続してください）"));
+    usageRecordServer("ui:mcp-signin");
+    await loadMcpPanel();
+  } catch (error) {
+    configStatus("完了できませんでした: " + error.message);
+    codeInput.disabled = false;
+  }
+}
+function mcpAuthBox() {
+  const auth = mcpAuthing;
+  const wrap = document.createElement("div");
+  wrap.className = "cfgsec";
+  const head = document.createElement("div");
+  head.className = "muted";
+  head.textContent = "サインイン: " + auth.name;
+  wrap.appendChild(head);
+  const status = document.createElement("div");
+  status.className = "muted";
+  status.id = "mcp-auth-status";
+  status.textContent = "認証中…（ブラウザで認証を終えてください）";
+  wrap.appendChild(status);
+  if (auth.url) {
+    const link = document.createElement("a");
+    link.href = auth.url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = "認証ページを開く";
+    wrap.appendChild(link);
+  }
+  const hint = document.createElement("div");
+  hint.className = "muted";
+  hint.textContent = "認証後に繋がらない場合は、リダイレクト先" +
+    (auth.redirect ? "（" + auth.redirect.split("?")[0] + "?...）" : "") +
+    "の URL を貼り付けてください";
+  wrap.appendChild(hint);
+  const codeInput = document.createElement("input");
+  codeInput.placeholder = (auth.redirect ? auth.redirect.split("?")[0] : "http://127.0.0.1:") + "?code=...";
+  wrap.appendChild(codeInput);
+  const row = document.createElement("div");
+  row.className = "keyrow";
+  const finish = document.createElement("button");
+  finish.type = "button";
+  finish.className = "secondary";
+  finish.textContent = "完了";
+  finish.onclick = () => mcpAuthFinish(codeInput);
+  row.appendChild(finish);
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "secondary";
+  cancel.textContent = "中止";
+  cancel.onclick = () => {
+    mcpAuthStop();
+    configStatus("サインインを中止しました");
+    renderMcpPanel();
+  };
+  row.appendChild(cancel);
+  wrap.appendChild(row);
+  return wrap;
 }
 function mcpDelete(server, button) {
   if (!confirm("MCPサーバー「" + server.name + "」を削除しますか？\n設定ファイルから削除されます（元に戻せません）。")) return;
@@ -29764,6 +29977,9 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             self.send_payload(200, self.provider_policy_route(parts[1]))
             return True
+        if len(parts) == 4 and parts[0] == "mcps" and parts[2] == "auth":
+            self.send_payload(200, mcp_auth_status(parts[1], parts[3]))
+            return True
         return False
 
     def post_param_route(self, path, body):
@@ -29816,6 +30032,13 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if len(parts) == 3 and parts[0] == "mcps" and parts[2] in ("connect", "disconnect"):
             self.send_payload(200, mcp_connect(parts[1], parts[2] == "connect"))
+            return True
+        if len(parts) == 3 and parts[0] == "mcps" and parts[2] == "auth":
+            self.send_payload(200, mcp_auth_start(parts[1]))
+            return True
+        if len(parts) == 4 and parts[0] == "mcps" and parts[2] == "auth":
+            self.send_payload(200, mcp_auth_complete(
+                parts[1], parts[3], (body or {}).get("code")))
             return True
         return False
 
