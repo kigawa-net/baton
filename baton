@@ -7105,6 +7105,8 @@ def make_dirs(root, rel):
     return {"path": norm}
 SESSION_MAX_PAGES = 10
 SESSION_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial（一覧は次のポーリングで取り直す）
+SESSION_LIVE_WORK_BUDGET = 3.0  # 秒。一覧内の「実行中か」検査の合計予算（停滞時は1件目で打ち切る）
+SESSIONS_SLOW_FETCH_SECONDS = 4.0  # 秒。一覧取得がこれ以上かかったら上流停滞とみなす（active を待たない）
 MESSAGE_MAX_PAGES = 30
 MESSAGE_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial 保存（次回の開きで全件再取得）
 TAIL_TIMEOUT = 12.0  # 秒。tail ポーリングの上流待ち（表示は失敗時に古いままで再試行）
@@ -8160,7 +8162,8 @@ def session_has_live_work(session_id):
     """未完了のツール実行があるか（質問への回答待ちは除く）。一覧用の軽量検査。"""
     try:
         params = urllib.parse.urlencode({"limit": "5", "order": "desc"})
-        data = oc_request("GET", f"/api/session/{session_id}/message?" + params, timeout=15)
+        # 軽量検査なので待ちは短い（5件だけ取る。15 秒待つと一覧全体が詰まる）。
+        data = oc_request("GET", f"/api/session/{session_id}/message?" + params, timeout=5)
     except RelayError:
         return False
     for message in (data or {}).get("data") or []:
@@ -30235,8 +30238,14 @@ class Handler(BaseHTTPRequestHandler):
         if archived in ("true", "false"):
             params["archived"] = archived
 
+        fetch_started = time.time()
         sessions = fetch_all_sessions(params)
-        active = active_session_ids()
+        # 一覧の取得が遅い＝上流が停滞の兆候。active の取得（最長10秒）は待たず
+        # 直近の値を使う（/sessions が 94 秒になった実測の一部を防ぐ）。
+        if time.time() - fetch_started >= SESSIONS_SLOW_FETCH_SECONDS:
+            active = active_session_ids_nowait()
+        else:
+            active = active_session_ids()
         now_ms = int(time.time() * 1000)
         with SCHED_LOCK:
             scheduled = load_schedules()
@@ -30250,6 +30259,9 @@ class Handler(BaseHTTPRequestHandler):
         out = []
         procs = None
         owners = None
+        # 「実行中か」の検査はセッションごとに上流への往復（最長5秒）。直列だと
+        # 件数×待ちで 94 秒になった（実測）。合計予算で打ち切る。
+        live_work_deadline = time.time() + SESSION_LIVE_WORK_BUDGET
         for session in sessions:
             running = session_is_running(session, active, now_ms)
             # OpenCode が完了を記録済みなら裏付け検査をしない
@@ -30261,6 +30273,7 @@ class Handler(BaseHTTPRequestHandler):
                               and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000)
                 # 最近更新の停止中セッションだけ軽量検査する（sleep待機等の取りこぼし対策）。
                 if recent_msg and not session.get("offline") \
+                        and time.time() < live_work_deadline \
                         and session_has_live_work(session.get("id")):
                     running = True
                 if not running and recent_msg:
