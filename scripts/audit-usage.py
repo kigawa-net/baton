@@ -17,9 +17,12 @@ usage.json の取得（ホスト側）:
     ssh kigawa@<host> "cat ~/.config/baton/usage.json" > /tmp/usage.json
 
 最終更新が古いときは:
-    警告が出る。journal で `grep -c 'tail=1'` を見て、ポーリングが動いていれば
-    「ブラウザは開いているが操作していない」、止まっていれば「UI 未使用」。
-    両方動いていても記録が止まるなら usage の記録経路の障害。
+    警告が出る。journal で次の2つを見る（切り分け）:
+      1. `grep -c 'tail=1'`      … ポーリング（閲覧）。動いていればブラウザは開いている。
+      2. `grep -c 'POST /usage'` … 操作の記録。0なら「操作していない」
+                                   （実行中の待機でも起きる）。動いているのに
+                                   usage.json が止まっていれば記録経路の障害。
+      両方0なら「UI 未使用」。
 """
 from __future__ import annotations
 
@@ -79,8 +82,8 @@ def main(argv: list[str]) -> int:
     age_min = (datetime.datetime.now(JST)
                - datetime.datetime.fromtimestamp(items[-1]["t"] / 1000, JST)).total_seconds() / 60
     if age_min >= 30:
-        print(f"⚠ 最終記録から {age_min:.0f} 分経過（操作が止まっている。"
-              "journal の tail=1 の有無で UI 未使用か記録障害かを切り分ける）")
+        print(f"⚠ 最終記録から {age_min:.0f} 分経過（journal の tail=1 と "
+              "POST /usage の有無で、UI 未使用・実行中の待機・記録障害を切り分ける）")
     else:
         print(f"最終記録: {age_min:.0f} 分前")
 

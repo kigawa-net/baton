@@ -327,8 +327,9 @@ python3 scripts/audit-usage.py /tmp/usage.json --save /tmp/usage-snap.json
 python3 scripts/audit-usage.py /tmp/usage.json --compare /tmp/usage-snap.json
 ```
 
-最終記録が30分以上古いときは警告を出します（v0.10.465）。journal の `tail=1` の有無で、
-「ブラウザは開いているが操作していない」と「UI 未使用」と「記録経路の障害」を切り分けます。
+最終記録が30分以上古いときは警告を出します（v0.10.465）。journal で `tail=1`（閲覧のポーリング）と
+`POST /usage`（操作の記録）の有無を見て、「UI 未使用」「実行中の待機（ポーリングはあるが操作0）」
+「記録経路の障害（POSTはあるのにファイルが止まる）」を切り分けます（v0.10.467）。
 | 2 | 版がずれている（自動更新待ち、または更新後の再起動待ち） |
 
 15分ごとの確認は systemd のタイマーで行います。`install.sh` がユニットを置くので、次で有効にします。
