@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.474"
+VERSION = "0.10.475"
 HOME = Path.home()
 
 
@@ -1634,6 +1634,10 @@ def export_state(directory):
 
 PODS_NAMESPACE = os.environ.get("BATON_POD_NAMESPACE") or "kigawa-net-opencode"
 POD_NAME_PREFIX = "opencode-backend-"
+# main pod（opencode-backend Deployment）は 2026-12-20 に廃止（k8s 側の
+# Deployment/Service 削除、履歴はホストの opencode.db へ移行済み）。
+# 「main」backend 名との名前対応はロールバック互換のため残す（実在の
+# Deployment が無いため pod 管理系の呼び出しには当たらない）。
 POD_MAIN_NAME = "opencode-backend"
 POD_REF_DEFAULT = os.environ.get("BATON_POD_REF") or "baton"
 KUBECTL_BIN = os.environ.get("BATON_KUBECTL") or "kubectl"
@@ -1795,17 +1799,16 @@ def kubectl_scale(deploy, replicas):
 
 
 def pod_base_image():
-    """project pod が追従する image。設定 > 従来の base pod > 複製元既定 pod。
+    """project pod が追従する image。設定 > 複製元既定 pod。
 
-    main pod（opencode-backend Deployment）を段階的に廃止するため、追従先を
+    main pod（opencode-backend Deployment）は 2026-12-20 に廃止済み（k8s 側の
+    Deployment/Service 削除、履歴はホストの opencode.db へ移行）。追従先を
     順に解決する:
     1. baton.json の {"pod": {"image": "..."}}（環境変数 BATON_POD_IMAGE で上書き）。
        明示指定。CI のタグ更新を待らず特定 image で揃えたいときに使う。
-    2. 従来の base（opencode-backend、CI が deployment.yaml のタグを更新）の
-       live image。main pod の Deployment が無ければ自動で 3 へ落ちる。
-    3. 複製元既定 pod（POD_REF_DEFAULT、git 管理で CI がタグ更新）の live image。
-       main pod 廃止後の正規の追従先。
-    どこにも無ければ None（image の追従をしない。既存 image のまま起動する）。
+    2. 複製元既定 pod（POD_REF_DEFAULT、git 管理で CI がタグ更新）の live image。
+       通常はこちら（main pod 廃止後の正規の追従先）。
+    見つからなければ None（image の追従をしない。既存 image のまま起動する）。
     """
     env = (os.environ.get("BATON_POD_IMAGE") or "").strip()
     if env:
@@ -1819,17 +1822,12 @@ def pod_base_image():
         image = str(section.get("image") or "").strip()
         if image:
             return image
-    names = list(dict.fromkeys(
-        [POD_MAIN_NAME, pod_full_of(POD_REF_DEFAULT)]))
-    for full in names:
-        deploy = kubectl_get("deploy", full)
-        spec = (((deploy or {}).get("spec") or {}).get("template")
-                or {}).get("spec") or {}
-        containers = spec.get("containers") or []
-        if containers and isinstance(containers[0], dict):
-            image = containers[0].get("image")
-            if image:
-                return image
+    deploy = kubectl_get("deploy", pod_full_of(POD_REF_DEFAULT))
+    spec = (((deploy or {}).get("spec") or {}).get("template")
+            or {}).get("spec") or {}
+    containers = spec.get("containers") or []
+    if containers and isinstance(containers[0], dict):
+        return containers[0].get("image") or None
     return None
 
 
