@@ -9,9 +9,12 @@ class NotifyJumpTest(unittest.TestCase):
     def test_notification_click_jumps_to_latest(self):
         self.assertIn("function jumpToLatestLog()", SOURCE)
         idx = SOURCE.index("function sendBackgroundNotification(title, body)")
-        block = SOURCE[idx:idx + 900]
+        # denied の記録（v0.10.479）と ui:notified の記録が入ったので範囲を広げる。
+        block = SOURCE[idx:idx + 1400]
         # 初回の許可は通知のタイミングで取る（デフォルトONのため）。
         self.assertIn('if (Notification.permission === "default") {', block)
+        # 通知が拒否されていることだけ切り分けて記録する（0回の原因の切り分け）。
+        self.assertIn('usageRecord(localStorage, "ui:notify-denied");', block)
         self.assertIn("jumpToLatestLog();", block)
         self.assertIn("window.focus();", block)
 
