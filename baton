@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.472"
+VERSION = "0.10.473"
 HOME = Path.home()
 
 
@@ -17171,7 +17171,7 @@ INDEX_HTML = r"""<!doctype html>
             <!-- アーカイブがメニュー操作の65%（利用統計）なので先頭へ（v0.10.470）。 -->
             <button id="archive" class="secondary" disabled>アーカイブ</button>
             <button id="rename" class="secondary" disabled>名前変更</button>
-            <button id="rewind" class="secondary" disabled title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
+            <button id="rewind" class="secondary" disabled title="この会話を途中の発言の手前まで巻き戻す">巻き戻し</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
@@ -17590,7 +17590,7 @@ INDEX_HTML = r"""<!doctype html>
 </dialog>
 <dialog id="rewind-dialog">
   <h3>巻き戻し</h3>
-  <div class="muted">ここまでの発言を残して、その先を消します。戻るファイル一覧を確認してから確定します。</div>
+  <div class="muted">選んだ発言と、その先を消します（手前の発言は残る）。戻るファイル一覧を確認してから確定します。</div>
   <div id="rewind-list"></div>
   <div id="rewind-confirm" style="display:none">
     <div id="rewind-files" class="muted"></div>
@@ -20139,7 +20139,7 @@ async function openRewind() {
       radio.value = m.id;
       const label = document.createElement("span");
       label.className = "t";
-      label.textContent = "ここまで戻す: " + (m.text || "").slice(0, 80);
+      label.textContent = "この発言の手前まで戻す: " + (m.text || "").slice(0, 80);
       label.title = m.text || "";
       row.appendChild(radio);
       row.appendChild(label);
