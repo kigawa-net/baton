@@ -104,12 +104,38 @@ class DiskCacheTest(OfflineBase):
         updated = [dict(MESSAGES[0], content=[{"type": "text", "text": "追記"}])] + MESSAGES[1:]
         baton.message_cache_disk_put("ses_a", updated)   # 60秒以内なので即書きはしない
         self.assertEqual(baton._MSG_DISK["pending"].keys(), {"ses_a"})
+        # 間引き中でも保留分を返す（表示が最大60秒古いままにならない）。
         got = baton.message_cache_disk_get("ses_a")
-        self.assertEqual(got["messages"][0]["content"][0]["text"], "最新の返事")
+        self.assertEqual(got["messages"][0]["content"][0]["text"], "追記")
         baton.message_cache_disk_flush()                # それでも後から書く
         got = baton.message_cache_disk_get("ses_a")
         self.assertEqual(got["messages"][0]["content"][0]["text"], "追記")
         self.assertEqual(baton._MSG_DISK["pending"], {})
+
+    def test_get_merges_pending_with_older_db_rows(self):
+        # 保留分（新しい）と DB にだけある古い分を合わせて返す。
+        older = [{"id": "m0", "type": "user", "time": {"created": 500},
+                  "text": "古い", "payload": {"text": "古い", "files": []}}]
+        baton.message_cache_disk_put("ses_a", older + MESSAGES)
+        updated = [dict(MESSAGES[0], id="m3", time={"created": 3000},
+                        content=[{"type": "text", "text": "新しい返事"}])] + MESSAGES
+        baton.message_cache_disk_put("ses_a", updated)   # 間引き → 保留
+        got = baton.message_cache_disk_get("ses_a")
+        ids = [m["id"] for m in got["messages"]]
+        self.assertEqual(ids, ["m3", "m2", "m1", "m0"])   # 新しい順、重複なし
+        self.assertEqual(got["messages"][0]["content"][0]["text"], "新しい返事")
+        self.assertGreater(got["at"], 0)
+
+    def test_pending_is_trimmed_like_db(self):
+        # 保留分は未保存の生メッセージ。保存時と同じ文字数上限を掛ける。
+        long_text = "x" * 20000
+        baton.message_cache_disk_put("ses_a", MESSAGES)
+        fat = [dict(MESSAGES[0], content=[{"type": "text", "text": long_text}])] + MESSAGES[1:]
+        baton.message_cache_disk_put("ses_a", fat)       # 間引き → 保留
+        got = baton.message_cache_disk_get("ses_a")
+        text = got["messages"][0]["content"][0]["text"]
+        self.assertLessEqual(len(text), baton.MESSAGE_DISK_TEXT + 10)
+        self.assertIn("省略", text)
 
     def test_flush_keeps_content_unchanged_out(self):
         baton.message_cache_disk_put("ses_a", MESSAGES)
@@ -386,6 +412,63 @@ class ListMessagesOfflineTest(OfflineBase):
                                side_effect=baton.RelayError("接続できません", 503)):
             out = baton.session_peek("ses_a")
         self.assertEqual(out["text"], "最新の返事")
+
+    def test_offline_does_not_touch_active_or_inbox(self):
+        # 保存分を表示している間は上流へ行わない（会話取得の失敗のあとに
+        # active/inbox が直列でタイムアウトを待つと tail が 32 秒になる）。
+        calls = []
+
+        def rec_active():
+            calls.append("active")
+            return set()
+
+        def rec_inbox(*args, **kwargs):
+            calls.append("inbox")
+            raise baton.RelayError("down", 503)
+
+        with mock.patch.object(baton, "active_session_ids", side_effect=rec_active), \
+                mock.patch.object(baton, "session_inbox", side_effect=rec_inbox), \
+                mock.patch.object(baton, "oc_request",
+                                  side_effect=baton.RelayError("接続できません", 503)):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_a"], "limit": ["50"], "tail": ["1"]})
+        self.assertTrue(out["offline"])
+        self.assertEqual(calls, [])  # 上流へは行かない
+        self.assertIsNone(out["inbox"])
+
+    def test_slow_tail_does_not_wait_for_active_or_inbox(self):
+        # 会話の取得が遅い（上流停滞の兆候）ときは、active（最長10秒）・
+        # inbox（最長15秒）を待たず直近の値で代替する（10-30 秒の tail 対策）。
+        calls = []
+
+        def rec_active():
+            calls.append("active")
+            return set()
+
+        def rec_inbox(*args, **kwargs):
+            calls.append("inbox")
+            return {"inbox": []}
+
+        with mock.patch.object(baton, "TAIL_SLOW_FETCH_SECONDS", 0.0), \
+                mock.patch.object(baton, "active_session_ids", side_effect=rec_active), \
+                mock.patch.object(baton, "session_inbox", side_effect=rec_inbox), \
+                mock.patch.object(baton, "oc_request", return_value={"data": []}):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_a"], "limit": ["50"], "tail": ["1"]})
+        self.assertEqual(calls, [])  # active/inbox は待たない
+        self.assertFalse(out["running"])
+        self.assertIsNone(out["inbox"])
+
+    def test_fast_tail_still_checks_active(self):
+        # 速い取得（健全なとき）は従来どおり active を正とする。
+        with mock.patch.object(baton, "active_session_ids",
+                               return_value=frozenset({"ses_a"})), \
+                mock.patch.object(baton, "session_inbox",
+                                  return_value={"inbox": []}), \
+                mock.patch.object(baton, "oc_request", return_value={"data": []}):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_a"], "limit": ["50"], "tail": ["1"]})
+        self.assertTrue(out["running"])
 
     def test_peek_short_budget_when_cached(self):
         # 保存済みプレビューがあるときは短い予算で切り上げ、保存分を返す

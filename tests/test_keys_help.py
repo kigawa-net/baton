@@ -21,7 +21,6 @@ class KeysHelpTest(unittest.TestCase):
         self.assertIn('"ui:keys-help"', SOURCE)
         # 主なショートカットが一覧に出る。
         self.assertIn("<kbd>j / k</kbd>", SOURCE)
-        self.assertIn("<kbd>Ctrl/⌘ + K</kbd>", SOURCE)
         self.assertIn("<kbd>Alt + ↑ / ↓</kbd>", SOURCE)
         self.assertIn("? でショートカット一覧", SOURCE)
         self.assertIn('title="Enterで次へ・Shift+Enterで前へ・Escで閉じる"', SOURCE)

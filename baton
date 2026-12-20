@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.435"
+VERSION = "0.10.463"
 HOME = Path.home()
 
 
@@ -1486,6 +1486,10 @@ _OWN_FILES = {
     "history": "history.json",
     "usage": "usage.json",
     "routing": "routing.json",
+    "uistate": "ui-state.json",
+    "discord": "discord-bindings.json",
+    "policy": "provider-policies.json",
+    "token_usage": "token-usage.json",
 }
 _LEADER = {"db": False, "since": 0.0}
 
@@ -1555,6 +1559,50 @@ def _own_write_locked(name, path, value):
                 raise
             print(f"baton: {path.name} を書けません: {error}", file=sys.stderr)
     return value
+
+
+# ---- ブラウザの UI 状態（localStorage の baton-* キー）の置き場所 ----
+# 端末をまたいで揃え、ブラウザのデータ消去に負けないよう baton が正とする。
+# own_* で置くので DB モードでは pod 間でも共有される。
+UI_STATE_FILE = STATE_DIR / "ui-state.json"
+UI_STATE_PREFIX = "baton-"
+UI_STATE_DENY = ("baton-token",)          # 認証情報は保存しない
+UI_STATE_VALUE_MAX = 64 * 1024            # バイト。1キーの上限
+UI_STATE_TOTAL_MAX = 2 * 1024 * 1024      # バイト。全体の上限
+UI_STATE_KEYS_MAX = 500                   # キー数の上限
+
+
+def _ui_state_size(state):
+    return sum(len(str(key).encode("utf-8")) + len(str(value).encode("utf-8"))
+               for key, value in state.items())
+
+
+def ui_state_read():
+    """保存してある UI 状態（key -> 文字列）。"""
+    data = own_read("uistate", UI_STATE_FILE, dict)
+    return data if isinstance(data, dict) else {}
+
+
+def ui_state_apply(changes, removals=None):
+    """まとめて書き込む。対象外・大きすぎる値は捨てる（上限超過は古い順に落とす）。"""
+    state = dict(ui_state_read())
+    for key, value in (changes or {}).items():
+        if not isinstance(key, str) or not key.startswith(UI_STATE_PREFIX):
+            continue
+        if key in UI_STATE_DENY or not isinstance(value, str):
+            continue
+        if len(value.encode("utf-8")) > UI_STATE_VALUE_MAX:
+            continue
+        state[key] = value
+    for key in removals or []:
+        if isinstance(key, str):
+            state.pop(key, None)
+    while state and (len(state) > UI_STATE_KEYS_MAX
+                     or _ui_state_size(state) > UI_STATE_TOTAL_MAX):
+        # 保存時刻は無いので挿入順（古い方から）を落とす。
+        state.pop(next(iter(state)), None)
+    own_write("uistate", UI_STATE_FILE, state)
+    return {"ok": True, "keys": len(state)}
 
 
 def _db_become_leader():
@@ -2367,6 +2415,15 @@ COLDSTART = {
     "waking": {},     # backend -> 起動を始めた epoch 秒
     "wakeWindow": {}, # backend -> 最後に起動指示を出した epoch 秒（上がるまで表示/作成を即 waking にする）
 }
+# 起動中/休止の状態の永続化先。再起動（デプロイ・自動更新）でメモリが消えても
+# waking・観測した replicas・最終利用時刻を引き継ぎ、起動中の fast-fail と
+# アイドル判定を途切れさせない。読むのはサーバー起動時（main）だけで、書き込みも
+# それを合図にする（テストは実ファイルを触らない）。
+COLDSTART_STATE_FILE = STATE_DIR / "coldstart.json"
+COLDSTART_STATE_MAX_AGE = 24 * 3600  # 秒。これより古い状態は引き継がない
+COLDSTART_WAKE_MAX_AGE = 600         # 秒。引き継ぐ waking の上限（起動は2〜4分）
+COLDSTART_STATE_INTERVAL = 2         # 秒。保存の間引き（利用の記録は毎リクエスト）
+_COLDSTART_STORE = {"on": False, "at": 0.0, "dirty": False, "lock": threading.Lock()}
 _COLDSTART_CONF = {"at": 0.0, "value": None}
 _WAKE_LOCAL = threading.local()
 
@@ -2440,6 +2497,7 @@ def coldstart_note(name, replicas):
         return
     with COLDSTART["lock"]:
         COLDSTART["replicas"][str(name)] = replicas
+    coldstart_state_save()
 
 
 def coldstart_mark(name):
@@ -2449,6 +2507,82 @@ def coldstart_mark(name):
     with COLDSTART["lock"]:
         COLDSTART["last"][str(name)] = time.time()
         COLDSTART["wakeWindow"].pop(str(name), None)
+    coldstart_state_save()
+
+
+def coldstart_state_load():
+    """サーバー起動時に呼ぶ。ファイルに残した起動状態をメモリに引き継ぐ。
+
+    まず書き込みを有効にする（ファイルが無くても以後は保存する）。戻り値は
+    引き継いだ状態が1つでもあったか。
+    """
+    with _COLDSTART_STORE["lock"]:
+        _COLDSTART_STORE.update(on=True, at=0.0, dirty=False)
+    try:
+        raw = json.loads(COLDSTART_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    saved = raw.get("savedAt")
+    now = time.time()
+    if not isinstance(saved, (int, float)) or now - saved > COLDSTART_STATE_MAX_AGE:
+        return False
+    carried = False
+    with COLDSTART["lock"]:
+        for key in ("replicas", "last", "waking", "wakeWindow"):
+            value = raw.get(key)
+            if not isinstance(value, dict):
+                continue
+            limit = {"waking": COLDSTART_WAKE_MAX_AGE,
+                     "wakeWindow": COLDSTART_WAKE_WINDOW}.get(key)
+            for name, item in value.items():
+                if not isinstance(name, str) or not isinstance(item, (int, float)):
+                    continue
+                if limit is not None and now - item > limit:
+                    continue  # 起動の窓が終わっている（waking は2〜4分で上がる）
+                if name in COLDSTART[key]:
+                    continue  # メモリにあるほうが新しい
+                COLDSTART[key][name] = item
+                carried = True
+    return carried
+
+
+def coldstart_state_save(force=False):
+    """起動状態をファイルに書き出す。2秒に1回まで間引く（force で即時）。
+
+    書き込みは coldstart_state_load()（サーバー起動）のあとだけ有効。
+    呼び出し側は COLDSTART["lock"] を持っていないこと。
+    """
+    with _COLDSTART_STORE["lock"]:
+        if not _COLDSTART_STORE["on"]:
+            return False
+        now = time.time()
+        if not force and now - _COLDSTART_STORE["at"] < COLDSTART_STATE_INTERVAL:
+            _COLDSTART_STORE["dirty"] = True  # 定期タイマーの flush が出す
+            return False
+        _COLDSTART_STORE.update(at=now, dirty=False)
+    with COLDSTART["lock"]:
+        payload = {"savedAt": now}
+        for key in ("replicas", "last", "waking", "wakeWindow"):
+            payload[key] = dict(COLDSTART[key])
+    try:
+        COLDSTART_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = COLDSTART_STATE_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, COLDSTART_STATE_FILE)
+    except OSError as error:
+        print(f"baton: 起動状態を保存できません: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+def coldstart_state_flush():
+    """間引きで保留した保存を出す（定期タイマーから呼ぶ）。"""
+    with _COLDSTART_STORE["lock"]:
+        dirty = _COLDSTART_STORE["on"] and _COLDSTART_STORE["dirty"]
+    if dirty:
+        coldstart_state_save(force=True)
 
 
 def coldstart_asleep(name):
@@ -2629,6 +2763,7 @@ def coldstart_wake(name, wait=None):
         with COLDSTART["lock"]:
             COLDSTART["waking"][str(name)] = time.time()
             COLDSTART["wakeWindow"][str(name)] = time.time()
+        coldstart_state_save(force=True)  # 起動の開始は即残す（再起動後も fast-fail）
         if _coldstart_scale_up(name) is None:
             return False
         if not _wait_for(lambda: coldstart_pod_up(name, timeout=2),
@@ -2639,6 +2774,7 @@ def coldstart_wake(name, wait=None):
     finally:
         with COLDSTART["lock"]:
             COLDSTART["waking"].pop(str(name), None)
+        coldstart_state_save(force=True)
         lock.release()
 
 
@@ -2673,6 +2809,7 @@ def coldstart_wake_async(name):
                 with COLDSTART["lock"]:
                     COLDSTART["waking"][key] = time.time()
                     COLDSTART["wakeWindow"][key] = time.time()
+                coldstart_state_save(force=True)  # 起動の開始は即残す
                 if _coldstart_scale_up(name) is None:
                     return
                 # 上がるまで窓（COLDSTART_WAKE_WINDOW）いっぱいまで待つ。
@@ -2692,6 +2829,7 @@ def coldstart_wake_async(name):
             with COLDSTART["lock"]:
                 COLDSTART["waking"].pop(key, None)
                 _WAKE_ASYNC.discard(key)
+            coldstart_state_save(force=True)
 
     try:
         threading.Thread(target=run, name="coldstart-wake-" + key, daemon=True).start()
@@ -2731,7 +2869,8 @@ def clone_source_for(directory):
     path = os.path.normpath(str(directory or ""))
     if not path.startswith(POD_DEV_ROOT + "/") or path != str(directory).rstrip("/"):
         return None
-    if not os.path.isdir(os.path.join(path, ".git")):
+    # worktree では .git はファイル。リポジトリ本体と同じく対象にする。
+    if not os.path.exists(os.path.join(path, ".git")):
         return None
     for remote in ("github", "origin"):
         try:
@@ -2759,11 +2898,20 @@ def ensure_pod_directory(name, directory):
     if source is None:
         return False
     remote, url = source
+    branch = ""
+    try:
+        proc = subprocess.run(["git", "-C", str(directory), "symbolic-ref", "--short", "HEAD"],
+                              capture_output=True, timeout=10)
+        branch = (proc.stdout or b"").decode("utf-8", "replace").strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # worktree は、そのブランチがリモートにあればそれで clone する（無ければ既定ブランチ）。
     script = ('if [ -d "$2" ]; then exit 0; fi; mkdir -p "$(dirname "$2")" && '
-              'git clone -q -o "$3" -- "$1" "$2"')
+              '{ [ -n "$4" ] && git clone -q -o "$3" -b "$4" -- "$1" "$2" 2>/dev/null; } || '
+              '{ rm -rf "$2"; git clone -q -o "$3" -- "$1" "$2"; }')
     try:
         kubectl_run(["exec", "deploy/" + pod_full_of(name), "--", "sh", "-c", script,
-                     "sh", url, str(directory), remote], timeout=300)
+                     "sh", url, str(directory), remote, branch], timeout=300)
     except RelayError as error:
         print(f"baton: {name} に {directory} を clone できません: {error}", file=sys.stderr)
         return False
@@ -3083,6 +3231,9 @@ def coldstart_loop():
     time.sleep(20)
     while True:
         try:
+            # 間引きで保留した起動状態・実行中集合の保存を出す（再起動で消えないように）。
+            coldstart_state_flush()
+            active_state_flush()
             # 間引きで保留した会話を確定させる（眠る直前のやり取りを残す）。
             # これは pod ローカルの処理なので全 pod で行う。休止の判定はリーダーだけ。
             message_cache_disk_flush()
@@ -4170,8 +4321,13 @@ def _seed_pod_spec(short, image):
                      "labels": {"app": full + "-seed"}},
         "spec": {
             "restartPolicy": "Never",
+            # fsGroupChangePolicy が無いと kubelet がマウントのたびに
+            # ボリューム全体を再帰 chown し、巨大な workspace で
+            # pod worker の2分デッドラインを超えて固まる
+            # (2026-12-18 実測)。ルート所有者が合えば全走査を省く。
             "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
-                                "fsGroup": 1000},
+                                "fsGroup": 1000,
+                                "fsGroupChangePolicy": "OnRootMismatch"},
             "imagePullSecrets": [{"name": "harbor-registry"}],
             "containers": [{
                 "name": "seed",
@@ -4260,7 +4416,8 @@ def _pod_template_spec(short, node_port=None):
                     "metadata": {"labels": {"app": full}},
                     "spec": {
                         "securityContext": {"runAsUser": 1000, "runAsGroup": 1000,
-                                            "fsGroup": 1000},
+                                            "fsGroup": 1000,
+                                            "fsGroupChangePolicy": "OnRootMismatch"},
                         "imagePullSecrets": [{"name": "harbor-registry"}],
                         "serviceAccountName": POD_SERVICE_ACCOUNT,
                         "containers": [{
@@ -4530,9 +4687,10 @@ def _merge_session_lists(cfg, method, path, body, timeout):
                 # 停止中でなく一時的に応答しない backend（負荷で固まったサーバーなど）
                 # も、最後に取得した一覧を見せる。エラーで一覧ごと壊れるより
                 # 少し古い一覧の方がいい（上流停滞時に /sessions が 127〜158 秒後に
-                # 500 になった実測がある。2026-12-17）。
+                # 500 になった実測がある。2026-12-17）。古いことは stale 印で伝える。
                 for item in session_cache_sessions(name, sub):
                     cached = dict(item)
+                    cached["stale"] = True
                     cached["backend"] = name
                     session_backend_note(cached.get("id"), name)
                     merged.append(cached)
@@ -4565,18 +4723,110 @@ def _merge_session_lists(cfg, method, path, body, timeout):
     return out
 
 
+_ACTIVE_LAST = {}  # backend -> (取得時刻, /active の data)。一時的な失敗の穴埋め用
+ACTIVE_CARRY_SECONDS = 600
+# 再起動（デプロイ・自動更新）で消えても直前の実行中集合を引き継げるようファイルに
+# 残す。全 backend が応答しないとき、これが無いと再起動直後に実行中が一斉に
+# 「終了」に見える。読むのはサーバー起動時（main）だけで、書き込みもそれを合図に
+# する（テストは実ファイルを触らない）。
+ACTIVE_STATE_FILE = STATE_DIR / "active-last.json"
+ACTIVE_STATE_INTERVAL = 5  # 秒。保存の間引き（取得のたびに走る）
+_ACTIVE_STORE = {"on": False, "at": 0.0, "dirty": False, "lock": threading.Lock()}
+
+
+def active_state_load():
+    """サーバー起動時に呼ぶ。直前の実行中集合をファイルから引き継ぐ。
+
+    まず書き込みを有効にする（ファイルが無くても以後は保存する）。戻り値は
+    引き継いだ backend が1つでもあったか。
+    """
+    with _ACTIVE_STORE["lock"]:
+        _ACTIVE_STORE.update(on=True, at=0.0, dirty=False)
+    try:
+        raw = json.loads(ACTIVE_STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    entries = raw.get("entries") if isinstance(raw, dict) else None
+    if not isinstance(entries, dict):
+        return False
+    now = time.time()
+    carried = False
+    for name, item in entries.items():
+        if (not isinstance(name, str) or not isinstance(item, list) or len(item) != 2
+                or not isinstance(item[0], (int, float)) or not isinstance(item[1], dict)):
+            continue
+        if now - item[0] > ACTIVE_CARRY_SECONDS:
+            continue  # 穴埋めの期限（10分）が過ぎている
+        if name in _ACTIVE_LAST:
+            continue  # メモリにあるほうが新しい
+        _ACTIVE_LAST[name] = (item[0], item[1])
+        carried = True
+    return carried
+
+
+def active_state_save(force=False):
+    """直前の実行中集合をファイルに書き出す（5秒に1回まで間引く）。
+
+    書き込みは active_state_load()（サーバー起動）のあとだけ有効。
+    """
+    with _ACTIVE_STORE["lock"]:
+        if not _ACTIVE_STORE["on"]:
+            return False
+        now = time.time()
+        if not force and now - _ACTIVE_STORE["at"] < ACTIVE_STATE_INTERVAL:
+            _ACTIVE_STORE["dirty"] = True  # 定期タイマーの flush が出す
+            return False
+        _ACTIVE_STORE.update(at=now, dirty=False)
+    entries = {}
+    for name, item in list(_ACTIVE_LAST.items()):
+        if (isinstance(item, tuple) and len(item) == 2
+                and isinstance(item[0], (int, float)) and now - item[0] <= ACTIVE_CARRY_SECONDS
+                and isinstance(item[1], dict)):
+            entries[name] = [item[0], item[1]]
+    payload = {"savedAt": now, "entries": entries}
+    try:
+        ACTIVE_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = ACTIVE_STATE_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, ACTIVE_STATE_FILE)
+    except OSError as error:
+        print(f"baton: 実行中の状態を保存できません: {error}", file=sys.stderr)
+        return False
+    return True
+
+
+def active_state_flush():
+    """間引きで保留した保存を出す（定期タイマーから呼ぶ）。"""
+    with _ACTIVE_STORE["lock"]:
+        dirty = _ACTIVE_STORE["on"] and _ACTIVE_STORE["dirty"]
+    if dirty:
+        active_state_save(force=True)
+
+
 def _merge_active(cfg, timeout):
     merged, ok, last_error = {}, 0, None
     results = _fanout_get(cfg, [(n, "/api/session/active") for n in cfg["order"]], timeout)
+    now = time.time()
+    updated = False
     for name in cfg["order"]:
         data, error = results[name]
         if error is not None:
             last_error = error
+            # 動いている pod が負荷で一時的に応答しないだけなら、直前の実行中集合を
+            # 引き継ぐ。空として扱うと、実行中のセッションが一斉に「終了」に見える。
+            # 停止中（replicas=0）の pod は本当に空なので引き継がない。
+            prev = _ACTIVE_LAST.get(name)
+            if prev and now - prev[0] <= ACTIVE_CARRY_SECONDS and not coldstart_asleep(name):
+                merged.update(prev[1])
             continue
         ok += 1
+        _ACTIVE_LAST[name] = (now, dict((data or {}).get("data") or {}))
+        updated = True
         merged.update((data or {}).get("data") or {})
         for sid in ((data or {}).get("data") or {}):
             session_backend_note(sid, name)
+    if updated:
+        active_state_save()
     if not ok and last_error:
         raise last_error
     return {"data": merged}
@@ -4991,6 +5241,23 @@ def opencode_stats():
         return STATS_CACHE["data"]
 
 
+def opencode_stats_view():
+    """表示用（stale-while-revalidate の結果を分かるようにする）。
+
+    戻り値は {"stats", "stale", "at"}。stale は古い値を先に返したときで、
+    クライアントはそれを受けて裏の取り直しが済むのを待って描き直す。
+    """
+    data = opencode_stats()
+    with STATS_COND:
+        current = STATS_CACHE["data"]
+        at = STATS_CACHE["at"]
+    if current is not None and current is not data:
+        # 呼んでいる間に取り直しが完了した。新しい方を返す。
+        data, at = current, at
+    stale = data is None or time.time() - at > STATS_TTL
+    return {"stats": data, "stale": stale, "at": int(at)}
+
+
 def opencode_usage_limits():
     """OpenCode の利用上限（実験API）。取れなければ None。"""
     try:
@@ -5328,6 +5595,66 @@ def cached_usage_limits():
     return limits
 
 
+_LIMITS_REFRESHING = False
+_LIMITS_COND = threading.Condition()
+
+
+def _limits_refresh():
+    """取り直してキャッシュを更新する（失敗しても古い値は消さない）。"""
+    global _LIMITS_REFRESHING
+    try:
+        limits = opencode_usage_limits()
+    except Exception:  # noqa: BLE001 - バッジはおまけ。取れなくても会話は動く
+        limits = None
+    if limits is not None:
+        with LIMIT_LOCK:
+            _limit_cache["at"] = time.time()
+            _limit_cache["limits"] = limits
+        note_usage_limits(limits)
+    with _LIMITS_COND:
+        _LIMITS_REFRESHING = False
+        _LIMITS_COND.notify_all()
+
+
+def usage_limits_view():
+    """表示用（stale-while-revalidate）。戻り値は {"limits", "stale", "at"}。
+
+    60秒以内の値はそのまま返す。古ければ先に返して裏で取り直す
+    （/usage/limits は集計中だと20秒近く塞がるため、待たせない）。
+    初回だけ取得を待つ。
+    """
+    global _LIMITS_REFRESHING
+    now = time.time()
+    with LIMIT_LOCK:
+        cached = _limit_cache["limits"]
+        at = _limit_cache["at"]
+    if cached is not None and now - at <= LIMIT_STATE_TTL:
+        return {"limits": cached, "stale": False, "at": int(at)}
+    wait = False
+    with _LIMITS_COND:
+        if not _LIMITS_REFRESHING:
+            _LIMITS_REFRESHING = True
+            if cached is None:
+                # 初回だけ待ちに行く（空のバッジを先に見せないため）。
+                wait = True
+            else:
+                # 古い値を先に返し、裏で取り直す。
+                threading.Thread(target=_limits_refresh, daemon=True).start()
+    if wait:
+        _limits_refresh()
+        with LIMIT_LOCK:
+            limits = _limit_cache["limits"]
+            at = int(_limit_cache["at"])
+        # 初回に取れなければ「古い」扱いにして、クライアントに再取得させる
+        # （stale で返さないと失敗したまま描かれ、次を取りに行かない）。
+        return {"limits": limits, "stale": limits is None, "at": at}
+    with LIMIT_LOCK:
+        cached = _limit_cache["limits"]
+        at = _limit_cache["at"]
+    return {"limits": cached, "stale": cached is None or now - at > LIMIT_STATE_TTL,
+            "at": int(at)}
+
+
 def preferred_provider():
     """期限の近いサブスクを返す。(provider_id, deadline_ms) か None。
 
@@ -5458,7 +5785,10 @@ def switch_if_preferred(session_id):
 
     上限・ブロック・自動復帰のあとに呼ぶ（それらが発動したらそちらを優先する）。
     ルーティングの失敗で送信を止めないため、例外は握って None を返す。
+    プロバイダーを固定しているセッションは対象外（寄せ先が別プロバイダのため）。
     """
+    if provider_policy(session_id).get("mode") != "auto":
+        return None
     try:
         preferred = routing_preferred()
         if preferred:
@@ -5937,7 +6267,7 @@ def resend_after_limit(session_id, entry, message):
         # 利用者が既にモデルを変えている。触らない。
         drop_async_watch(session_id)
         return False
-    alt = fallback_model(exclude=current_key)
+    alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         drop_async_watch(session_id)
         return False
@@ -6036,8 +6366,11 @@ def resend_after_deprecated(session_id, entry, message):
     err = message.get("error") if isinstance(message.get("error"), dict) else {}
     alt = resolve_successor_model(deprecated_successor_id(err.get("message")),
                                   current["providerID"], exclude_key=current_key)
+    if alt and not policy_allows(provider_policy(session_id),
+                                 alt.get("providerID"), alt.get("id")):
+        alt = None  # 方針に反する代替は使わない
     if not alt:
-        alt = fallback_model(exclude=current_key)
+        alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         drop_async_watch(session_id)
         return False
@@ -6516,6 +6849,16 @@ def session_inbox_cached(session_id):
     return data
 
 
+def session_inbox_nowait(session_id):
+    """直近の送信待ちを、上流へ聞かずに返す（上流が遅いときの tail 用）。
+
+    見たことが無ければ None（件数なし。件数はおまけなので次のポーリングで直る）。"""
+    entry = _INBOX_CACHE.get(session_id)
+    if entry and entry["fn"] is oc_request:
+        return entry["data"]
+    return None
+
+
 def delete_inbox_item(session_id, item_id):
     """送信待ちを1件取り消す。"""
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
@@ -6835,6 +7178,7 @@ SESSION_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial�
 MESSAGE_MAX_PAGES = 30
 MESSAGE_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial 保存（次回の開きで全件再取得）
 TAIL_TIMEOUT = 12.0  # 秒。tail ポーリングの上流待ち（表示は失敗時に古いままで再試行）
+TAIL_SLOW_FETCH_SECONDS = 4.0  # 秒。これ以上かかった会話取得は「遅い」とみなす（active/inbox を待たない）
 MESSAGE_ALL_MAX = 3000
 # OpenCode の 1 ページあたりの上限。これを超えると 400 になる
 # （opencode 2.3.0 で limit=200 は 200、201 以上は
@@ -6847,14 +7191,33 @@ MESSAGE_PAGE_FLOOR = 100
 _MESSAGE_PAGE_LIMIT = {"value": MESSAGE_PAGE_MAX}
 
 
+_SESSIONS_CACHE = {"at": 0.0, "key": None, "value": None}
+# 一覧のポーリングは 15 秒おき。この 2 回に 1 回は上流を見ないため 20 秒。
+# 表示の鮮度は、操作（作成・アーカイブ・削除・送信など）のたびに
+# invalidate_sessions_cache() して、古い一覧を返さない。
+SESSIONS_CACHE_TTL = 20.0  # 秒
+
+
+def invalidate_sessions_cache():
+    """一覧のキャッシュを捨てる（セッションの変更を伴う操作のあとに呼ぶ）。"""
+    _SESSIONS_CACHE.update(at=0.0, key=None, value=None)
+
+
 def fetch_all_sessions(params):
     """セッション一覧をカーソルで全件取る（頁数と合計時間に上限あり）。
+
+    直近の取得を短時間だけ共有する（15秒ポーリングの 2 回に 1 回は
+    上流へ行かない。変更操作で必ず捨てる）。
 
     50件で切ると古い履歴が見えないため、カーソルを辿って全件取る。
     1頁ごとの待ちも予算に数える（最初の頁を予算の外に置くと、上流の滞留で
     最初の頁だけで 20 秒以上積み上がった。毎時 :01 の実測）。超えたら partial
     で返す。一覧は次のポーリングで取り直すので印は不要。
     """
+    key = json.dumps(params, sort_keys=True, ensure_ascii=False, default=str)
+    now = time.time()
+    if _SESSIONS_CACHE["key"] == key and now - _SESSIONS_CACHE["at"] < SESSIONS_CACHE_TTL:
+        return _SESSIONS_CACHE["value"]
     paging_started = time.time()
     data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
     sessions = list((data or {}).get("data") or [])
@@ -6868,6 +7231,7 @@ def fetch_all_sessions(params):
         data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
         sessions.extend((data or {}).get("data") or [])
         cursor = (data.get("cursor") or {}).get("next")
+    _SESSIONS_CACHE.update(at=time.time(), key=key, value=sessions)
     return sessions
 
 
@@ -6964,35 +7328,134 @@ class full_fetch_gate:
     def __exit__(self, *exc):
         self._lock.release()
         return False
-_MESSAGES_TAIL_INFLIGHT = {}
-_MESSAGES_TAIL_LOCK = threading.Lock()
 
 
-class messages_tail_gate:
-    """同じ会話の tail 取り直しを 1 つにまとめる。
+# --- 上流の定期取得と配布（tail の共有キャッシュ） ---
+# ブラウザのポーリングは baton の配布分を読むだけで、上流へは baton だけが
+# 定期的に取り直す（複数タブ・端末でも上流への取得は1本）。取り直しの間隔は
+# 見る人のペースに合わせ（3〜15秒）、90 秒見られなくなったら止める。
+# 有効になるのはサーバー起動（main）のときだけで、テストは実行しない。
+# 鮮度は実行中のポーリング（1.5秒×応答待ちで実効約3.8秒）より長くとる。
+# 1.5秒ではポーリングのほぼ毎回が鮮度外になり、上流（2.3秒・p90 19秒の実測）
+# を毎回見るため応答と上流負荷が膨らんでいた。3.0秒なら2回に1回は配布でき、
+# 表示の鮮度は実効3.8秒と同じで維持される（2026-12-20 実績: tail=1 の遅い行 4545件/7h）。
+MESSAGE_FEED_MIN = 3.0        # 秒。配る結果の鮮度（これ以内なら上流を見ない）
+MESSAGE_FEED_MAX = 15.0       # 秒。取り直し間隔の上限（ポーリングが間隔のとき）
+MESSAGE_FEED_WATCH = 90.0     # 秒。最後に見られてから配布を続ける
+MESSAGE_FEED_TICK = 1.0       # 秒。定期取得の巡回間隔
+MESSAGE_FEED_TAIL = 15        # 件数。定期取得する tail のページの大きさ
+MESSAGE_FEED_MAX_SESSIONS = 200
+_MESSAGE_FEED = {"on": False, "lock": threading.Lock(),
+                 "request": {}, "fetch": {}, "tail": {}}
 
-    上流が遅いとき、1.5 秒おきのポーリングが取り直しの完了を待たずに
-    重なって待ち行列になる（5 秒 × 同時 4 件の実測）。2 件目以降は
-    保存済みの内容ですぐ返すので、リクエストが詰まらない。
-    """
 
-    def __init__(self, session_id):
-        self.session_id = session_id
-        self.leader = False
+def message_feed_start():
+    """サーバー起動時に呼ぶ。定期取得と配布を有効にする。"""
+    _MESSAGE_FEED["on"] = True
 
-    def __enter__(self):
-        with _MESSAGES_TAIL_LOCK:
-            if _MESSAGES_TAIL_INFLIGHT.get(self.session_id):
-                return False
-            _MESSAGES_TAIL_INFLIGHT[self.session_id] = True
-        self.leader = True
-        return True
 
-    def __exit__(self, *exc):
-        if self.leader:
-            with _MESSAGES_TAIL_LOCK:
-                _MESSAGES_TAIL_INFLIGHT.pop(self.session_id, None)
+def message_feed_request(session_id, limit=0):
+    """この会話が見られていると覚える（取り直しの間隔を見る人のペースにする）。"""
+    if not session_id or not _MESSAGE_FEED["on"]:
+        return
+    now = time.time()
+    with _MESSAGE_FEED["lock"]:
+        state = _MESSAGE_FEED
+        state["request"][str(session_id)] = now
+        while len(state["request"]) > MESSAGE_FEED_MAX_SESSIONS:
+            oldest = min(state["request"], key=lambda key: state["request"][key])
+            for table in ("request", "fetch", "tail"):
+                state[table].pop(oldest, None)
+
+
+def message_feed_store(session_id, messages, limit=0):
+    """取り直した結果を配る用に置く（大きいページを優先して残す）。"""
+    if not session_id or not _MESSAGE_FEED["on"]:
+        return
+    now = time.time()
+    with _MESSAGE_FEED["lock"]:
+        key = str(session_id)
+        _MESSAGE_FEED["fetch"][key] = now
+        entry = _MESSAGE_FEED["tail"].get(key)
+        if entry is None or int(limit or 0) >= entry[1]:
+            _MESSAGE_FEED["tail"][key] = (now, int(limit or 0), list(messages))
+
+
+def message_feed_take(session_id, limit=0):
+    """鮮度内なら配る結果を返す（無ければ None）。"""
+    if not session_id or not _MESSAGE_FEED["on"]:
+        return None
+    now = time.time()
+    with _MESSAGE_FEED["lock"]:
+        entry = _MESSAGE_FEED["tail"].get(str(session_id))
+    if entry is None or now - entry[0] >= MESSAGE_FEED_MIN:
+        return None
+    if entry[1] < int(limit or 0):
+        return None  # 残っているページが要求より小さい
+    return list(entry[2])
+
+
+def message_feed_due(session_id, now=None):
+    """定期取り直しの期日に達したか（見る人のペースで1.5〜15秒、90秒で打ち切り）。"""
+    if not session_id or not _MESSAGE_FEED["on"]:
         return False
+    now = time.time() if now is None else now
+    with _MESSAGE_FEED["lock"]:
+        requested = _MESSAGE_FEED["request"].get(str(session_id))
+        fetched = _MESSAGE_FEED["fetch"].get(str(session_id), 0.0)
+    if requested is None or now - requested > MESSAGE_FEED_WATCH:
+        return False
+    gap = min(max(now - requested, MESSAGE_FEED_MIN), MESSAGE_FEED_MAX)
+    return now - fetched >= gap
+
+
+def message_feed_refresh(session_id):
+    """1 セッション分を取り直して配る（失敗は外に出さず、次の巡回で再試行）。"""
+    backend = SESSION_BACKEND.get(str(session_id)) or ""
+    if backend and (coldstart_asleep(backend) or coldstart_waking(backend)):
+        # 停止中・起動中は起こさない（定期取得は利用者の操作ではない）。
+        return
+    params = urllib.parse.urlencode(
+        {"limit": str(MESSAGE_FEED_TAIL), "order": "desc"})
+    with messages_tail_gate(session_id) as leader:
+        if not leader:
+            return  # 取り直し中（ポーリング側が取り直している）
+        if not message_feed_due(session_id):
+            return
+        try:
+            data = oc_request(
+                "GET", f"/api/session/{session_id}/message?" + params,
+                timeout=TAIL_TIMEOUT)
+        except RelayError:
+            return  # 上流が止まっている（次に見られるとき再試行）
+        messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
+        message_cache_disk_put(session_id, messages)
+        message_feed_store(session_id, messages, MESSAGE_FEED_TAIL)
+
+
+def message_feed_tick():
+    now = time.time()
+    with _MESSAGE_FEED["lock"]:
+        watched = [sid for sid in list(_MESSAGE_FEED["request"])
+                   if now - _MESSAGE_FEED["request"][sid] <= MESSAGE_FEED_WATCH]
+        for sid in list(_MESSAGE_FEED["request"]):
+            if now - _MESSAGE_FEED["request"][sid] > MESSAGE_FEED_WATCH:
+                for table in ("request", "fetch", "tail"):
+                    _MESSAGE_FEED[table].pop(sid, None)
+    for sid in watched:
+        try:
+            message_feed_refresh(sid)
+        except Exception as error:  # noqa: BLE001 - 定期取得の失敗で止めない
+            print(f"baton message feed: {sid}: {error}", file=sys.stderr)
+
+
+def message_feed_loop():
+    while True:
+        time.sleep(MESSAGE_FEED_TICK)
+        try:
+            message_feed_tick()
+        except Exception as error:  # noqa: BLE001 - 巡回の失敗で止めない
+            print(f"baton message feed: {error}", file=sys.stderr)
 
 
 def messages_sig(messages, running, inbox_count):
@@ -7211,7 +7674,8 @@ def message_cache_disk_put(session_id, messages, force=False):
                 return
             if now - (seen.get("at") or 0) < MESSAGE_DISK_INTERVAL:
                 pending = _MSG_DISK["pending"]
-                pending[session_id] = {"messages": messages, "sig": signature}
+                pending[session_id] = {"messages": messages, "sig": signature,
+                                       "at": now}
                 while len(pending) > MESSAGE_DISK_PENDING_MAX:
                     pending.pop(next(iter(pending)))
                 return
@@ -7258,11 +7722,37 @@ def _cache_db_prune(conn, now):
 
 
 def message_cache_disk_get(session_id):
-    """DB に残した会話（無ければ None）。"""
+    """DB に残した会話（無ければ None）。
+
+    60 秒の間引きで DB に書いていない保留分（pending）が新しければ、それを
+    先頭に足して返す。間引き中のやり取りが停止中の表示に反映されないのを防ぐ
+    （ baton は内容を知っているのに、表示だけが最大60秒古い状態にならないため）。
+    """
     db = mariadb()
-    if db is not None:
-        return db.messages_get(session_id)
-    return _sqlite_message_cache_get(session_id)
+    entry = db.messages_get(session_id) if db is not None else _sqlite_message_cache_get(session_id)
+    with _CACHE_LOCK:
+        pending = _MSG_DISK["pending"].get(session_id)
+        pending_messages = list(pending.get("messages") or []) if pending else []
+        pending_at = (pending.get("at") or 0) if pending else 0
+    if not pending_messages:
+        return entry
+    if entry is None:
+        return {"messages": [_trim_message_text(m) for m in pending_messages[:MESSAGE_DISK_MAX]],
+                "at": pending_at}
+    # 保留分は新しい順のまま。先頭に足し、DB 側にだけある古い分は後ろへ回す。
+    seen = set()
+    merged = []
+    for message in pending_messages + list(entry.get("messages") or []):
+        mid = message.get("id") if isinstance(message, dict) else None
+        if mid and mid in seen:
+            continue
+        if mid:
+            seen.add(mid)
+        merged.append(message)
+    # 保留分は DB に保存する前（未トリム）の生メッセージ。保存と同じ上限を掛ける。
+    merged = [_trim_message_text(m) for m in merged[:MESSAGE_DISK_MAX]]
+    return {"messages": merged,
+            "at": max(pending_at, entry.get("at") or 0)}
 
 
 def _sqlite_message_cache_get(session_id):
@@ -7611,6 +8101,14 @@ def active_session_ids():
     ids = frozenset(str(key) for key in active)
     _ACTIVE_CACHE.update(at=now, fn=fn, ids=ids)
     return ids
+
+
+def active_session_ids_nowait():
+    """直近の実行中集合を、上流へ聞かずに返す（上流が遅いときの tail 用）。
+
+    会話の取得が遅い（停滞の兆候）ときは、active の取得（最長10秒）を待たず
+    直近の値で十分とする。次のポーリングで直る。"""
+    return _ACTIVE_CACHE["ids"]
 
 
 def message_time(message):
@@ -9142,7 +9640,102 @@ def switch_session_model(session_id, provider_id, model_id):
             "model": {"providerID": provider_id, "id": model_id}}
 
 
-def fallback_model(exclude=None, exclude_provider=None):
+# ------------------------------------------- セッションごとのプロバイダー方針
+# Discord・Web UI からセッション単位でプロバイダー／モデルを固定する。正本は
+# baton（共有ストアの provider-policies.json）。固定されているあいだは、利用
+# 上限やブロックに当たっても自動で別プロバイダーへ逃げない（設計の §7）。
+PROVIDER_POLICY_MODES = ("auto", "provider-fixed", "model-fixed")
+PROVIDER_POLICY_FILE = STATE_DIR / "provider-policies.json"
+
+
+def provider_policies_load():
+    value = own_read("policy", PROVIDER_POLICY_FILE, dict)
+    return value if isinstance(value, dict) else {}
+
+
+def provider_policies_save(policies):
+    own_write("policy", PROVIDER_POLICY_FILE, dict(policies))
+
+
+def provider_policy(session_id):
+    """セッションの方針。無ければ {"mode": "auto"}（従来どおりの自動選択）。
+
+    読めなくても送信は止めない（方針の取得失敗で全送信が止まる方が害が大きい）。
+    """
+    if not isinstance(session_id, str) or not session_id:
+        return {"mode": "auto"}
+    try:
+        entry = provider_policies_load().get(session_id)
+    except Exception as error:  # noqa: BLE001 - 読めなければ従来どおり自動選択
+        print(f"baton provider policy: {error}", file=sys.stderr)
+        return {"mode": "auto"}
+    if not isinstance(entry, dict) or entry.get("mode") not in PROVIDER_POLICY_MODES:
+        return {"mode": "auto"}
+    return dict(entry)
+
+
+def validate_provider_policy(body):
+    """PATCH の中身を検証して正規化する（auto は方針の解除を表す）。"""
+    body = body if isinstance(body, dict) else {}
+    mode = str(body.get("mode") or "auto").strip()
+    if mode not in PROVIDER_POLICY_MODES:
+        raise RelayError(
+            f"mode は {' / '.join(PROVIDER_POLICY_MODES)} のどれかです。", 400)
+    policy = {"mode": mode}
+    if mode == "auto":
+        return policy
+    # providerId（設計書の名前）と providerID（baton のモデル API の名前）の両方を受け入れる
+    provider_id = str(body.get("providerId") or body.get("providerID") or "").strip()
+    if not provider_id:
+        raise RelayError("providerId を指定してください。", 400)
+    policy["providerId"] = provider_id
+    if mode == "model-fixed":
+        model_id = str(body.get("modelId") or body.get("modelID") or "").strip()
+        if not model_id:
+            raise RelayError("model-fixed では modelId を指定してください。", 400)
+        policy["modelId"] = model_id
+    return policy
+
+
+def provider_policy_save(session_id, policy):
+    """方針を保存する（auto を渡すと解除）。戻り値は保存後の状態。"""
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    policies = provider_policies_load()
+    if policy.get("mode") == "auto":
+        policies.pop(session_id, None)
+    else:
+        entry = dict(policy)
+        entry["updatedAt"] = (datetime.datetime.now().astimezone()
+                              .isoformat(timespec="seconds"))
+        policies[session_id] = entry
+    provider_policies_save(policies)
+    return provider_policy(session_id)
+
+
+def policy_allows(policy, provider_id, model_id=None):
+    """方針に照らして、そのモデルへ替えてよいか。"""
+    mode = (policy or {}).get("mode") or "auto"
+    if mode == "auto":
+        return True
+    if str(provider_id or "") != str((policy or {}).get("providerId") or ""):
+        return False
+    if mode == "model-fixed":
+        return bool(model_id) and str(model_id) == str(policy.get("modelId") or "")
+    return True
+
+
+def policy_label(policy):
+    """UI・Discord 向けの短い説明。"""
+    mode = (policy or {}).get("mode") or "auto"
+    if mode == "provider-fixed":
+        return f"プロバイダー固定: {policy.get('providerId')}"
+    if mode == "model-fixed":
+        return f"モデル固定: {policy.get('providerId')}/{policy.get('modelId')}"
+    return "自動（プロバイダー・モデルは自動選択）"
+
+
+def fallback_model(exclude=None, exclude_provider=None, session_id=None):
     """優先順・コスパ順に、制限中でない代替モデルを1つ返す。無ければ None。
 
     routing.preferred の候補を先に並べ、残りは list_models の価格順
@@ -9151,7 +9744,10 @@ def fallback_model(exclude=None, exclude_provider=None):
     プロバイダのブロックで逃がすときは exclude_provider にそのプロバイダを
     渡す（同じモデレーションに再び当たらないよう、別プロバイダから選ぶ）。
     回避期間中のモデル（ブロック直後等）も候補から外す。
+    session_id を渡すと、そのセッションのプロバイダー方針に反する候補は
+    外す（provider-fixed のあいだは同プロバイダ内、model-fixed は無変更）。
     """
+    policy = provider_policy(session_id) if session_id else {"mode": "auto"}
     try:
         models = list_models().get("models") or []
     except RelayError:
@@ -9166,6 +9762,8 @@ def fallback_model(exclude=None, exclude_provider=None):
             continue
         if exclude_provider and m["providerID"] == exclude_provider:
             continue
+        if not policy_allows(policy, m["providerID"], m["id"]):
+            continue  # 方針で固定されている（ここでは逃げない）
         if is_model_limited(m["providerID"], m["id"]):
             continue
         if is_avoided(m["providerID"], m["id"]):
@@ -9258,6 +9856,8 @@ def maybe_return_model(session_id):
             save_routing_state()
         return None
     provider_id, _, model_id = entry["from"].partition("/")
+    if not policy_allows(provider_policy(session_id), provider_id, model_id):
+        return None  # 方針で固定されている（ここでは戻さない）
     if is_model_limited(provider_id, model_id or None):
         return None  # 記録の期限が古い。状態を見直して次回戻す
     if not model_selectable(entry["from"]):
@@ -9326,7 +9926,8 @@ def switch_if_blocked(session_id):
         return None
     note_avoid(current["providerID"], current["id"])
     alt = fallback_model(exclude=current_key,
-                         exclude_provider=current["providerID"])
+                         exclude_provider=current["providerID"],
+                         session_id=session_id)
     if not alt:
         return None
     try:
@@ -9479,7 +10080,7 @@ def switch_if_limited(session_id):
     current_key = f"{current['providerID']}/{current['id']}"
     if not is_model_limited(current["providerID"], current["id"]):
         return None
-    alt = fallback_model(exclude=current_key)
+    alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         return None
     try:
@@ -9515,8 +10116,11 @@ def switch_if_deprecated(session_id):
     if not is_model_deprecated(current["providerID"], current["id"]):
         return None
     alt = deprecated_record_successor(current_key)
+    if alt and not policy_allows(provider_policy(session_id),
+                                 alt.get("providerID"), alt.get("id")):
+        alt = None  # 方針に反する代替（別プロバイダ）は使わない
     if not alt:
-        alt = fallback_model(exclude=current_key)
+        alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         return None
     try:
@@ -9560,13 +10164,69 @@ def attachment_content(session_id, message_id, index):
     return raw, target.get("mime") or "application/octet-stream", target.get("name") or f"file{idx}"
 
 
-def question_entries(part, superseded=False):
+def _answer_value_text(value):
+    """回答らしい値を文字列にする。文字列・辞書・配列・JSON 文字列を受け付ける。"""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ""
+        if text[:1] in "[{":
+            # ツールによっては JSON のまま返す。中の回答の文字列だけを拾う。
+            # 読めても回答が無ければ空を返し、次の発言（控え）に任せる。
+            try:
+                return _answer_value_text(json.loads(text))
+            except ValueError:
+                return text
+        return text
+    if isinstance(value, dict):
+        for key in ("answer", "answers", "label", "labels", "text", "value",
+                    "response", "result", "questions", "output", "message", "content"):
+            got = _answer_value_text(value.get(key))
+            if got:
+                return got
+        return ""
+    if isinstance(value, list):
+        parts = [_answer_value_text(item) for item in value]
+        return ", ".join(part for part in parts if part)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def question_answer(state, fallback=""):
+    """質問への回答文。ツール出力を優先し、無ければ直後のユーザー発言を使う。
+
+    回答は OpenCode に steer で流れるので、会話上は直後のユーザー発言として
+    現れる。ツール出力の形は版で揃わないので、拾えたらそちらを信頼する。
+    取れなければ空（UI は「回答済み」と出す）。
+    """
+    text = ""
+    if isinstance(state, dict):
+        for source in (state.get("output"), (state.get("metadata") or {}).get("output")
+                       if isinstance(state.get("metadata"), dict) else None):
+            text = _answer_value_text(source)
+            if text:
+                break
+    if not text:
+        text = str(fallback or "").strip()
+    text = " ".join(text.split())
+    if not text:
+        return ""
+    if len(text) > QUESTION_ANSWER_LIMIT:
+        text = text[:QUESTION_ANSWER_LIMIT - 1] + "…"
+    return text
+
+
+def question_entries(part, superseded=False, next_user=""):
     """OpenCode の question ツール呼び出しを表示用に整形する。戻り値はリスト。
 
     superseded が真のとき（この質問より後にユーザーの発言があるとき）は、
     回答・割込・別件送信のどれで会話が進んだ場合も「回答済み」扱いにする。
     OpenCode 側の part は running のまま残ることがあるため、
     放置された質問が一覧の先頭に居座るのを防ぐ。
+
+    next_user はこの質問より後の最初のユーザー発言。回答の控えとして添える
+    （過去の質問を見返せるようにするため）。
     """
     if not isinstance(part, dict):
         return []
@@ -9589,6 +10249,8 @@ def question_entries(part, superseded=False):
     if not isinstance(questions, list):
         return []
     pending = (state.get("status") or "") == "running" and not part.get("executed") and not superseded
+    # 回答済みの質問も見返せるように、回答の控えを添える（未回答なら空）。
+    answer = "" if pending else question_answer(state, next_user)
     out = []
     for index, raw in enumerate(questions):
         if not isinstance(raw, dict):
@@ -9608,6 +10270,7 @@ def question_entries(part, superseded=False):
             "multiple": bool(first.get("multiple")),
             "options": options,
             "pending": pending,
+            "answer": answer,
         })
     return out
 
@@ -10451,6 +11114,170 @@ def usage_stats():
         "byDay": sorted(by_day.items(), key=lambda kv: kv[0], reverse=True)[:14],
         "recent": log[-10:][::-1],
     }
+
+
+# ------------------------------------------------- Gateway のトークン利用量（v0.10.460）
+# anthropic-gateway の /usage（リクエストごとの入出力トークン）を定期的に
+# 取り込んで永続集計する。gateway側はリング500件のメモリだけなので、
+# baton 側で日別・モデル別に積む。requestID で重複を取り除く（同じエントリが
+# 連続ポーリングに二度現れるため）。lastAt より古い requestID 無しの行は数えない。
+TOKEN_USAGE_FILE = CONFIG_DIR / "token-usage.json"
+TOKEN_USAGE_LOCK = threading.Lock()
+TOKEN_USAGE_SEEN_MAX = 2000
+GATEWAY_USAGE_TICK = 30.0  # 秒
+
+
+def load_token_usage():
+    if db_enabled():
+        value = own_read("token_usage", TOKEN_USAGE_FILE, dict)
+        return value if isinstance(value, dict) else {}
+    try:
+        data = json.loads(TOKEN_USAGE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_token_usage(data):
+    own_write("token_usage", TOKEN_USAGE_FILE, data)
+
+
+def token_usage_merge(entries, data=None):
+    """gateway の usage エントリを永続集計へ足す。戻りは (data, 追加件数)。"""
+    data = load_token_usage() if data is None else data
+    seen = data.get("seen") if isinstance(data.get("seen"), dict) else {}
+    days = data.get("days") if isinstance(data.get("days"), dict) else {}
+    models = data.get("models") if isinstance(data.get("models"), dict) else {}
+    last_at = data.get("lastAt") if isinstance(data.get("lastAt"), int) else 0
+    added = 0
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        at = entry.get("at")
+        if not isinstance(at, int) or at <= 0:
+            continue
+        request_id = entry.get("requestID")
+        request_id = request_id if isinstance(request_id, str) and request_id else None
+        if request_id:
+            if request_id in seen:
+                continue
+        elif at <= last_at:
+            # 目印の無い行は「最終取得より新しい時刻」だけ数える。
+            continue
+        try:
+            input_tokens = int(entry.get("inputTokens") or 0)
+            output_tokens = int(entry.get("outputTokens") or 0)
+        except (TypeError, ValueError):
+            continue
+        if input_tokens < 0:
+            input_tokens = 0
+        if output_tokens < 0:
+            output_tokens = 0
+        if not input_tokens and not output_tokens:
+            continue
+        day = datetime.datetime.fromtimestamp(
+            at / 1000, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+        model = entry.get("model") if isinstance(entry.get("model"), str) else ""
+        model = model or "(不明)"
+        for bucket, key in ((days, day), (models, model)):
+            item = bucket.get(key) if isinstance(bucket.get(key), dict) else {}
+            item["requests"] = int(item.get("requests") or 0) + 1
+            item["inputTokens"] = int(item.get("inputTokens") or 0) + input_tokens
+            item["outputTokens"] = int(item.get("outputTokens") or 0) + output_tokens
+            bucket[key] = item
+        if request_id:
+            seen[request_id] = at
+        if at > last_at:
+            last_at = at
+        added += 1
+    if len(seen) > TOKEN_USAGE_SEEN_MAX:
+        # 古い目印から捨てる（gateway のリングは500件なので余裕で足りる）。
+        for key in sorted(seen, key=seen.get)[:len(seen) - TOKEN_USAGE_SEEN_MAX]:
+            seen.pop(key, None)
+    data.update({"seen": seen, "days": days, "models": models, "lastAt": last_at})
+    return data, added
+
+
+def token_usage_stats():
+    """GET /usage の tokens 部分。"""
+    data = load_token_usage()
+
+    def totals(bucket):
+        return {
+            "requests": sum(int(v.get("requests") or 0)
+                            for v in bucket.values() if isinstance(v, dict)),
+            "inputTokens": sum(int(v.get("inputTokens") or 0)
+                               for v in bucket.values() if isinstance(v, dict)),
+            "outputTokens": sum(int(v.get("outputTokens") or 0)
+                                for v in bucket.values() if isinstance(v, dict)),
+        }
+
+    days = data.get("days") if isinstance(data.get("days"), dict) else {}
+    models = data.get("models") if isinstance(data.get("models"), dict) else {}
+    return {
+        "total": totals(days),
+        "byDay": sorted(
+            ((d, v) for d, v in days.items() if isinstance(v, dict)),
+            key=lambda kv: kv[0], reverse=True)[:14],
+        "byModel": sorted(
+            ((m, v) for m, v in models.items() if isinstance(v, dict)),
+            key=lambda kv: -(int(kv[1].get("inputTokens") or 0)
+                             + int(kv[1].get("outputTokens") or 0))),
+        "lastPoll": data.get("lastPoll") if isinstance(data.get("lastPoll"), int) else None,
+        "lastError": str(data.get("lastError") or "") or None,
+    }
+
+
+def gateway_usage_fetch(url, token="", timeout=10):
+    """anthropic-gateway の /usage を取る。listenToken は Bearer で渡す。"""
+    request = urllib.request.Request(str(url).rstrip("/") + "/usage")
+    if token:
+        request.add_header("Authorization", "Bearer " + str(token))
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("usage 応答がオブジェクトではありません")
+    return payload
+
+
+def _record_gateway_error(message):
+    with TOKEN_USAGE_LOCK:
+        data = load_token_usage()
+        text = str(message)[:200]
+        if str(data.get("lastError") or "") == text:
+            return  # 同じ失敗を書き直さない（ファイルを増やさない）
+        data["lastError"] = text
+        save_token_usage(data)
+
+
+def gateway_usage_tick():
+    """1 回分の取得と取り込み。URL 未設定なら None、成功 True / 失敗 False。"""
+    config = load_config()
+    url = str(config.get("anthropic_gateway_url") or "").strip()
+    if not url:
+        return None
+    token = str(config.get("anthropic_gateway_token") or "")
+    try:
+        payload = gateway_usage_fetch(url, token)
+        entries = payload.get("usage") if isinstance(payload.get("usage"), list) else []
+        with TOKEN_USAGE_LOCK:
+            data, _added = token_usage_merge(entries)
+            data["lastPoll"] = int(time.time() * 1000)
+            data["lastError"] = ""
+            save_token_usage(data)
+        return True
+    except Exception as error:  # noqa: BLE001 - 巡回の失敗で止めない
+        _record_gateway_error(error)
+        return False
+
+
+def gateway_usage_loop():
+    while True:
+        time.sleep(GATEWAY_USAGE_TICK)
+        try:
+            gateway_usage_tick()
+        except Exception as error:  # noqa: BLE001 - 巡回の失敗で止めない
+            print(f"baton gateway usage: {error}", file=sys.stderr)
 
 
 def apply_project_order(projects, order):
@@ -14693,7 +15520,7 @@ def load_config():
 CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
     "auto_update", "update_interval_minutes", "repo", "default_model", "oidc",
-    "git_name", "git_email",
+    "git_name", "git_email", "anthropic_gateway_url", "anthropic_gateway_token",
 )
 
 
@@ -14705,6 +15532,9 @@ def sanitize_config(data):
             continue
         if key == "token":
             out["tokenSet"] = bool(data.get("token"))
+        elif key == "anthropic_gateway_token":
+            # listenToken はシークレットなので有無だけ返す。
+            out["anthropicGatewayTokenSet"] = bool(data.get(key))
         elif key == "oidc":
             oidc = data.get("oidc")
             if isinstance(oidc, dict):
@@ -14799,6 +15629,21 @@ def validate_config_update(body):
         if email and ("@" not in email or len(email) > GIT_EMAIL_MAX):
             raise RelayError("git_email はメールアドレス形式で指定してください。", 400)
         data["git_email"] = email
+    if "anthropic_gateway_url" in body:
+        url = body["anthropic_gateway_url"] or ""
+        if not isinstance(url, str):
+            raise RelayError("anthropic_gateway_url は文字列で指定してください。", 400)
+        url = url.strip().rstrip("/")
+        if url and not url.startswith(("http://", "https://")):
+            raise RelayError(
+                "anthropic_gateway_url は http:// か https:// で始まる URL で"
+                "指定してください（空で解除）。", 400)
+        data["anthropic_gateway_url"] = url
+    if "anthropic_gateway_token" in body:
+        token = body["anthropic_gateway_token"]
+        if token is not None and not isinstance(token, str):
+            raise RelayError("anthropic_gateway_token は文字列で指定してください。", 400)
+        data["anthropic_gateway_token"] = (token or "").strip()
     if "oidc" in body:
         data["oidc"] = normalize_oidc_config(body.get("oidc"))
     if not data:
@@ -15838,11 +16683,6 @@ INDEX_HTML = r"""<!doctype html>
   #new-list .empty { padding:8px 9px; }
   dialog#create-dialog input, dialog#create-dialog select { width:100%; }
   dialog#create-dialog label { font-size:12px; color:var(--muted); }
-  dialog#quick-dialog:not([open]) { display:none; }
-  dialog#quick-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px; width:min(520px, 92vw); display:grid; gap:10px; }
-  dialog#quick-dialog::backdrop { background:rgba(0,0,0,.5); }
-  dialog#quick-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  dialog#quick-dialog h3 .muted { font-weight:400; font-size:12px; }
   dialog#keys-dialog:not([open]) { display:none; }
   dialog#keys-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:16px 18px; width:min(420px, 92vw); display:grid; gap:10px; }
   dialog#keys-dialog::backdrop { background:rgba(0,0,0,.5); }
@@ -15850,12 +16690,6 @@ INDEX_HTML = r"""<!doctype html>
   #keys-dialog .krow { display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:13px; }
   #keys-dialog .krow kbd { flex:none; background:var(--input); border:1px solid var(--line); border-radius:4px; padding:1px 8px; font-size:12px; font-family:inherit; white-space:nowrap; }
   #keys-dialog .krow span { color:var(--muted); text-align:right; }
-  #quick-list { display:grid; gap:2px; max-height:50vh; overflow:auto; }
-  .quick-item { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); }
-  .quick-item:hover, .quick-item.active { background:var(--input); }
-  .quick-item.selected { outline:1px solid var(--line); }
-  .quick-item .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .quick-item .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .usagerow { position:relative; border-radius:4px; overflow:hidden; margin:1px 0; }
   .usagebar { position:absolute; top:0; bottom:0; left:0; background:var(--accent); opacity:.16; }
   .usagelabel { position:relative; display:block; padding:1px 5px; font-size:12px; }
@@ -15877,6 +16711,14 @@ INDEX_HTML = r"""<!doctype html>
   .inbox-item .t { font-size:12px; white-space:pre-wrap; word-break:break-word; max-height:12em; overflow:auto; background:var(--input); padding:6px 8px; border-radius:4px; }
   .inbox-item .m { font-size:11px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; gap:8px; }
   .inbox-item .m button { width:auto; font-size:11px; padding:2px 8px; }
+  dialog#rewind-dialog:not([open]) { display:none; }
+  dialog#rewind-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(640px, 92vw); display:grid; gap:10px; }
+  dialog#rewind-dialog::backdrop { background:rgba(0,0,0,.5); }
+  dialog#rewind-dialog h3 { margin:0; font-size:14px; }
+  #rewind-list { display:grid; gap:6px; max-height:50vh; overflow:auto; }
+  .rewind-item { display:flex; gap:8px; align-items:flex-start; text-align:left; background:transparent; border:1px solid var(--line); border-radius:6px; padding:8px 10px; color:var(--fg); cursor:pointer; font-size:12px; }
+  .rewind-item:hover { background:var(--input); }
+  .rewind-item .t { white-space:pre-wrap; word-break:break-word; }
   dialog#create-dialog .schedrow { display:flex; gap:8px; justify-content:flex-end; }
   dialog#create-dialog .schedrow button { flex:none; }
   input, textarea, select, button { background:var(--input); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:8px 10px; font:inherit; }
@@ -15889,11 +16731,6 @@ INDEX_HTML = r"""<!doctype html>
   .orphan-bar { margin:0 0 8px; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font-size:12px; display:flex; gap:8px; align-items:center; justify-content:space-between; }
   .orphan-bar button { flex:none; width:auto; font-size:12px; padding:4px 10px; }
   .filter { padding:0 14px 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  .filter input { flex:1; min-width:0; }
-  .searchwrap { position:relative; flex:1 1 160px; min-width:0; display:flex; }
-  .searchwrap input { flex:1; min-width:0; padding-right:28px; }
-  #search-clear { position:absolute; right:4px; top:50%; transform:translateY(-50%); width:auto; min-height:0; padding:2px 8px; font-size:13px; background:transparent; border:0; color:var(--muted); cursor:pointer; border-radius:4px; }
-  #search-clear:hover { color:var(--fg); background:var(--input); }
   #filter-count { flex:none; font-size:11px; color:var(--muted); white-space:nowrap; }
   /* 絞り込みの各種はラッパーごと畳めるようにする。広い画面では
      display:contents で透過して、従来どおり1行に並ぶ。 */
@@ -15904,6 +16741,8 @@ INDEX_HTML = r"""<!doctype html>
   #list-status { font-size:11px; color:var(--accent); padding:0 10px 6px; }
   #list-status:empty { display:none; }
   #list-status.danger { color:var(--danger); }
+  #list-status .listundo { margin-left:6px; padding:1px 8px; min-height:0; font-size:11px; line-height:1.4; background:transparent; border:1px solid var(--line); border-radius:4px; color:var(--fg); cursor:pointer; }
+  #list-status .listundo:hover { border-color:var(--accent); }
   #projbox { padding:0 14px 10px; }
   #projbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:2px 0; }
   #projects { display:grid; gap:6px; margin-top:6px; max-height:24vh; overflow:auto; }
@@ -15934,14 +16773,18 @@ INDEX_HTML = r"""<!doctype html>
   .proj .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .check { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap; }
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 8px 10px; }
+  .sessionrow { position:relative; }
+  .rowact { position:absolute; right:6px; top:50%; transform:translateY(-50%); width:32px; min-height:32px; padding:0; font-size:14px; line-height:1; background:var(--panel); border:1px solid var(--line); border-radius:6px; color:var(--muted); cursor:pointer; opacity:0; z-index:2; }
+  .rowact:hover { color:var(--fg); border-color:var(--accent); }
+  .sessionrow:hover .rowact, .sessionrow:focus-within .rowact, .rowact:focus-visible { opacity:1; }
   .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 10px; margin:3px 0; color:var(--fg); }
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
 .sessionrow.kb-active > .session { outline:2px solid var(--accent); outline-offset:-2px; }
   .session .t { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .session mark.hit { background:var(--accent); color:var(--bg); border-radius:2px; padding:0 1px; }
   .schedbadge { font-size:10px; color:var(--accent); border:1px solid var(--line); border-radius:4px; padding:0 4px; margin-left:5px; }
+  .stalemark { font-size:10px; color:var(--muted); border:1px dashed var(--line); border-radius:4px; padding:0 4px; }
   .session .d { font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .session .snippet { color:var(--fg); opacity:.75; }
   .session.archived { opacity:.55; }
@@ -16073,6 +16916,10 @@ INDEX_HTML = r"""<!doctype html>
   .qopts { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0 2px; }
   .qopts button { width:auto; font-size:12px; }
   .qopts button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); background:#2b352b; }
+  /* 回答済みの質問に残す選択肢（押せない・見た目だけの控え） */
+  .qopts.answered { margin:6px 0 4px; }
+  .qopts .qopt { font-size:12px; padding:3px 8px; border:1px solid var(--line); border-radius:10px; color:var(--muted); }
+  .qanswer { font-size:12px; color:var(--muted); word-break:break-word; }
   .qfree { display:flex; gap:6px; margin-top:6px; }
   .qfree input { flex:1; min-width:0; font-size:12px; padding:4px 8px; }
   .qfree button { width:auto; font-size:12px; flex:none; }
@@ -16270,7 +17117,7 @@ INDEX_HTML = r"""<!doctype html>
     * { -webkit-tap-highlight-color: transparent; }
     /* 縦スクロール領域で引っ張ってもページ全体のリロードに繋げない */
     .log, .sessions, #filelist, #filepreview, #schedules,
-    dialog[open], #quick-list, #new-list {
+    dialog[open], #new-list {
       overscroll-behavior: contain;
     }
     /* 入力時の自動ズームを防ぐ（iOS は 16px 未満の入力で拡大する） */
@@ -16292,9 +17139,8 @@ INDEX_HTML = r"""<!doctype html>
     .actions details.menu > summary { padding:7px 8px; font-size:14px; min-height:40px; display:flex; align-items:center; }
     .actions .menuitems { min-width:min(220px, 80vw); }
     .filter { flex-wrap:wrap; }
-    .filter input { flex:1 1 100%; }
-    /* 絞り込み（チェック6種＋すべて既読）は折りたたむ。常時出していると
-       検索欄の下に2〜3行消費し、一覧そのものが見えなくなる。 */
+    /* 絞り込み（チェック5種＋すべて既読）は折りたたむ。常時出していると
+       2〜3行消費し、一覧そのものが見えなくなる。 */
     #filter-toggle { display:inline-block; min-height:36px; }
     #filter-opts { display:none; flex:1 1 100%; flex-wrap:wrap; gap:8px; align-items:center; }
     #filter-opts.open { display:flex; }
@@ -16302,6 +17148,10 @@ INDEX_HTML = r"""<!doctype html>
     .session { padding:11px 10px; min-width:0; }
     .session .t { font-size:14px; }
     .sessionrow { min-width:0; }
+    /* タップで確実に押せるよう、行のアーカイブボタンは常時表示する。
+       押す領域を確保するため本文の右に余白を取る（重なり防止）。 */
+    .rowact { opacity:1; width:36px; min-height:36px; }
+    .session { padding-right:46px; }
     /* 長いコードや表はページごと横に広げず、ブロック内で横スクロールさせる */
     .md pre { overflow-x:auto; }
     body { overflow-x:hidden; }
@@ -16349,8 +17199,8 @@ INDEX_HTML = r"""<!doctype html>
     /* 狭幅では分割表示を使わない（排他切替のまま）。 */
     #term-split, #file-split { display:none; }
     dialog#create-dialog[open], dialog#exec-dialog[open], dialog#model-dialog[open],
-    dialog#inbox-dialog[open],
-    dialog#quick-dialog[open], dialog#config-detail[open] {
+    dialog#inbox-dialog[open], dialog#rewind-dialog[open],
+    dialog#config-detail[open] {
       width:min(520px, 94vw); padding:16px;
     }
   }
@@ -16367,18 +17217,16 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="filter">
-      <span class="searchwrap"><input id="search" type="text" placeholder="タイトル・パスで検索（/）" title="Enterで先頭を開く・×/Escでクリア" autocomplete="off"><button id="search-clear" type="button" title="検索をクリア" aria-label="検索をクリア" style="display:none">×</button></span>
-      <button id="quick-open" class="secondary" title="セッションを素早く切り替え（Ctrl/⌘+K）">⌘K</button>
       <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
       <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示（スマホでは折りたたみ）">絞り込み</button>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
+      <button id="next-session" class="secondary" title="一覧の次のセッションを開く（未読・回答待ちが上、実行中が下）">次へ →</button>
       <div id="filter-opts">
         <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
         <label class="check"><input id="flat" type="checkbox"> フラット</label>
         <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
         <label class="check" title="実行中のセッションを一覧から隠す（開いているセッションは残す）"><input id="hide-running" type="checkbox"> 実行中除く</label>
         <label class="check"><input id="unread" type="checkbox"> 未読</label>
-        <label class="check" title="並び順をひっくり返す（回答待ち・未読が下、更新が古いものが上）"><input id="reverse" type="checkbox"> 逆順</label>
         <button id="mark-read" class="secondary" title="未読をすべて既読にする（回答待ちは除く）">すべて既読</button>
       </div>
     </div>
@@ -16418,6 +17266,7 @@ INDEX_HTML = r"""<!doctype html>
             <div class="menusec">セッション</div>
             <button id="rename" class="secondary" disabled>名前変更</button>
             <button id="archive" class="secondary" disabled>アーカイブ</button>
+            <button id="rewind" class="secondary" disabled title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
@@ -16533,6 +17382,11 @@ INDEX_HTML = r"""<!doctype html>
         <input id="cfg-directory" placeholder="/home/kigawa/dev">
         <label>既定モデル（新規セッション用。例: opencode/claude-sonnet。空ならOpenCode既定）</label>
         <input id="cfg-model" placeholder="例: opencode/claude-sonnet">
+        <h4>Anthropic Gateway（トークン利用量の取得元。空で無効）</h4>
+        <label>Gateway の URL</label>
+        <input id="cfg-gateway-url" placeholder="http://127.0.0.1:8789">
+        <label>listenToken（gateway の /health 以外で必要な場合）</label>
+        <input id="cfg-gateway-token" type="password" autocomplete="off" placeholder="未設定">
         <h4>Git（コミットの識別情報。サーバーと各 pod の ~/.gitconfig に反映）</h4>
         <label>ユーザー名（user.name）</label>
         <input id="cfg-git-name" placeholder="例: Kigawa Taro">
@@ -16783,18 +17637,20 @@ INDEX_HTML = r"""<!doctype html>
   <select id="model-select" title="モデル"></select>
   <p id="model-limit-row" class="muted" style="display:none">上限中で選べないモデルがあります。
     <button id="model-clear-limit" class="secondary">上限の記録を消す</button></p>
+  <div id="policy-row" class="muted">方針: 読込中…</div>
+  <div class="schedrow">
+    <select id="policy-mode" title="プロバイダー方針">
+      <option value="auto">自動（自動選択）</option>
+      <option value="provider-fixed">プロバイダー固定</option>
+      <option value="model-fixed">モデル固定</option>
+    </select>
+    <select id="policy-provider" title="固定するプロバイダー" hidden></select>
+    <select id="policy-model" title="固定するモデル" hidden></select>
+    <button id="policy-save" class="secondary">方針を保存</button>
+  </div>
   <div class="schedrow">
     <button id="model-cancel" class="secondary">キャンセル</button>
     <button id="model-save" class="primary">変更する</button>
-  </div>
-</dialog>
-<dialog id="quick-dialog">
-  <h3>セッション切替 <span class="muted"><span id="quick-count"></span> Ctrl/⌘+K</span></h3>
-  <input id="quick-input" placeholder="タイトル・パスで絞り込み" autocomplete="off">
-  <div id="quick-list"></div>
-  <div class="schedrow">
-    <span class="muted">↑↓ 移動 · Enter 開く · Esc 閉じる</span>
-    <button id="quick-close" class="secondary">閉じる</button>
   </div>
 </dialog>
 <dialog id="keys-dialog">
@@ -16802,8 +17658,6 @@ INDEX_HTML = r"""<!doctype html>
   <div class="krow"><kbd>j / k</kbd><span>セッションを移動</span></div>
   <div class="krow"><kbd>Home / End</kbd><span>一覧の先頭 / 最後へ移動</span></div>
   <div class="krow"><kbd>Enter</kbd><span>選んだセッションを開く</span></div>
-  <div class="krow"><kbd>/</kbd><span>検索に移動（Enter で先頭を開く）</span></div>
-  <div class="krow"><kbd>Ctrl/⌘ + K</kbd><span>セッション切替</span></div>
   <div class="krow"><kbd>Ctrl/⌘ + F</kbd><span>会話内を検索</span></div>
   <div class="krow"><kbd>Enter / Shift + Enter</kbd><span>検索欄で次 / 前の一致へ</span></div>
   <div class="krow"><kbd>Ctrl/⌘ + S</kbd><span>ファイルパネルの編集を保存</span></div>
@@ -16828,6 +17682,21 @@ INDEX_HTML = r"""<!doctype html>
     <button id="inbox-close" class="secondary">閉じる</button>
   </div>
 </dialog>
+<dialog id="rewind-dialog">
+  <h3>巻き戻し</h3>
+  <div class="muted">ここまでの発言を残して、その先を消します。戻るファイル一覧を確認してから確定します。</div>
+  <div id="rewind-list"></div>
+  <div id="rewind-confirm" style="display:none">
+    <div id="rewind-files" class="muted"></div>
+    <div class="schedrow">
+      <button id="rewind-cancel" class="secondary">やめる</button>
+      <button id="rewind-commit" class="secondary danger">ここまで戻す</button>
+    </div>
+  </div>
+  <div class="schedrow">
+    <button id="rewind-close" class="secondary">閉じる</button>
+  </div>
+</dialog>
 <div id="peek" class="peek"></div>
 <script>
 const CLIENT_VERSION = "__BATON_VERSION__";
@@ -16838,7 +17707,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, searchTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -16887,11 +17756,28 @@ function startBusyStatus(label, opts) {
 // 隠れているため、サイドバーの一覧の下にも出す。しばらくすると自動で消す。
 // danger=true は接続エラー等（消えるまで残す）。
 let listStatusTimer = null;
-function setListStatus(text, ms, danger) {
+function setListStatus(text, ms, danger, undo) {
   const el = $("list-status");
   if (!el) return;
   el.textContent = text || "";
   if (el.classList) el.classList.toggle("danger", !!danger && !!text);
+  // 「元に戻す」を添える（アーカイブの復元は「アーカイブ含む」を
+  // オンにしないと行が見えない＝復元導線が利用統計で0回のため）。
+  if (text && undo && typeof undo.run === "function") {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "listundo";
+    btn.textContent = undo.label || "元に戻す";
+    btn.onclick = () => {
+      // 押した回数で454の効果を見る（作っても使われなければ次回の判断材料）。
+      usageRecord(localStorage, "ui:undo");
+      usageRecordServer("ui:undo");
+      setListStatus("");
+      undo.run();
+    };
+    el.appendChild(document.createTextNode(" "));
+    el.appendChild(btn);
+  }
   if (listStatusTimer) { clearTimeout(listStatusTimer); listStatusTimer = null; }
   if (text && ms !== 0) {
     listStatusTimer = setTimeout(() => { el.textContent = ""; listStatusTimer = null; }, ms || 5000);
@@ -17033,20 +17919,6 @@ function showErrBanner(error) {
   // スマホの一覧画面ではチャット側の帯が見えないため、一覧の下にも出す。
   setListStatus(text, 0, true);
 }
-function showWakingBanner(text) {
-  // pod 起動待ちは裏側で自動再試行する。帯は出さず、ステータス行の静かな
-  // 表示だけに留める（画面の内容はキャッシュ表示が担い、起動完了は
-  // 自動で反映される。利用者に起動を意識させないため）。
-  if (state.errDismissed) return;
-  state.wakingStatus = "💤 " + (text || "pod を起動しています…（起動したら自動で表示します）");
-  setStatus(state.wakingStatus);
-}
-function hideWakingStatus() {
-  // 起動待ちの静かな表示を消す（自分で出したものだけ。ほかの表示は壊さない）。
-  if (!state.wakingStatus) return;
-  state.wakingStatus = null;
-  setStatus("");
-}
 function hideErrBanner() {
   $("err-banner").style.display = "none";
   const el = $("list-status");
@@ -17054,9 +17926,10 @@ function hideErrBanner() {
 }
 function showOfflineBar(data) {
   // 停止中の pod の会話を、ディスクに残した内容で表示している間の案内。
+  // 起動中は出さない（起動は裏側で進み、完了はポーリングが自動で反映する）。
   const bar = $("offline-bar");
   if (!bar) return;
-  if (!(data && data.offline)) {
+  if (!(data && data.offline) || data.waking) {
     bar.style.display = "none";
     return;
   }
@@ -17064,15 +17937,9 @@ function showOfflineBar(data) {
   if (label) {
     // cachedAt は epoch 秒（サーバー側）。JS の Date はミリ秒なので直す。
     const at = data.cachedAt ? new Date(data.cachedAt * 1000).toLocaleString("ja-JP") : "";
-    if (data.waking) {
-      // 起動待ちの間も保存した会話を見せている。起動を促さない（もう起動中）。
-      // 起動完了はポーリングで自動反映される。
-      label.textContent = "💤 保存した会話を表示しています（起動後に自動で更新します）";
-    } else {
-      label.textContent = at
-        ? "💤 停止中: " + at + " 時点の保存した会話を表示しています（送信すると起動します）"
-        : "💤 停止中: この会話はまだ保存していません（「起動して読み込む」で読めます）";
-    }
+    label.textContent = at
+      ? "💤 停止中: " + at + " 時点の保存した会話を表示しています（送信すると起動します）"
+      : "💤 停止中: この会話はまだ保存していません（「起動して読み込む」で読めます）";
   }
   bar.style.display = "";
 }
@@ -17126,7 +17993,8 @@ async function api(path, options, timeoutMs) {
       return await apiOnce(path, options, timeoutMs);
     } catch (error) {
       if (error && error.waking && wakingRetryAllowed(wakingStartedAt, Date.now())) {
-        showWakingBanner(error.message);
+        // 起動中は黙って再試行する（帯もステータスも出さない。画面はキャッシュ
+        // 表示が担い、起動完了はポーリングが自動で反映する）。
         await new Promise((resolve) => setTimeout(resolve, 2500));
         continue;
       }
@@ -17162,7 +18030,6 @@ async function apiOnce(path, options, timeoutMs) {
     state.apiFails = 0;
     state.errDismissed = false;
     hideErrBanner();
-    hideWakingStatus();
     return data;
   } catch (error) {
     if (!(error && error.waking)) {
@@ -17267,9 +18134,8 @@ async function loadSessions(quiet) {
     const data = await api("/sessions?" + params.toString());
     const fetched = data.sessions || [];
     const finished = detectFinished(state.allSessions.length ? state.allSessions : state.sessions, fetched);
-    // 検索は取得済みの一覧に対してその場で絞る（パス・ID も対象。入力ごとの再取得を避ける）。
     state.allSessions = fetched;
-    state.sessions = filterSessionsByQuery(state.allSessions, $("search").value.trim());
+    state.sessions = state.allSessions;
     if (finished.length) {
       const byId = {};
       for (const s of state.allSessions) { if (s && s.id) byId[s.id] = s; }
@@ -17601,7 +18467,7 @@ function sessionRank(isPending, isUnread, isActive) {
   if (isActive) return 3;
   return isUnread ? 1 : 2;
 }
-function sortSessionsVisible(sessions, flagFn, reverse) {
+function sortSessionsVisible(sessions, flagFn) {
   // 安定ソート。同ランク内は元の順序（更新日時の新しい順）を保つ。
   const list = (sessions || []).slice();
   list.sort((a, b) => {
@@ -17610,8 +18476,6 @@ function sortSessionsVisible(sessions, flagFn, reverse) {
     return sessionRank(!!fa.pending, fa.unread, fa.active)
       - sessionRank(!!fb.pending, fb.unread, fb.active);
   });
-  // 逆順のときは並べた結果をひっくり返す（回答待ち・未読が下へ）。
-  if (reverse) list.reverse();
   return list;
 }
 // --- /session sort ---
@@ -17658,15 +18522,6 @@ function setHideRunning(on) {
     else localStorage.removeItem("baton-hide-running");
   } catch (error) {}
 }
-function isReverseSort() {
-  try { return localStorage.getItem("baton-reverse") === "1"; } catch (error) { return false; }
-}
-function setReverseSort(on) {
-  try {
-    if (on) localStorage.setItem("baton-reverse", "1");
-    else localStorage.removeItem("baton-reverse");
-  } catch (error) {}
-}
 function isArchivedView() {
   try { return localStorage.getItem("baton-archived") === "1"; } catch (error) { return false; }
 }
@@ -17692,18 +18547,6 @@ function saveDeliveryPref(storage, value) {
   } catch (error) {}
 }
 // --- /send prefs ---
-// --- quick session switch (shared, testable) ---
-function quickFilter(sessions, query, limit) {
-  const q = (query || "").trim().toLowerCase();
-  const parts = q ? q.split(/\s+/) : [];
-  const out = (sessions || []).filter((s) => {
-    if (!s) return false;
-    const hay = ((s.title || "") + " " + (s.id || "") + " " + (s.directory || "")).toLowerCase();
-    return parts.every((part) => hay.includes(part));
-  });
-  out.sort((a, b) => (b.updated || 0) - (a.updated || 0));
-  return typeof limit === "number" && limit >= 0 ? out.slice(0, limit) : out;
-}
 function kbMoveIndex(ids, at, delta) {
   // 一覧のキーボード移動。行の id 配列と現在の添字から次を返す（端で止める）。
   const n = (ids || []).length;
@@ -17736,7 +18579,6 @@ function switchedMessage(switched) {
   }
   return text;
 }
-// --- /quick session switch ---
 // --- running filter (shared, testable) ---
 function countActive(sessions, isActive) {
   let n = 0;
@@ -17840,8 +18682,8 @@ function fmtElapsed(ms) {
 
 
 // --- render skip (shared, testable) ---
-function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, searching, unreadOnly, hideRunning, reverse) {
-  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", searching ? "1" : "0", unreadOnly ? "1" : "0", hideRunning ? "1" : "0", reverse ? "1" : "0"];
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, unreadOnly, hideRunning) {
+  const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", unreadOnly ? "1" : "0", hideRunning ? "1" : "0"];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
   parts.push((sessions || []).map((s) => [s.id, s.updated, s.active ? 1 : 0, s.title, s.archived ? 1 : 0, s.projectID, s.directory,
@@ -17853,7 +18695,7 @@ function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, 
 }
 function messagesSig(messages, active, limit) {
   return (active ? "1" : "0") + "|" + String(limit || 0) + "\n" + (messages || []).map(
-    (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length].join("|")).join("\n");
+    (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length, m.answer || ""].join("|")).join("\n");
 }
 function messagesContentSig(messages) {
   // 発言の中身（役割・ID・本文）だけの署名。pending や options の変化は含めない。
@@ -18028,6 +18870,7 @@ function msgDivSig(m, group, resent) {
   return (resent ? "resent:1\n" : "") + list.map((q) => [q.role, q.id, q.index == null ? "" : q.index, q.header || "", q.text || "",
     q.pending ? "1" : "0", q.retryable ? "1" : "0", q.hint || "",
     ((q.options || []).map((o) => o.label || "")).join(","),
+    q.answer || "",
     q.files || 0, ((q.attachments || []).map((a) => (a.name || "") + ":" + (a.mime || "") + ":" + (a.size || 0))).join(",")
   ].join("|")).join("\n");
 }
@@ -18041,41 +18884,21 @@ function filterCountText(visible, total) {
   if (v === t) return t + "件";
   return v + "件 / 全" + t + "件";
 }
-function listEmptyKind(total, searching, runningOnly, unreadOnly, hideRunning) {
+function listEmptyKind(total, runningOnly, unreadOnly, hideRunning) {
   if (!total) return "none";
-  if (searching) return "search";
   if (unreadOnly) return "unread";
   if (runningOnly) return "running";
   if (hideRunning) return "hide-running";
   return "none";
 }
-function listEmptyText(kind, query) {
-  if (kind === "search") {
-    const q = String(query || "").trim();
-    return q ? "「" + q + "」に一致するセッションがありません" : "条件に合うセッションがありません";
-  }
+function listEmptyText(kind) {
   if (kind === "unread") return "未読のセッションはありません";
   if (kind === "running") return "実行中のセッションはありません";
   if (kind === "hide-running") return "実行中以外のセッションはありません";
   return "セッションがありません";
 }
-function hasListFilter(searching, runningOnly, unreadOnly, hideRunning) {
-  return !!(searching || runningOnly || unreadOnly || hideRunning);
-}
-// 一覧の検索。タイトル・ディレクトリ・ID を空白区切りの語で絞る（すべて含む）。
-// サーバーへ問い合わせ直さず、取得済みの一覧をその場で絞る（入力に即応する）。
-function sessionMatchesQuery(session, query) {
-  const parts = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (!parts.length) return true;
-  const hay = (((session && session.title) || "") + " "
-    + ((session && session.directory) || "") + " "
-    + ((session && session.id) || "")).toLowerCase();
-  return parts.every((part) => hay.indexOf(part) >= 0);
-}
-function filterSessionsByQuery(sessions, query) {
-  const list = sessions || [];
-  if (!String(query || "").trim()) return list.slice();
-  return list.filter((s) => sessionMatchesQuery(s, query));
+function hasListFilter(runningOnly, unreadOnly, hideRunning) {
+  return !!(runningOnly || unreadOnly || hideRunning);
 }
 // 検索語の一致位置を求める（大文字小文字は無視し、重なりはまとめる）。
 function highlightRanges(text, query) {
@@ -18099,40 +18922,6 @@ function highlightRanges(text, query) {
     else merged.push(range.slice());
   }
   return merged;
-}
-function highlightSegments(text, query) {
-  const src = String(text || "");
-  const ranges = highlightRanges(src, query);
-  if (!ranges.length) return [{ text: src, hit: false }];
-  const out = [];
-  let at = 0;
-  for (const range of ranges) {
-    if (range[0] > at) out.push({ text: src.slice(at, range[0]), hit: false });
-    out.push({ text: src.slice(range[0], range[1]), hit: true });
-    at = range[1];
-  }
-  if (at < src.length) out.push({ text: src.slice(at), hit: false });
-  return out;
-}
-// 一致部分だけを <mark> で強調して要素へ入れる（一致が無ければ普通のテキスト）。
-function fillHighlight(el, text, query) {
-  const segments = highlightSegments(text, query);
-  if (!segments.some((seg) => seg.hit)) {
-    el.textContent = text;
-    return el;
-  }
-  el.textContent = "";
-  for (const seg of segments) {
-    if (!seg.hit) {
-      el.appendChild(document.createTextNode(seg.text));
-      continue;
-    }
-    const mark = document.createElement("mark");
-    mark.className = "hit";
-    mark.textContent = seg.text;
-    el.appendChild(mark);
-  }
-  return el;
 }
 function sessionAriaLabel(session, flags) {
   const title = (session && (session.title || session.id)) || "";
@@ -18163,10 +18952,8 @@ function renderSessions() {
   const flat = isFlatView();
   const runningOnly = isRunningOnly();
   const hideRunning = isHideRunning();
-  const reverse = isReverseSort();
   const unreadOnly = isUnreadOnly();
-  const searching = !!$("search").value.trim();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, searching, unreadOnly, hideRunning, reverse);
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, unreadOnly, hideRunning);
   if (sig === state.sessionsSig) {
     if (state.revealOnRender) {
       const only = state.revealOnRender;
@@ -18185,10 +18972,6 @@ function renderSessions() {
   if (countEl && countEl.textContent !== undefined) {
     countEl.textContent = filterCountText(0, 0); // 一旦消し、後で確定値を入れる
   }
-  const clearBtn = $("search-clear");
-  if (clearBtn && clearBtn.style) {
-    clearBtn.style.display = searching ? "" : "none";
-  }
   const markBtn = $("mark-read");
   if (markBtn) {
     const unreadTotal = countUnread(state.allSessions.length ? state.allSessions : state.sessions, readState, currentId);
@@ -18205,10 +18988,10 @@ function renderSessions() {
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
   if (countEl) countEl.textContent = filterCountText(visible.length, totalCount);
   if (!visible.length) {
-    const kind = listEmptyKind(totalCount, searching, runningOnly, unreadOnly, hideRunning);
+    const kind = listEmptyKind(totalCount, runningOnly, unreadOnly, hideRunning);
     const empty = document.createElement("div");
     empty.className = "empty";
-    empty.textContent = listEmptyText(kind, $("search").value);
+    empty.textContent = listEmptyText(kind);
     box.appendChild(empty);
     if (!totalCount) {
       // 初回起動など、まだ1件も無いときはここから作成できるようにする。
@@ -18224,13 +19007,13 @@ function renderSessions() {
       };
       box.appendChild(create);
     }
-    if (hasListFilter(searching, runningOnly, unreadOnly, hideRunning) && totalCount) {
+    if (hasListFilter(runningOnly, unreadOnly, hideRunning) && totalCount) {
       const clear = document.createElement("button");
       clear.type = "button";
       clear.className = "secondary";
       clear.textContent = "条件をクリア";
       clear.style.marginTop = "8px";
-      clear.onclick = () => clearListFilters(true);
+      clear.onclick = () => clearListFilters();
       box.appendChild(clear);
     }
     document.title = "Baton";
@@ -18242,7 +19025,7 @@ function renderSessions() {
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
   let groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat);
-  if (!flat && !searching && !reverse && groups.length >= 2) {
+  if (!flat && groups.length >= 2) {
     // グループ表示の先頭に「最新」（全体で更新が新しい順）を出し、どのプロジェクトが
     // 動いたかはフラットへ切り替えなくても分かるようにする。逆順のときは出さない。
     const recents = recentSessions(visible, RECENT_SESSIONS_MAX);
@@ -18253,7 +19036,7 @@ function renderSessions() {
   // 「最新」は更新の新しい順のまま（未読などを優先しない）。
   groups = groups.map((group) => ({ ...group, sessions: group.id === "__recent"
     ? group.sessions.slice()
-    : sortSessionsVisible(group.sessions, flagsOf, reverse) }));
+    : sortSessionsVisible(group.sessions, flagsOf) }));
   if (!flat) {
     const orphans = groups.filter((g) => g.id === "__other" || String(g.id || "").startsWith("d:"));
     if (orphans.length) {
@@ -18275,7 +19058,7 @@ function renderSessions() {
     }
   }
   for (const group of groups) {
-    const collapsed = !searching && !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
+    const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     // 「最新」は各プロジェクトと同じ行が重複するため、合計の集計には数えない。
     const dup = group.id === "__recent";
     const unread = countUnread(group.sessions, readState, currentId);
@@ -18458,8 +19241,8 @@ function renderSessions() {
       if (state.current && state.current.id === session.id) item.setAttribute("aria-current", "true");
       const title = document.createElement("div");
       title.className = "t";
-      fillHighlight(title, (flags.pending ? "❓ " : "") + (unread ? "● " : "")
-        + (flags.active ? "▶ " : "") + (session.title || session.id), $("search").value);
+      title.textContent = (flags.pending ? "❓ " : "") + (unread ? "● " : "")
+        + (flags.active ? "▶ " : "") + (session.title || session.id);
       if (isScheduledNow(session)) {
         const badge = document.createElement("span");
         badge.className = "schedbadge";
@@ -18471,7 +19254,7 @@ function renderSessions() {
       meta.className = "d";
       const active = flags.active;
       const dirText = document.createElement("span");
-      fillHighlight(dirText, shortDir(session.directory), $("search").value);
+      dirText.textContent = shortDir(session.directory);
       meta.appendChild(dirText);
       meta.appendChild(document.createTextNode(" · "));
       const when = document.createElement("span");
@@ -18492,8 +19275,8 @@ function renderSessions() {
       }
       const tail = [];
       if (session.archived) tail.push("アーカイブ");
-      // 停止中の pod のセッション（開くと自動で起動する）。
-      if (session.offline) tail.push("💤 停止中");
+      // 応答しない backend の保存した一覧（古いときは分かるようにする）。
+      if (session.stale) tail.push({stale: true});
       // 開いたまま送っていない下書きが残っている（入力欄の中身は見えないため）。
       if (!(state.current && state.current.id === session.id)
           && hasDraftText(loadDraftFor(session.id))) tail.push("下書き");
@@ -18513,6 +19296,14 @@ function renderSessions() {
           if (item.stallat) busyEl.dataset.stallat = String(item.stallat);
           busyEl.textContent = busytimeText(busyEl);
           meta.appendChild(busyEl);
+          continue;
+        }
+        if (item && typeof item === "object" && item.stale) {
+          const staleEl = document.createElement("span");
+          staleEl.className = "stalemark";
+          staleEl.textContent = "古い";
+          staleEl.title = "応答しない接続先の、最後に取得した一覧です（次回の更新で戻ります）";
+          meta.appendChild(staleEl);
           continue;
         }
         meta.appendChild(document.createTextNode(String(item)));
@@ -18535,6 +19326,26 @@ function renderSessions() {
       row.className = "sessionrow";
       row.dataset.key = "s:" + session.id;
       row.appendChild(item);
+      // アーカイブはメニュー経由が最多（利用統計: メニュー直後の69%）なので行へ出す。
+      const arch = document.createElement("button");
+      arch.type = "button";
+      arch.className = "rowact";
+      arch.textContent = session.archived ? "↩" : "🗂";
+      arch.title = session.archived
+        ? "復元して一覧に戻す"
+        : "アーカイブして一覧から隠す（「アーカイブ含む」で表示できます）";
+      arch.setAttribute("aria-label",
+        (session.archived ? "復元: " : "アーカイブ: ") + (session.title || session.id));
+      arch.onclick = (event) => {
+        // 行そのものを開かないようにする（開くは行の本体クリック）。
+        event.preventDefault();
+        event.stopPropagation();
+        // 行ボタンはメニューの「アーカイブ」と分けて数える（442の効果測定のため）。
+        usageRecord(localStorage, "ui:row-archive");
+        usageRecordServer("ui:row-archive");
+        toggleArchive(session);
+      };
+      row.appendChild(arch);
       item.addEventListener("mouseenter", () => showPeek(session, item));
       item.addEventListener("mouseleave", hidePeek);
       item.addEventListener("focus", () => showPeek(session, item));
@@ -18701,7 +19512,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "model", "inbox", "remove", "send", "stop", "find-open"];
+  const buttons = ["rename", "archive", "rewind", "model", "inbox", "remove", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -19076,9 +19887,6 @@ function restoreListScroll(box, top) {
 }
 function backToList() {
   clearSelection();
-  // スマホで検索欄にフォーカスするとキーボードが出て一覧が隠れるため、広い画面だけにする。
-  if (isNarrowScreen()) return;
-  try { document.getElementById("search").focus({ preventScroll: true }); } catch (error) {}
 }
 // キーボード表示中は visualViewport の高さ（キーボードを除く）に合わせる。
 // ピンチズーム中（scale > 1）はアプリを縮めない。
@@ -19121,10 +19929,10 @@ window.addEventListener("popstate", () => {
 });
 // --- /mobile view ---
 // --- filter toggle (shared, testable) ---
-// スマホでは絞り込み（チェック6種＋すべて既読）を折りたたむ。
+// スマホでは絞り込み（チェック5種＋すべて既読）を折りたたむ。
 // 有効な絞り込みが隠れて分からなくならないよう、ボタンに件数と色を出す。
 function filterActiveCount(prefs) {
-  return ["archived", "flat", "running", "hide-running", "unread", "reverse"].filter((key) => !!(prefs && prefs[key])).length;
+  return ["archived", "flat", "running", "hide-running", "unread"].filter((key) => !!(prefs && prefs[key])).length;
 }
 function filterToggleLabel(count) {
   return count > 0 ? "絞り込み (" + count + ")" : "絞り込み";
@@ -19264,12 +20072,15 @@ async function loadMessagesInner(opts) {
         renderMessages(tail.messages || []);
         // 停止中は保存した内容を出して終わり（続きは「起動して読み込む」で取り直す）。
         if (tail.offline) return;
+        noteModelInfoReachable(sid, Date.now());
       }
     } catch (error) { /* 全件取得で挽回する */ }
   }
   const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000" + wakeParam);
   if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
   showOfflineBar(data);
+  // 会話が取れた＝pod は生きている。失敗として覚えたモデル表示を取り直す。
+  if (!data.offline) noteModelInfoReachable(sid, Date.now());
   let wasRunning = state.messageRunning;
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
@@ -19360,6 +20171,65 @@ async function openInbox() {
     fail(error);
   }
 }
+let rewindStaged = null;
+async function openRewind() {
+  if (!state.current) return;
+  // 実行中に巻き戻すと、進行中のターンと競合する。停止してから行う。
+  if (isActiveNow(state.current)) {
+    setStatus("実行中は巻き戻せません。停止してから行ってください");
+    return;
+  }
+  try {
+    rewindStaged = null;
+    $("rewind-confirm").style.display = "none";
+    const data = await api("/messages?sessionID=" + encodeURIComponent(state.current.id) + "&limit=3000&wake=1");
+    const box = $("rewind-list");
+    box.textContent = "";
+    const users = (data.messages || []).filter((m) => m.role === "user");
+    if (!users.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = "巻き戻せる発言がありません";
+      box.appendChild(empty);
+    }
+    for (const m of users) {
+      const row = document.createElement("button");
+      row.className = "rewind-item";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "rewind-target";
+      radio.value = m.id;
+      const label = document.createElement("span");
+      label.className = "t";
+      label.textContent = "ここまで戻す: " + (m.text || "").slice(0, 80);
+      label.title = m.text || "";
+      row.appendChild(radio);
+      row.appendChild(label);
+      row.onclick = () => { radio.checked = true; stageRewind(m.id); };
+      box.appendChild(row);
+    }
+    document.getElementById("rewind-dialog").showModal();
+  } catch (error) {
+    fail(error);
+  }
+}
+async function stageRewind(messageID) {
+  if (!state.current) return;
+  try {
+    setStatus("巻き戻し内容を確認中…");
+    const data = await api("/sessions/" + state.current.id + "/revert/stage",
+      { method: "POST", body: JSON.stringify({ messageID }) });
+    rewindStaged = data;
+    const files = data.files || [];
+    $("rewind-files").textContent = files.length
+      ? "ファイル " + files.length + "件も戻ります: " + files.map((f) => f.path).join(", ")
+      : "ファイルの変更はありません";
+    $("rewind-confirm").style.display = "";
+    setStatus("");
+  } catch (error) {
+    fail(error);
+  }
+}
 // --- double-submit guard (shared, testable) ---
 function lockButton(button, busyLabel) {
   // 二重実行防止のため、処理中はボタンを無効化して表示を変える。
@@ -19375,6 +20245,33 @@ function lockButton(button, busyLabel) {
   };
 }
 // --- /double-submit guard ---
+async function commitRewind() {
+  if (!state.current || !rewindStaged) return;
+  const unlock = lockButton($("rewind-commit"), "巻き戻し中…");
+  if (!unlock) return;
+  try {
+    setStatus("巻き戻し中…");
+    await api("/sessions/" + state.current.id + "/revert/commit", { method: "POST", body: "{}" });
+    document.getElementById("rewind-dialog").close();
+    rewindStaged = null;
+    setStatus("巻き戻しました");
+    await loadMessages();
+    await loadSessions(true);
+  } catch (error) {
+    fail(error);
+  } finally {
+    unlock();
+  }
+}
+async function cancelRewind() {
+  if (state.current && rewindStaged) {
+    try {
+      await api("/sessions/" + state.current.id + "/revert", { method: "DELETE" });
+    } catch (error) {}
+    rewindStaged = null;
+  }
+  $("rewind-confirm").style.display = "none";
+}
 async function cancelInboxItem(itemID, button) {
   if (!state.current) return;
   if (!confirm("この送信待ちを取り消しますか？")) return;
@@ -20347,9 +21244,27 @@ function appendQuestionUI(box, qmsg, defer) {
     free.appendChild(sendBtn);
     box.appendChild(free);
   } else {
+    // 回答済みでも、何を聞かれて何と答えたのか見返せるように選択肢と回答を残す。
+    if (qmsg.options && qmsg.options.length) {
+      const opts = document.createElement("div");
+      opts.className = "qopts answered";
+      for (const opt of qmsg.options) {
+        const chip = document.createElement("span");
+        chip.className = "qopt";
+        chip.textContent = opt.label || "(無題)";
+        chip.title = opt.description || "";
+        opts.appendChild(chip);
+      }
+      box.appendChild(opts);
+    }
     const done = document.createElement("div");
-    done.className = "muted";
-    done.textContent = "回答済み";
+    if (qmsg.answer) {
+      done.className = "qanswer";
+      done.textContent = "回答: " + qmsg.answer;
+    } else {
+      done.className = "muted";
+      done.textContent = "回答済み";
+    }
     box.appendChild(done);
   }
 }
@@ -21403,7 +22318,6 @@ async function createSession() {
       setStatus("ディレクトリを作成しました: " + directory);
     }
     $("new-title").value = "";
-    $("search").value = "";
     if (body.directory) localStorage.setItem("baton-dir", body.directory);
     setStatus((statusText() ? statusText() + " / " : "") + "作成しました: " + (data.session.title || data.session.id));
     document.getElementById("create-dialog").close();
@@ -21427,7 +22341,7 @@ function ensureSessionListed(item) {
   if (!(state.allSessions || []).some((s) => s && s.id === item.id)) {
     state.allSessions = [item].concat(state.allSessions || []);
   }
-  state.sessions = filterSessionsByQuery(state.allSessions, $("search").value.trim());
+  state.sessions = state.allSessions;
 }
 function isMissingDirectoryError(error) {
   return !!(error && /directory が存在しません/.test(error.message || ""));
@@ -21637,12 +22551,16 @@ function pickNextAfterArchive(pool, excludeId, directory) {
 }
 // --- /archive next pick ---
 
-async function toggleArchive() {
-  if (!state.current) return;
-  const id = state.current.id;
-  const dir = state.current.directory || "";
-  const archived = !state.current.archived;
-  const active = isActiveNow(state.current);
+// target は一覧の行ボタンから渡すセッション（省略時は開いているセッション）。
+async function toggleArchive(target) {
+  const session = (target && target.id && !target.type) ? target : state.current;
+  if (!session) return;
+  const id = session.id;
+  const dir = session.directory || "";
+  const archived = !session.archived;
+  const active = isActiveNow(session);
+  // 行のボタンでアーカイブしたときは、いま開いているセッションのときだけ次を開く。
+  const wasCurrent = !!(state.current && state.current.id === id);
   if (archived && active && !confirm("実行中です。アーカイブしますか？（実行は続きます）")) return;
   try {
     await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({archived})});
@@ -21653,8 +22571,13 @@ async function toggleArchive() {
         + (hidden ? "。一覧から隠れます（「アーカイブ含む」で表示）" : "")
       : "復元しました";
     setStatus(note);
-    setListStatus(note);
+    // 元に戻す（トグルなので、復元のあとならアーカイブへ戻せる）。
+    setListStatus(note, undefined, undefined, {
+      label: archived ? "元に戻す" : "アーカイブに戻す",
+      run: () => toggleArchive(session),
+    });
     await loadSessions(true);
+    if (!wasCurrent) return;
     const all = (state.allSessions.length ? state.allSessions : state.sessions);
     if (all.some((s) => s.id === id)) await selectSession(id);
     else {
@@ -21734,21 +22657,21 @@ async function retryLastPrompt(errorMsg, button) {
     // 確認できないときも、もう一度押せば同じ送信としてまとまる（二重にならない）。
     if (/^[A-Za-z0-9_-]{8,64}$/.test(errorMsg.id || "")) payload.pendingId = errorMsg.id;
     const data = await api("/prompt", {method: "POST", body: JSON.stringify(payload)});
-    if (data && data.queued) {
-      showQueuedPrompt();
-      return;
-    }
     usageRecord(localStorage, "ui:retry");
     usageRecordServer("ui:retry");
     setStatus("再送しました");
     state.jumpToBottom = true;
     // 送信は完了済み。表示の取り直しの失敗を「失敗」と出さない
     // （失敗と出るともう一度送って二重になる）。
-    try {
-      await loadMessages();
-      syncComposerModel();
-    } catch (error) {
-      setStatus("再送しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+    // 停止中 pod 宛の送信待ち（queued）は読み込みを通さない
+    // （起動中は取得が待ちになる。更新はポーリングが担う）。
+    if (!(data && data.queued)) {
+      try {
+        await loadMessages();
+        syncComposerModel();
+      } catch (error) {
+        setStatus("再送しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+      }
     }
     startPolling();
   } catch (error) {
@@ -21756,11 +22679,6 @@ async function retryLastPrompt(errorMsg, button) {
   } finally {
     button.disabled = false;
   }
-}
-
-function showQueuedPrompt() {
-  setStatus("停止中のため送信待ちに入れました(復帰後に自動送信)");
-  startPolling();
 }
 
 async function send(quickText) {
@@ -21812,10 +22730,9 @@ async function send(quickText) {
       body: JSON.stringify(payload),
     });
     delivered = true;
-    if (data && data.queued) {
-      showQueuedPrompt();
-      return;
-    }
+    // 停止中の pod 宛は baton の送信待ち（send-queue）に預かり、上がったとき
+    // に自動で送る。起動中であることは予告せず、通常の送信と同じ表示にする。
+    const queued = !!(data && data.queued);
     if (!quick) {
       $("text").value = "";
       $("text").style.height = "auto";
@@ -21835,7 +22752,10 @@ async function send(quickText) {
       renderRecent(state.hist);
     }
     const switchedTo = switchedMessage(data.modelSwitched);
-    if (data.steered) {
+    if (queued) {
+      // 読み込みは通さない（起動中は取得が待ちになる）。更新はポーリングが担う。
+      setStatus("送信しました");
+    } else if (data.steered) {
       setStatus(switchedTo + "実行中のセッションに割り込みました");
     } else if (state.current.active && !delivery) {
       setStatus(switchedTo + "送信しました。実行中のため、返答は現在の実行が終わってから出ます（すぐ割り込むなら「割り込む」）");
@@ -21848,11 +22768,13 @@ async function send(quickText) {
     if (!isNarrowScreen()) focusComposer();
     // 送信は完了済み。表示の取り直しに失敗しても「失敗」と出さない
     // （失敗と出ると送り直して二重になる）。
-    try {
-      await loadMessages();
-      syncComposerModel();
-    } catch (error) {
-      setStatus("送信は完了しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+    if (!queued) {
+      try {
+        await loadMessages();
+        syncComposerModel();
+      } catch (error) {
+        setStatus("送信は完了しました（表示の更新に失敗: " + (error && error.message || error) + "）");
+      }
     }
     // 次の入力は新しい送信。ID を引き継がない。
     resetPendingId();
@@ -22475,6 +23397,10 @@ async function loadConfigBasic() {
     $("cfg-cors").value = (config.cors || []).join(", ");
     $("cfg-repo").value = config.repo || "";
     $("cfg-model").value = config.default_model || "";
+    $("cfg-gateway-url").value = config.anthropic_gateway_url || "";
+    $("cfg-gateway-token").value = "";
+    $("cfg-gateway-token").placeholder = config.anthropicGatewayTokenSet
+      ? "設定済み（上書きする場合のみ入力）" : "未設定";
     $("cfg-git-name").value = config.git_name || "";
     $("cfg-git-email").value = config.git_email || "";
     cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
@@ -23254,9 +24180,9 @@ const USAGE_LABELS = {
   "ui:file-del": "ファイル削除", "ui:file-attach": "添付に追加", "ui:file-preview": "HTMLプレビュー切替", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
   "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
-  "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替", "ui:search": "検索",
+  "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
-  "ui:hide-running": "実行中除くフィルタ", "ui:reverse-sort": "逆順切替",
+  "ui:hide-running": "実行中除くフィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
@@ -23267,7 +24193,8 @@ const USAGE_LABELS = {
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
-  "ui:quick": "セッション切替(⌘K)", "ui:listkey": "一覧のキー操作",
+  "ui:listkey": "一覧のキー操作", "ui:next": "一覧の次へ",
+  "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す",
   "ui:collapse-all": "全プロジェクト閉じる",
   "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
@@ -23347,13 +24274,17 @@ function renderUsageBadge(limits) {
     + (m.resetsAt ? " · リセット " + limitResetText(m.resetsAt) : "")).join("\n");
   badge.classList.toggle("limited", worst.limited || worst.percent >= 100);
 }
-async function loadUsageBadge() {
+async function loadUsageBadge(retry) {
+  const tries = retry || 0;
   try {
     const data = await api("/usage/limits");
     state.usageLimits = data.limits || null;
     renderUsageBadge(state.usageLimits);
+    // 古い値（stale）を先に受け取った。裏の取り直しを待って描き直す
+    // （放っておくと開いた瞬間の古い上限が画面に残る）。
+    if (data.stale && !tries) setTimeout(() => loadUsageBadge(1), 5000);
   } catch (error) {
-    renderUsageBadge(null);
+    if (!tries) renderUsageBadge(null);
   }
 }
 function renderOpenCodeStatsBox(box, stats, limits, sessions) {
@@ -23454,16 +24385,23 @@ function renderOpenCodeStatsBox(box, stats, limits, sessions) {
     box.appendChild(line);
   }
 }
-async function renderOpenCodeStats() {
+async function renderOpenCodeStats(retry, delayMs) {
   const box = $("cfg-ostats");
   if (!box) return;
-  box.textContent = "集計中…";
+  const tries = retry || 0;
+  if (!tries) box.textContent = "集計中…";
   try {
     // /usage/limits は OpenCode が集計中（stats の計算は10秒ほど）だと
     // 塞がれ、20秒近く待たされることがある。stats は先に描画し、
     // limits は届き次第で更新する（待たせない）。
     const statsData = await api("/stats").catch(() => ({}));
     renderOpenCodeStatsBox(box, statsData.stats || null, state.usageLimits || null, state.sessions);
+    if (tries) return;  // 取り直しでは stats だけ描き直す（limits は先に届いている）
+    // 古い統計（stale）を先に受け取った。裏の取り直しが済むのを待って描き直す
+    // （放っておくと開いた瞬間の古い数字が画面に残るため）。
+    if (statsData.stale) {
+      setTimeout(() => { renderOpenCodeStats(1, delayMs); }, delayMs || 4000);
+    }
     const limitsData = await api("/usage/limits").catch(() => ({}));
     const limits = limitsData.limits || null;
     if (!limits) return;
@@ -23471,7 +24409,7 @@ async function renderOpenCodeStats() {
     renderUsageBadge(limits);
     renderOpenCodeStatsBox(box, statsData.stats || null, limits, state.sessions);
   } catch (error) {
-    box.textContent = "取得できませんでした";
+    if (!tries) box.textContent = "取得できませんでした";
   }
 }
 // --- /OpenCode usage stats / limits ---
@@ -23516,6 +24454,37 @@ function renderUsageStats(box, stats, source) {
     box.appendChild(recent);
   }
 }
+function renderTokenUsage(box, tokens) {
+  const div = document.createElement("div");
+  div.className = "muted";
+  div.style.marginTop = "6px";
+  const total = (tokens && tokens.total) || {};
+  const fmt = (n) => Number(n || 0).toLocaleString();
+  if (!total.requests) {
+    div.textContent = tokens && tokens.lastError
+      ? "トークン利用: 取得失敗（" + tokens.lastError + "）"
+      : "トークン利用: まだ記録がありません";
+    box.appendChild(div);
+    return;
+  }
+  div.textContent = "トークン: 入力 " + fmt(total.inputTokens)
+    + " / 出力 " + fmt(total.outputTokens)
+    + "（" + fmt(total.requests) + "件）";
+  box.appendChild(div);
+  if (Array.isArray(tokens.byModel) && tokens.byModel.length) {
+    const models = document.createElement("div");
+    models.className = "muted";
+    models.textContent = "モデル別: " + tokens.byModel.slice(0, 5).map(([m, v]) =>
+      m + " 入" + fmt(v.inputTokens) + "/出" + fmt(v.outputTokens)).join(" / ");
+    box.appendChild(models);
+  }
+  if (tokens.lastError) {
+    const err = document.createElement("div");
+    err.className = "muted";
+    err.textContent = "Gateway 取得失敗: " + tokens.lastError;
+    box.appendChild(err);
+  }
+}
 async function renderUsage() {
   const box = $("cfg-usage");
   if (!box) return;
@@ -23524,6 +24493,7 @@ async function renderUsage() {
     const data = await api("/usage");
     if (data && data.usage && typeof data.usage.total === "number") {
       renderUsageStats(box, data.usage, "サーバー集計");
+      if (data.tokens) renderTokenUsage(box, data.tokens);
       return;
     }
   } catch (error) {}
@@ -23562,6 +24532,10 @@ function collectConfig(restart) {
   if ($("cfg-cors").value.trim()) body.cors = $("cfg-cors").value.trim();
   put("repo", $("cfg-repo").value.trim());
   body["default_model"] = $("cfg-model").value.trim();
+  // Gateway の URL は空でも送る（空＝解除）。トークンは入力したときだけ
+  // 送る（シークレットは画面に返さないため、空は「変更なし」の意味）。
+  body["anthropic_gateway_url"] = $("cfg-gateway-url").value.trim();
+  if ($("cfg-gateway-token").value) body.anthropic_gateway_token = $("cfg-gateway-token").value;
   // Git の識別情報は変わったときだけ送る（保存のたびに pod へ書きに行かない）。
   const gitName = $("cfg-git-name").value.trim();
   const gitEmail = $("cfg-git-email").value.trim();
@@ -25770,7 +26744,7 @@ $("files").addEventListener("input", renderAttachTags);
 $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
 // 操作の利用率を端末内に記録する（レイアウト判断の材料）。
-for (const id of ["attach", "reserve-toggle", "reserve-save", "stop",
+for (const id of ["attach", "rewind", "reserve-toggle", "reserve-save", "stop",
     "inbox", "model", "rename", "archive",
     "terminal", "files", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
@@ -25800,10 +26774,6 @@ $("log").addEventListener("click", (event) => {
   usageRecordServer("ui:session-create");
   openCreateModal();
 });
-$("search").addEventListener("change", () => {
-  usageRecord(localStorage, "ui:search");
-  usageRecordServer("ui:search");
-});
 $("file-jump").addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     usageRecord(localStorage, "ui:file-jump");
@@ -25828,7 +26798,7 @@ document.addEventListener("click", (event) => {
 });
 $("usage-reset").onclick = async () => {
   // 端末内とサーバーの記録をまとめて消すため、誤クリックで失わないよう確認する。
-  if (!confirm("利用状況の記録をリセットしますか？（端末内とサーバーの集計が消えます。元に戻せません）")) return;
+  if (!confirm("利用状況の記録をリセットしますか？（端末内とサーバーの集計、トークン利用量が消えます。元に戻せません）")) return;
   usageReset(localStorage);
   try { localStorage.removeItem("baton-usage-migrated"); } catch (error) {}
   try { await api("/usage", {method: "DELETE"}); } catch (error) {}
@@ -25954,7 +26924,7 @@ $("log").addEventListener("scroll", () => {
 window.addEventListener("resize", updateLogBottomBtn);
 window.addEventListener("resize", syncChatVisibility);
 $("rename").onclick = renameSession;
-$("archive").onclick = toggleArchive;
+$("archive").onclick = () => toggleArchive();
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
 $("title").ondblclick = () => { if (state.current) renameSession(); };
 // --- model switch ---
@@ -26027,32 +26997,193 @@ function fillModelSelect(select, models, cur) {
 }
 // --- model info cache (shared, testable) ---
 // select のたびに /model を取ると、pod 停止中のセッションで毎回503になる
-// （1時間で245回の実測）。セッション単位で覚え、成功は5分・失敗は1分で再試行。
-const MODEL_INFO_TTL_MS = 5 * 60 * 1000;
-const MODEL_INFO_FAIL_TTL_MS = 5 * 60 * 1000; // pod が上がるまで表示は古くても変わらない
+// （1時間で245回の実測）。セッション単位で覚える。成功は60秒までそのまま返し、
+// 超えたら古い値を先に返して裏で取り直す（表示を止めずに古さを最小化する）。
+// 失敗は5分再試行しない（pod が上がるまで値は変わらないので叩いても無駄）。
+const MODEL_INFO_TTL_MS = 60 * 1000;
+const MODEL_INFO_FAIL_TTL_MS = 5 * 60 * 1000;
+const MODEL_INFO_RECHECK_MS = 30 * 1000; // 復帰検知後の再試行までに待つ時間
 const modelInfoCache = {};
+const modelInfoInflight = {};
 function modelInfoEntry(cache, sessionId, nowMs) {
   const entry = cache[sessionId];
   if (!entry) return null;
   const ttl = entry.ok ? MODEL_INFO_TTL_MS : MODEL_INFO_FAIL_TTL_MS;
   return (nowMs - entry.at < ttl) ? entry : null;
 }
+function noteModelInfoReachable(sid, nowMs) {
+  // 会話が取れた＝接続先は生きている。失敗として覚えたモデル情報を捨て、
+  // 表示を取り直す（pod 復帰後も古いモデルが残るのを防ぐ）。
+  // 直後の失敗で毎回取りに行かないよう 30 秒は待つ。
+  const entry = modelInfoCache[sid];
+  if (!entry || entry.ok) return;
+  if (nowMs - entry.at < MODEL_INFO_RECHECK_MS) return;
+  delete modelInfoCache[sid];
+  if (state.current && state.current.id === sid) syncComposerModel();
+}
 // --- /model info cache ---
+// --- provider policy (shared, testable) ---
+const PROVIDER_POLICY_TTL_MS = 30000;
+function policyLabel(policy) {
+  // server の policy_label と同じ文言（Discord の describe_policy とも一致）
+  const mode = (policy && policy.mode) || "auto";
+  if (mode === "provider-fixed") return "プロバイダー固定: " + policy.providerId;
+  if (mode === "model-fixed") {
+    return "モデル固定: " + policy.providerId + "/" + policy.modelId;
+  }
+  return "自動（プロバイダー・モデルは自動選択）";
+}
+function policyAllows(policy, providerID, id) {
+  // server の policy_allows と同じ判定（auto は全て許可）
+  const mode = (policy && policy.mode) || "auto";
+  if (mode === "provider-fixed") return providerID === policy.providerId;
+  if (mode === "model-fixed") {
+    return providerID === policy.providerId && id === policy.modelId;
+  }
+  return true;
+}
+function filterModelsByPolicy(models, policy) {
+  // 方針の外のモデルを選択肢に残さない（選んでも 409 で止まるため）
+  const mode = (policy && policy.mode) || "auto";
+  if (mode === "auto") return models || [];
+  return (models || []).filter((m) => policyAllows(policy, m.providerID, m.id));
+}
+function policyPatchBody(policy) {
+  const mode = (policy && policy.mode) || "auto";
+  if (mode === "provider-fixed") return { mode: mode, providerId: policy.providerId };
+  if (mode === "model-fixed") {
+    return { mode: mode, providerId: policy.providerId, modelId: policy.modelId };
+  }
+  return { mode: "auto" };
+}
+function policyProviderIds(models) {
+  const order = [];
+  const seen = {};
+  for (const m of models || []) {
+    if (!m || !m.providerID || seen[m.providerID]) continue;
+    seen[m.providerID] = true;
+    order.push(m.providerID);
+  }
+  return order;
+}
+// --- /provider policy ---
+// 方針の取得（30秒のキャッシュと取り込み中の重複排除）。取れなければ null
+// （＝絞り込まない。送信時の 409 が最後の砦）。
+const providerPolicyCache = {};
+const policyInflight = {};
+async function sessionPolicy(sid) {
+  if (!sid) return null;
+  const cached = providerPolicyCache[sid];
+  if (cached && Date.now() - cached.at < PROVIDER_POLICY_TTL_MS) return cached.policy;
+  if (policyInflight[sid]) return cached ? cached.policy : null;
+  policyInflight[sid] = true;
+  try {
+    const data = await api("/sessions/" + sid + "/provider-policy");
+    const policy = (data && data.policy) || { mode: "auto" };
+    providerPolicyCache[sid] = { policy: policy, at: Date.now() };
+    return policy;
+  } catch (error) {
+    return cached ? cached.policy : null;
+  } finally {
+    delete policyInflight[sid];
+  }
+}
+function invalidatePolicy(sid) {
+  delete providerPolicyCache[sid];
+}
+// --- model dialog の方針セクション ---
+let dialogPolicy = { mode: "auto" };
+let dialogModels = [];
+function fillPolicyProviders(models, providerId) {
+  const sel = $("policy-provider");
+  const want = providerId || sel.value || "";
+  sel.textContent = "";
+  for (const pid of policyProviderIds(models)) {
+    const opt = document.createElement("option");
+    opt.value = pid;
+    opt.textContent = pid;
+    sel.appendChild(opt);
+  }
+  if (want && !Array.from(sel.options).some((o) => o.value === want)) {
+    const opt = document.createElement("option");
+    opt.value = want;
+    opt.textContent = want;
+    sel.appendChild(opt);
+  }
+  sel.value = want || (sel.options[0] ? sel.options[0].value : "");
+}
+function fillPolicyModels(models, providerId, modelId) {
+  const sel = $("policy-model");
+  const want = modelId || sel.value || "";
+  sel.textContent = "";
+  for (const m of models || []) {
+    if (m.providerID !== providerId) continue;
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.name || m.id;
+    sel.appendChild(opt);
+  }
+  if (want && !Array.from(sel.options).some((o) => o.value === want)) {
+    const opt = document.createElement("option");
+    opt.value = want;
+    opt.textContent = want;
+    sel.appendChild(opt);
+  }
+  sel.value = want || (sel.options[0] ? sel.options[0].value : "");
+}
+function syncPolicyControls() {
+  const mode = $("policy-mode").value || "auto";
+  $("policy-provider").hidden = mode === "auto";
+  $("policy-model").hidden = mode !== "model-fixed";
+  // 行に書くのは保存済みの方針（未保存の選択は保存ボタンを押すまで反映しない）
+  $("policy-row").textContent = "方針: " + policyLabel(dialogPolicy);
+}
+async function refreshModelInfo(sid) {
+  // 停止中の pod は上流に繋がらず失敗するだけなので取りに行かない
+  // （特定セッションの /model 500 が 355件/24h の実測）。一覧で停止中と
+  // 分かっている間は最後に知っているモデルを返す。会話が取れたら
+  // noteModelInfoReachable が失敗を消すので、復帰後は自動で取り直す。
+  const listed = (state.allSessions || []).find((s) => s && s.id === sid);
+  if (listed && listed.offline) {
+    const held = modelInfoCache[sid];
+    return held ? held.model : null;
+  }
+  // 同じセッションの取り直しは1つにまとめる（連続した select で重ねない）。
+  if (modelInfoInflight[sid]) {
+    const busy = modelInfoCache[sid];
+    return busy ? busy.model : null;
+  }
+  modelInfoInflight[sid] = true;
+  try {
+    const data = await api("/sessions/" + sid + "/model");
+    const model = data.model || null;
+    modelInfoCache[sid] = { ok: true, model, at: Date.now() };
+    // 取り直しが済んだら、開いているセッションの表示を更新する。
+    if (state.current && state.current.id === sid) syncComposerModel();
+    return model;
+  } catch (error) {
+    // 失敗（pod 停止中など）は TTL で覚え、毎回取りに行かない。
+    // 失敗しても最後に知っているモデルは消さない（表示が空になるのを防ぐ）。
+    const prev = modelInfoCache[sid];
+    const model = (prev && prev.model) || null;
+    modelInfoCache[sid] = { ok: false, model, at: Date.now() };
+    return model;
+  } finally {
+    delete modelInfoInflight[sid];
+  }
+}
 async function currentModel() {
   if (!state.current) return null;
   const sid = state.current.id;
   const fresh = modelInfoEntry(modelInfoCache, sid, Date.now());
   if (fresh) return fresh.model;
-  try {
-    const data = await api("/sessions/" + sid + "/model");
-    const model = data.model || null;
-    modelInfoCache[sid] = { ok: true, model, at: Date.now() };
-    return model;
-  } catch (error) {
-    // 失敗（pod 停止中など）は短い TTL で覚え、毎回取りに行かない。
-    modelInfoCache[sid] = { ok: false, model: (fresh && fresh.model) || null, at: Date.now() };
-    return (fresh && fresh.model) || null;
+  const stale = modelInfoCache[sid];
+  if (stale) {
+    // 古い値は先に返し、裏で取り直す（取り直し完了時に表示が更新される）。
+    refreshModelInfo(sid);
+    return stale.model;
   }
+  return refreshModelInfo(sid);
 }
 async function syncComposerModel() {
   const sel = $("model-sel");
@@ -26069,7 +27200,8 @@ async function syncComposerModel() {
     if (cur && cur.id && !models.some((m) => m.providerID === cur.providerID && m.id === cur.id)) {
       models = await loadModels(true);
     }
-    fillModelSelect(sel, models, cur || {});
+    const policy = await sessionPolicy(state.current.id);
+    fillModelSelect(sel, filterModelsByPolicy(models, policy), cur || {});
     if (!sel.value && sel.options.length) sel.selectedIndex = 0;
   } catch (error) {
     /* 一覧の取得失敗は送信欄に影響させない */
@@ -26104,103 +27236,79 @@ function moveNormalize(dir) {
   return value.replace(/\/+$/, "");
 }
 // --- /move picker ---
-// --- quick session switch ---
-let quickItems = [];
-let quickActive = 0;
-function openQuickSwitch() {
-  quickActive = 0;
-  $("quick-input").value = "";
-  renderQuickList();
-  const dialog = $("quick-dialog");
-  if (!dialog.open) dialog.showModal();
-  $("quick-input").focus();
-  usageRecord(localStorage, "ui:quick");
-  usageRecordServer("ui:quick");
-}
-function renderQuickList() {
-  const list = $("quick-list");
-  list.textContent = "";
-  quickItems = quickFilter(state.allSessions.length ? state.allSessions : state.sessions, $("quick-input").value, 60);
-  const countEl = $("quick-count");
-  if (countEl) {
-    const total = (state.allSessions.length ? state.allSessions : state.sessions || []).length;
-    countEl.textContent = filterCountText(quickItems.length, total)
-      ? filterCountText(quickItems.length, total) + " · " : "";
-  }
-  if (!quickItems.length) {
-    const empty = document.createElement("div");
-    empty.className = "empty";
-    empty.textContent = "一致するセッションがありません";
-    list.appendChild(empty);
-    return;
-  }
-  if (quickActive >= quickItems.length) quickActive = quickItems.length - 1;
-  if (quickActive < 0) quickActive = 0;
-  const readState = loadReadState(localStorage);
-  const currentId = state.current ? state.current.id : null;
-  quickItems.forEach((session, index) => {
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "quick-item" + (index === quickActive ? " active" : "")
-      + (state.current && state.current.id === session.id ? " selected" : "");
-    const unread = isUnread(session, readState[session.id], currentId);
-    const title = document.createElement("div");
-    title.className = "t";
-    // 一覧と同じく、固定 📌・回答待ち ❓・実行中 ▶・未読 ● を先頭に出す。
-    title.textContent = (isPendingQ(session.id) ? "❓ " : "")
-      + (isActiveNow(session) ? "▶ " : "") + (unread ? "● " : "") + (session.title || session.id);
-    const meta = document.createElement("div");
-    meta.className = "d";
-    const draft = !(currentId === session.id) && hasDraftText(loadDraftFor(session.id));
-    meta.textContent = shortDir(session.directory) + " · " + fmtTime(session.updated)
-      + (draft ? " · 下書き" : "")
-      + (session.offline ? " · 💤 停止中" : "")
-      + (isScheduledNow(session) ? " · 🕐 予約" : "");
-    item.appendChild(title);
-    item.appendChild(meta);
-    // 省略されたタイトル・パスと正確な更新時刻をツールチップで補う。
-    item.title = (session.title || session.id)
-      + (session.directory ? "\n" + session.directory : "")
-      + (session.updated ? "\n最終更新: " + new Date(session.updated).toLocaleString("ja-JP") : "");
-    item.onclick = () => chooseQuick(session.id);
-    list.appendChild(item);
-  });
-  const active = list.querySelector(".quick-item.active");
-  if (active && active.scrollIntoView) active.scrollIntoView({block: "nearest"});
-}
-function chooseQuick(id) {
-  if (!id) return;
-  $("quick-dialog").close();
-  usageRecord(localStorage, "ui:session-select");
-  usageRecordServer("ui:session-select");
-  selectSession(id, {reveal: true});
-}
 function openKeysHelp() {
   const dialog = $("keys-dialog");
   if (!dialog.open) dialog.showModal();
   usageRecord(localStorage, "ui:keys-help");
   usageRecordServer("ui:keys-help");
 }
-function moveQuick(delta) {
-  if (!quickItems.length) return;
-  quickActive = (quickActive + delta + quickItems.length) % quickItems.length;
-  renderQuickList();
-}
 async function openModelDialog() {
   if (!state.current) return;
   try {
     setStatus("読込中…");
-    const [models, current] = await Promise.all([loadModels(true), api("/sessions/" + state.current.id + "/model")]);
+    const sid = state.current.id;
+    const [models, current, policyData] = await Promise.all([
+      loadModels(true),
+      api("/sessions/" + sid + "/model"),
+      api("/sessions/" + sid + "/provider-policy").catch(() => null),
+    ]);
     const cur = current.model || {};
+    dialogPolicy = (policyData && policyData.policy) || { mode: "auto" };
+    providerPolicyCache[sid] = { policy: dialogPolicy, at: Date.now() };
+    dialogModels = models;
     $("model-current").textContent = cur.id
       ? ("現在: " + cur.providerID + "/" + cur.id
          + (cur.deprecated ? "（廃止）" : (cur.limited ? "（上限中）" : "")))
       : "現在: 不明";
-    fillModelSelect($("model-select"), models, cur);
+    fillModelSelect($("model-select"), filterModelsByPolicy(models, dialogPolicy), cur);
     $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
+    $("policy-mode").value = dialogPolicy.mode || "auto";
+    fillPolicyProviders(models, dialogPolicy.providerId || "");
+    fillPolicyModels(models, dialogPolicy.providerId || "", dialogPolicy.modelId || "");
+    syncPolicyControls();
     setStatus("");
     document.getElementById("model-dialog").showModal();
     try { $("model-select").focus(); } catch (error) {}
+  } catch (error) {
+    fail(error);
+  }
+}
+async function savePolicy() {
+  if (!state.current) return;
+  const mode = $("policy-mode").value || "auto";
+  const pending = { mode: mode };
+  if (mode !== "auto") {
+    pending.providerId = $("policy-provider").value;
+    if (!pending.providerId) {
+      fail(new Error("固定するプロバイダーを選んでください"));
+      return;
+    }
+    if (mode === "model-fixed") {
+      pending.modelId = $("policy-model").value;
+      if (!pending.modelId) {
+        fail(new Error("固定するモデルを選んでください"));
+        return;
+      }
+    }
+  }
+  try {
+    setStatus("方針を保存中…");
+    const sid = state.current.id;
+    const data = await api("/sessions/" + sid + "/provider-policy",
+      { method: "PATCH", body: JSON.stringify(policyPatchBody(pending)) });
+    dialogPolicy = (data && data.policy) || pending;
+    providerPolicyCache[sid] = { policy: dialogPolicy, at: Date.now() };
+    $("policy-row").textContent = "方針: " + policyLabel(dialogPolicy);
+    // 明示切替の選択肢も方針に合わせて絞る（外は 409 で止まるため）
+    const models = await loadModels(true);
+    dialogModels = models;
+    const current = await api("/sessions/" + sid + "/model");
+    fillModelSelect($("model-select"), filterModelsByPolicy(models, dialogPolicy),
+      current.model || {});
+    $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
+    setStatus("方針を保存しました: " + policyLabel(dialogPolicy));
+    await syncComposerModel();
+    await loadSessions(true);
   } catch (error) {
     fail(error);
   }
@@ -26231,7 +27339,9 @@ async function clearLimitRecords() {
     const res = await api("/limits/clear", { method: "POST", body: "{}" });
     const cleared = (res && res.cleared) || [];
     const models = await loadModels(true);
-    fillModelSelect($("model-select"), models, (await currentModel()) || {});
+    dialogModels = models;
+    fillModelSelect($("model-select"), filterModelsByPolicy(models, dialogPolicy),
+      (await currentModel()) || {});
     $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";
     setStatus(cleared.length
       ? "上限の記録を消しました（" + cleared.join(", ") + "）"
@@ -26335,6 +27445,7 @@ $("file-new-session").onclick = () => {
 $("model").onclick = openModelDialog;
 $("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
+$("rewind").onclick = openRewind;
 // 名前を入れて Enter ですぐ作れるようにする（毎回ボタンまで移動しない）。
 $("new-title").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
@@ -26366,37 +27477,6 @@ $("new-project").addEventListener("change", () => {
 });
 $("new-backend").addEventListener("change", () => {
   updateNewBackendNote();
-});
-$("quick-open").onclick = openQuickSwitch;
-$("quick-close").onclick = () => document.getElementById("quick-dialog").close();
-$("quick-input").addEventListener("input", () => {
-  quickActive = 0;
-  renderQuickList();
-});
-$("quick-input").addEventListener("keydown", (event) => {
-  if (event.key === "ArrowDown") {
-    event.preventDefault();
-    moveQuick(1);
-  } else if (event.key === "ArrowUp") {
-    event.preventDefault();
-    moveQuick(-1);
-  } else if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
-    event.preventDefault();
-    const session = quickItems[quickActive];
-    if (session) chooseQuick(session.id);
-  } else if (event.key === "Escape") {
-    $("quick-dialog").close();
-  }
-});
-document.getElementById("quick-dialog").addEventListener("click", (event) => {
-  if (event.target.id === "quick-dialog") event.target.close();
-});
-document.getElementById("quick-dialog").addEventListener("keydown", (event) => {
-  // 一覧項目はボタンなので、フォーカスが入力欄から外れても Esc で閉じられるようにする。
-  if (event.key === "Escape") {
-    event.preventDefault();
-    $("quick-dialog").close();
-  }
 });
 $("keys-open").onclick = openKeysHelp;
 $("keys-close").onclick = () => document.getElementById("keys-dialog").close();
@@ -26431,7 +27511,7 @@ function paintKbActive(box) {
   const row = root.querySelector('[data-key="s:' + state.kbId + '"]');
   if (row) row.classList.add("kb-active");
 }
-function moveKbSelection(delta) {
+function moveKbSelection(delta, recordKey = true) {
   const rows = Array.from(document.querySelectorAll('#sessions [data-key^="s:"]'));
   const ids = rows.map((row) => row.dataset.key.slice(2));
   if (!ids.length) return;
@@ -26439,8 +27519,11 @@ function moveKbSelection(delta) {
   paintKbActive();
   const row = document.querySelector('[data-key="s:' + state.kbId + '"]');
   if (row && row.scrollIntoView) row.scrollIntoView({block: "nearest"});
-  usageRecord(localStorage, "ui:listkey");
-  usageRecordServer("ui:listkey");
+  // 「次へ」ボタン（マウス）から呼んだときはキーボード操作として数えない。
+  if (recordKey) {
+    usageRecord(localStorage, "ui:listkey");
+    usageRecordServer("ui:listkey");
+  }
 }
 function activateKbSelection() {
   if (!state.kbId) return false;
@@ -26451,12 +27534,15 @@ function activateKbSelection() {
   }
   return false;
 }
+// 「送ったら次へ」（利用統計で最多のフロー）をマウスで1クリックに。
+// キーボード（j/k）は利用統計で0回なので、一覧の上にボタンを出す。
+$("next-session").onclick = () => {
+  usageRecord(localStorage, "ui:next");
+  usageRecordServer("ui:next");
+  moveKbSelection(1, false);
+  activateKbSelection();
+};
 document.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "k") {
-    event.preventDefault();
-    openQuickSwitch();
-    return;
-  }
   if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "f") {
     // 会話が開いているときは会話内検索を優先する（それ以外はブラウザの検索に任せる）。
     if (state.current && logVisible()) {
@@ -26501,10 +27587,7 @@ document.addEventListener("keydown", (event) => {
       return;
     }
   }
-  if (event.key === "/") {
-    event.preventDefault();
-    $("search").focus();
-  } else if (event.key === "?") {
+  if (event.key === "?") {
     event.preventDefault();
     openKeysHelp();
   } else if (event.key === "j") {
@@ -26535,9 +27618,23 @@ $("inbox-close").onclick = () => document.getElementById("inbox-dialog").close()
 document.getElementById("inbox-dialog").addEventListener("click", (event) => {
   if (event.target.id === "inbox-dialog") event.target.close();
 });
+$("rewind-close").onclick = () => { cancelRewind(); document.getElementById("rewind-dialog").close(); };
+$("rewind-cancel").onclick = cancelRewind;
+$("rewind-commit").onclick = commitRewind;
+document.getElementById("rewind-dialog").addEventListener("click", (event) => {
+  if (event.target.id === "rewind-dialog") { cancelRewind(); event.target.close(); }
+});
 $("model-cancel").onclick = () => document.getElementById("model-dialog").close();
 $("model-save").onclick = saveModel;
 $("model-clear-limit").onclick = clearLimitRecords;
+$("policy-save").onclick = savePolicy;
+$("policy-mode").onchange = () => syncPolicyControls();
+$("policy-provider").onchange = () => {
+  // 固定モデルはプロバイダー配下から選ぶので、替えたら選択肢を作り直す
+  if (($("policy-mode").value || "") === "model-fixed") {
+    fillPolicyModels(dialogModels, $("policy-provider").value, "");
+  }
+};
 document.getElementById("model-dialog").addEventListener("click", (event) => {
   if (event.target.id === "model-dialog") event.target.close();
 });
@@ -26652,23 +27749,7 @@ $("filetext").addEventListener("input", () => {
 });
 $("file-close").onclick = closeFiles;
 $("term-close").onclick = closeTerminal;
-$("search").addEventListener("input", () => {
-  clearTimeout(state.searchTimer);
-  const clearBtn = $("search-clear");
-  if (clearBtn && clearBtn.style) clearBtn.style.display = $("search").value ? "" : "none";
-  state.searchTimer = setTimeout(() => applySessionSearch(), 120);
-});
-// 取得済みの一覧を検索語で絞り直す（通信しない）。
-function applySessionSearch() {
-  state.sessions = filterSessionsByQuery(state.allSessions.length ? state.allSessions : state.sessions,
-    $("search").value.trim());
-  state.sessionsSig = null;
-  renderSessions();
-}
-function clearListFilters(focusSearch) {
-  try { $("search").value = ""; } catch (error) {}
-  const clearBtn = $("search-clear");
-  if (clearBtn && clearBtn.style) clearBtn.style.display = "none";
+function clearListFilters() {
   try {
     if ($("running").checked) { $("running").checked = false; setRunningOnly(false); }
     if ($("hide-running").checked) { $("hide-running").checked = false; setHideRunning(false); }
@@ -26677,36 +27758,7 @@ function clearListFilters(focusSearch) {
   state.sessionsSig = null;
   renderSessions();
   loadSessions(true);
-  if (focusSearch) {
-    try { $("search").focus({ preventScroll: true }); } catch (error) {}
-  }
 }
-// 検索語だけを消す（未読・実行中などの絞り込みは残す）。
-function clearSearchText(focusSearch) {
-  try { $("search").value = ""; } catch (error) {}
-  const clearBtn = $("search-clear");
-  if (clearBtn && clearBtn.style) clearBtn.style.display = "none";
-  state.sessionsSig = null;
-  applySessionSearch();
-  if (focusSearch) {
-    try { $("search").focus({ preventScroll: true }); } catch (error) {}
-  }
-}
-// 消したあとすぐ打ち直せるよう、検索欄へフォーカスを戻す。
-$("search-clear").onclick = () => clearSearchText(true);
-$("search").addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && $("search").value) {
-    event.preventDefault();
-    clearSearchText(false);
-  } else if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
-    // 検索したらすぐ開ける。表示中の先頭（未読・選択肢つきが上）を開く。
-    const row = document.querySelector('#sessions [data-key^="s:"] > button.session');
-    if (row) {
-      event.preventDefault();
-      row.click();
-    }
-  }
-});
 $("archived").addEventListener("change", () => {
   setArchivedView($("archived").checked);
   loadSessions(true);
@@ -26744,19 +27796,13 @@ $("unread").addEventListener("change", () => {
   syncFilterToggle();
   renderSessions();
 });
-$("reverse").addEventListener("change", () => {
-  setReverseSort($("reverse").checked);
-  usageRecord(localStorage, "ui:reverse-sort");
-  usageRecordServer("ui:reverse-sort");
-  renderSessions();
-});
 // スマホでは折りたたんだ絞り込みのボタンに、有効件数と色を出す。
 // チェックは他の経路（初期化・URL 引数）でも変わるため change とは別に全再描画時に合わせる。
 function syncFilterToggle() {
   const btn = document.getElementById("filter-toggle");
   if (!btn) return;
   const prefs = {};
-  for (const id of ["archived", "flat", "running", "hide-running", "unread", "reverse"]) {
+  for (const id of ["archived", "flat", "running", "hide-running", "unread"]) {
     const el = document.getElementById(id);
     prefs[id] = !!(el && el.checked);
   }
@@ -26835,8 +27881,100 @@ $("text").addEventListener("keydown", (event) => {
   }
 });
 
+// --- ui state (shared, testable) ---
+// localStorage の baton-* キーを baton 側に持つ（端末をまたいで揃え、ブラウザの
+// データ消去に負けない）。読み書きは localStorage（端末内キャッシュ）のまま同期
+// で行い、変更だけを少し待って baton へ送る。起動時にサーバーの値を取り込む。
+const UI_STATE_PREFIX = "baton-";
+const UI_STATE_SKIP_KEYS = ["baton-token"];  // 認証情報は送らない
+let uiStateOrigSet = null;   // パッチ前の localStorage.setItem
+let uiStateQueue = null;     // key -> 値（null = 削除）
+let uiStateTimer = null;
+
+function uiStateSyncable(key) {
+  if (typeof key !== "string" || key.indexOf(UI_STATE_PREFIX) !== 0) return false;
+  return UI_STATE_SKIP_KEYS.indexOf(key) < 0;
+}
+
+function uiStateSplit(queue) {
+  const set = {};
+  const remove = [];
+  for (const key of Object.keys(queue || {})) {
+    if (!uiStateSyncable(key)) continue;
+    if (queue[key] === null || queue[key] === undefined) remove.push(key);
+    else set[key] = String(queue[key]);
+  }
+  return {set, remove};
+}
+
+function uiStateQueuePut(key, value) {
+  if (!uiStateSyncable(key)) return;
+  if (!uiStateQueue) uiStateQueue = {};
+  uiStateQueue[key] = value;
+  // 打ち間を空けて送る（打鍵の最中は送らず、止まってから1回に束ねる。
+  // その場で毎回送ると、下書き入力の最中に全文書を毎秒何度も書き直す）。
+  if (uiStateTimer) clearTimeout(uiStateTimer);
+  uiStateTimer = setTimeout(() => { uiStateTimer = null; uiStateFlush(); }, 500);
+}
+
+async function uiStateFlush() {
+  const queue = uiStateQueue;
+  uiStateQueue = null;
+  if (!queue) return;
+  const split = uiStateSplit(queue);
+  if (!Object.keys(split.set).length && !split.remove.length) return;
+  try {
+    await api("/ui-state", {method: "POST", body: JSON.stringify(split)});
+  } catch (error) {
+    // 送れなくても端末内には残っている。捨てず、次の変更に混ぜて送り直す。
+    if (!uiStateQueue) uiStateQueue = {};
+    for (const key of Object.keys(queue)) {
+      if (!(key in uiStateQueue)) uiStateQueue[key] = queue[key];
+    }
+  }
+}
+
+function uiStateApplyLocal(state) {
+  for (const key of Object.keys(state || {})) {
+    const raw = state[key];
+    if (!uiStateSyncable(key) || typeof raw !== "string") continue;
+    try {
+      if (uiStateOrigSet) uiStateOrigSet.call(localStorage, key, raw);
+      else localStorage.setItem(key, raw);
+    } catch (error) {}
+  }
+}
+
+async function uiStateLoad() {
+  const data = await api("/ui-state");
+  uiStateApplyLocal((data && data.state) || {});
+}
+
+function uiStatePatchStorage() {
+  // localStorage の書き込みを baton へも流す（呼び出し元のコードは変えない）。
+  try {
+    const proto = window.localStorage.constructor.prototype;
+    const origSet = proto.setItem;
+    const origRemove = proto.removeItem;
+    proto.setItem = function (key, value) {
+      origSet.call(this, key, value);
+      if (this === window.localStorage) uiStateQueuePut(String(key), String(value));
+    };
+    proto.removeItem = function (key) {
+      origRemove.call(this, key);
+      if (this === window.localStorage) uiStateQueuePut(String(key), null);
+    };
+    uiStateOrigSet = origSet;
+  } catch (error) {}
+}
+uiStatePatchStorage();
+
+// --- /ui state ---
+
 (async function init() {
   const safe = async (fn) => { try { await fn(); } catch (error) { console.error(error); } };
+  // サーバーの UI 状態を取り込んでから、保存された設定で画面を組み立てる。
+  await safe(uiStateLoad);
   await safe(async () => { syncNotifyButton(); });
   await safe(registerServiceWorker);
   await safe(async () => { watchAppHeight(window); });
@@ -26846,7 +27984,6 @@ $("text").addEventListener("keydown", (event) => {
   await safe(async () => { $("hide-running").checked = isHideRunning(); });
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
   await safe(async () => { $("archived").checked = isArchivedView(); });
-  await safe(async () => { $("reverse").checked = isReverseSort(); });
   await safe(async () => { syncFilterToggle(); });
   await safe(async () => { $("delivery").value = loadDeliveryPref(localStorage); });
   await safe(loadHealth);
@@ -26883,6 +28020,8 @@ $("text").addEventListener("keydown", (event) => {
   setInterval(() => { if (!document.hidden && !state.poll) loadSessions(true); }, 15000);
   // タブに戻ってきたら、待たずに最新を取り直す（非表示中はポーリングを止めているため）。
   document.addEventListener("visibilitychange", () => {
+    // タブを隠す直前に保留分の UI 状態を送る（閉じる前の取りこぼしを減らす）。
+    uiStateFlush();
     if (document.hidden) return;
     loadSessions(true);
     if (state.current) loadMessages();
@@ -26899,7 +28038,8 @@ $("text").addEventListener("keydown", (event) => {
     }
   } catch (error) {}
   setInterval(() => { if (!document.hidden) refreshRelativeTimes(); }, 60000);
-  setInterval(() => { if (!document.hidden) loadUsageBadge(); }, 300000);
+  // サーバー側が60秒キャッシュして裏で取り直すので、60秒間隔にしても上流は増えない。
+  setInterval(() => { if (!document.hidden) loadUsageBadge(); }, 60000);
   checkClientVersion();
   setInterval(() => { if (!document.hidden) checkClientVersion(); }, 60000);
   refreshSecretRequestBadge();
@@ -27198,6 +28338,8 @@ def listen_server(host, port):
 SLOW_REQUEST_SECONDS = 1.0
 # 質問への回答で、保留かどうかの確認に取る最新メッセージの件数。
 QUESTION_LOOKUP_TAIL = 50
+# 回答の控えに出す最大文字数（長い自由回答でも1行に収める）。
+QUESTION_ANSWER_LIMIT = 160
 
 
 # ------------------------------------------------------------- ルート表
@@ -27215,10 +28357,14 @@ def _get_history(self, query):
     self.send_payload(200, {"history": history_get(sid)})
 
 
+def _get_ui_state(self, query):
+    self.send_payload(200, {"state": ui_state_read()})
+
+
 def _get_usage_limits(self, query):
-    limits = opencode_usage_limits()
-    note_usage_limits(limits)
-    self.send_payload(200, {"limits": limits})
+    view = usage_limits_view()
+    self.send_payload(200, {"limits": view["limits"], "stale": view["stale"],
+                            "at": view["at"]})
 
 
 def _get_messages(self, query):
@@ -27329,8 +28475,357 @@ def _get_secret_requests(self, query):
         (query.get("backend") or [""])[0] or None))
 
 
+# ------------------------------------------- Discord 連携（チャンネル接続の記録）
+# Discord のチャンネルと baton セッションの対応表。正本は baton で、橋渡し側
+# （baton-discord-bridge）がここで読み書きする。1 チャンネル 1 セッションとし、
+# チャンネル ID・セッション ID はどちらも一意にする。
+DISCORD_BINDING_FILE = STATE_DIR / "discord-bindings.json"
+DISCORD_BINDING_ID_RE = re.compile(r"^dcb_[0-9a-f]{16}$")
+DISCORD_CHANNEL_RE = re.compile(r"^\d{5,25}$")
+
+
+def discord_bindings_load():
+    value = own_read("discord", DISCORD_BINDING_FILE, list)
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def discord_bindings_save(items):
+    own_write("discord", DISCORD_BINDING_FILE, list(items))
+
+
+def discord_binding_view(item):
+    return {
+        "id": item.get("id"),
+        "channelID": item.get("channelID"),
+        "guildID": item.get("guildID"),
+        "sessionID": item.get("sessionID"),
+        "created": item.get("created"),
+        "createdBy": item.get("createdBy"),
+    }
+
+
+def discord_binding_create(body):
+    body = body or {}
+    channel_id = str(body.get("channelID") or "").strip()
+    session_id = str(body.get("sessionID") or "").strip()
+    if not DISCORD_CHANNEL_RE.match(channel_id):
+        raise RelayError("channelID の形式が不正です。", 400)
+    if not SESSION_RE.match(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    items = discord_bindings_load()
+    if any(item.get("channelID") == channel_id for item in items):
+        raise RelayError("このチャンネルは既に接続されています。", 409)
+    if any(item.get("sessionID") == session_id for item in items):
+        raise RelayError("このセッションは既に別のチャンネルと接続されています。", 409)
+    item = {
+        "id": "dcb_" + secrets.token_hex(8),
+        "channelID": channel_id,
+        "guildID": str(body.get("guildID") or "").strip() or None,
+        "sessionID": session_id,
+        "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "createdBy": str(body.get("createdBy") or "").strip() or None,
+    }
+    items.append(item)
+    discord_bindings_save(items)
+    return discord_binding_view(item)
+
+
+def discord_binding_delete(binding_id):
+    if not isinstance(binding_id, str) or not DISCORD_BINDING_ID_RE.match(binding_id):
+        raise RelayError("binding id の形式が不正です。", 400)
+    items = discord_bindings_load()
+    target = next((item for item in items if item.get("id") == binding_id), None)
+    if target is None:
+        raise RelayError("接続が見つかりません。", 404)
+    discord_bindings_save([item for item in items if item.get("id") != binding_id])
+    return {"ok": True, "binding": discord_binding_view(target)}
+
+
+# ------------------------------------------------- 連携イベント（SSE で配る）
+# 接続中の Discord セッションだけを巡回し、会話の変化をイベントとして配る。
+# 読み取りは配布（message feed）とキャッシュ経由で、停止中の pod を起こさない。
+# 履歴はメモリのリングだけに残す（再起動で消える）。取りこぼしたクライアント
+# には reset を送って全量同期を促す（古い履歴を遡って流すより安全）。
+INTEGRATION_EVENT_TICK = 2.0        # 秒。巡回の間隔
+INTEGRATION_EVENT_TAIL = 100        # 件数。差分を取る会話の大きさ
+INTEGRATION_EVENT_MAX = 500         # 件。メモリに残すイベントの上限
+INTEGRATION_EVENT_WAIT = 2.0        # 秒。SSE の待ち上限（停止にもすぐ気づく）
+INTEGRATION_EVENT_KEEPALIVE = 15.0  # 秒。生存確認（コメント行）の間隔
+INTEGRATION_EVENT_TEXT_MAX = 4000   # 字。イベントに入れる本文の上限
+
+_INTEGRATION_EVENTS = {"lock": threading.Condition(), "items": [], "seq": 0}
+# セッションごとの差分の基準（初回は現在の状態を覚えるだけにして履歴を流さない）
+_INTEGRATION_SNAPSHOT = {}
+# 直前に伝えたエラー（同じエラーを毎秒配らないための記憶）
+_INTEGRATION_ERROR = {}
+
+
+def integration_event(etype, session_id=None, data=None):
+    """イベントを1件記録し、接続中の SSE へ知らせる。戻り値はそのイベント。"""
+    item = {"id": 0, "type": str(etype), "sessionID": session_id,
+            "at": int(time.time() * 1000)}
+    for key, value in (data or {}).items():
+        if key not in ("id", "type", "sessionID", "at"):
+            item[key] = value
+    with _INTEGRATION_EVENTS["lock"]:
+        _INTEGRATION_EVENTS["seq"] += 1
+        item["id"] = _INTEGRATION_EVENTS["seq"]
+        items = _INTEGRATION_EVENTS["items"]
+        items.append(item)
+        if len(items) > INTEGRATION_EVENT_MAX:
+            del items[:len(items) - INTEGRATION_EVENT_MAX]
+        _INTEGRATION_EVENTS["lock"].notify_all()
+    return item
+
+
+def integration_events_seq():
+    with _INTEGRATION_EVENTS["lock"]:
+        return _INTEGRATION_EVENTS["seq"]
+
+
+def integration_events_clear():
+    """テスト用に記録を捨てる。"""
+    with _INTEGRATION_EVENTS["lock"]:
+        _INTEGRATION_EVENTS["items"].clear()
+        _INTEGRATION_EVENTS["seq"] = 0
+        _INTEGRATION_EVENTS["lock"].notify_all()
+
+
+def integration_events_all():
+    with _INTEGRATION_EVENTS["lock"]:
+        return list(_INTEGRATION_EVENTS["items"])
+
+
+def integration_events_since(since):
+    """(イベント一覧, 全量同期が必要か) を返す。
+
+    since を渡さない（None）＝初回接続は履歴を流さず reset を送って全量同期を
+    促す。以降は直近の id を渡す。保持範囲より古い（取りこぼし）ときと、
+    baton の再起動で連番が巻き戻ったときは同じく reset を立てる。
+    """
+    if since is None:
+        return [], True
+    try:
+        since = int(since)
+    except (TypeError, ValueError):
+        return [], True
+    if since < 0:
+        return [], True
+    with _INTEGRATION_EVENTS["lock"]:
+        items = list(_INTEGRATION_EVENTS["items"])
+        seq = _INTEGRATION_EVENTS["seq"]
+    if since > seq:
+        return [], True
+    if items and since < items[0]["id"] - 1:
+        return [], True
+    return [item for item in items if item["id"] > since], False
+
+
+def _integration_sig(message):
+    """本文の変化を安い大きさで表す（会話全体を覚えないため）。"""
+    text = str((message or {}).get("text") or "")
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def integration_message_key(message):
+    """会話1件の識別子。質問は1つの呼び出しに複数項目が付くため index を添える。"""
+    mid = (message or {}).get("id")
+    if not mid:
+        return None
+    if message.get("role") == "question":
+        return f"{mid}#{message.get('index', 0)}"
+    return str(mid)
+
+
+def _integration_brief(message):
+    return {"id": (message or {}).get("id"), "role": (message or {}).get("role"),
+            "text": str((message or {}).get("text") or "")[:INTEGRATION_EVENT_TEXT_MAX],
+            "pending": bool((message or {}).get("pending"))}
+
+
+def _integration_note_error(session_id, error):
+    """エラーは変わったときだけ伝える（同じエラーを毎秒配らない）。"""
+    if error is None:
+        _INTEGRATION_ERROR.pop(session_id, None)
+        return
+    text = f"{getattr(error, 'status', 0) or ''} {error}".strip()
+    if _INTEGRATION_ERROR.get(session_id) == text:
+        return
+    _INTEGRATION_ERROR[session_id] = text
+    integration_event("session.error", session_id,
+                      {"message": text[:500], "status": getattr(error, "status", 0)})
+
+
+def _integration_diff(session_id, payload):
+    """会話の前回との差分をイベントにする。"""
+    messages = (payload or {}).get("messages") or []
+    running = bool((payload or {}).get("running"))
+    offline = bool((payload or {}).get("offline"))
+    current = {}
+    for message in messages:
+        key = integration_message_key(message)
+        if key is None:
+            continue
+        current[key] = {"role": message.get("role"),
+                        "pending": bool(message.get("pending")),
+                        "sig": _integration_sig(message),
+                        "brief": _integration_brief(message)}
+    previous = _INTEGRATION_SNAPSHOT.get(session_id)
+    if previous is None:
+        # 初回は現在の状態を覚えるだけ（接続前の履歴を Discord に流さない）
+        _INTEGRATION_SNAPSHOT[session_id] = {
+            "items": current, "running": running, "offline": offline}
+        return
+    for key, entry in current.items():
+        old = previous["items"].get(key)
+        if old is None:
+            integration_event("message.created", session_id, {"message": entry["brief"]})
+            if entry["role"] == "question" and entry["pending"]:
+                integration_event("question.created", session_id, {"message": entry["brief"]})
+            if entry["role"] == "error":
+                integration_event("session.error", session_id,
+                                  {"message": entry["brief"]["text"]})
+            continue
+        if old["sig"] != entry["sig"]:
+            integration_event("message.updated", session_id, {"message": entry["brief"]})
+        # 本文が同じでも回答だけ付く（選択肢の文面は変わらない）
+        if entry["role"] == "question" and old["pending"] and not entry["pending"]:
+            integration_event("question.resolved", session_id, {"message": entry["brief"]})
+    if previous["running"] != running or previous["offline"] != offline:
+        integration_event("session.status", session_id,
+                          {"running": running, "offline": offline})
+        if previous["running"] and not running:
+            last = messages[-1] if messages else None
+            integration_event("message.completed", session_id,
+                              {"message": _integration_brief(last) if last else None})
+    _INTEGRATION_SNAPSHOT[session_id] = {
+        "items": current, "running": running, "offline": offline}
+
+
+def integration_events_tick():
+    """接続中のセッションを巡回して、会話の変化をイベントにする。
+
+    定期巡回は利用者の操作ではないので pod を起こさない（wake を立てない）。
+    """
+    wake_context(False)
+    try:
+        bindings = discord_bindings_load()
+    except Exception as error:  # noqa: BLE001 - 接続表が読めなくても巡回は続ける
+        print(f"baton integration events: 接続表: {error}", file=sys.stderr)
+        return
+    seen = set()
+    for item in bindings:
+        session_id = str(item.get("sessionID") or "")
+        if not SESSION_RE.match(session_id) or session_id in seen:
+            continue
+        seen.add(session_id)
+        try:
+            # 配布が鮮度内なら上流を見ない。停止中・起動中の pod は起こさない。
+            message_feed_request(session_id, INTEGRATION_EVENT_TAIL)
+            message_feed_refresh(session_id)
+            # 基準が無い初回は描画までして今の状態を覚える。以後は配信分の
+            # 使い回し（packed=True）で、変わっていなければ payload が None に
+            # なり描画と JSON 化を省略できる。
+            packed = session_id in _INTEGRATION_SNAPSHOT
+            payload, _pack = Handler.messages_view(None, {
+                "sessionID": [session_id],
+                "limit": [str(INTEGRATION_EVENT_TAIL)], "tail": ["1"]},
+                packed=packed)
+            if payload is None:
+                _integration_note_error(session_id, None)
+                continue
+        except RelayError as error:
+            _integration_note_error(session_id, error)
+            continue
+        except Exception as error:  # noqa: BLE001 - 1 セッションの失敗で止めない
+            print(f"baton integration events: {session_id}: {error}", file=sys.stderr)
+            continue
+        _integration_note_error(session_id, None)
+        _integration_diff(session_id, payload)
+    # 接続が外れたセッションの覚えは捨てる（次に繋ぎ直すと初回扱いになる）
+    for session_id in list(_INTEGRATION_SNAPSHOT):
+        if session_id not in seen:
+            _INTEGRATION_SNAPSHOT.pop(session_id, None)
+            _INTEGRATION_ERROR.pop(session_id, None)
+
+
+def integration_events_loop():
+    while True:
+        time.sleep(INTEGRATION_EVENT_TICK)
+        try:
+            integration_events_tick()
+        except Exception as error:  # noqa: BLE001 - 巡回の失敗で止めない
+            print(f"baton integration events: {error}", file=sys.stderr)
+
+
+def _events_stream(handler, since):
+    """SSE でイベントを配る。クライアントが切るか、停止中で終わる。"""
+    wake_context(False)  # 読むだけ。停止中の pod を起こさない
+    try:
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("X-Accel-Buffering", "no")
+        handler.end_headers()
+    except OSError:
+        return
+    handler.close_connection = True
+    last = time.monotonic()
+    flush = getattr(handler.wfile, "flush", None)
+    try:
+        while True:
+            if getattr(handler.server, "shutting_down", False):
+                return  # 停止中。切断して drain を待たせない
+            events, reset = integration_events_since(since)
+            if reset:
+                # 全量同期の合図。今の連番を渡し、次からはそこから配る。
+                seq = integration_events_seq()
+                handler.wfile.write(
+                    b"event: reset\ndata: "
+                    + json.dumps({"seq": seq}).encode("utf-8") + b"\n\n")
+                since = seq
+                last = time.monotonic()
+            for item in events:
+                since = item["id"]
+                payload = json.dumps(item, ensure_ascii=False).encode("utf-8")
+                handler.wfile.write(
+                    b"id: " + str(item["id"]).encode("ascii") + b"\n"
+                    b"event: " + str(item["type"]).encode("ascii") + b"\n"
+                    b"data: " + payload + b"\n\n")
+                last = time.monotonic()
+            if flush is not None:
+                flush()
+            with _INTEGRATION_EVENTS["lock"]:
+                _INTEGRATION_EVENTS["lock"].wait(INTEGRATION_EVENT_WAIT)
+            if time.monotonic() - last >= INTEGRATION_EVENT_KEEPALIVE:
+                handler.wfile.write(b": keepalive\n\n")
+                if flush is not None:
+                    flush()
+                last = time.monotonic()
+    except (OSError, ValueError):
+        return  # クライアントが切った（正常）
+
+
+def _get_integration_events(self, query):
+    # since を付けない＝初回接続（reset を返して全量同期を促す）。
+    raw = (query.get("since") or [None])[0]
+    since = None
+    if raw is not None and str(raw).strip() != "":
+        try:
+            since = int(raw)
+        except (TypeError, ValueError):
+            raise RelayError("since は整数で指定してください。", 400)
+    _events_stream(self, since)
+
+
 GET_ROUTES = {
     "/shortcuts": lambda self, q: self.send_payload(200, {"shortcuts": load_shortcuts()}),
+    "/integrations/discord/bindings": lambda self, q: self.send_payload(
+        200, {"bindings": [discord_binding_view(item)
+                           for item in discord_bindings_load()]}),
+    "/integrations/events": _get_integration_events,
     "/send-queue": lambda self, q: self.send_payload(200, list_send_queue()),
     "/sessions": lambda self, q: self.send_payload(200, self.list_sessions(q)),
     "/models": _get_models,
@@ -27340,9 +28835,10 @@ GET_ROUTES = {
     "/mcps": lambda self, q: self.send_payload(200, list_mcp()),
     "/projects": lambda self, q: self.send_payload(200, self.list_projects_route()),
     "/history": _get_history,
-    "/usage": lambda self, q: self.send_payload(200, {"usage": usage_stats()}),
+    "/usage": lambda self, q: self.send_payload(
+        200, {"usage": usage_stats(), "tokens": token_usage_stats()}),
     "/usage/limits": _get_usage_limits,
-    "/stats": lambda self, q: self.send_payload(200, {"stats": opencode_stats()}),
+    "/stats": lambda self, q: self.send_payload(200, opencode_stats_view()),
     "/messages": _get_messages,
     "/peek": lambda self, q: self.send_payload(200, session_peek((q.get("sessionID") or [""])[0])),
     "/attachment": _get_attachment,
@@ -27356,6 +28852,7 @@ GET_ROUTES = {
     "/pods": _get_pods,
     "/secrets": _get_secrets,
     "/secret-requests": _get_secret_requests,
+    "/ui-state": _get_ui_state,
 }
 
 # GET の /vendor/*。中身は定数で、送り方だけ共通なので表で持つ。
@@ -27370,6 +28867,13 @@ VENDOR_ROUTES = {
 def _post_history(self, body):
     texts = body.get("entries") if isinstance(body.get("entries"), list) else body.get("text")
     self.send_payload(200, {"history": history_append(body.get("sessionID"), texts)})
+
+
+def _post_ui_state(self, body):
+    body = body if isinstance(body, dict) else {}
+    changes = body.get("set") if isinstance(body.get("set"), dict) else {}
+    removals = body.get("remove") if isinstance(body.get("remove"), list) else []
+    self.send_payload(200, ui_state_apply(changes, removals))
 
 
 def _post_usage(self, body):
@@ -27468,6 +28972,8 @@ def _post_restart(self, body):
 
 POST_ROUTES = {
     "/prompt": lambda self, body: self.send_payload(200, self.prompt(body, queue_on_unavailable=True)),
+    "/integrations/discord/bindings": lambda self, body: self.send_payload(
+        200, {"binding": discord_binding_create(body)}),
     "/send-queue/cancel": lambda self, body: self.send_payload(200, cancel_send_queue(body.get("id"))),
     "/question/answer": lambda self, body: self.send_payload(200, self.answer_question_route(body or {})),
     "/sessions": lambda self, body: self.send_payload(200, self.create_session_route(body)),
@@ -27476,6 +28982,7 @@ POST_ROUTES = {
     "/projects/order": lambda self, body: self.send_payload(200, self.set_project_order(body)),
     "/history": _post_history,
     "/usage": _post_usage,
+    "/ui-state": _post_ui_state,
     "/file": _post_file,
     "/file/move": _post_file_move,
     "/file/mkdir": _post_file_mkdir,
@@ -27523,6 +29030,9 @@ def _delete_file(self, query):
 def _delete_usage(self, query):
     with USAGE_LOCK:
         save_usage_log([])
+    # 「リセット」はトークン利用量も消す（利用状況ペイン全体の初期化）。
+    with TOKEN_USAGE_LOCK:
+        save_token_usage({})
     self.send_payload(200, {"ok": True, "total": 0})
 
 
@@ -27552,6 +29062,14 @@ def _fetch_conversation(session_id, limit, tail):
             # 実測。通常時は1〜5秒）。失敗したら表示は古いままで再試行になる。
             # 同じ会話の取り直しは 1 つにまとめる（上流が遅いときポーリングが
             # 同時多発して待ち行列になるのを防ぐ）。
+            # baton が定期的に取り直した結果を配る（複数タブ・端末でも上流は
+            # 1本）。wake=1（利用者の「起動して読み込む」）は配布分を使わず、
+            # 必ず取り直して pod を起こす。
+            message_feed_request(session_id, limit)
+            served = None if wake_wanted() else message_feed_take(session_id, limit)
+            if served is not None:
+                messages = served
+                return messages, offline, waking_now, cached_at
             cached = message_cache_disk_get(session_id)
             with messages_tail_gate(session_id) as leader:
                 if leader or cached is None:
@@ -27563,6 +29081,7 @@ def _fetch_conversation(session_id, limit, tail):
                     )
                     messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
                     message_cache_disk_put(session_id, messages)
+                    message_feed_store(session_id, messages, limit)
                 else:
                     # 別リクエストが取り直し中。保存済みで応答する（完了後の
                     # 次のポーリングが差分を取る）。
@@ -27611,12 +29130,21 @@ def _render_conversation(messages):
     # あれば、その質問はもう有効でない（回答・割込・別件送信のいずれかで会話が
     # 進んでいる）。
     later_user = [False] * len(messages)
+    next_user_text = [""] * len(messages)
     seen_user = False
+    following_user_text = ""
     for i in range(len(messages) - 1, -1, -1):
         later_user[i] = seen_user
+        next_user_text[i] = following_user_text
         m = messages[i]
         if isinstance(m, dict) and m.get("type") == "user":
             seen_user = True
+            # 回答はそのままユーザー発言として流れる。質問の直後の発言を控えにする。
+            payload = m.get("payload") or {}
+            text = m.get("text")
+            if text is None:
+                text = payload.get("text") or ""
+            following_user_text = str(text or "")
     result = []
     for index, message in enumerate(messages):
         kind = message.get("type")
@@ -27638,7 +29166,7 @@ def _render_conversation(messages):
             auto = None
             if isinstance(meta, dict) and isinstance(meta.get("autoResend"), dict):
                 auto = meta["autoResend"]
-            result.append({
+            entry = {
                 "role": "user",
                 "id": message.get("id"),
                 "text": text,
@@ -27646,7 +29174,16 @@ def _render_conversation(messages):
                 "files": len(files),
                 "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
                 "autoResend": auto,
-            })
+            }
+            # 発言元（Discord 連携など）。橋渡し側はこれで「Discord から送った
+            # 発言」を識別でき、Discord へ再投稿しない（同期の重複防止）。
+            origin = meta.get("origin") if isinstance(meta, dict) else None
+            if isinstance(origin, str) and origin:
+                entry["origin"] = origin
+                origin_name = meta.get("originName")
+                if isinstance(origin_name, str) and origin_name:
+                    entry["originName"] = origin_name[:80]
+            result.append(entry)
         elif kind == "assistant":
             text = "\n".join(
                 part.get("text") or ""
@@ -27656,7 +29193,8 @@ def _render_conversation(messages):
             if text.strip():
                 result.append({"role": "assistant", "id": message.get("id"), "text": text, "time": created})
             for part in message.get("content") or []:
-                for entry in question_entries(part, superseded=later_user[index]):
+                for entry in question_entries(part, superseded=later_user[index],
+                                              next_user=next_user_text[index]):
                     entry["time"] = created
                     result.append(entry)
             entry = error_entry(message)
@@ -27708,36 +29246,79 @@ def _prompt_prepare(body, directory):
     return text, original_text, expanded, files
 
 
-def _preset_model_switch(session_id):
-    # 送信前にモデルを寄せる。廃止・上限・ブロック・解除期限・優先モデルの順に
-    # 試し、どれかで替えられたらその結果（替らなければ None）を返す。
-    switched = None
+def switch_if_policy(session_id, policy):
+    """方針（provider-fixed / model-fixed）に合うモデルへ寄せる。
+
+    既に合っていれば None。合っていないのに寄せ先が無ければ、他プロバイダーへ
+    は逃げずに送信を止める（「固定しているあいだは自動で切替えない」）。
+    """
+    mode = (policy or {}).get("mode") or "auto"
+    if mode == "auto":
+        return None
     try:
-        # 廃止を記録したモデルは解除されないため、最優先で逃がす。
-        switched = switch_if_deprecated(session_id)
-    except RelayError:
-        switched = None
-    if switched is None:
+        current = precheck_session_model(session_id).get("model") or {}
+    except RelayError as error:
+        raise RelayError(f"現在のモデルを確認できません: {error}",
+                         getattr(error, "status", 0) or 503)
+    if not current.get("id"):
+        return None  # モデル未設定のセッションは方針を押し付けない
+    if policy_allows(policy, current["providerID"], current["id"]):
+        return None
+    current_key = f"{current['providerID']}/{current['id']}"
+    if mode == "model-fixed":
+        target = {"providerID": policy.get("providerId"),
+                  "id": policy.get("modelId")}
+    else:
+        target = cheapest_usable_model(policy.get("providerId"))
+    if not isinstance(target, dict) or not target.get("id"):
+        # 503 にすると「pod が止まっている」として送信待ちに預けられるので、
+        # 方針由来の停止は 409（方針を変えるか直すまで送らない）にする。
+        raise RelayError(
+            f"プロバイダー固定のため送信できません"
+            f"（{policy.get('providerId')} のモデルが使えません）。",
+            409)
+    key = f"{target['providerID']}/{target['id']}"
+    if not policy_allows(policy, target["providerID"], target["id"]) \
+            or not model_selectable(key):
+        raise RelayError(f"方針のモデルが使えません: {key}", 409)
+    try:
+        switch_session_model(session_id, target["providerID"], target["id"])
+    except RelayError as error:
+        raise RelayError(f"方針のモデルへ切り替えられません: {error}", 503)
+    return {"from": current_key, "to": key, "reason": "policy",
+            "retryAt": 0, "retryAfterMs": 0}
+
+
+def _preset_escape_switch(session_id):
+    """廃止・上限・ブロック・解除期限からの逃がし。
+
+    候補の絞り込みは fallback_model 側でセッションの方針に従う
+    （provider-fixed なら同プロバイダ内、model-fixed なら逃げない）。
+    """
+    switched = None
+    for step in (switch_if_deprecated, switch_if_limited, switch_if_blocked,
+                 maybe_return_model):
+        if switched is not None:
+            break
         try:
-            switched = switch_if_limited(session_id)
+            switched = step(session_id)
         except RelayError:
             switched = None
+    return switched
+
+
+def _preset_model_switch(session_id):
+    # 送信前にモデルを寄せる。プロバイダー方針が auto なら従来どおり、廃止・
+    # 上限・ブロック・解除期限・優先モデルの順に試す。固定されているときは
+    # 方針の対象へ寄せ、逃がしは方針の範囲内だけで行う（優先モデルへは寄せない）。
+    policy = provider_policy(session_id)
+    if policy.get("mode") != "auto":
+        switched = switch_if_policy(session_id, policy)
+        if switched is not None:
+            return switched
+        return _preset_escape_switch(session_id)
+    switched = _preset_escape_switch(session_id)
     if switched is None:
-        # 直前がプロバイダのブロックなら、別プロバイダへ逃がしてから送る。
-        try:
-            switched = switch_if_blocked(session_id)
-        except RelayError:
-            switched = None
-    if switched is None:
-        # 解除期限が来ていて、逃がした先のままなら元のモデルに戻す。
-        # 手動で変えたモデルには触れない（maybe_return_model が記録を捨てる）。
-        try:
-            switched = maybe_return_model(session_id)
-        except RelayError:
-            switched = None
-    if switched is None:
-        # 優先モデルか期限の近いサブスクへ送信ごとに寄せる。
-        # 手動選択も上書きする（「送信ごとに寄せる」が有効なとき）。
         try:
             switched = switch_if_preferred(session_id)
         except RelayError:
@@ -28521,6 +30102,13 @@ class Handler(BaseHTTPRequestHandler):
             view = session_model if parts[2] == "model" else session_inbox
             self.send_payload(200, view(parts[1]))
             return True
+        if len(parts) == 3 and parts[0] == "sessions" \
+                and parts[2] == "provider-policy":
+            # 方針の読み書きは上流へ行かない（pod を起こさない）。
+            if self._session_id_of(parts, path) is None:
+                return True
+            self.send_payload(200, self.provider_policy_route(parts[1]))
+            return True
         return False
 
     def post_param_route(self, path, body):
@@ -28579,6 +30167,13 @@ class Handler(BaseHTTPRequestHandler):
     def patch_param_route(self, path):
         # PATCH の /a/<id> 形式。処理したら True。
         parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "sessions" \
+                and parts[2] == "provider-policy":
+            if self._session_id_of(parts, path) is None:
+                return True
+            self.send_payload(200, self.update_provider_policy_route(
+                parts[1], self.read_body() or {}))
+            return True
         if len(parts) == 2 and parts[0] == "mcps":
             self.send_payload(200, update_mcp(parts[1], self.read_body() or {}))
             return True
@@ -28595,6 +30190,10 @@ class Handler(BaseHTTPRequestHandler):
     def delete_param_route(self, path, query):
         # DELETE の /a/<id> 形式。処理したら True。
         parts = path.strip("/").split("/")
+        if (len(parts) == 4 and parts[0] == "integrations"
+                and parts[1] == "discord" and parts[2] == "bindings"):
+            self.send_payload(200, discord_binding_delete(parts[3]))
+            return True
         if len(parts) == 2 and parts[0] == "accounts":
             self.send_payload(200, delete_account(parts[1]))
             return True
@@ -28748,6 +30347,8 @@ class Handler(BaseHTTPRequestHandler):
             "stalled": session_is_stalled(session, running),
             # 停止中の pod のセッション（最後に取得した一覧から返している）。
             "offline": bool(session.get("offline")),
+            # 応答しない backend の最後に取得した一覧（停止中ではないので offline ではない）。
+            "stale": bool(session.get("stale")),
             "cost": session.get("cost") or 0,
             "tokens": session.get("tokens") or {},
             "model": session.get("model") or {},
@@ -28773,6 +30374,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"order": order}
 
     def create_session_route(self, body):
+        invalidate_sessions_cache()
         body = body or {}
         raw_directory = body.get("directory") or self.server.directory
         try:
@@ -28806,6 +30408,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"session": self.simplify_session(session, set())}
 
     def update_session(self, session_id, body):
+        invalidate_sessions_cache()
         payload = {}
         if "title" in body:
             title = body["title"]
@@ -28824,6 +30427,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"ok": True}
 
     def delete_session(self, session_id):
+        invalidate_sessions_cache()
         oc_request("DELETE", f"/api/session/{session_id}")
         return {"ok": True}
 
@@ -28899,6 +30503,7 @@ class Handler(BaseHTTPRequestHandler):
         return {"sessionID": session_id, "directory": target}
 
     def repair_orphan_sessions(self, body):
+        invalidate_sessions_cache()
         """projectID が無効なセッションを directory 基準で修復する。
 
         - directory が既存プロジェクトと一致 → その directory へ move（projectID を付け直す）
@@ -28998,9 +30603,42 @@ class Handler(BaseHTTPRequestHandler):
         result = self.prompt(body)
         return {"sessionID": result.get("sessionID") or session_id, "itemID": result.get("itemID")}
 
+    def provider_policy_route(self, session_id):
+        """セッションごとのプロバイダー方針の読み取り（上流へは行かない）。"""
+        return {"sessionID": session_id, "policy": provider_policy(session_id)}
+
+    def update_provider_policy_route(self, session_id, body):
+        """方針の保存。auto は解除。指定先が実際に存在するか確かめる。"""
+        policy = validate_provider_policy(body)
+        if policy.get("mode") != "auto":
+            try:
+                models = list_models().get("models") or []
+            except RelayError:
+                models = None  # 接続先が落ちていても方針は保存できる
+            if models is not None:
+                provider_id = policy["providerId"]
+                if not any(m.get("providerID") == provider_id for m in models):
+                    raise RelayError(
+                        f"プロバイダーがありません: {provider_id}", 404)
+                if policy.get("mode") == "model-fixed" and not any(
+                        m.get("providerID") == provider_id
+                        and m.get("id") == policy["modelId"] for m in models):
+                    raise RelayError(
+                        f"モデルがありません: {provider_id}/{policy['modelId']}",
+                        404)
+        return {"sessionID": session_id,
+                "policy": provider_policy_save(session_id, policy)}
+
     def switch_session_model(self, session_id, body):
         provider_id = (body or {}).get("providerID")
         model_id = (body or {}).get("id")
+        # 方針で固定しているセッションは、明示切替でも方針の外へ出さない
+        # （出したら次の送信で押し戻され、設定が効いているのか分からない）。
+        policy = provider_policy(session_id)
+        if not policy_allows(policy, provider_id, model_id):
+            raise RelayError(
+                f"このセッションは固定されています（{policy_label(policy)}）。"
+                "先に /sessions/{id}/provider-policy を変更してください。", 409)
         result = switch_session_model(session_id, provider_id, model_id)
         # 上限中でも利用者が明示的に選んだなら、解除の主張として記録を消す。
         # まだ制限中なら次の送信で 429 になり、記録し直して逃がす。
@@ -29009,6 +30647,7 @@ class Handler(BaseHTTPRequestHandler):
         return result
 
     def answer_question_route(self, body):
+        invalidate_sessions_cache()
         """保留中の質問に回答する（選択肢の文面を steer で送る）。"""
         session_id = (body or {}).get("sessionID") or ""
         call_id = (body or {}).get("callID") or ""
@@ -29274,8 +30913,13 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("sessionID が不正です。", 400)
         limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
+        fetch_started = time.time()
         messages, offline, waking_now, cached_at = _fetch_conversation(
             session_id, limit, tail)
+        # 会話の取得が遅い＝上流が停滞の兆候。tail の場合、このあとに続く
+        # active（最長10秒）・inbox（最長15秒）の直列待ちで 10-30 秒になる
+        # （夕方帯の実測 45 件/時）ので、直近の値で代替する。
+        slow_tail = tail and (time.time() - fetch_started >= TAIL_SLOW_FETCH_SECONDS)
         seen = set()
         unique = []
         for m in messages:
@@ -29289,12 +30933,25 @@ class Handler(BaseHTTPRequestHandler):
         messages.reverse()
         # ツールの running 状態だけで判断すると、中断・失敗した run の
         # 取り残しで終了済みが実行中のままになる。/active を正とする。
-        running = session_id in active_session_ids()
-        try:
-            inbox = session_inbox_cached(session_id)["inbox"]
-            inbox_count = len(inbox)
-        except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
+        # 上流が止まっている（保存分を表示している）間は、実行中・送信待ちの
+        # 取得も上流へ行わない。会話の取得で失敗した直後に active/inbox が
+        # 直列でタイムアウトを待つと tail が 32 秒になる（実測）。
+        if offline:
+            running = False
             inbox_count = None
+        elif slow_tail:
+            # 上流が遅いときは待たない（直近の値で十分。次のポーリングで直る）。
+            running = session_id in active_session_ids_nowait()
+            inbox_data = session_inbox_nowait(session_id)
+            inbox_count = len(inbox_data.get("inbox") or []) \
+                if isinstance(inbox_data, dict) else None
+        else:
+            running = session_id in active_session_ids()
+            try:
+                inbox = session_inbox_cached(session_id)["inbox"]
+                inbox_count = len(inbox)
+            except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
+                inbox_count = None
         # 停止中は保存した会話を返しているので、中の変化は分からない。作り直す。
         sig = messages_sig(messages, running, inbox_count) if not offline else None
         if packed and sig is not None:
@@ -29331,6 +30988,8 @@ class Handler(BaseHTTPRequestHandler):
         return payload, pack
 
     def prompt(self, body, *, queue_on_unavailable=False):
+        # 送信でセッションの updated が変わる（一覧の並び・時刻）。
+        invalidate_sessions_cache()
         directory = validate_directory(body.get("directory") or self.server.directory)
         text, original_text, expanded, files = _prompt_prepare(body, directory)
 
@@ -29525,8 +31184,11 @@ class Handler(BaseHTTPRequestHandler):
                                        current["providerID"],
                                        exclude_key=current_key)
                if current.get("id") else None)
+        if alt and not policy_allows(provider_policy(session_id),
+                                     alt.get("providerID"), alt.get("id")):
+            alt = None  # 方針に反する代替（別プロバイダ）は使わない
         if not alt:
-            alt = fallback_model(exclude=current_key)
+            alt = fallback_model(exclude=current_key, session_id=session_id)
         if not alt:
             raise error
         try:
@@ -29552,7 +31214,7 @@ class Handler(BaseHTTPRequestHandler):
         note_limit_text(str(error), current.get("providerID"), current.get("id"))
         current_key = (f"{current['providerID']}/{current['id']}"
                        if current.get("id") else None)
-        alt = fallback_model(exclude=current_key)
+        alt = fallback_model(exclude=current_key, session_id=session_id)
         if not alt:
             # 切り替え先が無い。最も早く解除される期限を添えて諦める。
             soonest = earliest_limit_reset()
@@ -29600,7 +31262,8 @@ class Handler(BaseHTTPRequestHandler):
         if current.get("id"):
             note_avoid(current["providerID"], current["id"])
         alt = fallback_model(exclude=current_key,
-                             exclude_provider=(current.get("providerID") or None))
+                             exclude_provider=(current.get("providerID") or None),
+                             session_id=session_id)
         if not alt:
             raise error
         try:
@@ -29715,6 +31378,20 @@ def main(argv):
     threading.Thread(target=backend_warm_loop, daemon=True).start()
     # 使っていない pod backend を 0 に戻す（アクセス時に自動で起こす）。
     coldstart_config()
+    # 再起動（デプロイ・自動更新）で消える起動中/休止の状態を引き継ぐ。
+    if coldstart_state_load():
+        print("baton: 前回の起動状態（waking・replicas・最終利用）を引き継ぎました",
+              file=sys.stderr)
+    # 実行中（/active）の直前の集合も引き継ぐ（全 backend が応答しないときの穴埋め）。
+    if active_state_load():
+        print("baton: 前回の実行中セッションを引き継ぎました", file=sys.stderr)
+    # 会話の tail は baton が定期的に取り直して配る（ブラウザのポーリングは
+    # baton の配布分を読むだけ）。ここから有効になる。
+    message_feed_start()
+    threading.Thread(target=message_feed_loop, daemon=True).start()
+    # 連携（Discord）中のセッションの変化をイベントとして配る（SSE）。
+    threading.Thread(target=integration_events_loop, daemon=True).start()
+    threading.Thread(target=gateway_usage_loop, daemon=True).start()
     session_backend_load()
     threading.Thread(target=coldstart_loop, daemon=True).start()
     print(f"baton {VERSION} listening on http://{host}:{port}", file=sys.stderr)

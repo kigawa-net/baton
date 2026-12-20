@@ -22,6 +22,10 @@ def make_session(sid, updated=0):
 
 
 class SessionPagingTest(unittest.TestCase):
+    def setUp(self):
+        # 一覧のキャッシュ（20秒）がテスト間で共有されないようにする。
+        baton.invalidate_sessions_cache()
+
     def handler(self):
         handler = object.__new__(baton.Handler)
         handler.server = SimpleNamespace(directory="/tmp")

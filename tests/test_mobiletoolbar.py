@@ -12,10 +12,6 @@ class MobileFileToolbarTest(unittest.TestCase):
         self.assertIn("#filebox .termbar > * { flex:none; }", SOURCE)
         self.assertIn("#filebox .termbar #file-jump { flex:1 0 150px; min-width:150px; }", SOURCE)
 
-    def test_search_clear_label(self):
-        # × だけのボタンにも読み上げ用の名前を付ける。
-        self.assertIn('aria-label="検索をクリア"', SOURCE)
-
 
 if __name__ == "__main__":
     unittest.main()

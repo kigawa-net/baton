@@ -77,7 +77,7 @@ class MarkAllReadWiringTest(unittest.TestCase):
         self.assertIn("未読はありません", SOURCE)
         # スマホの一覧画面でも結果が見えるよう、サイドバーにも出す。
         self.assertIn('id="list-status"', SOURCE)
-        self.assertIn("function setListStatus(text, ms, danger)", SOURCE)
+        self.assertIn("function setListStatus(text, ms, danger, undo)", SOURCE)
         self.assertIn("setListStatus(text);", SOURCE)
         # 接続エラーは一覧の下にも出す（スマホの一覧画面では赤帯が見えない）。
         self.assertIn("setListStatus(text, 0, true);", SOURCE)
