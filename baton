@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.463"
+VERSION = "0.10.478"
 HOME = Path.home()
 
 
@@ -851,6 +851,8 @@ def delete_secret(name, backend=None):
 SECRET_REQUEST_REASON_MAX = 1000
 # 依頼したプロジェクトのディレクトリ。会話への表示をそのプロジェクトに限るために使う。
 SECRET_REQUEST_DIR_MAX = 500
+# 依頼元のセッションID。会話への表示をその会話に限るために使う（v0.10.475）。
+SECRET_REQUEST_SESSION_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,100}$")
 
 
 def secret_requests_path(short):
@@ -907,6 +909,9 @@ def create_secret_request(body):
         directory = directory.rstrip("/")[:SECRET_REQUEST_DIR_MAX] or "/"
     else:
         directory = ""
+    session_id = body.get("sessionID")
+    session_id = session_id if isinstance(session_id, str) and \
+        SECRET_REQUEST_SESSION_RE.match(session_id) else ""
     if (secret_base_dir(short) / key).is_file():
         # 既にあるものは依頼にしない（GUI の編集・MCP の put_secret で更新する）。
         return {"ok": True, "alreadyExists": True, "backend": short,
@@ -918,11 +923,15 @@ def create_secret_request(body):
             item.update({"reason": reason, "requestedBy": by, "requestedAt": now})
             if directory:
                 item["directory"] = directory
+            if session_id:
+                item["sessionID"] = session_id
             _write_secret_requests(short, items)
             _push_secret_requests_pod(short)
             return {"ok": True, "updated": True, "backend": short, "request": item}
     item = {"name": key, "reason": reason, "requestedBy": by,
             "directory": directory, "requestedAt": now}
+    if session_id:
+        item["sessionID"] = session_id
     items.append(item)
     items.sort(key=lambda entry: entry["name"])
     _write_secret_requests(short, items)
@@ -1001,12 +1010,16 @@ def _parse_secret_requests(raw):
         reason = item.get("reason")
         by = item.get("requestedBy")
         directory = item.get("directory")
+        session_id = item.get("sessionID")
         out.append({
             "name": name,
             "reason": reason[:SECRET_REQUEST_REASON_MAX] if isinstance(reason, str) else "",
             "requestedBy": by[:200] if isinstance(by, str) else "",
             "directory": directory[:SECRET_REQUEST_DIR_MAX]
             if isinstance(directory, str) and directory.startswith("/") else "",
+            "sessionID": session_id
+            if isinstance(session_id, str)
+            and SECRET_REQUEST_SESSION_RE.match(session_id) else "",
             "requestedAt": int(item.get("requestedAt") or 0),
         })
     return out
@@ -1701,6 +1714,10 @@ def export_state(directory):
 
 PODS_NAMESPACE = os.environ.get("BATON_POD_NAMESPACE") or "kigawa-net-opencode"
 POD_NAME_PREFIX = "opencode-backend-"
+# main pod（opencode-backend Deployment）は 2026-12-20 に廃止（k8s 側の
+# Deployment/Service 削除、履歴はホストの opencode.db へ移行済み）。
+# 「main」backend 名との名前対応はロールバック互換のため残す（実在の
+# Deployment が無いため pod 管理系の呼び出しには当たらない）。
 POD_MAIN_NAME = "opencode-backend"
 POD_REF_DEFAULT = os.environ.get("BATON_POD_REF") or "baton"
 KUBECTL_BIN = os.environ.get("BATON_KUBECTL") or "kubectl"
@@ -1862,17 +1879,16 @@ def kubectl_scale(deploy, replicas):
 
 
 def pod_base_image():
-    """project pod が追従する image。設定 > 従来の base pod > 複製元既定 pod。
+    """project pod が追従する image。設定 > 複製元既定 pod。
 
-    main pod（opencode-backend Deployment）を段階的に廃止するため、追従先を
+    main pod（opencode-backend Deployment）は 2026-12-20 に廃止済み（k8s 側の
+    Deployment/Service 削除、履歴はホストの opencode.db へ移行）。追従先を
     順に解決する:
     1. baton.json の {"pod": {"image": "..."}}（環境変数 BATON_POD_IMAGE で上書き）。
        明示指定。CI のタグ更新を待らず特定 image で揃えたいときに使う。
-    2. 従来の base（opencode-backend、CI が deployment.yaml のタグを更新）の
-       live image。main pod の Deployment が無ければ自動で 3 へ落ちる。
-    3. 複製元既定 pod（POD_REF_DEFAULT、git 管理で CI がタグ更新）の live image。
-       main pod 廃止後の正規の追従先。
-    どこにも無ければ None（image の追従をしない。既存 image のまま起動する）。
+    2. 複製元既定 pod（POD_REF_DEFAULT、git 管理で CI がタグ更新）の live image。
+       通常はこちら（main pod 廃止後の正規の追従先）。
+    見つからなければ None（image の追従をしない。既存 image のまま起動する）。
     """
     env = (os.environ.get("BATON_POD_IMAGE") or "").strip()
     if env:
@@ -1886,17 +1902,12 @@ def pod_base_image():
         image = str(section.get("image") or "").strip()
         if image:
             return image
-    names = list(dict.fromkeys(
-        [POD_MAIN_NAME, pod_full_of(POD_REF_DEFAULT)]))
-    for full in names:
-        deploy = kubectl_get("deploy", full)
-        spec = (((deploy or {}).get("spec") or {}).get("template")
-                or {}).get("spec") or {}
-        containers = spec.get("containers") or []
-        if containers and isinstance(containers[0], dict):
-            image = containers[0].get("image")
-            if image:
-                return image
+    deploy = kubectl_get("deploy", pod_full_of(POD_REF_DEFAULT))
+    spec = (((deploy or {}).get("spec") or {}).get("template")
+            or {}).get("spec") or {}
+    containers = spec.get("containers") or []
+    if containers and isinstance(containers[0], dict):
+        return containers[0].get("image") or None
     return None
 
 
@@ -3249,36 +3260,16 @@ def coldstart_loop():
 # 最後に取得した一覧・セッションの持ち主・表示した会話を保存し、停止中の backend は
 # それを返す（offline 付き）。
 #
-# 保存先（優先順）:
-#   1. MariaDB（専用インスタンス。baton.json の `cache` / 環境変数 / k8s Secret
-#      `baton-cache` の順に接続先を探す。クライアントは同梱の pymysql）
-#   2. SQLite（既定の backends.json のときだけ ~/.local/state/baton/cache.db）
-#   3. メモリ（それも無ければ。テストなど。永続化しない）
-CACHE_DB_FILE = STATE_DIR / "cache.db"
+# 保存先は MariaDB のみ（専用インスタンス。baton.json の `cache` / 環境変数 /
+# k8s Secret `baton-cache` の順に接続先を探す。クライアントは同梱の pymysql）。
+# 届かないときは保存せず、その操作を無視する（SQLite への退避は廃止、v0.10.475）。
+# 旧 cache.db は MariaDB へ初回接続したときに一度だけ移し、.migrated に退避する。
+CACHE_DB_FILE = STATE_DIR / "cache.db"  # 旧 SQLite（移行だけに使う）
 CACHE_SECRET_NAME = os.environ.get("BATON_CACHE_SECRET") or "baton-cache"
 _CACHE_LOCK = threading.RLock()
-# DB を使えないとき（テストなど既定以外の backends.json）のメモリ内キャッシュ。
-_CACHE = {"key": None, "sessions": {}, "projects": {}}
+# セッション ID → backend の対応（保存先から初回だけ読む）。
 _INDEX = {"key": None, "loaded": False, "map": {}}
-_CACHE_DB = {"conn": None, "path": None, "migrated": False}
 _MARIADB_CONF = {"at": 0.0, "dsn": None}
-_CACHE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-  backend TEXT NOT NULL, id TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT 0,
-  payload TEXT NOT NULL, PRIMARY KEY (backend, id));
-CREATE INDEX IF NOT EXISTS sessions_backend_updated ON sessions(backend, updated DESC);
-CREATE TABLE IF NOT EXISTS projects (
-  backend TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
-  PRIMARY KEY (backend, id));
-CREATE TABLE IF NOT EXISTS session_backend (
-  session_id TEXT PRIMARY KEY, backend TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS messages (
-  session_id TEXT NOT NULL, id TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0,
-  payload TEXT NOT NULL, PRIMARY KEY (session_id, id));
-CREATE INDEX IF NOT EXISTS messages_session_created ON messages(session_id, created DESC);
-CREATE TABLE IF NOT EXISTS message_at (
-  session_id TEXT PRIMARY KEY, at INTEGER NOT NULL DEFAULT 0);
-"""
 _MARIADB_SCHEMA = """
 CREATE TABLE IF NOT EXISTS `sessions` (
   `backend` VARCHAR(128) NOT NULL, `id` VARCHAR(128) NOT NULL,
@@ -3300,7 +3291,6 @@ CREATE TABLE IF NOT EXISTS `message_at` (
   `session_id` VARCHAR(128) NOT NULL PRIMARY KEY, `at` BIGINT NOT NULL DEFAULT 0)
   ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 """
-
 
 def _cache_db_enabled():
     """既定の backends.json のときだけローカル DB を使う（テスト等で実ファイルを汚さない）。"""
@@ -3576,12 +3566,25 @@ class MariaDBCache:
 
     # --- 会話 ---
     def messages_put(self, session_id, messages, at=None):
+        # 引数は (message, payload) の組（_stored_messages の出力。文字数上限で
+        # 切り詰めたもの）か、生のメッセージのどちらでも受け取る。組のときは
+        # 切り詰めた payload をそのまま使う（作り直さない）。
+        rows = []
+        for entry in messages or []:
+            if isinstance(entry, (tuple, list)) and len(entry) == 2:
+                message, payload = entry
+            elif isinstance(entry, dict):
+                message, payload = entry, _message_payload(entry)
+            else:
+                continue
+            if isinstance(message, dict) and message.get("id"):
+                rows.append((str(session_id), message["id"],
+                             _message_created(message), payload))
         statements = [
             ("INSERT INTO `messages` (`session_id`, `id`, `created`, `payload`) "
              "VALUES (%s, %s, %s, %s) "
              "ON DUPLICATE KEY UPDATE `created` = VALUES(`created`), `payload` = VALUES(`payload`)",
-             [(str(session_id), message["id"], _message_created(message), _message_payload(message))
-              for message in messages if isinstance(message, dict) and message.get("id")]),
+             rows),
             ("DELETE FROM `messages` WHERE `session_id` = %s AND `id` NOT IN "
              "(SELECT `id` FROM (SELECT `id` FROM `messages` WHERE `session_id` = %s "
              "ORDER BY `created` DESC, `id` DESC LIMIT %s) AS `keep`)",
@@ -3590,7 +3593,7 @@ class MariaDBCache:
              "ON DUPLICATE KEY UPDATE `at` = VALUES(`at`)",
              (str(session_id), int(at or time.time()))),
         ]
-        if not statements[0][1]:
+        if not rows:
             return
         self._run(statements)
 
@@ -3722,96 +3725,11 @@ def mariadb():
         return store
 
 
-def _close_cache_db():
-    """接続を閉じる（保存先の切り替え・テスト用）。"""
+def _cache_store_reset():
+    """保存先の接続を捨てる（保存先の切り替え・テスト用）。"""
     with _CACHE_LOCK:
-        if _CACHE_DB["conn"] is not None:
-            try:
-                _CACHE_DB["conn"].close()
-            except sqlite3.Error:
-                pass
-        _CACHE_DB.update(conn=None, path=None, migrated=False)
         _MARIADB_STORE.update(at=0.0, store=None, enabled=None)
         _MARIADB_CONF.update(at=0.0, dsn=None)
-
-
-def _cache_db():
-    """SQLite の接続（MariaDB が無いときの保存先）。"""
-    if not _cache_db_enabled():
-        return None
-    with _CACHE_LOCK:
-        path = str(CACHE_DB_FILE)
-        if _CACHE_DB["conn"] is not None and _CACHE_DB["path"] != path:
-            try:
-                _CACHE_DB["conn"].close()
-            except sqlite3.Error:
-                pass
-            _CACHE_DB.update(conn=None, path=None)
-        if _CACHE_DB["conn"] is None:
-            try:
-                CACHE_DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-                conn = sqlite3.connect(CACHE_DB_FILE, timeout=5, check_same_thread=False)
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=NORMAL")
-                conn.execute("PRAGMA busy_timeout=5000")
-                conn.executescript(_CACHE_SCHEMA)
-                conn.commit()
-                _CACHE_DB.update(conn=conn, path=path)
-                _cache_db_migrate(conn)
-            except (sqlite3.Error, OSError) as error:
-                _cache_db_log(f"cache.db を開けません: {error}")
-                _CACHE_DB.update(conn=None, path=None)
-                return None
-        return _CACHE_DB["conn"]
-
-
-def _cache_db_migrate(conn):
-    """旧 JSON キャッシュ（session-cache.json 等）を一度だけ DB へ移す。"""
-    if _CACHE_DB["migrated"]:
-        return
-    _CACHE_DB["migrated"] = True
-    base = CACHE_DB_FILE.parent
-    legacy_sessions = base / "session-cache.json"
-    data = _read_json_file(legacy_sessions)
-    if isinstance(data, dict):
-        for backend, items in (data.get("sessions") or {}).items():
-            if isinstance(items, list):
-                _db_put_sessions(conn, str(backend), items)
-        for backend, items in (data.get("projects") or {}).items():
-            if isinstance(items, list):
-                _db_put_projects(conn, str(backend), items)
-    legacy_index = base / "session-backends.json"
-    mapping = _read_json_file(legacy_index)
-    if isinstance(mapping, dict):
-        rows = [(str(key), str(value), int(time.time())) for key, value in mapping.items()
-                if isinstance(value, str)]
-        try:
-            with conn:
-                conn.executemany(
-                    "INSERT INTO session_backend(session_id, backend, seen) VALUES(?,?,?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET backend=excluded.backend, seen=excluded.seen",
-                    rows)
-        except sqlite3.Error as error:
-            _cache_db_log(error)
-    legacy_messages = base / "messages"
-    if legacy_messages.is_dir():
-        for path in legacy_messages.glob("*.json"):
-            entry = _read_json_file(path)
-            if isinstance(entry, dict) and isinstance(entry.get("messages"), list):
-                _db_put_messages(conn, path.stem, entry["messages"], entry.get("at") or 0)
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        try:
-            legacy_messages.rmdir()
-        except OSError:
-            pass
-    for path in (legacy_sessions, legacy_index):
-        try:
-            path.unlink()
-        except OSError:
-            pass
 
 
 def session_backend_load():
@@ -3820,10 +3738,7 @@ def session_backend_load():
         key = str(BACKENDS_FILE)
         if _INDEX["key"] != key or not _INDEX["loaded"]:
             db = mariadb()
-            if db is not None:
-                mapping = db.session_backend_load() or {}
-            else:
-                mapping = _sqlite_session_backend_load()
+            mapping = (db.session_backend_load() or {}) if db is not None else {}
             _INDEX.update(key=key, loaded=True, map=mapping)
         return _INDEX["map"]
 
@@ -3841,19 +3756,8 @@ def session_backend_note(session_id, backend):
         db = mariadb()
         if db is not None:
             db.session_backend_note(session_id, backend)
-        else:
-            _sqlite_session_backend_note(session_id, backend)
         while len(mapping) > COLDSTART_INDEX_MAX:
             mapping.pop(next(iter(mapping)))
-
-
-def session_cache_known():
-    """DB を使えないとき（テスト等）のメモリ内キャッシュ。"""
-    with _CACHE_LOCK:
-        key = str(BACKENDS_FILE)
-        if _CACHE["key"] != key:
-            _CACHE.update(key=key, sessions={}, projects={})
-        return _CACHE
 
 
 def _cache_filter_sessions(items, params):
@@ -3892,9 +3796,7 @@ def _cache_filter_sessions(items, params):
 def session_cache_sessions(name, params=None):
     """停止中の backend のセッション（最後に取得したもの）。"""
     db = mariadb()
-    if db is not None:
-        return db.sessions(name, params)
-    return _sqlite_session_cache_sessions(name, params)
+    return db.sessions(name, params) if db is not None else []
 
 
 def session_cache_put_sessions(name, items):
@@ -3902,8 +3804,6 @@ def session_cache_put_sessions(name, items):
     db = mariadb()
     if db is not None:
         db.put_sessions(name, items)
-        return
-    _sqlite_session_cache_put_sessions(name, items)
 
 
 def session_cache_note_archived(session_id, archived):
@@ -3923,79 +3823,17 @@ def session_cache_note_archived(session_id, archived):
     db = mariadb()
     if db is not None:
         db.set_archived(name, session_id, archived)
-        return
-    _sqlite_session_cache_set_archived(name, session_id, archived)
 
 
 def session_cache_projects(name):
     db = mariadb()
-    if db is not None:
-        return db.projects(name)
-    return _sqlite_session_cache_projects(name)
+    return db.projects(name) if db is not None else []
 
 
 def session_cache_put_projects(name, items):
     db = mariadb()
     if db is not None:
         db.put_projects(name, items)
-        return
-    _sqlite_session_cache_put_projects(name, items)
-
-
-# --- MariaDB が無いときの保存先: SQLite（既定の backends.json のときだけ） ---
-
-
-def _sqlite_session_backend_load():
-    conn = _cache_db()
-    if conn is None:
-        return {}
-    with _CACHE_LOCK:
-        try:
-            return {str(sid): str(backend) for sid, backend in
-                    conn.execute("SELECT session_id, backend FROM session_backend")}
-        except sqlite3.Error as error:
-            _cache_db_log(error)
-    return {}
-
-
-def _sqlite_session_backend_note(session_id, backend):
-    conn = _cache_db()
-    if conn is None:
-        return
-    with _CACHE_LOCK:
-        try:
-            with conn:
-                conn.execute(
-                    "INSERT INTO session_backend(session_id, backend, seen) VALUES(?,?,?) "
-                    "ON CONFLICT(session_id) DO UPDATE SET backend=excluded.backend, seen=excluded.seen",
-                    (session_id, backend, int(time.time())))
-                conn.execute(
-                    "DELETE FROM session_backend WHERE session_id NOT IN "
-                    "(SELECT session_id FROM session_backend ORDER BY seen DESC LIMIT ?)",
-                    (COLDSTART_INDEX_MAX,))
-        except sqlite3.Error as error:
-            _cache_db_log(error)
-
-
-def _cache_session_item(item):
-    """一覧の表示に使う項目だけ残す（DB の行を軽くする）。"""
-    location = item.get("location") or {}
-    times = item.get("time") or {}
-    kept_times = {}
-    for key in ("created", "updated", "viewed", "archived", "busy", "idle"):
-        value = times.get(key)
-        if value is not None:
-            kept_times[key] = value
-    return {
-        "id": item.get("id"),
-        "title": item.get("title") or "",
-        "projectID": item.get("projectID"),
-        "location": {"directory": location.get("directory")},
-        "time": kept_times,
-        "cost": item.get("cost") or 0,
-        "tokens": item.get("tokens") or {},
-        "model": item.get("model") or {},
-    }
 
 
 def _cache_item_with_archived(payload, archived):
@@ -4018,166 +3856,6 @@ def _cache_item_with_archived(payload, archived):
         times.pop("archived", None)
     item["time"] = times
     return item
-
-
-def _sqlite_session_cache_set_archived(name, session_id, archived):
-    name = str(name or "")
-    session_id = str(session_id or "")
-    conn = _cache_db()
-    if conn is not None:
-        with _CACHE_LOCK:
-            try:
-                row = conn.execute("SELECT payload FROM sessions WHERE backend=? AND id=?",
-                                   (name, session_id)).fetchone()
-            except sqlite3.Error as error:
-                _cache_db_log(error)
-                return
-        item = _cache_item_with_archived(row[0] if row else None, archived)
-        if item is None:
-            return
-        with _CACHE_LOCK:
-            try:
-                with conn:
-                    conn.execute("UPDATE sessions SET payload=? WHERE backend=? AND id=?",
-                                 (json.dumps(item, ensure_ascii=False), name, session_id))
-            except sqlite3.Error as error:
-                _cache_db_log(error)
-        return
-    cache = session_cache_known()
-    with _CACHE_LOCK:
-        for item in cache["sessions"].get(name) or []:
-            if isinstance(item, dict) and item.get("id") == session_id:
-                updated = _cache_item_with_archived(item, archived)
-                if updated is not None:
-                    item.update(updated)
-                break
-
-
-def _db_put_sessions(conn, name, items):
-    rows = [(name, item["id"], (item.get("time") or {}).get("updated") or 0,
-             json.dumps(item, ensure_ascii=False))
-            for item in items if isinstance(item, dict) and item.get("id")]
-    if not rows:
-        return
-    try:
-        with conn:
-            conn.executemany(
-                "INSERT INTO sessions(backend, id, updated, payload) VALUES(?,?,?,?) "
-                "ON CONFLICT(backend, id) DO UPDATE SET updated=excluded.updated, payload=excluded.payload",
-                rows)
-            conn.execute(
-                "DELETE FROM sessions WHERE backend=? AND id NOT IN "
-                "(SELECT id FROM sessions WHERE backend=? ORDER BY updated DESC LIMIT ?)",
-                (name, name, COLDSTART_SESSION_CACHE_MAX))
-    except sqlite3.Error as error:
-        _cache_db_log(error)
-
-
-def _sqlite_session_cache_sessions(name, params=None):
-    conn = _cache_db()
-    if conn is not None:
-        with _CACHE_LOCK:
-            try:
-                rows = conn.execute(
-                    "SELECT payload FROM sessions WHERE backend=? ORDER BY updated DESC LIMIT ?",
-                    (str(name or ""), COLDSTART_SESSION_CACHE_MAX)).fetchall()
-            except sqlite3.Error as error:
-                _cache_db_log(error)
-                rows = []
-        items = []
-        for (payload,) in rows:
-            try:
-                item = json.loads(payload)
-            except ValueError:
-                continue
-            if isinstance(item, dict):
-                items.append(item)
-        return _cache_filter_sessions(items, params)
-    cache = session_cache_known()
-    with _CACHE_LOCK:
-        items = cache["sessions"].get(str(name or "")) or []
-    return _cache_filter_sessions(items, params)
-
-
-def _sqlite_session_cache_put_sessions(name, items):
-    name = str(name or "")
-    if not name or not isinstance(items, list):
-        return
-    slim = [_cache_session_item(item) for item in items
-            if isinstance(item, dict) and item.get("id")]
-    if not slim:
-        return
-    conn = _cache_db()
-    if conn is not None:
-        with _CACHE_LOCK:
-            _db_put_sessions(conn, name, slim)
-        return
-    cache = session_cache_known()
-    with _CACHE_LOCK:
-        by_id = {item["id"]: item for item in cache["sessions"].get(name) or []
-                 if isinstance(item, dict) and item.get("id")}
-        for item in slim:
-            by_id[item["id"]] = item
-        cache["sessions"][name] = sorted(
-            by_id.values(),
-            key=lambda x: (x.get("time") or {}).get("updated") or 0,
-            reverse=True)[:COLDSTART_SESSION_CACHE_MAX]
-
-
-def _db_put_projects(conn, name, items):
-    rows = [(name, item["id"], json.dumps(item, ensure_ascii=False))
-            for item in items if isinstance(item, dict) and item.get("id")]
-    if not rows:
-        return
-    try:
-        with conn:
-            conn.execute("DELETE FROM projects WHERE backend=?", (name,))
-            conn.executemany(
-                "INSERT INTO projects(backend, id, payload) VALUES(?,?,?)", rows)
-    except sqlite3.Error as error:
-        _cache_db_log(error)
-
-
-def _sqlite_session_cache_projects(name):
-    conn = _cache_db()
-    if conn is not None:
-        with _CACHE_LOCK:
-            try:
-                rows = conn.execute(
-                    "SELECT payload FROM projects WHERE backend=? ORDER BY id",
-                    (str(name or ""),)).fetchall()
-            except sqlite3.Error as error:
-                _cache_db_log(error)
-                rows = []
-        items = []
-        for (payload,) in rows:
-            try:
-                item = json.loads(payload)
-            except ValueError:
-                continue
-            if isinstance(item, dict):
-                items.append(item)
-        return items
-    cache = session_cache_known()
-    with _CACHE_LOCK:
-        return list(cache["projects"].get(str(name or "")) or [])
-
-
-def _sqlite_session_cache_put_projects(name, items):
-    name = str(name or "")
-    if not name or not isinstance(items, list):
-        return
-    wanted = [item for item in items if isinstance(item, dict) and item.get("id")]
-    if not wanted:
-        return
-    conn = _cache_db()
-    if conn is not None:
-        with _CACHE_LOCK:
-            _db_put_projects(conn, name, wanted)
-        return
-    cache = session_cache_known()
-    with _CACHE_LOCK:
-        cache["projects"][name] = wanted
 
 
 def pod_state_dir(short):
@@ -5147,8 +4825,8 @@ def backends_status():
         targets = coldstart_targets()
     except RelayError:
         targets = {}
-    out = []
-    for name, backend in entries:
+    def probe(entry):
+        name, backend = entry
         # url 無しの接続先（main = ホスト直結）は廃止予定。新規セッションは
         # pod（url 付き）へ寄せられる（v0.10.419）。UI は deprecated で示す。
         item = {"name": name, "default": name == default,
@@ -5171,7 +4849,12 @@ def backends_status():
             item["host"] = (data or {}).get("hostname")
         except RelayError as error:
             item["error"] = str(error)[:200]
-        out.append(item)
+        return item
+
+    # 接続確認は直列だと「5秒 × 接続先の数」で 10-30 秒になる（実測）。
+    # 並列に探して、待ちは最悪でも1接続分（5秒）にする。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(entries))) as pool:
+        out = list(pool.map(probe, entries))
     return {"backends": out, "default": default, "managed": cfg is not None,
             "newSessionsToPods": new_sessions_to_pods_enabled()}
 
@@ -7175,6 +6858,8 @@ def make_dirs(root, rel):
     return {"path": norm}
 SESSION_MAX_PAGES = 10
 SESSION_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial（一覧は次のポーリングで取り直す）
+SESSION_LIVE_WORK_BUDGET = 3.0  # 秒。一覧内の「実行中か」検査の合計予算（停滞時は1件目で打ち切る）
+SESSIONS_SLOW_FETCH_SECONDS = 4.0  # 秒。一覧取得がこれ以上かかったら上流停滞とみなす（active を待たない）
 MESSAGE_MAX_PAGES = 30
 MESSAGE_PAGING_BUDGET = 15.0  # 秒。頁送りの合計。超えたら partial 保存（次回の開きで全件再取得）
 TAIL_TIMEOUT = 12.0  # 秒。tail ポーリングの上流待ち（表示は失敗時に古いままで再試行）
@@ -7591,29 +7276,6 @@ def _message_payload(message):
     return json.dumps(slim, ensure_ascii=False)
 
 
-def _db_put_messages(conn, session_id, messages, at=0):
-    rows = [(str(session_id), message["id"], _message_created(message), payload)
-            for message, payload in _stored_messages(messages)]
-    if not rows:
-        return
-    try:
-        with conn:
-            conn.executemany(
-                "INSERT INTO messages(session_id, id, created, payload) VALUES(?,?,?,?) "
-                "ON CONFLICT(session_id, id) DO UPDATE SET created=excluded.created, payload=excluded.payload",
-                rows)
-            conn.execute(
-                "DELETE FROM messages WHERE session_id=? AND id NOT IN "
-                "(SELECT id FROM messages WHERE session_id=? ORDER BY created DESC, id DESC LIMIT ?)",
-                (str(session_id), str(session_id), MESSAGE_DISK_MAX))
-            conn.execute(
-                "INSERT INTO message_at(session_id, at) VALUES(?,?) "
-                "ON CONFLICT(session_id) DO UPDATE SET at=excluded.at",
-                (str(session_id), int(at or time.time())))
-    except sqlite3.Error as error:
-        _cache_db_log(error)
-
-
 def _stored_messages(messages):
     """DB に入れる会話（新しい順のまま、件数とサイズの上限を適用）。"""
     kept, total = [], 0
@@ -7642,19 +7304,14 @@ def _message_disk_write(session_id, messages, signature, now):
     _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature}
     _MSG_DISK["pending"].pop(session_id, None)
     db = mariadb()
-    if db is not None:
-        db.messages_put(session_id, _stored_messages(messages), now)
-        db.prune(now)
+    if db is None:
         return
-    conn = _cache_db()
-    if conn is None:
-        return
-    _db_put_messages(conn, session_id, messages, now)
-    _cache_db_prune(conn, now)
+    db.messages_put(session_id, _stored_messages(messages), now)
+    db.prune(now)
 
 
 def message_cache_disk_put(session_id, messages, force=False):
-    """表示に使った会話を DB へ残す（保存先は MariaDB → SQLite の順）。
+    """表示に使った会話を MariaDB へ残す。
 
     60 秒の間引きに当たっても内容が変わっていたら保留に置き、
     `message_cache_disk_flush()` が後から書く（眠る直前のやり取りを書き損ねない）。
@@ -7662,7 +7319,7 @@ def message_cache_disk_put(session_id, messages, force=False):
     """
     if not session_id or not messages:
         return
-    if mariadb() is None and _cache_db() is None:
+    if mariadb() is None:
         return
     signature = _message_signature(messages)
     now = time.time()
@@ -7684,7 +7341,7 @@ def message_cache_disk_put(session_id, messages, force=False):
 
 def message_cache_disk_flush():
     """間引きで保留した会話を DB へ書く（60 秒ごとと、pod を止める前に呼ぶ）。"""
-    if mariadb() is None and _cache_db() is None:
+    if mariadb() is None:
         return
     now = time.time()
     with _CACHE_LOCK:
@@ -7703,24 +7360,6 @@ def message_cache_disk_flush():
             _message_disk_write(session_id, messages, signature, now)
 
 
-def _cache_db_prune(conn, now):
-    """最近見ていないセッションの会話を消す（10分に1回まで）。"""
-    if now - _MSG_DISK["pruned"] < 600:
-        return
-    _MSG_DISK["pruned"] = now
-    try:
-        with conn:
-            conn.execute(
-                "DELETE FROM messages WHERE session_id NOT IN "
-                "(SELECT session_id FROM message_at ORDER BY at DESC LIMIT ?)",
-                (MESSAGE_DISK_SESSIONS,))
-            conn.execute(
-                "DELETE FROM message_at WHERE session_id NOT IN "
-                "(SELECT session_id FROM messages)")
-    except sqlite3.Error as error:
-        _cache_db_log(error)
-
-
 def message_cache_disk_get(session_id):
     """DB に残した会話（無ければ None）。
 
@@ -7729,7 +7368,7 @@ def message_cache_disk_get(session_id):
     （ baton は内容を知っているのに、表示だけが最大60秒古い状態にならないため）。
     """
     db = mariadb()
-    entry = db.messages_get(session_id) if db is not None else _sqlite_message_cache_get(session_id)
+    entry = db.messages_get(session_id) if db is not None else None
     with _CACHE_LOCK:
         pending = _MSG_DISK["pending"].get(session_id)
         pending_messages = list(pending.get("messages") or []) if pending else []
@@ -7753,33 +7392,6 @@ def message_cache_disk_get(session_id):
     merged = [_trim_message_text(m) for m in merged[:MESSAGE_DISK_MAX]]
     return {"messages": merged,
             "at": max(pending_at, entry.get("at") or 0)}
-
-
-def _sqlite_message_cache_get(session_id):
-    conn = _cache_db()
-    if conn is None:
-        return None
-    with _CACHE_LOCK:
-        try:
-            rows = conn.execute(
-                "SELECT payload FROM messages WHERE session_id=? ORDER BY created DESC, id DESC LIMIT ?",
-                (str(session_id), MESSAGE_DISK_MAX)).fetchall()
-            row = conn.execute(
-                "SELECT at FROM message_at WHERE session_id=?", (str(session_id),)).fetchone()
-        except sqlite3.Error as error:
-            _cache_db_log(error)
-            return None
-    messages = []
-    for (payload,) in rows:
-        try:
-            item = json.loads(payload)
-        except ValueError:
-            continue
-        if isinstance(item, dict) and item.get("id"):
-            messages.append(item)
-    if not messages:
-        return None
-    return {"messages": messages, "at": (row[0] if row else 0)}
 
 
 def fetch_session_messages(session_id, limit):
@@ -8230,7 +7842,8 @@ def session_has_live_work(session_id):
     """未完了のツール実行があるか（質問への回答待ちは除く）。一覧用の軽量検査。"""
     try:
         params = urllib.parse.urlencode({"limit": "5", "order": "desc"})
-        data = oc_request("GET", f"/api/session/{session_id}/message?" + params, timeout=15)
+        # 軽量検査なので待ちは短い（5件だけ取る。15 秒待つと一覧全体が詰まる）。
+        data = oc_request("GET", f"/api/session/{session_id}/message?" + params, timeout=5)
     except RelayError:
         return False
     for message in (data or {}).get("data") or []:
@@ -15521,6 +15134,7 @@ CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
     "auto_update", "update_interval_minutes", "repo", "default_model", "oidc",
     "git_name", "git_email", "anthropic_gateway_url", "anthropic_gateway_token",
+    "discord_client_id",
 )
 
 
@@ -15644,6 +15258,17 @@ def validate_config_update(body):
         if token is not None and not isinstance(token, str):
             raise RelayError("anthropic_gateway_token は文字列で指定してください。", 400)
         data["anthropic_gateway_token"] = (token or "").strip()
+    if "discord_client_id" in body:
+        client_id = body["discord_client_id"] or ""
+        if not isinstance(client_id, str):
+            raise RelayError("discord_client_id は文字列で指定してください。", 400)
+        client_id = client_id.strip()
+        # Discord の snowflake。空で解除（無ければ token からの導出に任せる）。
+        if client_id and not (client_id.isdigit() and 15 <= len(client_id) <= 25):
+            raise RelayError(
+                "discord_client_id は Discord のアプリ ID（15〜25桁の数字）で"
+                "指定してください（空で解除）。", 400)
+        data["discord_client_id"] = client_id
     if "oidc" in body:
         data["oidc"] = normalize_oidc_config(body.get("oidc"))
     if not data:
@@ -16774,10 +16399,11 @@ INDEX_HTML = r"""<!doctype html>
   .check { font-size:12px; color:var(--muted); display:flex; align-items:center; gap:4px; white-space:nowrap; }
   .sessions { flex:1; overflow:auto; min-height:0; padding:0 8px 10px; }
   .sessionrow { position:relative; }
-  .rowact { position:absolute; right:6px; top:50%; transform:translateY(-50%); width:32px; min-height:32px; padding:0; font-size:14px; line-height:1; background:var(--panel); border:1px solid var(--line); border-radius:6px; color:var(--muted); cursor:pointer; opacity:0; z-index:2; }
+  /* 常時表示。ホバー時表示の行ボタン（IDコピー 428・↔ 430・行アーカイブ 442）
+     は3つとも0回で使われなかったため、押せることが分かる見た目にする。 */
+  .rowact { position:absolute; right:6px; top:50%; transform:translateY(-50%); width:32px; min-height:32px; padding:0; font-size:14px; line-height:1; background:var(--panel); border:1px solid var(--line); border-radius:6px; color:var(--muted); cursor:pointer; z-index:2; }
   .rowact:hover { color:var(--fg); border-color:var(--accent); }
-  .sessionrow:hover .rowact, .sessionrow:focus-within .rowact, .rowact:focus-visible { opacity:1; }
-  .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 10px; margin:3px 0; color:var(--fg); }
+  .session { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:9px 40px 9px 10px; margin:3px 0; color:var(--fg); }
   .session:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .session:hover { background:var(--input); }
   .session.selected { background:#2f3828; outline:1px solid var(--line); }
@@ -17222,7 +16848,7 @@ INDEX_HTML = r"""<!doctype html>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
       <button id="next-session" class="secondary" title="一覧の次のセッションを開く（未読・回答待ちが上、実行中が下）">次へ →</button>
       <div id="filter-opts">
-        <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む</label>
+        <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む<span id="archived-count"></span></label>
         <label class="check"><input id="flat" type="checkbox"> フラット</label>
         <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
         <label class="check" title="実行中のセッションを一覧から隠す（開いているセッションは残す）"><input id="hide-running" type="checkbox"> 実行中除く</label>
@@ -17264,9 +16890,10 @@ INDEX_HTML = r"""<!doctype html>
           <summary title="その他の操作">︙</summary>
           <div class="menuitems">
             <div class="menusec">セッション</div>
-            <button id="rename" class="secondary" disabled>名前変更</button>
+            <!-- アーカイブがメニュー操作の65%（利用統計）なので先頭へ（v0.10.470）。 -->
             <button id="archive" class="secondary" disabled>アーカイブ</button>
-            <button id="rewind" class="secondary" disabled title="この会話を途中の発言まで巻き戻す">巻き戻し</button>
+            <button id="rename" class="secondary" disabled>名前変更</button>
+            <button id="rewind" class="secondary" disabled title="この会話を途中の発言の手前まで巻き戻す">巻き戻し</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
@@ -17340,6 +16967,7 @@ INDEX_HTML = r"""<!doctype html>
         <button type="button" class="cfgtab" data-tab="models" role="tab">モデル</button>
         <button type="button" class="cfgtab" data-tab="accounts" role="tab">アカウント</button>
         <button type="button" class="cfgtab" data-tab="mcp" role="tab">MCP</button>
+        <button type="button" class="cfgtab" data-tab="discord" role="tab">Discord</button>
         <button type="button" class="cfgtab" data-tab="usage" role="tab">利用状況</button>
       </div>
       <section class="cfgpane" data-pane="basic">
@@ -17486,6 +17114,19 @@ INDEX_HTML = r"""<!doctype html>
         <input id="cfg-mcp-filter" class="cfgfilter" placeholder="絞り込み（名前）">
         <div id="cfg-mcp" class="muted">読込中…</div>
       </section>
+      <section class="cfgpane" data-pane="discord" hidden>
+        <h3><span>Discord 連携</span></h3>
+        <div id="discord-invite" class="muted">読込中…</div>
+        <div class="schedrow">
+          <button id="discord-invite-open" class="secondary" disabled>招待リンクを開く</button>
+        </div>
+        <div class="muted">ボットをサーバーに招待してから baton-discord-bridge を起動してください。
+          招待画面で「Bot」と「applications.commands」が要求されます（スラッシュコマンド用）。</div>
+        <h4>接続中のチャンネル</h4>
+        <div id="discord-bindings" class="muted">読込中…</div>
+        <h4>アプリ ID（任意）</h4>
+        <input id="cfg-discord-client-id" inputmode="numeric" placeholder="15〜25桁の数字。空なら bot トークンから自動で導出">
+      </section>
       <section class="cfgpane" data-pane="usage" hidden>
         <h3><span>利用状況</span><button id="usage-reset" class="secondary">リセット</button></h3>
         <div id="cfg-usage" class="muted">集計中…</div>
@@ -17561,6 +17202,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="sendrow">
         <span id="status" class="muted" role="status" aria-live="polite"></span>
+        <button id="next-after-send" class="secondary" title="次のセッションを開く（未読・回答待ちが上、実行中が下）">次へ →</button>
         <button id="send" class="primary">送信 ↵</button>
       </div>
       <div id="reservebox" style="display:none">
@@ -17684,7 +17326,7 @@ INDEX_HTML = r"""<!doctype html>
 </dialog>
 <dialog id="rewind-dialog">
   <h3>巻き戻し</h3>
-  <div class="muted">ここまでの発言を残して、その先を消します。戻るファイル一覧を確認してから確定します。</div>
+  <div class="muted">選んだ発言と、その先を消します（手前の発言は残る）。戻るファイル一覧を確認してから確定します。</div>
   <div id="rewind-list"></div>
   <div id="rewind-confirm" style="display:none">
     <div id="rewind-files" class="muted"></div>
@@ -18146,6 +17788,12 @@ async function loadSessions(quiet) {
     if (state.current) {
       const fresh = state.allSessions.find((s) => s.id === state.current.id);
       if (fresh) { state.current = fresh; updateHeader(); }
+      // 一覧の active で実行中と分かるなら、その場で実行中にする。
+      // メッセージのポーリングは messageRunning が false のあいだ 10回に1回
+      // （15秒）しか取らないため、実行開始の検知が最大15秒遅れていた。
+      // active が false のときは判断できないので触らない（メッセージ内の
+      // 実行中ツールを拾う方（loadMessages）に任せる）。
+      if (fresh && fresh.active && !isPendingQ(fresh.id)) state.messageRunning = true;
     }
   } catch (error) {
     if (!quiet) fail(error);
@@ -18987,6 +18635,18 @@ function renderSessions() {
   if (hideRunning) visible = filterHideRunning(visible, isActiveNow, currentId);
   if (unreadOnly) visible = visible.filter((s) => s.id === currentId || isUnread(s, readState[s.id], false));
   if (countEl) countEl.textContent = filterCountText(visible.length, totalCount);
+  // アーカイブしたセッションは「アーカイブ含む」をオンにしないと一覧から消える。
+  // どこへ消えたか分かるように、件数を押せるボタンとして出す（利用統計:
+  // アーカイブ55回に対し「アーカイブ含む」0回＝復元導線が構造的に届いていなかった）。
+  // アーカイブ件数を「アーカイブ含む」の隣に出す（デスクトップでは絞り込みが
+  // 常時表示なので、そこに出れば常に見える。独立ボタンは使われず0回だった
+  // v0.10.471 → v0.10.475 で統合）。
+  const archCountEl = $("archived-count");
+  if (archCountEl) {
+    const archTotal = (state.allSessions.length ? state.allSessions : state.sessions)
+      .filter((s) => s && s.archived).length;
+    archCountEl.textContent = archTotal ? " (" + archTotal + ")" : "";
+  }
   if (!visible.length) {
     const kind = listEmptyKind(totalCount, runningOnly, unreadOnly, hideRunning);
     const empty = document.createElement("div");
@@ -19548,7 +19208,9 @@ function updateHeader() {
 
 // --- background notify (browser) ---
 function notifyEnabled() {
-  try { return localStorage.getItem("baton-notify") === "1"; } catch (error) { return false; }
+  // 未設定なら ON。実行完了・質問の通知を「まず ON にする」よう求めていたことが
+  // 利用統計で0回だった原因（v0.10.468）。OFF は "0" で明示する。
+  try { return localStorage.getItem("baton-notify") !== "0"; } catch (error) { return true; }
 }
 function syncNotifyButton() {
   const on = notifyEnabled();
@@ -19564,7 +19226,7 @@ async function toggleNotify() {
     return;
   }
   if (notifyEnabled()) {
-    try { localStorage.removeItem("baton-notify"); } catch (error) {}
+    try { localStorage.setItem("baton-notify", "0"); } catch (error) {}
     syncNotifyButton();
     setStatus("バックグラウンド通知をオフにしました");
     return;
@@ -19572,7 +19234,7 @@ async function toggleNotify() {
   let perm = "default";
   try { perm = await Notification.requestPermission(); } catch (error) {}
   if (perm !== "granted") { setStatus("通知が許可されませんでした"); return; }
-  try { localStorage.setItem("baton-notify", "1"); } catch (error) {}
+  try { localStorage.removeItem("baton-notify"); } catch (error) {}
   syncNotifyButton();
   setStatus("バックグラウンド通知をオンにしました（タブ非表示中の完了・質問を通知）");
 }
@@ -19580,8 +19242,18 @@ function sendBackgroundNotification(title, body) {
   try {
     if (typeof document === "undefined" || document.hidden !== true) return;
     if (!notifyEnabled()) return;
-    if (!("Notification" in window) || Notification.permission !== "granted") return;
+    if (!("Notification" in window)) return;
+    // 初回の許可はここで取る（タブ非表示中の完了・質問のタイミング）。
+    // 拒否済みなら何もしない（ブラウザの設定で戻せる）。
+    if (Notification.permission === "default") {
+      try { Notification.requestPermission(); } catch (error) {}
+      return;
+    }
+    if (Notification.permission !== "granted") return;
     const n = new Notification(title, {body: body || "", tag: "baton-" + title});
+    // 実際に通知が出た回数。トグル（ui:notify）とは別に数える（468の効果測定のため）。
+    usageRecord(localStorage, "ui:notified");
+    usageRecordServer("ui:notified");
     n.onclick = () => {
       try { window.focus(); } catch (error) {}
       try { n.close(); } catch (error) {}
@@ -20201,7 +19873,7 @@ async function openRewind() {
       radio.value = m.id;
       const label = document.createElement("span");
       label.className = "t";
-      label.textContent = "ここまで戻す: " + (m.text || "").slice(0, 80);
+      label.textContent = "この発言の手前まで戻す: " + (m.text || "").slice(0, 80);
       label.title = m.text || "";
       row.appendChild(radio);
       row.appendChild(label);
@@ -23356,7 +23028,7 @@ $("update-now").onclick = () => {
   location.reload();
 };
 function configStatus(text) { $("config-status").textContent = text || ""; }
-const CONFIG_TABS = ["basic", "projects", "backends", "secrets", "models", "accounts", "mcp", "usage"];
+const CONFIG_TABS = ["basic", "projects", "backends", "secrets", "models", "accounts", "mcp", "discord", "usage"];
 const cfgLoaded = {};
 const cfgFilters = {projects: "", accounts: "", mcp: "", secrets: ""};
 function cfgFilter(key) {
@@ -23403,6 +23075,7 @@ async function loadConfigBasic() {
       ? "設定済み（上書きする場合のみ入力）" : "未設定";
     $("cfg-git-name").value = config.git_name || "";
     $("cfg-git-email").value = config.git_email || "";
+    $("cfg-discord-client-id").value = config.discord_client_id || "";
     cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
     $("cfg-auto").checked = !!config.auto_update;
     $("cfg-interval").value = config.update_interval_minutes || "";
@@ -23878,6 +23551,39 @@ function mcpConfigSummary(server) {
   if (cfg.type === "remote") return "remote: " + (cfg.url || "");
   return cfg.type || "";
 }
+// --- 設定画面: Discord（bot 招待と接続表） ---
+let discordInvite = null;
+async function loadDiscordPanel() {
+  const box = $("discord-invite");
+  const bindingsBox = $("discord-bindings");
+  try {
+    const [invite, bindings] = await Promise.all([
+      api("/integrations/discord/invite"),
+      api("/integrations/discord/bindings"),
+    ]);
+    discordInvite = invite || null;
+    box.textContent = invite && invite.appId
+      ? "bot のアプリ ID: " + invite.appId
+      : "招待リンクがありません";
+    $("discord-invite-open").disabled = !(invite && invite.url);
+    const list = (bindings && bindings.bindings) || [];
+    bindingsBox.textContent = list.length
+      ? list.length + " 件接続中（チャンネル " +
+        list.slice(0, 5).map((b) => b.channelID).join(", ") +
+        (list.length > 5 ? " ほか" : "") + "）"
+      : "接続中のチャンネルはありません";
+  } catch (error) {
+    discordInvite = null;
+    $("discord-invite-open").disabled = true;
+    box.textContent = "招待リンクを作れません: " + error.message;
+    bindingsBox.textContent = "—";
+  }
+}
+$("discord-invite-open").onclick = () => {
+  if (discordInvite && discordInvite.url) {
+    window.open(discordInvite.url, "_blank", "noopener");
+  }
+};
 async function loadMcpPanel() {
   const box = $("cfg-mcp");
   if (!cfgMcp) box.textContent = "読込中…";
@@ -24172,9 +23878,8 @@ function mcpDelete(server, button) {
 const USAGE_LABELS = {
   "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
   "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "待機一覧", "ui:model": "モデル変更",
-  "ui:rename": "名前変更", "ui:move": "移動",
-  "ui:copy-id": "IDコピー", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
-  "ui:notify": "通知切替", "ui:settings": "設定", "ui:remove": "削除",
+  "ui:rename": "名前変更", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:files": "ファイル",
+  "ui:notify": "通知切替", "ui:notified": "通知が届いた", "ui:settings": "設定", "ui:remove": "削除",
   "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
   "ui:file-del": "ファイル削除", "ui:file-attach": "添付に追加", "ui:file-preview": "HTMLプレビュー切替", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
@@ -24183,20 +23888,17 @@ const USAGE_LABELS = {
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
   "ui:hide-running": "実行中除くフィルタ",
-  "ui:msg-copy": "発言コピー", "ui:msg-fork": "発言フォーク", "ui:msg-insert": "発言を入力欄へ",
+  "ui:msg-copy": "発言コピー",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
-  "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信", "ui:merge-send": "「マージ」送信", "ui:row-merge": "行から「マージ」", "ui:row-advance": "行から「進めて」",
-  "ui:q-answer": "選択肢回答", "ui:quote": "引用", "ui:pin": "先頭に固定", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動",
-  "ui:term-conn": "ターミナル接続", "ui:term-clear": "ターミナル表示クリア", "ui:term-font": "ターミナル文字サイズ", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
+  "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信", "ui:merge-send": "「マージ」送信",
+  "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
-  "ui:listkey": "一覧のキー操作", "ui:next": "一覧の次へ",
-  "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す",
-  "ui:collapse-all": "全プロジェクト閉じる",
-  "ui:expand-all": "全プロジェクト開く", "ui:recent": "最近の入力を使う",
+  "ui:listkey": "一覧のキー操作", "ui:next": "一覧の次へ", "ui:next-send": "送信欄の次へ",
+  "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
 };
 function usageRecordServer(key) {
@@ -24536,6 +24238,8 @@ function collectConfig(restart) {
   // 送る（シークレットは画面に返さないため、空は「変更なし」の意味）。
   body["anthropic_gateway_url"] = $("cfg-gateway-url").value.trim();
   if ($("cfg-gateway-token").value) body.anthropic_gateway_token = $("cfg-gateway-token").value;
+  // Discord のアプリ ID は空でも送る（空＝解除、token からの導出に戻す）
+  body["discord_client_id"] = $("cfg-discord-client-id").value.trim();
   // Git の識別情報は変わったときだけ送る（保存のたびに pod へ書きに行かない）。
   const gitName = $("cfg-git-name").value.trim();
   const gitEmail = $("cfg-git-email").value.trim();
@@ -26042,11 +25746,13 @@ function secretsStatus(text) {
 function secretPodPath(short, name) {
   return "/data/opencode/state/pods/" + short + "/secrets/" + name;
 }
-// 依頼をどの会話に出すか。別の接続先（pod）や別プロジェクトの会話には出さない。
-// 依頼にディレクトリが無い（古い依頼・GUI から作成）ときは、同じ接続先の会話にだけ出す。
+// 依頼をどの会話に出すか。依頼元のセッションIDがあるときはその会話にだけ出す
+// （v0.10.475）。無いとき（古い依頼・GUI から作成）は従来どおり、同じ接続先の
+// 同じプロジェクトの会話に出す。別接続先（pod）や別プロジェクトの会話には出さない。
 function secretRequestVisible(item, session) {
   if (!item || !session) return false;
   if (session.backend && item.backend && item.backend !== session.backend) return false;
+  if (item.sessionID) return item.sessionID === session.id;
   const dir = String(item.directory || "").replace(/\/+$/, "");
   if (!dir) return true;
   const target = String(session.directory || "").replace(/\/+$/, "");
@@ -26630,6 +26336,10 @@ function showConfigTab(name) {
   if (name === "mcp" && !cfgLoaded.mcp) {
     cfgLoaded.mcp = true;
     pending = loadMcpPanel();
+  }
+  if (name === "discord") {
+    // 招待リンクと接続表は開くたびに取り直す（bridge の起動・接続は後から変わる）
+    pending = loadDiscordPanel();
   }
   if (name === "usage" && !cfgLoaded.usage) {
     cfgLoaded.usage = true;
@@ -27535,13 +27245,16 @@ function activateKbSelection() {
   return false;
 }
 // 「送ったら次へ」（利用統計で最多のフロー）をマウスで1クリックに。
-// キーボード（j/k）は利用統計で0回なので、一覧の上にボタンを出す。
-$("next-session").onclick = () => {
-  usageRecord(localStorage, "ui:next");
-  usageRecordServer("ui:next");
+// キーボード（j/k）は利用統計で0回。導線ごとに分けて数えるため、
+// 一覧の上は ui:next、送信欄は ui:next-send。
+function goNextSession(key) {
+  usageRecord(localStorage, key);
+  usageRecordServer(key);
   moveKbSelection(1, false);
   activateKbSelection();
-};
+}
+$("next-session").onclick = () => goNextSession("ui:next");
+$("next-after-send").onclick = () => goNextSession("ui:next-send");
 document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === "f") {
     // 会話が開いているときは会話内検索を優先する（それ以外はブラウザの検索に任せる）。
@@ -28017,7 +27730,10 @@ uiStatePatchStorage();
   if (settingsTab && CONFIG_TABS.includes(settingsTab)) openConfig(settingsTab);
   });
   // セッション選択中はポーリング側が15秒ごとに一覧も更新するため、ここでは二重取得しない。
-  setInterval(() => { if (!document.hidden && !state.poll) loadSessions(true); }, 15000);
+  // 一覧はサーバー側で20秒キャッシュされている（SESSIONS_CACHE_TTL）ので、
+  // 取り直しを短くしても上流への負荷は増えない。表示の鮮度と実行中の検知が
+  // 5秒になる（v0.10.472。15秒だと実行中のバッジ・未読・アーカイブ件数が遅れた）。
+  setInterval(() => { if (!document.hidden && !state.poll) loadSessions(true); }, 5000);
   // タブに戻ってきたら、待たずに最新を取り直す（非表示中はポーリングを止めているため）。
   document.addEventListener("visibilitychange", () => {
     // タブを隠す直前に保留分の UI 状態を送る（閉じる前の取りこぼしを減らす）。
@@ -28491,6 +28207,36 @@ def discord_bindings_load():
     return [item for item in value if isinstance(item, dict)]
 
 
+def discord_invite_info():
+    """Discord の bot 招待 URL と app_id（トークンは渡さない）。
+
+    app_id の出所は2つ。baton.json の discord_client_id（トークンを baton に
+    置かない運用）を優先し、無ければ discord-bridge.json の token 先頭を
+    base64 で解いて取る（bot のユーザー ID が入っている。invite URL は
+    公開情報なので app_id だけ返す）。
+    """
+    config = load_config()
+    app_id = str(config.get("discord_client_id") or "").strip()
+    if not app_id:
+        try:
+            raw = json.loads(
+                (CONFIG_DIR / "discord-bridge.json").read_text(encoding="utf-8"))
+            token = str(raw.get("token") or "") if isinstance(raw, dict) else ""
+            head = token.split(".", 1)[0]
+            app_id = base64.urlsafe_b64decode(
+                head + "=" * (-len(head) % 4)).decode("ascii", "ignore").strip()
+        except (OSError, ValueError, TypeError):
+            app_id = ""
+    if not app_id.isdigit() or not 15 <= len(app_id) <= 25:
+        raise RelayError(
+            "bot の client_id が見つかりません。discord-bridge.json の token "
+            "か baton.json の discord_client_id を設定してください。", 400)
+    # applications.commands が無いとスラッシュコマンド（/baton）が使えない。
+    url = ("https://discord.com/oauth2/authorize?client_id=" + app_id
+           + "&scope=bot%20applications.commands")
+    return {"appId": app_id, "url": url}
+
+
 def discord_bindings_save(items):
     own_write("discord", DISCORD_BINDING_FILE, list(items))
 
@@ -28825,6 +28571,8 @@ GET_ROUTES = {
     "/integrations/discord/bindings": lambda self, q: self.send_payload(
         200, {"bindings": [discord_binding_view(item)
                            for item in discord_bindings_load()]}),
+    "/integrations/discord/invite": lambda self, q: self.send_payload(
+        200, discord_invite_info()),
     "/integrations/events": _get_integration_events,
     "/send-queue": lambda self, q: self.send_payload(200, list_send_queue()),
     "/sessions": lambda self, q: self.send_payload(200, self.list_sessions(q)),
@@ -30281,8 +30029,14 @@ class Handler(BaseHTTPRequestHandler):
         if archived in ("true", "false"):
             params["archived"] = archived
 
+        fetch_started = time.time()
         sessions = fetch_all_sessions(params)
-        active = active_session_ids()
+        # 一覧の取得が遅い＝上流が停滞の兆候。active の取得（最長10秒）は待たず
+        # 直近の値を使う（/sessions が 94 秒になった実測の一部を防ぐ）。
+        if time.time() - fetch_started >= SESSIONS_SLOW_FETCH_SECONDS:
+            active = active_session_ids_nowait()
+        else:
+            active = active_session_ids()
         now_ms = int(time.time() * 1000)
         with SCHED_LOCK:
             scheduled = load_schedules()
@@ -30296,6 +30050,9 @@ class Handler(BaseHTTPRequestHandler):
         out = []
         procs = None
         owners = None
+        # 「実行中か」の検査はセッションごとに上流への往復（最長5秒）。直列だと
+        # 件数×待ちで 94 秒になった（実測）。合計予算で打ち切る。
+        live_work_deadline = time.time() + SESSION_LIVE_WORK_BUDGET
         for session in sessions:
             running = session_is_running(session, active, now_ms)
             # OpenCode が完了を記録済みなら裏付け検査をしない
@@ -30307,6 +30064,7 @@ class Handler(BaseHTTPRequestHandler):
                               and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000)
                 # 最近更新の停止中セッションだけ軽量検査する（sleep待機等の取りこぼし対策）。
                 if recent_msg and not session.get("offline") \
+                        and time.time() < live_work_deadline \
                         and session_has_live_work(session.get("id")):
                     running = True
                 if not running and recent_msg:

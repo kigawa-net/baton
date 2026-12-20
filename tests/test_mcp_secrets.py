@@ -143,6 +143,28 @@ class RequestTest(unittest.TestCase):
                 by_name = {item["name"]: item for item in data}
                 self.assertNotIn("directory", by_name["B"])
 
+    def test_request_records_session_id(self):
+        # GUI の会話カードを依頼元の会話に限るため、セッションIDを依頼に残す。
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, pod_env(td, "docs"), clear=False):
+                mcp.do_request({"name": "A"}, "ses_abc123")
+                path = Path(td) / "pods" / "docs" / "secret-requests.json"
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(data[0]["sessionID"], "ses_abc123")
+                # 不正なセッションIDは保存しない
+                mcp.do_request({"name": "B"}, "a b")
+                data = json.loads(path.read_text(encoding="utf-8"))
+                by_name = {item["name"]: item for item in data}
+                self.assertNotIn("sessionID", by_name["B"])
+                # tools/call の _meta から渡った分も保存する
+                mcp.handle_request({
+                    "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": "request_secret", "arguments": {"name": "C"},
+                               "_meta": {"ai.opencode/sessionID": "ses_meta1"}}})
+                data = json.loads(path.read_text(encoding="utf-8"))
+                by_name = {item["name"]: item for item in data}
+                self.assertEqual(by_name["C"]["sessionID"], "ses_meta1")
+
     def test_request_is_idempotent(self):
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.dict(os.environ, pod_env(td), clear=False):

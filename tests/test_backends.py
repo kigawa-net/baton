@@ -4,6 +4,8 @@ import importlib.util
 import json
 import pathlib
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -211,6 +213,29 @@ class BackendsStatusTest(unittest.TestCase):
         self.assertEqual(len(out["backends"]), 1)
         self.assertTrue(out["backends"][0]["ok"])
         self.assertTrue(out["backends"][0]["default"])
+
+    def test_probes_run_in_parallel(self):
+        # 直列だと「5秒 × 接続先の数」で 10-30 秒になるため、確認は並列。
+        cfg = {"default": "a", "order": ["a", "b", "c"],
+               "backends": {n: {"name": n, "url": f"http://{n}"} for n in "abc"}}
+        state = {"now": 0, "max": 0}
+        lock = threading.Lock()
+
+        def fake(conn, *args, **kwargs):
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.15)
+            with lock:
+                state["now"] -= 1
+            return {"version": "1"}
+
+        with mock.patch.object(baton, "load_backends", return_value=cfg), \
+                mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            out = baton.backends_status()
+        self.assertEqual(len(out["backends"]), 3)
+        self.assertTrue(all(item["ok"] for item in out["backends"]))
+        self.assertGreater(state["max"], 1)  # 同時に複数を確認している
 
     def test_down_backend_reports_error(self):
         cfg = {"default": "a", "order": ["a", "b"],

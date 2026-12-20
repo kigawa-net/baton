@@ -26,6 +26,24 @@ class RowArchiveWiringTest(unittest.TestCase):
         self.assertIn('"ui:row-archive": "行のアーカイブ",', SOURCE)
         self.assertIn("toggleArchive(session);", block)
 
+    def test_menu_archive_is_first(self):
+        # メニューの「アーカイブ」はメニュー操作の65%（menu 85回中 archive 55回）で
+        # 最頻出。先頭に置いて1クリック目で当たるようにする（v0.10.470）。
+        i_archive = SOURCE.index('<button id="archive"')
+        i_rename = SOURCE.index('<button id="rename"')
+        self.assertLess(i_archive, i_rename)
+
+    def test_archived_count_sits_on_existing_filter(self):
+        # アーカイブ55回に対し「アーカイブ含む」は7日間0回＝消えた先が分からない。
+        # 独立ボタン（v0.10.471）は0回だったので、既存の「アーカイブ含む」に
+        # 件数を載せて統合した（デスクトップでは絞り込みが常時表示）。
+        self.assertNotIn('id="archived-jump"', SOURCE)
+        self.assertIn('<span id="archived-count"></span>', SOURCE)
+        idx = SOURCE.index('const archCountEl = $("archived-count");')
+        block = SOURCE[idx:idx + 400]
+        self.assertIn('.filter((s) => s && s.archived).length;', block)
+        self.assertNotIn("ui:archived-badge", SOURCE)
+
     def test_toggle_takes_target_session(self):
         idx = SOURCE.index("async function toggleArchive(target)")
         block = SOURCE[idx:idx + 1800]
@@ -40,8 +58,11 @@ class RowArchiveWiringTest(unittest.TestCase):
 
     def test_css(self):
         self.assertIn(".sessionrow { position:relative; }", SOURCE)
-        # デスクホバー/フォーカス時だけ出し、スマホは常時表示＋本文の右に余白。
-        self.assertIn(".sessionrow:hover .rowact, .sessionrow:focus-within .rowact, .rowact:focus-visible { opacity:1; }", SOURCE)
+        # 常時表示（ホバー時表示の行ボタンは428・430・442と全て0回だったため）。
+        self.assertNotIn("opacity:0; z-index:2", SOURCE)  # 非表示指定が消えている
+        self.assertIn(".rowact:hover { color:var(--fg); border-color:var(--accent); }", SOURCE)
+        # 本文がボタンの下に潜らないよう右に余白（デスクトップ・スマホ）。
+        self.assertIn("padding:9px 40px 9px 10px", SOURCE)
         self.assertIn(".rowact { opacity:1; width:36px; min-height:36px; }", SOURCE)
         self.assertIn(".session { padding-right:46px; }", SOURCE)
 

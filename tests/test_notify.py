@@ -71,3 +71,29 @@ class PendingQWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class NotifyDefaultOnTest(unittest.TestCase):
+    def test_default_on(self):
+        # 未設定なら ON（0回だった原因はデフォルトOFF）。OFF は "0" で明示する。
+        start = SOURCE.index("function notifyEnabled() {")
+        end = SOURCE.index("function syncNotifyButton()")
+        block = SOURCE[start:end]
+        script = r'''
+const store = {};
+const localStorage = { getItem: (k) => (k in store ? store[k] : null) };
+''' + block + r'''
+function check(name, actual, expected) {
+  if (actual !== expected) { console.error(name + " failed: " + actual); process.exit(1); }
+}
+check("unset-on", notifyEnabled(), true);
+store["baton-notify"] = "0";
+check("explicit-off", notifyEnabled(), false);
+store["baton-notify"] = "1";
+check("explicit-on", notifyEnabled(), true);
+console.log("notifydefault OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("notifydefault OK", result.stdout)

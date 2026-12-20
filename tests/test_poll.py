@@ -36,3 +36,22 @@ console.log("poll OK");
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PollFreshnessTest(unittest.TestCase):
+    def test_list_poll_is_five_seconds(self):
+        # 一覧はサーバー側で20秒キャッシュ（SESSIONS_CACHE_TTL）されているので、
+        # 取り直しを短くしても上流負荷は増えない。15秒だと実行中のバッジ・
+        # 未読・アーカイブ件数が5秒単位でずれていた（v0.10.472）。
+        self.assertIn(
+            "loadSessions(true); }, 5000);", SOURCE)
+        self.assertNotIn("loadSessions(true); }, 15000);", SOURCE)
+
+    def test_running_detected_from_list(self):
+        # メッセージのポーリングは messageRunning が false のあいだ 10回に1回
+        # （15秒）しか取らない。一覧の active が分かればその場で実行中にできる。
+        idx = SOURCE.index("async function loadSessions(quiet)")
+        block = SOURCE[idx:idx + 1200]
+        self.assertIn(
+            "if (fresh && fresh.active && !isPendingQ(fresh.id)) state.messageRunning = true;",
+            block)

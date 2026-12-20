@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import json
 import pathlib
+import sys
 import tempfile
 import threading
 import time
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+import fake_cache  # noqa: E402
 loader = importlib.machinery.SourceFileLoader("baton_tailgate", str(ROOT / "baton"))
 spec = importlib.util.spec_from_loader("baton_tailgate", loader)
 baton = importlib.util.module_from_spec(spec)
@@ -43,9 +46,10 @@ class TailGateBase(unittest.TestCase):
         patches = [
             mock.patch.object(baton, "BACKENDS_FILE", backends),
             mock.patch.object(baton, "CONFIG_DIR", cfgdir),
-            mock.patch.object(baton, "CACHE_DB_FILE", cfgdir / "cache.db"),
             mock.patch.object(baton, "load_config", return_value={}),
             mock.patch.object(baton, "cache_dsn", return_value=None),
+            mock.patch.object(baton, "mariadb",
+                             return_value=fake_cache.FakeCacheStore(baton)),
             mock.patch.object(baton, "active_session_ids", return_value=set()),
             mock.patch.object(baton, "session_inbox",
                               side_effect=baton.RelayError("down", 503)),
@@ -57,10 +61,10 @@ class TailGateBase(unittest.TestCase):
         baton._MSG_DISK["seen"].clear()
         baton._MSG_DISK["pending"].clear()
         baton._MSG_DISK["pruned"] = 0.0
-        baton._close_cache_db()
+        baton._cache_store_reset()
         with baton._MESSAGES_TAIL_LOCK:
             baton._MESSAGES_TAIL_INFLIGHT.clear()
-        self.addCleanup(baton._close_cache_db)
+        self.addCleanup(baton._cache_store_reset)
         self.addCleanup(self.clear_inflight)
         self.handler = object.__new__(baton.Handler)
         self.handler.server = SimpleNamespace(directory=str(self.d.name))

@@ -85,15 +85,54 @@ def config_oidc(config_path: Path) -> bool:
     return bool(isinstance(cfg, dict) and cfg.get("oidc"))
 
 
-def check_oidc(url: str, expected: bool, timeout: float = 5.0) -> dict[str, Any]:
+def config_oidc_issuer(config_path: Path) -> str:
+    """設定の oidc.issuer（無ければ空文字）。"""
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    oidc = cfg.get("oidc") if isinstance(cfg, dict) else None
+    if not isinstance(oidc, dict):
+        return ""
+    return str(oidc.get("issuer") or "").rstrip("/")
+
+
+def check_idp(issuer: str, timeout: float) -> dict[str, Any]:
+    """IdP（Keycloak 等）の実体が生きているか well-known で確かめる。
+
+    baton 側は /auth/login の 302 だけで IdP の死を検知できない
+    （2026-12-19 の Keycloak 全停止で確認済み）ため、issuer 直接の疎通を見る。
+    """
+    well_known = issuer + "/.well-known/openid-configuration"
+    result: dict[str, Any] = {"ok": False, "error": "", "url": well_known}
+    try:
+        request = urllib.request.Request(well_known,
+                                         headers={"User-Agent": "baton-health"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            meta = json.loads(response.read())
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as error:
+        reason = getattr(error, "reason", error)
+        result["error"] = f"IdP の well-known を読めません: {reason}"
+        return result
+    got = str((meta or {}).get("issuer") or "").rstrip("/") if isinstance(meta, dict) else ""
+    if got != issuer:
+        result["error"] = f"IdP の issuer が設定と違います（設定 {issuer} / 実際 {got or '?'}）"
+        return result
+    result["ok"] = True
+    return result
+
+
+def check_oidc(url: str, expected: bool, timeout: float = 5.0,
+               issuer: str = "") -> dict[str, Any]:
     """OIDC の設定と /auth/login のリダイレクトを確認する。
 
     - `/auth/status` の oidc が設定と一致するか
+    - 有効なら IdP の well-known が設定の issuer で応答するか
     - 有効なら `/auth/login` が IdP へ 302 するか（署名済み state 付き）
     """
     base = _base_url(url)
     result: dict[str, Any] = {"configured": expected, "enabled": False, "ok": False,
-                              "error": "", "login": ""}
+                              "error": "", "login": "", "idp": None}
     try:
         request = urllib.request.Request(base + "/auth/status",
                                          headers={"User-Agent": "baton-health"})
@@ -111,6 +150,14 @@ def check_oidc(url: str, expected: bool, timeout: float = 5.0) -> dict[str, Any]
     if not expected:
         result["ok"] = True
         return result
+
+    if issuer:
+        # IdP（Keycloak）実体の死は baton の 302 では見えないため直に確かめる。
+        idp = check_idp(issuer, timeout)
+        result["idp"] = idp
+        if not idp.get("ok"):
+            result["error"] = idp.get("error") or "IdP に届きません"
+            return result
 
     opener = urllib.request.build_opener(_NoRedirect)
     try:
@@ -201,7 +248,8 @@ def restart_service(unit: str = UNIT) -> tuple[bool, str]:
 
 
 def check(url: str, expected: str, timeout: float = 5.0,
-          oidc_expected: bool | None = None) -> tuple[int, dict[str, Any]]:
+          oidc_expected: bool | None = None,
+          oidc_issuer: str = "") -> tuple[int, dict[str, Any]]:
     """1回の確認。戻り値は (終了コード, 表示用の結果)。"""
     try:
         data = fetch_health(url, timeout)
@@ -225,7 +273,7 @@ def check(url: str, expected: str, timeout: float = 5.0,
         result["status"] = "stale"
         # 版ずれでも早期 return しない。凍結中に OIDC が壊れても見逃さないため。
     if oidc_expected is not None:
-        oidc = check_oidc(url, oidc_expected, timeout)
+        oidc = check_oidc(url, oidc_expected, timeout, issuer=oidc_issuer)
         result["oidc"] = oidc
         if not oidc.get("ok"):
             result["status"] = "oidc-broken"
@@ -284,7 +332,9 @@ def main(argv: list[str] | None = None) -> int:
 
     expected = args.expected if args.expected is not None else repo_version()
     oidc_expected = config_oidc(config_path)
-    code, result = check(url, expected, args.timeout, oidc_expected=oidc_expected)
+    oidc_issuer = config_oidc_issuer(config_path) if oidc_expected else ""
+    code, result = check(url, expected, args.timeout,
+                         oidc_expected=oidc_expected, oidc_issuer=oidc_issuer)
 
     # 自動更新が止まって版ずれが解けない（lastCheck が間隔より古い）ときは
     # このホストの baton を再起動して回収する。タイマーから同じホストで動く前提。
