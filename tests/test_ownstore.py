@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 loader_mod = None
 import importlib.machinery
 import importlib.util
@@ -252,3 +253,19 @@ class ExportStateTest(OwnStoreTestBase):
     def test_export_requires_db_mode(self):
         with self.assertRaises(baton.RelayError):
             baton.export_state(str(self.dir / "out"))
+
+
+class TmpNameTest(unittest.TestCase):
+    def test_tmp_name_is_unique_per_write(self):
+        # 固定名の .tmp は並行書き込みで潰し合って os.replace が
+        # FileNotFoundError になる（2026-12-21 12:05 POST /ui-state 500 の実測）。
+        self.assertIn("secrets.token_hex(4)}.tmp", SOURCE)
+        self.assertNotIn('path.with_suffix(".tmp")', SOURCE)
+
+
+class TmpNameTest(unittest.TestCase):
+    def test_tmp_name_is_unique_per_write(self):
+        # 固定名の .tmp は並行書き込みで潰し合って os.replace が
+        # FileNotFoundError になる（2026-12-21 12:05 POST /ui-state 500 の実測）。
+        self.assertIn("secrets.token_hex(4)}.tmp", SOURCE)
+        self.assertNotIn('path.with_suffix(".tmp")', SOURCE)

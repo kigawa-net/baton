@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.482"
+VERSION = "0.10.483"
 HOME = Path.home()
 
 
@@ -1579,7 +1579,11 @@ def _own_write_locked(name, path, value):
     if path.parent.exists():
         try:
             raw = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-            temporary = path.with_suffix(".tmp")
+            # 固定名の .tmp は並行書き込みで潰し合って os.replace が
+            # FileNotFoundError になる（2026-12-21 12:05 POST /ui-state 500 の実測）。
+            # pid と乱数で固有名にして衝突しないようにする。
+            temporary = path.with_name(
+                f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
             temporary.write_text(raw, encoding="utf-8")
             os.replace(temporary, path)
         except OSError as error:
