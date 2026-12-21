@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.494"
+VERSION = "0.10.495"
 HOME = Path.home()
 
 
@@ -29356,6 +29356,10 @@ class Server(ThreadingHTTPServer):
     socketserver の既定 handle_error が毎回 Traceback を出す。
     使い手の操作ではないので黙って捨て、それ以外は従来通り出す。
     """
+
+    # 既定は 5。UI が同時に数十本の要求を出すと待ち行列があふれ、接続拒否になる。
+    # k8s の liveness(TCP)が拒否を受けると pod が再起動し続ける(2026-12-22 実測)。
+    request_queue_size = 128
 
     def __init__(self, address, handler_class, sock=None):
         """sock が渡されたら bind せず、その待ち受け済みソケットを引き継ぐ。
