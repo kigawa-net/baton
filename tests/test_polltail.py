@@ -49,8 +49,11 @@ class PollTailWiringTest(unittest.TestCase):
         self.assertIn("state.lastTailSig = tailSigOf({ messages: data.messages || [], running: !!data.running });", SOURCE)
 
     def test_start_polling_passes_poll_flag(self):
-        idx = SOURCE.index("function startPolling()")
-        block = SOURCE[idx:idx + 1200]
+        # v0.10.494 でタイマー本体は runPolling に分かれた（起動ジッターのため）。
+        # 導線が変わっても poll: true が保たれていることを検証する。
+        start = SOURCE.index("function startPolling()")
+        body = SOURCE.index("function runPolling(startedAt, ticks0)")
+        block = SOURCE[start:body] + SOURCE[body:body + 1600]
         self.assertIn("await loadMessages({ poll: true });", block)
         # 見守り終わりの最終取得はフルのままだが、通常 tick は poll 経由。
 

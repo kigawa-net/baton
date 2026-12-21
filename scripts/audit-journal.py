@@ -27,8 +27,10 @@ import subprocess
 import sys
 
 # 例: 21/Dec/2026 21:04:54 "GET /sessions?limit=50 HTTP/1.1" 200 - (3.5s 遅い)
+# 日時は「同一秒の同時リクエスト」を数えるために取る（ポーリングの同期検出）。
 ACCESS_RE = re.compile(
-    r'"([A-Z]+) ([^"]+)"\s+(\d{3})\s+-\s*(?:\(([\d.]+)s 遅い\))?'
+    r'(\d{2}/\w{3}/\d{4} \d{2}:\d{2}:\d{2}).*?"([A-Z]+) ([^"]+)"\s+(\d{3})\s+-'
+    r'\s*(?:\(([\d.]+)s 遅い\))?'
 )
 # ホストの journalctl は接頭辞が付く（Dec 21 17:05:30 main baton[4085282]: ...）
 PREFIX_RE = re.compile(r"^\w{3}\s+\d+\s+\d+:\d+:\d+\s+\S+\s+baton\[\d+\]:\s*")
@@ -67,6 +69,7 @@ def parse(lines: list[str]) -> dict:
     methods: collections.Counter = collections.Counter()
     slow: list[tuple[float, str, str]] = []
     errors: list[str] = []
+    per_second: collections.Counter = collections.Counter()
     tail_polls = 0
     usage_posts = 0
     wakes = 0
@@ -82,9 +85,11 @@ def parse(lines: list[str]) -> dict:
         m = ACCESS_RE.search(line)
         if not m:
             continue
-        method, path, code, secs = m.group(1), m.group(2), int(m.group(3)), m.group(4)
+        at, method, path, code, secs = (m.group(1), m.group(2), m.group(3),
+                                        int(m.group(4)), m.group(5))
         status[code] += 1
         methods[method] += 1
+        per_second[at] += 1
         if "tail=1" in path:
             tail_polls += 1
         if method == "POST" and path.startswith("/usage"):
@@ -94,7 +99,7 @@ def parse(lines: list[str]) -> dict:
     return {
         "status": status, "methods": methods, "slow": slow, "errors": errors,
         "tail_polls": tail_polls, "usage_posts": usage_posts,
-        "wakes": wakes, "coldstarts": coldstarts,
+        "wakes": wakes, "coldstarts": coldstarts, "per_second": per_second,
     }
 
 
@@ -141,6 +146,18 @@ def main(argv: list[str]) -> int:
         print(f"\nコールドスタート（アイドル停止）: {r['coldstarts']} 回")
     if r["wakes"]:
         print(f"waking（停止中の pod を起こした）: {r['wakes']} 回")
+
+    # --- 同一秒の同時リクエスト。ポーリングが固定周期で揃うと上流に同時到着し、
+    #     応答が遅延する（v0.10.494 でジッターを追加する前の実測:
+    #     2026-12-22 02:11:01 に /messages が10回同時・最大20.7秒）。 ---
+    burst = sorted(((n, at) for at, n in r["per_second"].items() if n >= 5),
+                   reverse=True)
+    if burst:
+        print(f"\n同一秒の同時リクエスト（5回以上）: {len(burst)} 秒")
+        for n, at in burst[:6]:
+            print(f"  {n:3d} 回  {at}")
+    else:
+        print("\n同一秒の同時リクエスト（5回以上）: 無し（ポーリングが分散している）")
 
     if r["slow"]:
         print(f"\n遅いリクエスト（{SLOW_THRESHOLD}秒以上）: {len(r['slow'])} 件")

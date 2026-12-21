@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.493"
+VERSION = "0.10.494"
 HOME = Path.home()
 
 
@@ -20834,6 +20834,7 @@ function registerServiceWorker() {
 // --- /pwa ---
 function clearSelection(opts) {
   if (state.poll) { clearInterval(state.poll); state.poll = null; }
+  if (state.pollJitter) { clearTimeout(state.pollJitter); state.pollJitter = null; }
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   saveLogScroll();
   setChatOpen(false);
@@ -23725,8 +23726,20 @@ function pollSkipCount(fails) {
 
 function startPolling() {
   if (state.poll) clearInterval(state.poll);
+  if (state.pollJitter) { clearTimeout(state.pollJitter); state.pollJitter = null; }
   const startedAt = Date.now();
   let ticks = 0;
+  // 複数のタブ・端末が同じ1.5秒周期で揃うと、上流に同時到着して応答が
+  // 遅くなる（実測 2026-12-22 02:11:01 に /messages が10回同時、最大20.7秒、
+  // 同一秒に 200 と 500 が返る）。起動時に0〜1周期のジッターを入れて分散する。
+  const jitter = Math.floor(Math.random() * POLL_INTERVAL_MS);
+  state.pollJitter = setTimeout(() => {
+    state.pollJitter = null;
+    runPolling(startedAt, ticks);
+  }, jitter);
+}
+function runPolling(startedAt, ticks0) {
+  let ticks = ticks0;
   state.poll = setInterval(async () => {
     if (!state.current) {
       clearInterval(state.poll);
