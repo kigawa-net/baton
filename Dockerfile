@@ -19,6 +19,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 baton
 
+# コールドスタート（pod の起動・停止）が kubectl を呼ぶ。クラスタ(v1.30)に合わせる。
+ARG KUBECTL_VERSION=v1.30.14
+RUN arch="$(dpkg --print-architecture)" \
+    && curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl" \
+    && echo "$(curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c - \
+    && chmod +x /usr/local/bin/kubectl
+
 WORKDIR /app
 COPY baton /usr/local/bin/baton
 RUN chmod +x /usr/local/bin/baton
