@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -16,13 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "audit-usage.py"
 
 
-def run_audit(labels_extra=""):
-    """usage.json を1件だけ持って audit-usage.py を実行し、標準出力を返す。"""
+def run_audit_at(t_ms):
+    """指定時刻の usage を1件持って audit-usage.py を実行し、標準出力を返す。"""
     with tempfile.TemporaryDirectory() as td:
         usage = Path(td) / "usage.json"
-        # ui:send だけ記録して、他のラベルキーを0回にする。
-        usage.write_text(
-            json.dumps([{"t": 1797800000000, "k": "ui:send"}]), encoding="utf-8")
+        usage.write_text(json.dumps([{"t": t_ms, "k": "ui:send"}]), encoding="utf-8")
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), str(usage), "--baton", str(ROOT / "baton")],
             capture_output=True, text=True,
@@ -30,6 +29,11 @@ def run_audit(labels_extra=""):
     if proc.returncode != 0:
         raise AssertionError(f"audit-usage.py が失敗: {proc.stderr}")
     return proc.stdout
+
+
+def run_audit():
+    """usage.json を1件だけ持って audit-usage.py を実行し、標準出力を返す。"""
+    return run_audit_at(1797800000000)
 
 
 class AuditDisabledTest(unittest.TestCase):
@@ -62,6 +66,29 @@ class AuditDisabledTest(unittest.TestCase):
         self.assertIn("inbox", gated)
         # undo は動的生成のため HTML に初期 disabled の記述が無い。
         self.assertNotIn("undo", gated)
+
+    def test_limit_is_read_from_baton(self):
+        # 上限は baton の USAGE_LOG_MAX から読む（ハードコードしない）。
+        sys.path.insert(0, str(SCRIPT.parent))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("audit_usage", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.usage_limit(ROOT / "baton"), 10000)
+
+    def test_narrow_window_warns(self):
+        # 窓の開始が FOCUS_DAYS(8日)より新しい＝古い記録が上限で落ちた可能性。
+        # 落ちた後の「0回」判定は低頻度機能を誤って削除候補にするので使えない。
+        now_ms = int(time.time() * 1000)
+        out = run_audit_at(now_ms - 6 * 86400 * 1000)  # 6日前
+        self.assertIn("窓の開始", out)
+        self.assertIn("0回の判定は使えない", out)
+
+    def test_normal_window_does_not_warn(self):
+        # 9日前なら窓の開始として正常（警告が出ない）。
+        now_ms = int(time.time() * 1000)
+        out = run_audit_at(now_ms - 9 * 86400 * 1000)
+        self.assertNotIn("窓の開始", out)
 
 
 if __name__ == "__main__":

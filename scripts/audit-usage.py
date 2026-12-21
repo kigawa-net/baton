@@ -63,6 +63,16 @@ def disabled_buttons(baton: Path) -> set[str]:
     }
 
 
+def usage_limit(baton: Path) -> int | None:
+    """baton の USAGE_LOG_MAX（サーバーが保持する件数の上限）を読む。
+
+    上限に達すると `log[-USAGE_LOG_MAX:]` で古い記録から落ちるため、
+    窓の開始がずれて「0回」判定が崩れる（低頻度機能が0回に見える）。
+    """
+    m = re.search(r"^USAGE_LOG_MAX = (\d+)", baton.read_text(encoding="utf-8"), re.M)
+    return int(m.group(1)) if m else None
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="baton 利用統計の監査")
     parser.add_argument("usage", nargs="?", default="/tmp/usage.json",
@@ -92,6 +102,18 @@ def main(argv: list[str]) -> int:
     total = collections.Counter(x["k"] for x in items)
     print(f"窓: {jst(items[0]['t']):%m/%d %H:%M} → {jst(items[-1]['t']):%m/%d %H:%M}"
           f"  ({len(items)}件, {len(total)}キー)")
+    # 上限に達すると古い記録から落ち（`log[-USAGE_LOG_MAX:]`）、窓の開始がずれて
+    # 「0回」判定が崩れる。落ち始めた後の監査は判断を誤らせるので先に警告する。
+    limit = usage_limit(baton)
+    if limit:
+        if len(items) >= limit * 0.8:
+            print(f"⚠ usage が上限（{limit}件）の {len(items)}/{limit}。"
+                  "古い記録から落ち始めると窓の開始がずれ、0回判定が崩れる")
+        oldest = jst(items[0]["t"])
+        expected = datetime.datetime.now(JST) - datetime.timedelta(days=FOCUS_DAYS)
+        if oldest > expected + datetime.timedelta(days=1):
+            print(f"⚠ 窓の開始（{oldest:%m/%d}）が想定（{expected:%m/%d}）より新しい。"
+                  "古い記録が上限で既に落ちている可能性（0回の判定は使えない）")
     # 記録が止まっていないか（UI 未使用／記録障害の切り分け材料）
     age_min = (datetime.datetime.now(JST)
                - datetime.datetime.fromtimestamp(items[-1]["t"] / 1000, JST)).total_seconds() / 60
