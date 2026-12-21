@@ -41,6 +41,8 @@ const document = { createElement: () => makeEl() };
 const els = { files: makeEl(), urls: makeEl(), clip: { checked: true }, attachtags: makeEl() };
 function $(id) { return els[id]; }
 function setStatus() {}
+function resetPendingId() { state.pendingId = "new-id"; }
+const state = { pendingId: "old-id" };
 function check(name, actual, expected) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     console.error(name + " failed: got " + JSON.stringify(actual) + " want " + JSON.stringify(expected));
@@ -52,6 +54,8 @@ els.urls.value = "https://example.com/x";
 const tags = () => els.attachtags.children.filter((c) => c.className === "attachtag");
 renderAttachTags();
 check("tags", tags().length, 4);
+// 添付が変わったら送り直しの ID を引き継がない（古い画像が送られるのを防ぐ）。
+check("pending-reset", state.pendingId, "new-id");
 check("clear-button", els.attachtags.children.filter((c) => c.className.indexOf("attachtag-clear") >= 0).length, 1);
 const first = tags()[0];
 check("cancel-button", first.children[1].textContent, "×");

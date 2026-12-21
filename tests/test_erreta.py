@@ -101,7 +101,8 @@ class RetryWiringTest(unittest.TestCase):
         self.assertIn("async function retryLastPrompt(errorMsg, button)", SOURCE)
         self.assertIn("if (message.role === \"error\" && (message.hint || message.retryable))", SOURCE)
         self.assertIn("btn.onclick = () => retryLastPrompt(message, btn);", SOURCE)
-        self.assertIn('payload = {text, sessionID: state.current.id};', SOURCE)
+        # 再送は本文だけでなく、いま送信欄にある添付も一緒に送る（落とさない）。
+        self.assertIn('files: lines($("files").value), urls: lines($("urls").value),', SOURCE)
         self.assertIn('"ui:retry": "失敗した入力の再送",', SOURCE)
 
 
