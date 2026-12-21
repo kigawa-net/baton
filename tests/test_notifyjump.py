@@ -18,6 +18,28 @@ class NotifyJumpTest(unittest.TestCase):
         self.assertIn("jumpToLatestLog();", block)
         self.assertIn("window.focus();", block)
 
+    def test_toggle_asks_permission_first(self):
+        # 既定は ON（v0.10.468）だが permission が default のままだと、1回押すと
+        # 「オフになる」だけで許可ダイアログに到達できなかった。
+        # ui:notify / ui:notified が利用統計で0回だった原因（v0.10.484）。
+        idx = SOURCE.index("async function toggleNotify()")
+        block = SOURCE[idx:idx + 1600]
+        default_at = block.index('if (Notification.permission === "default") {')
+        enabled_at = block.index("if (notifyEnabled()) {")
+        self.assertLess(default_at, enabled_at, "未許可なら先に requestPermission を呼ぶ")
+        self.assertIn("await Notification.requestPermission();", block)
+        # 許可できたら既定 ON のまま確定する（ON/OFF の切り替えに戻さない）。
+        self.assertIn('localStorage.removeItem("baton-notify");', block[default_at:enabled_at])
+
+    def test_boot_records_permission_state(self):
+        # 起動時に未許可(default)だけ記録し、通知0回の原因を数字で切り分ける。
+        idx = SOURCE.index("await safe(async () => { syncNotifyButton(); });")
+        block = SOURCE[idx:idx + 600]
+        self.assertIn('usageRecord(localStorage, "ui:notify-pending");', block)
+        self.assertIn('usageRecordServer("ui:notify-pending");', block)
+        # denied は送信時の ui:notify-denied と重複させない。
+        self.assertNotIn("ui:notify-denied", block)
+
     def test_visible_status_when_tab_shown(self):
         # 通知は document.hidden のときだけ出るため、見ている間に実行が終わっても
         # 画面で気づけなかった（ui:notified が0回の原因の一つ）。画面にも出す。
