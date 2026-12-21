@@ -83,7 +83,63 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 SESSION_RE = re.compile(r"^ses[0-9A-Za-z_-]+$")
 SCHEDULES_FILE = CONFIG_DIR / "schedules.json"
 SCHED_ID_RE = re.compile(r"^sch[0-9A-Za-z_-]+$")
-SCHED_LOCK = threading.Lock()
+
+class StoreLock:
+    """1つの共有文書のロック。
+
+    DB モードでは MariaDB の名前付きロック（GET_LOCK）も取るので pod をまたいで
+    直列化される。接続が切れると MariaDB 側が自動で外す。DB が無いときは
+    プロセス内のロックだけ（ホストの単体運用・テスト）。
+    """
+
+    def __init__(self, name):
+        self.name = name
+        self._lock = threading.RLock()
+        self._depth = 0
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._depth += 1
+        if self._depth == 1 and db_enabled():
+            try:
+                _db_get_lock("baton:" + self.name, 10)
+            except Exception:
+                self._depth -= 1
+                self._lock.release()
+                raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if self._depth == 1 and db_enabled():
+                try:
+                    _db_release_lock("baton:" + self.name)
+                except Exception:  # noqa: BLE001 - 解放失敗で処理を落とさない
+                    pass
+        finally:
+            self._depth -= 1
+            self._lock.release()
+        return False
+
+
+def _db_get_lock(name, timeout):
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, %s)", (name, int(timeout)))
+            row = cur.fetchone()
+    if not row or row[0] != 1:
+        raise RelayError(f"共有ストアのロックを取れませんでした（{name}）。", 503)
+    return True
+
+
+def _db_release_lock(name):
+    conn = _db_conn()
+    with _DB["lock"]:
+        with conn.cursor() as cur:
+            cur.execute("SELECT RELEASE_LOCK(%s)", (name,))
+
+
 
 # ルーティング記録の永続化先。再起動（デプロイ・自動更新）でメモリが消えても、
 # 制限・自動復帰・回避・上限キャッシュを引き継ぐ。無ければ作る。
@@ -140,6 +196,29 @@ class RelayError(Exception):
 # ---------------------------------------------------------------- OpenCode API
 
 
+def _read_service_file():
+    """service.json を読む。DB モードでは assets（config/service.json）も探す。
+
+    pod で baton が動くときは main の ~/.local/state/opencode/service.json が
+    見えないため、DB に取り込まれた config/service.json を使う。
+    """
+    try:
+        return json.loads(SERVICE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    if db_enabled():
+        try:
+            raw = asset_get("config/service.json")
+        except RelayError:
+            raw = None
+        if raw:
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return None
+    return None
+
+
 def read_service():
     """OpenCode の URL とパスワードを返す。
 
@@ -155,14 +234,11 @@ def read_service():
     if env_url and env_pw:
         return env_url, username, env_pw
 
-    try:
-        info = json.loads(SERVICE_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+    info = _read_service_file()
+    if info is None:
         raise RelayError(
             "OpenCode の service.json が見つかりません。先に opencode を起動してください。", 503
         )
-    except (OSError, ValueError) as error:
-        raise RelayError(f"service.json を読めません: {error}", 503)
 
     # OPENCODE_URL だけのときは URL だけ差し替える（pod 版 backend など、service.json の
     # url が baton から届かない場合。パスワードは起動ごとに変わるので service.json から読む）。
@@ -193,6 +269,18 @@ _BACKENDS_CACHE = {"key": None, "value": None}
 SESSION_BACKEND = {}  # セッション ID -> バックエンド名
 _SESSION_PATH_RE = re.compile(r"^/api/session/(ses[0-9A-Za-z_-]+)")
 BACKEND_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# backends の read-modify-write を pod 間でも直列化する（DB モードでは GET_LOCK）。
+BACKENDS_LOCK = StoreLock("backends")
+
+
+def _locked_by(lock):
+    def decorate(fn):
+        def wrapper(*args, **kwargs):
+            with lock:
+                return fn(*args, **kwargs)
+        return wrapper
+    return decorate
 
 
 def _backends_value_of(raw):
@@ -239,6 +327,26 @@ def load_backends():
     return value
 
 
+def _password_file_from_db(pfile):
+    """password_file が pod 内に無いとき、assets（state/pods/...）から読む。"""
+    if not db_enabled():
+        return None
+    try:
+        rel = os.path.relpath(Path(str(pfile)).expanduser().resolve(),
+                              POD_PASSWORD_BASE.resolve())
+    except (OSError, ValueError):
+        return None
+    if rel.startswith(".."):
+        return None
+    try:
+        raw = asset_get(ASSET_STATE_PREFIX + rel.replace(os.sep, "/"))
+    except RelayError:
+        return None
+    if raw is None:
+        return None
+    return raw.decode("utf-8", "replace")
+
+
 class BackendConn(tuple):
     """`(url, username, password)` として unpack でき、追加ヘッダも持つ。
 
@@ -274,7 +382,10 @@ def backend_conn(backend):
         try:
             text = Path(pfile).expanduser().read_text(encoding="utf-8")
         except OSError as error:
-            raise RelayError(f"password_file を読めません（{backend['name']}）: {error}", 503)
+            text = _password_file_from_db(pfile)
+            if text is None:
+                raise RelayError(
+                    f"password_file を読めません（{backend['name']}）: {error}", 503)
         try:
             info = json.loads(text)
             password = str(info.get("password") or "") if isinstance(info, dict) else text.strip()
@@ -428,6 +539,7 @@ def write_backends_file(data):
     return payload
 
 
+@_locked_by(BACKENDS_LOCK)
 def set_default_backend(name):
     raw = read_backends_raw()
     if not raw or not (raw.get("backends") or []):
@@ -439,6 +551,7 @@ def set_default_backend(name):
     return write_backends_file(raw)
 
 
+@_locked_by(BACKENDS_LOCK)
 def create_backend_entry(body):
     body = body or {}
     name = str(body.get("name") or "")
@@ -467,6 +580,7 @@ def create_backend_entry(body):
     return write_backends_file(raw)
 
 
+@_locked_by(BACKENDS_LOCK)
 def update_backend_entry(name, body):
     body = body or {}
     raw = read_backends_raw()
@@ -517,6 +631,7 @@ def update_backend_entry(name, body):
     return write_backends_file(raw)
 
 
+@_locked_by(BACKENDS_LOCK)
 def delete_backend_entry(name):
     raw = read_backends_raw()
     if not raw or not (raw.get("backends") or []):
@@ -585,6 +700,7 @@ def migrate_main_backend(target, make_default=True, remove_main=False):
             "status": backends_status()}
 
 
+@_locked_by(BACKENDS_LOCK)
 def assign_directory_backend(directory, backend):
     """プロジェクトの directory を指定 backend に割り当てる。
 
@@ -1397,6 +1513,8 @@ def import_opencode_assets():
     trees = [
         (ASSET_CONFIG_PREFIX, HOME / ".config/opencode", ASSET_CONFIG_SKIP),
         (ASSET_STATE_PREFIX, POD_PASSWORD_BASE, ASSET_STATE_SKIP),
+        # baton 本体の設定・状態（backends/schedules 等）。2 pod で共有するため。
+        (OWN_ASSET_PREFIX, CONFIG_DIR, set()),
     ]
     for prefix, root, skip in trees:
         files = _walk_asset_files(root, skip, prefix)
@@ -1464,62 +1582,6 @@ _OWN_FILES = {
     "token_usage": "token-usage.json",
 }
 _LEADER = {"db": False, "since": 0.0}
-
-
-class StoreLock:
-    """1つの共有文書のロック。
-
-    DB モードでは MariaDB の名前付きロック（GET_LOCK）も取るので pod をまたいで
-    直列化される。接続が切れると MariaDB 側が自動で外す。DB が無いときは
-    プロセス内のロックだけ（ホストの単体運用・テスト）。
-    """
-
-    def __init__(self, name):
-        self.name = name
-        self._lock = threading.RLock()
-        self._depth = 0
-
-    def __enter__(self):
-        self._lock.acquire()
-        self._depth += 1
-        if self._depth == 1 and db_enabled():
-            try:
-                _db_get_lock("baton:" + self.name, 10)
-            except Exception:
-                self._depth -= 1
-                self._lock.release()
-                raise
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            if self._depth == 1 and db_enabled():
-                try:
-                    _db_release_lock("baton:" + self.name)
-                except Exception:  # noqa: BLE001 - 解放失敗で処理を落とさない
-                    pass
-        finally:
-            self._depth -= 1
-            self._lock.release()
-        return False
-
-
-def _db_get_lock(name, timeout):
-    conn = _db_conn()
-    with _DB["lock"]:
-        with conn.cursor() as cur:
-            cur.execute("SELECT GET_LOCK(%s, %s)", (name, int(timeout)))
-            row = cur.fetchone()
-    if not row or row[0] != 1:
-        raise RelayError(f"共有ストアのロックを取れませんでした（{name}）。", 503)
-    return True
-
-
-def _db_release_lock(name):
-    conn = _db_conn()
-    with _DB["lock"]:
-        with conn.cursor() as cur:
-            cur.execute("SELECT RELEASE_LOCK(%s)", (name,))
 
 
 def own_asset_path(name):
@@ -1685,6 +1747,11 @@ def become_leader():
 
 def is_leader():
     return (not db_enabled()) or bool(_LEADER["db"])
+
+
+# プロセス内のロックを共有ストア対応に差し替える（DB モードでは pod 間でも直列化）。
+SCHED_LOCK = StoreLock("schedules")
+
 
 
 # DB の設定・状態をファイルへ戻すときの対応（--export-db。切り戻し・確認用）。
@@ -11441,7 +11508,7 @@ def save_project_order(order):
 
 # ------------------------------------------------------------------ 送信履歴（サーバー保存）
 HISTORY_FILE = CONFIG_DIR / "history.json"
-HISTORY_LOCK = threading.Lock()
+HISTORY_LOCK = StoreLock("history")
 HISTORY_LIMIT = 100
 HISTORY_SESSIONS_LIMIT = 500
 
@@ -11516,7 +11583,7 @@ def history_get(session_id):
 
 # ------------------------------------------------------------------ 操作利用率（サーバー保存）
 USAGE_FILE = CONFIG_DIR / "usage.json"
-USAGE_LOCK = threading.Lock()
+USAGE_LOCK = StoreLock("usage")
 USAGE_LOG_MAX = 10000
 USAGE_KEY_RE = re.compile(r"^ui:[A-Za-z0-9_-]{1,48}$")
 
@@ -15470,6 +15537,7 @@ def scheduler_tick(default_directory, now=None):
     now = now or datetime.datetime.now().astimezone().replace(second=0, microsecond=0)
     stamp = now.strftime("%Y-%m-%dT%H:%M")
     fired = 0
+    due = []
     with SCHED_LOCK:
         items = load_schedules()
         changed = False
@@ -15508,40 +15576,65 @@ def scheduler_tick(default_directory, now=None):
             else:
                 is_active = False
             action, delivery = resolve_delivery(item.get("onBusy", "queue"), is_active)
-            if action == "skip":
-                item["lastStatus"] = {
-                    "ok": True, "skipped": True, "at": stamp,
-                    "sessionID": session_id,
-                    "reason": "実行中のためスキップ",
-                }
-            else:
-                try:
-                    result = execute_prompt({
-                        "text": item.get("text") or "",
-                        "directory": item.get("directory") or default_directory,
-                        "sessionID": session_id,
-                        "newSession": bool(item.get("newSession")),
-                        "title": item.get("title"),
-                        "delivery": delivery or item.get("delivery"),
-                    }, default_directory)
-                    sent_id = result.get("sessionID") or session_id
-                    item["lastStatus"] = {
-                        "ok": True,
-                        "at": stamp,
-                        "sessionID": sent_id,
-                        "inbox": inbox_count(sent_id) if sent_id else None,
-                    }
-                except Exception as error:  # noqa: BLE001
-                    item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
+            # 送信より先に lastRun を確定して保存する。送信中にリーダーが落ちて
+            # 交代しても、同じ分・同じ予約を二重に送らない。
             item["lastRun"] = fired_stamp
-            fired += 1
             item["updatedAt"] = stamp
             if one_shot:
-                # 1回きりは実行後に無効化する（再発火しない）
+                # 1回きりは実行前に無効化する（再発火しない）
                 item["enabled"] = False
+            due.append({"id": item.get("id"), "item": item, "stamp": stamp,
+                        "action": action, "delivery": delivery,
+                        "session_id": session_id})
             changed = True
         if changed:
             save_schedules(items)
+    if not due:
+        return 0
+    for entry in due:
+        item = entry["item"]
+        stamp = entry["stamp"]
+        session_id = entry["session_id"]
+        if entry["action"] == "skip":
+            item["lastStatus"] = {
+                "ok": True, "skipped": True, "at": stamp,
+                "sessionID": session_id,
+                "reason": "実行中のためスキップ",
+            }
+        else:
+            try:
+                result = execute_prompt({
+                    "text": item.get("text") or "",
+                    "directory": item.get("directory") or default_directory,
+                    "sessionID": session_id,
+                    "newSession": bool(item.get("newSession")),
+                    "title": item.get("title"),
+                    "delivery": entry["delivery"] or item.get("delivery"),
+                }, default_directory)
+                sent_id = result.get("sessionID") or session_id
+                item["lastStatus"] = {
+                    "ok": True,
+                    "at": stamp,
+                    "sessionID": sent_id,
+                    "inbox": inbox_count(sent_id) if sent_id else None,
+                }
+            except Exception as error:  # noqa: BLE001
+                item["lastStatus"] = {"ok": False, "at": stamp, "error": str(error)[:300]}
+        fired += 1
+    with SCHED_LOCK:
+        # 送信中に GUI が編集した内容を消さないよう、id で照合して結果だけ書く。
+        current = load_schedules()
+        by_id = {entry.get("id"): entry for entry in current
+                 if isinstance(entry, dict) and entry.get("id")}
+        touched = False
+        for entry in due:
+            target = by_id.get(entry["id"]) if entry["id"] else None
+            if target is None:
+                continue
+            target["lastStatus"] = entry["item"].get("lastStatus")
+            touched = True
+        if touched:
+            save_schedules(current)
     return fired
 
 
