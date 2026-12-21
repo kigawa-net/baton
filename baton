@@ -7828,6 +7828,35 @@ def invalidate_sessions_cache():
     _SESSIONS_CACHE.update(at=0.0, key=None, value=None)
 
 
+# 本文（/messages）の実行中判定用の索引。一覧のキャッシュはパラメータごとに
+# 分かれ（検索・フィルタ中は目的のセッションが入らない）、TTL も短いため、
+# 取得したセッションを id で別に覚えておく。実行中のセッションはどの取得でも
+# 新しい順に入るので、索引の鮮度は実行中判定の鮮度になる。
+_SESSION_INDEX = {"by_id": {}, "at": 0.0}
+SESSION_INDEX_TTL = 120.0  # 秒。取得してから索引に残す寿命
+
+
+def index_sessions(sessions):
+    """取得したセッションを索引に加える（古い項目は落とす）。"""
+    now = time.time()
+    by_id = _SESSION_INDEX["by_id"]
+    for item in sessions or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            by_id[item["id"]] = (now, item)
+    for sid, entry in list(by_id.items()):
+        if now - entry[0] > SESSION_INDEX_TTL:
+            by_id.pop(sid, None)
+    _SESSION_INDEX["at"] = now
+
+
+def indexed_session(session_id):
+    """索引からセッションを引く。古ければ None（実行中と断定しない）。"""
+    entry = _SESSION_INDEX["by_id"].get(session_id)
+    if not entry or time.time() - entry[0] > SESSION_INDEX_TTL:
+        return None
+    return entry[1]
+
+
 def fetch_all_sessions(params):
     """セッション一覧をカーソルで全件取る（頁数と合計時間に上限あり）。
 
@@ -7857,6 +7886,7 @@ def fetch_all_sessions(params):
         sessions.extend((data or {}).get("data") or [])
         cursor = (data.get("cursor") or {}).get("next")
     _SESSIONS_CACHE.update(at=time.time(), key=key, value=sessions)
+    index_sessions(sessions)
     return sessions
 
 
@@ -8659,8 +8689,30 @@ def active_session_ids_nowait():
     """直近の実行中集合を、上流へ聞かずに返す（上流が遅いときの tail 用）。
 
     会話の取得が遅い（停滞の兆候）ときは、active の取得（最長10秒）を待たず
-    直近の値で十分とする。次のポーリングで直る。"""
-    return _ACTIVE_CACHE["ids"]
+    直近の値で十分とする。次のポーリングで直る。
+    一覧が slow-fetch で active を待たず直近の値で済ませると、誰も取り直さなく
+    なりキャッシュが凍って実行中の ▶ が消え続けるため、古くなっている間は
+    呼び出しの合間に裏で取り直す（表示は待たない）。起動後（active_state_load
+    済み）だけで走らせる。"""
+    ids = _ACTIVE_CACHE["ids"]
+    if (_ACTIVE_STORE["on"] and _ACTIVE_CACHE["fn"] is oc_request
+            and time.time() - _ACTIVE_CACHE["at"] > ACTIVE_ASYNC_INTERVAL):
+        threading.Thread(target=active_session_ids_refresh_async, daemon=True).start()
+    return ids
+
+
+ACTIVE_ASYNC_INTERVAL = 5.0  # 秒。nowait の呼び出し中、裏で取り直す間隔
+_ACTIVE_ASYNC_LOCK = threading.Lock()
+
+
+def active_session_ids_refresh_async():
+    """/active の取り直しを裏で走らせる（同時に1つだけ）。失敗しても表示は待たない。"""
+    if not _ACTIVE_ASYNC_LOCK.acquire(blocking=False):
+        return  # 取り直し中
+    try:
+        active_session_ids()
+    finally:
+        _ACTIVE_ASYNC_LOCK.release()
 
 
 def message_time(message):
@@ -8778,6 +8830,17 @@ STALE_BUSY_SECONDS = 90
 RUN_STALL_SECONDS = 30 * 60
 
 
+def messages_have_live_work(messages):
+    """会話に未完了のツール実行があるか（質問への回答待ちは除く）。"""
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        for part in (message.get("content") or []):
+            if tool_is_live(part) and part.get("name") != "question":
+                return True
+    return False
+
+
 def session_has_live_work(session_id):
     """未完了のツール実行があるか（質問への回答待ちは除く）。一覧用の軽量検査。"""
     try:
@@ -8786,11 +8849,35 @@ def session_has_live_work(session_id):
         data = oc_request("GET", f"/api/session/{session_id}/message?" + params, timeout=5)
     except RelayError:
         return False
-    for message in (data or {}).get("data") or []:
-        for part in (message.get("content") or []):
-            if tool_is_live(part) and part.get("name") != "question":
-                return True
-    return False
+    return messages_have_live_work((data or {}).get("data") or [])
+
+
+def session_running_from_messages(session_id, active_ids, messages, now_ms=None):
+    """本文（/messages）の実行中判定。一覧の active と同じ根拠で合わせる。
+
+    /active を正としつつ、載らない実行（OpenCode の取りこぼし・ pod 内に
+    opencode が複数プロセスある場合など）は一覧と同じヒューリスティック
+    （未完了ツール＋最近の更新）で拾う。一覧の ▶ と本文の実行中表示が
+    食い違うのを防ぐ。索引に無くても /active に載っていれば実行中。"""
+    if session_id in active_ids:
+        return True
+    session = indexed_session(session_id)
+    if session is None:
+        return False
+    times = session.get("time") or {}
+    if times.get("archived") or session.get("offline"):
+        return False
+    if session_is_running(session, active_ids, now_ms):
+        return True  # 一覧と同じ: busy > idle が新しい（開始直後など）
+    if session_has_finished(session):
+        return False
+    updated = times.get("updated") or 0
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    if not (isinstance(updated, (int, float))
+            and 0 <= now_ms - updated <= LIVE_CHECK_SECONDS * 1000):
+        return False
+    return messages_have_live_work(messages)
 
 
 def proc_stat_info(pid):
@@ -31891,26 +31978,33 @@ class Handler(BaseHTTPRequestHandler):
         messages = unique
         messages.reverse()
         # ツールの running 状態だけで判断すると、中断・失敗した run の
-        # 取り残しで終了済みが実行中のままになる。/active を正とする。
+        # 取り残しで終了済みが実行中のままになる。/active を正とし、載らない
+        # 実行は一覧と同じヒューリスティックで拾う（下の running 判定）。
         # 上流が止まっている（保存分を表示している）間は、実行中・送信待ちの
         # 取得も上流へ行わない。会話の取得で失敗した直後に active/inbox が
         # 直列でタイムアウトを待つと tail が 32 秒になる（実測）。
         if offline:
             running = False
             inbox_count = None
-        elif slow_tail:
-            # 上流が遅いときは待たない（直近の値で十分。次のポーリングで直る）。
-            running = session_id in active_session_ids_nowait()
-            inbox_data = session_inbox_nowait(session_id)
-            inbox_count = len(inbox_data.get("inbox") or []) \
-                if isinstance(inbox_data, dict) else None
         else:
-            running = session_id in active_session_ids()
-            try:
-                inbox = session_inbox_cached(session_id)["inbox"]
-                inbox_count = len(inbox)
-            except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
-                inbox_count = None
+            # /active を正にしつつ、載らない実行は一覧と同じヒューリスティックで
+            # 拾う（一覧の ▶ と本文の実行中が食い違うのを防ぐ）。
+            if slow_tail:
+                # 上流が遅いときは待たない（直近の値で十分。次のポーリングで直る）。
+                active = active_session_ids_nowait()
+            else:
+                active = active_session_ids()
+            running = session_running_from_messages(session_id, active, messages)
+            if slow_tail:
+                inbox_data = session_inbox_nowait(session_id)
+                inbox_count = len(inbox_data.get("inbox") or []) \
+                    if isinstance(inbox_data, dict) else None
+            else:
+                try:
+                    inbox = session_inbox_cached(session_id)["inbox"]
+                    inbox_count = len(inbox)
+                except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
+                    inbox_count = None
         # 停止中は保存した会話を返しているので、中の変化は分からない。作り直す。
         sig = messages_sig(messages, running, inbox_count) if not offline else None
         if packed and sig is not None:

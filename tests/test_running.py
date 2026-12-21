@@ -132,6 +132,7 @@ class LiveToolTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             handler.server = SimpleNamespace(directory=tmp)
             orig = baton.oc_request
+            baton._SESSION_INDEX["by_id"].clear()  # 一覧由来の索引が判定に効くため
 
             def fake(active, messages):
                 def call(method, path, body=None, timeout=120):
@@ -145,8 +146,27 @@ class LiveToolTest(unittest.TestCase):
                 # /active に居れば実行中。
                 baton.oc_request = fake({"ses_1"}, stale)
                 self.assertTrue(handler.list_messages({"sessionID": ["ses_1"]})["running"])
-                # 終了済みでツールが running のまま残っていても実行中にしない。
+                # 索引が無ければ /active のみを見従える（従来どおり）。
                 baton.oc_request = fake(set(), stale)
+                self.assertFalse(handler.list_messages({"sessionID": ["ses_1"]})["running"])
+                # /active に居なくても、一覧と同じ根拠（最近の更新＋未完了ツール）なら
+                # 実行中。一覧の ▶ と本文の実行中が食い違うのを防ぐ。
+                now_ms = int(time.time() * 1000)
+                baton.index_sessions([{"id": "ses_1", "time": {
+                    "busy": now_ms - 60_000, "idle": 0,
+                    "updated": now_ms - 60_000}}])
+                self.assertTrue(handler.list_messages({"sessionID": ["ses_1"]})["running"])
+                # 完了済み（idle >= busy）なら取り残しツールがあっても実行中にしない。
+                baton._SESSION_INDEX["by_id"].clear()
+                baton.index_sessions([{"id": "ses_1", "time": {
+                    "busy": now_ms - 600_000, "idle": now_ms - 300_000,
+                    "updated": now_ms - 60_000}}])
+                self.assertFalse(handler.list_messages({"sessionID": ["ses_1"]})["running"])
+                # 更新が古い（LIVE_CHECK_SECONDS 超）なら実行中にしない。
+                baton._SESSION_INDEX["by_id"].clear()
+                baton.index_sessions([{"id": "ses_1", "time": {
+                    "busy": 0, "idle": 0,
+                    "updated": now_ms - 10 * 60_000}}])
                 self.assertFalse(handler.list_messages({"sessionID": ["ses_1"]})["running"])
                 # /active に居れば、ツールの状態に関係なく実行中。
                 done = [{"type": "assistant", "id": "m1",
@@ -155,6 +175,7 @@ class LiveToolTest(unittest.TestCase):
                 self.assertTrue(handler.list_messages({"sessionID": ["ses_1"]})["running"])
             finally:
                 baton.oc_request = orig
+                baton._SESSION_INDEX["by_id"].clear()
 
 
 def wait_proc_cwd(pid, directory, timeout=5):
