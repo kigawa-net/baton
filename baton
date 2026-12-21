@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.493"
+VERSION = "0.10.494"
 HOME = Path.home()
 
 
@@ -2114,7 +2114,14 @@ def strip_service_nodeports(svc):
     return svc
 
 
-def pod_service_url(node_port):
+def pod_service_url(node_port, service_name=None):
+    """backend の接続 URL。k8s 内で動く baton は、サービス名で繋ぐ。
+
+    ノード IP の NodePort は、別ノードの pod から届かないことがある（ノード main は
+    2026-12-22 に実測）。クラスタ内ならサービス名（opencode-backend-<名前>、port 80）に
+    する。ホストで動く baton は、これまでどおりノードの IP と NodePort。"""
+    if service_name and os.environ.get("KUBERNETES_SERVICE_HOST"):
+        return f"http://{service_name}"
     if not node_port:
         return ""
     return f"http://{POD_NODE_HOST}:{node_port}"
@@ -2193,7 +2200,7 @@ def pods_list(refresh=False):
                       "stopped" if not desired else "starting"),
             "service": {"exists": bool(svc), "clusterIP": cluster_ip,
                         "nodePort": node_port,
-                        "url": pod_service_url(node_port)},
+                        "url": pod_service_url(node_port, full)},
             "backend": {"registered": short in registered},
         })
     out.extend(_coder_pod_rows(coder_entries))
@@ -2389,7 +2396,7 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
     got = kubectl_get("svc", full) or {}
     ports = ((got.get("spec") or {}).get("ports") or [])
     got_port = ports[0].get("nodePort") if ports else None
-    url = pod_service_url(got_port)
+    url = pod_service_url(got_port, full)
     password_file = pod_password_file(short)
     # pod は NFS を見ないので、パスワードは baton が生成する（seed で pod に渡す）。
     try:
