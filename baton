@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.490"
+VERSION = "0.10.491"
 HOME = Path.home()
 
 
@@ -4352,7 +4352,10 @@ class MariaDBCache:
                     user=self.dsn["user"], password=self.dsn["password"],
                     database=self.dsn["database"], charset="utf8mb4",
                     connect_timeout=5, read_timeout=30, write_timeout=30,
-                    autocommit=False)
+                    autocommit=False,
+                    # baton が複数レプリカで同じ行を書く。MariaDB 11 の既定（スナップショット
+                    # 分離）だと 1020「Record has changed since last read」で書き込みが落ちる。
+                    init_command="SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 if not self.schema_done:
                     with conn.cursor() as cursor:
                         for statement in _MARIADB_SCHEMA.split(";"):
