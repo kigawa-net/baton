@@ -25,6 +25,7 @@ jobs:
       dockerFile: ./Dockerfile
       # Deployment が複数になっても全コンテナのタグを更新する。
       yamlPath: '(select(.kind == "Deployment") | .spec.template.spec.containers[0].image)'
-    secrets:
-      HARBOR_PASS: ${{ secrets.HARBOR_PASS }}
-      GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
+    # named で渡すと、callee（release.yml）が workflow_call.secrets を宣言していないため
+    # GitHub がワークフローを起動できず startup_failure になる（jobs が空のまま2秒で終了）。
+    # release.yml 側の受け取り口が無いため、受け渡しは inherit に合わせる。
+    secrets: inherit
