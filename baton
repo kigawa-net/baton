@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.486"
+VERSION = "0.10.487"
 HOME = Path.home()
 
 
@@ -25158,7 +25158,7 @@ function mcpDelete(server, button) {
 }
 const USAGE_LABELS = {
   "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
-  "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "待機一覧", "ui:model": "モデル変更",
+  "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "送信待ち一覧", "ui:model": "モデル変更",
   "ui:rename": "名前変更", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:filebtn": "ファイル",
   "ui:notify": "通知切替", "ui:notify-denied": "通知が拒否されている", "ui:notified": "通知が届いた",
   "ui:notify-pending": "通知が未許可", "ui:settings": "設定", "ui:remove": "削除",

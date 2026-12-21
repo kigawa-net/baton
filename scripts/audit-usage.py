@@ -49,6 +49,20 @@ def usage_labels(baton: Path) -> dict[str, str]:
     return dict(re.findall(r'"([^"]+)":\s*"([^"]+)"', src[start:end]))
 
 
+def disabled_buttons(baton: Path) -> set[str]:
+    """初期状態で disabled のボタン id。
+
+    これらは条件が揃うまで押せない（送信待ちが無いと `ui:inbox` のように0回が
+    当たり前）ので、「使えるのに使われない」＝真の削除候補と区別して数える。
+    """
+    src = baton.read_text(encoding="utf-8")
+    return {
+        m.group(1)
+        for m in re.finditer(r"<button[^>]*\bid=\"([a-z0-9-]+)\"[^>]*>", src)
+        if "disabled" in m.group(0)
+    }
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="baton 利用統計の監査")
     parser.add_argument("usage", nargs="?", default="/tmp/usage.json",
@@ -112,9 +126,12 @@ def main(argv: list[str]) -> int:
     # --- ラベルあり × 0回（削除候補の一次リスト） ---
     labels = usage_labels(baton)
     zero = [k for k in sorted(labels) if not total.get(k)]
-    print(f"\nUSAGE_LABELS({len(labels)}キー) のうち窓内0回: {len(zero)}件")
+    gated = disabled_buttons(baton)
+    print(f"\nUSAGE_LABELS({len(labels)}キー) のうち usage 全体で0回: {len(zero)}件")
     for key in zero:
-        print(f"  {key:<26} {labels[key]}")
+        # 初期 disabled は条件が揃うまで押せないので、真の削除候補と区別する。
+        note = "（初期 disabled＝条件が揃うまで押せない）" if key[3:] in gated else ""
+        print(f"  {key:<26} {labels[key]}{note}")
 
     low = [(k, n) for k, n in sorted(total.items(), key=lambda kv: kv[1]) if 0 < n < 10]
     print(f"\n1〜9回: {len(low)}件")
