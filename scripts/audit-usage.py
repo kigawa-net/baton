@@ -136,6 +136,7 @@ def main(argv: list[str]) -> int:
 
     # --- 時間帯別（JST）。利用が深夜に集中しているため、UI を足すなら
     #     どの時間帯の人が見るのかを先に分かるようにする（v0.10.489）。 ---
+    labels = usage_labels(baton)
     hours = collections.Counter(jst(x["t"]).hour for x in items)
     peak = max(hours, key=lambda h: hours[h]) if hours else None
     night = sum(hours.get(h, 0) for h in range(0, 6))
@@ -147,6 +148,26 @@ def main(argv: list[str]) -> int:
         n = hours.get(hour, 0)
         if n:
             print(f"  {hour:02d}時 {n:5d} " + "█" * max(1, round(n * 40 / max(hours.values()))))
+
+    # --- 深夜（0-5時）に偏っている操作。深夜39%という利用の偏りから、
+    #     どの操作が深夜に集中しているかで、時間帯特化の改善を検討する（v0.10.491）。 ---
+    night_keys: collections.Counter = collections.Counter()
+    day_keys: collections.Counter = collections.Counter()
+    for x in items:
+        hour = jst(x["t"]).hour
+        (night_keys if hour < 6 else day_keys if hour < 18 else night_keys)[x["k"]] += 1
+    skewed = [(k, night_keys[k], day_keys[k]) for k in set(night_keys) | set(day_keys)
+              if night_keys[k] + day_keys[k] >= 30
+              and night_keys[k] / (night_keys[k] + day_keys[k]) >= 0.65]
+    if skewed:
+        print("\n深夜0-5時に偏っている操作（深夜率65%以上・30件以上）:")
+        for key, n_count, d_count in sorted(skewed, key=lambda kv: -kv[1]):
+            total_count = n_count + d_count
+            print(f"  {key:<26} 深夜{n_count:4d} / 日中{d_count:4d}"
+                  f"  深夜率 {n_count / total_count * 100:.0f}%"
+                  f"  {labels.get(key, '')}")
+    else:
+        print("\n深夜0-5時に偏った操作は無し（深夜率65%以上・30件以上）")
 
     # --- 直後の遷移（30秒以内） ---
     trans: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
@@ -160,7 +181,6 @@ def main(argv: list[str]) -> int:
             print(f"  {key:<20}" + ", ".join(f"{k}×{n}" for k, n in top.most_common(4)))
 
     # --- ラベルあり × 0回（削除候補の一次リスト） ---
-    labels = usage_labels(baton)
     zero = [k for k in sorted(labels) if not total.get(k)]
     gated = disabled_buttons(baton)
     print(f"\nUSAGE_LABELS({len(labels)}キー) のうち usage 全体で0回: {len(zero)}件")

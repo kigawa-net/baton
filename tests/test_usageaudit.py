@@ -101,6 +101,15 @@ class AuditDisabledTest(unittest.TestCase):
         for part in ("深夜0-5時", "日中6-17時", "夜18-23時"):
             self.assertIn(part, out)
 
+    def test_night_skew_reported(self):
+        # 深夜0-5時に偏った操作（深夜割合65%以上・30件以上）を出す。
+        # 実測（2026-12-21、7052件）: ui:flat 79%、ui:q-answer 78%、
+        # ui:sched-open 80% が上位で、深夜と日中で表示を使い分けている。
+        # 1件だけの usage では30件未満なので「無し」が出る（ロジックの存在確認）。
+        out = run_audit()
+        self.assertIn("深夜0-5時に偏", out)
+        self.assertIn("深夜率65%以上・30件以上", out)
+
 
 if __name__ == "__main__":
     unittest.main()
