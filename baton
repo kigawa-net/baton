@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.494"
+VERSION = "0.10.496"
 HOME = Path.home()
 
 
@@ -2114,7 +2114,14 @@ def strip_service_nodeports(svc):
     return svc
 
 
-def pod_service_url(node_port):
+def pod_service_url(node_port, service_name=None):
+    """backend の接続 URL。k8s 内で動く baton は、サービス名で繋ぐ。
+
+    ノード IP の NodePort は、別ノードの pod から届かないことがある（ノード main は
+    2026-12-22 に実測）。クラスタ内ならサービス名（opencode-backend-<名前>、port 80）に
+    する。ホストで動く baton は、これまでどおりノードの IP と NodePort。"""
+    if service_name and os.environ.get("KUBERNETES_SERVICE_HOST"):
+        return f"http://{service_name}"
     if not node_port:
         return ""
     return f"http://{POD_NODE_HOST}:{node_port}"
@@ -2193,7 +2200,7 @@ def pods_list(refresh=False):
                       "stopped" if not desired else "starting"),
             "service": {"exists": bool(svc), "clusterIP": cluster_ip,
                         "nodePort": node_port,
-                        "url": pod_service_url(node_port)},
+                        "url": pod_service_url(node_port, full)},
             "backend": {"registered": short in registered},
         })
     out.extend(_coder_pod_rows(coder_entries))
@@ -2389,7 +2396,7 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
     got = kubectl_get("svc", full) or {}
     ports = ((got.get("spec") or {}).get("ports") or [])
     got_port = ports[0].get("nodePort") if ports else None
-    url = pod_service_url(got_port)
+    url = pod_service_url(got_port, full)
     password_file = pod_password_file(short)
     # pod は NFS を見ないので、パスワードは baton が生成する（seed で pod に渡す）。
     try:
@@ -4453,6 +4460,15 @@ class MariaDBCache:
              (name, name, COLDSTART_SESSION_CACHE_MAX)),
         ]
         return self._run(statements)
+
+    def forget_session(self, session_id):
+        """実体が無いと分かったセッションを、一覧・会話・振り分けのキャッシュから消す。"""
+        sid = str(session_id)
+        return self._run([
+            ("DELETE FROM `sessions` WHERE `id` = %s", (sid,)),
+            ("DELETE FROM `messages` WHERE `session_id` = %s", (sid,)),
+            ("DELETE FROM `session_backend` WHERE `session_id` = %s", (sid,)),
+        ])
 
     def set_archived(self, name, session_id, archived):
         """キャッシュした一覧のアーカイブ旗を更新する（停止中 pod の表示用）。"""
@@ -7341,9 +7357,11 @@ def resolve_attachments(items, directory: str):
         if not path.exists():
             raise RelayError(f"ファイルが見つかりません: {item}", 400)
         dev_root = HOME / "dev"
-        if path.is_file() and dev_root not in path.parents:
-            # pod 版 OpenCode からは、ホストの /tmp(アップロード置き場)などが見えない。
-            # pod と共有している ~/dev の外は、中身を data: URI にして送る。
+        upload_root = _xdg_base("XDG_CACHE_HOME", ".cache") / "baton" / "uploads"
+        if path.is_file() and (dev_root not in path.parents or upload_root in path.parents):
+            # pod 版 OpenCode からは、baton のアップロード置き場や ~/dev の外が見えない。
+            # k8s 版の baton は XDG_CACHE_HOME を ~/dev 配下に置くので、~/dev の中でも
+            # アップロード置き場のファイルは、pod の workspace に無い。中身を data: URI にして送る。
             size = path.stat().st_size
             if size > UPLOAD_MAX_BYTES:
                 raise RelayError(f"添付が大きすぎます（{UPLOAD_MAX_BYTES // (1024 * 1024)}MBまで）: {path.name}", 413)
@@ -29352,6 +29370,10 @@ class Server(ThreadingHTTPServer):
     使い手の操作ではないので黙って捨て、それ以外は従来通り出す。
     """
 
+    # 既定は 5。UI が同時に数十本の要求を出すと待ち行列があふれ、接続拒否になる。
+    # k8s の liveness(TCP)が拒否を受けると pod が再起動し続ける(2026-12-22 実測)。
+    request_queue_size = 128
+
     def __init__(self, address, handler_class, sock=None):
         """sock が渡されたら bind せず、その待ち受け済みソケットを引き継ぐ。
 
@@ -29473,11 +29495,37 @@ def _get_usage_limits(self, query):
                             "at": view["at"]})
 
 
+def forget_missing_session(session_id, error):
+    """生きている backend が Session not found(404)を返したら、キャッシュの残骸を消す。
+
+    保存した一覧に残った古い行(テスト用や削除済み)が、開くたびに 404 になり続けるのを防ぐ。
+    停止中・接続不可は 503 なので対象外(404 は上流が応答した場合だけ)。"""
+    if getattr(error, "status", 0) != 404 or "Session not found" not in str(error):
+        return False
+    session_id = str(session_id or "")
+    if not SESSION_RE.match(session_id):
+        return False
+    SESSION_BACKEND.pop(session_id, None)
+    try:
+        db = mariadb()
+        if db is not None:
+            db.forget_session(session_id)
+    except Exception as exc:  # noqa: BLE001 - 掃除の失敗で本来の 404 を隠さない
+        print(f"baton: セッション {session_id} のキャッシュを消せません: {exc}", file=sys.stderr)
+        return False
+    print(f"baton: 存在しないセッション {session_id} をキャッシュから消しました", file=sys.stderr)
+    return True
+
+
 def _get_messages(self, query):
     # セッションを開いて読む（wake=1）のは利用者の操作。停止中の pod なら起こす。
     # 回答待ちの裏検査などは wake を付けないので、勝手に起こさない。
     wake_context((query.get("wake") or [""])[0] in ("1", "true", "yes"))
-    payload, pack = self.messages_view(query, packed=True)
+    try:
+        payload, pack = self.messages_view(query, packed=True)
+    except RelayError as error:
+        forget_missing_session((query.get("sessionID") or [""])[0], error)
+        raise
     if pack is None:
         # 保存した会話を返している（停止中）ときは作り直しの対象外。
         self.send_payload(200, payload)
@@ -30584,6 +30632,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error_json(self, error):
         status = error.status if isinstance(error, RelayError) else 500
+        if status == 404 and isinstance(error, RelayError):
+            # 生きている backend が Session not found を返したら、キャッシュの残骸を消す。
+            # 名前の変更・削除・送信など、会話を開く以外の操作でも 404 が出続けないように。
+            parsed_path = urllib.parse.urlparse(self.path)
+            parts = parsed_path.path.strip("/").split("/")
+            sid = (parts[1] if len(parts) >= 2 and parts[0] == "sessions" else
+                   (urllib.parse.parse_qs(parsed_path.query).get("sessionID") or [""])[0])
+            if sid:
+                forget_missing_session(sid, error)
         # BrokenPipe 等はクライアントが先に切った（遅い応答のfetch中断）跡で、
         # アプリの障害ではない。waking も pod 起動中の期待された信号なので、
         # どちらも原因ログのノイズにならないように残さない。

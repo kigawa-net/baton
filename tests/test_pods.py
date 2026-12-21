@@ -304,7 +304,9 @@ class PodCreateDeleteTest(unittest.TestCase):
         self.assertEqual(applied.count("PersistentVolumeClaim"), 3)  # gh/data/workspace
         raw = json.loads(self.f.read_text(encoding="utf-8"))
         entry = next(b for b in raw["backends"] if b["name"] == "docs")
-        self.assertEqual(entry["url"], "http://192.168.1.242:30082")
+        # v0.10.494 でクラスタ内は IP+nodePort ではなくサービス名にする
+        # （8aa3b8e の実装変更に test_pods 側が追随していなかった）。
+        self.assertEqual(entry["url"], "http://opencode-backend-docs")
         self.assertTrue(entry["password_file"].endswith(
             "/pods/docs/opencode/pod.password"))
         # パスワードは baton が生成する（pod が NFS を見ないため）。

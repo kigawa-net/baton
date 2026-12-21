@@ -35,6 +35,20 @@ class AttachTest(unittest.TestCase):
                 out = baton.resolve_attachments([str(f)], str(home / "dev"))
         self.assertTrue(out[0]["uri"].startswith("file://"))
 
+    def test_upload_cache_inside_dev_becomes_data_uri(self):
+        # k8s 版は XDG_CACHE_HOME が ~/dev 配下。アップロード置き場は pod に無いので data: URI
+        with tempfile.TemporaryDirectory() as d:
+            home = pathlib.Path(d)
+            cache = home / "dev" / ".baton-cache"
+            up = cache / "baton" / "uploads"
+            up.mkdir(parents=True)
+            f = up / "675afb79_d.png"
+            f.write_bytes(b"\x89PNG")
+            with mock.patch.object(baton, "HOME", home), \
+                 mock.patch.dict(baton.os.environ, {"XDG_CACHE_HOME": str(cache)}):
+                out = baton.resolve_attachments([str(f)], str(home / "dev"))
+        self.assertTrue(out[0]["uri"].startswith("data:image/png;base64,"))
+
 
 if __name__ == "__main__":
     unittest.main()
