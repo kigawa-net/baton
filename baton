@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.481"
+VERSION = "0.10.482"
 HOME = Path.home()
 
 
@@ -20126,11 +20126,15 @@ function notifyCheck(data) {
   if (shouldNotifyQuestion(state.notifyQ, pending)) {
     const q = firstPendingQuestion(data.messages || []);
     const name = (state.current && (state.current.title || state.current.id)) || sid;
+    // タブを見ている間は通知は出ないので、画面にも出す（v0.10.482）。
+    if (document.hidden !== true) setStatus("質問があります: " + name);
     sendBackgroundNotification("Baton: 質問があります", name + "\n" + String(q || "").slice(0, 120));
   }
   state.notifyQ = pending;
   if (shouldNotifyDone(state.notifyRunning, running, pending)) {
     const name = (state.current && (state.current.title || state.current.id)) || sid;
+    // 同上。見ている間に実行が終わっても画面で気づけなかった。
+    if (document.hidden !== true) setStatus("実行が終わりました: " + name);
     sendBackgroundNotification("Baton: 実行が終わりました", name);
   }
   state.notifyRunning = running;

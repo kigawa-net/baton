@@ -18,6 +18,16 @@ class NotifyJumpTest(unittest.TestCase):
         self.assertIn("jumpToLatestLog();", block)
         self.assertIn("window.focus();", block)
 
+    def test_visible_status_when_tab_shown(self):
+        # 通知は document.hidden のときだけ出るため、見ている間に実行が終わっても
+        # 画面で気づけなかった（ui:notified が0回の原因の一つ）。画面にも出す。
+        idx = SOURCE.index("function notifyCheck(data)")
+        # 質問と実行完了の2箇所を両方見るため十分な長さを取る。
+        block = SOURCE[idx:idx + 1600]
+        self.assertIn('if (document.hidden !== true) setStatus("質問があります: " + name);', block)
+        self.assertIn('if (document.hidden !== true) setStatus("実行が終わりました: " + name);', block)
+        self.assertIn('if (document.hidden !== true) setStatus("質問があります: " + name);', block)
+
     def test_button_uses_same_helper(self):
         idx = SOURCE.index('$("logbottom").onclick')
         block = SOURCE[idx:idx + 300]
