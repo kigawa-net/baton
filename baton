@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.497"
+VERSION = "0.10.498"
 HOME = Path.home()
 
 
@@ -11883,12 +11883,20 @@ def usage_record(key, at=None):
         at = now
     if not isinstance(at, int) or at < 0 or at > now + 60000:
         raise RelayError("t の形式が不正です。", 400)
-    with USAGE_LOCK:
-        log = load_usage_log()
-        log.append({"t": at, "k": key})
-        log = log[-USAGE_LOG_MAX:]
-        save_usage_log(log)
-        return len(log)
+    try:
+        with USAGE_LOCK:
+            log = load_usage_log()
+            log.append({"t": at, "k": key})
+            log = log[-USAGE_LOG_MAX:]
+            save_usage_log(log)
+            return len(log)
+    except RelayError as error:
+        # 1 件の操作ログのために、画面へ 503 を返さない。ストアが混んでロックを取れない
+        # ときは（HDD の遅延で 1 回の保存が 20 秒超になることがある）、この 1 件を諦める。
+        if error.status == 503 and "ロック" in str(error):
+            print(f"baton: usage 1 件を保存せず（ロック待ち）: {key}", file=sys.stderr)
+            return 0
+        raise
 
 
 def usage_record_batch(events):
