@@ -358,15 +358,6 @@ class BridgeState:
         self.data["channels"].pop(str(channel_id), None)
         self.save()
 
-    def hint_once(self, channel_id) -> bool:
-        """未接続の注意書きをそのチャンネルで1回だけ出すための記録。"""
-        entry = self.entry(channel_id)
-        if entry.get("hinted"):
-            return False
-        entry["hinted"] = True
-        self.save()
-        return True
-
     # --- 連携イベントの再開位置
     def last_event_id(self) -> int:
         try:
@@ -525,10 +516,6 @@ class BridgeCore:
         return binding
 
     # --- Discord → baton
-    def should_hint(self, channel_id) -> bool:
-        """未接続チャンネルへの注意書きを、そのチャンネルで1回だけ返す。"""
-        return self.state.hint_once(channel_id)
-
     def send_from_discord(self, channel_id, text, message_id,
                           author_name=None, author_id=None, urls=None):
         binding = self.binding(channel_id)
@@ -817,6 +804,18 @@ def permitted(config, user_id, role_ids=()):
     return bool(roles & mine)
 
 
+def unlinked_hint(mentioned, prefix="/baton"):
+    """未接続チャンネルで返す文面。喋らなければ None。
+
+    関係ないチャンネルにbot が勝手に返信しないように、ボットがメンション
+    されたときだけ返す（通常の発言では無言）。
+    """
+    if not mentioned:
+        return None
+    return (f"このチャンネルは未接続です。`{prefix} link <セッションID>` で接続するか、"
+            f"`{prefix} new` でセッションを作成してください。")
+
+
 def parse_command(content, prefix="/baton"):
     """/baton で始まる発言を (名前, 引数) にする。対象外なら None。"""
     content = str(content or "").strip()
@@ -956,11 +955,13 @@ def run_bot(core, config, log=print):
         channel_id = message.channel.id
         binding = await asyncio.to_thread(core.binding, channel_id)
         if binding is None:
-            # 未接続の注意はチャンネルごとに1回だけ（毎返信だと邪魔になる）
-            if await asyncio.to_thread(core.should_hint, channel_id):
-                await message.channel.send(
-                    f"このチャンネルは未接続です。`{prefix} link <セッションID>` で接続するか、"
-                    f"`{prefix} new` でセッションを作成してください。")
+            # 未接続のチャンネルでは勝手に喋らない（関係ないチャンネルへの
+            # 混入防止）。ボットをメンションしたときだけ使い方を返す。
+            mentioned = any(getattr(user, "id", None) == getattr(client.user, "id", None)
+                            for user in (getattr(message, "mentions", None) or []))
+            hint = await asyncio.to_thread(unlinked_hint, mentioned, prefix)
+            if hint:
+                await message.channel.send(hint)
             return
         text = str(message.content or "").strip()
         urls = [att.url for att in getattr(message, "attachments", []) or []]

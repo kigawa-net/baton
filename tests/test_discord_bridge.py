@@ -340,10 +340,13 @@ class CommandTest(unittest.TestCase):
         self.assertIsNone(bridge.parse_command("別の話"))
         self.assertIsNone(bridge.parse_command("/batonx link"))
 
-    def test_hint_is_once_per_channel(self):
-        self.assertTrue(self.core.should_hint("999999999999999999"))
-        self.assertFalse(self.core.should_hint("999999999999999999"))
-        self.assertTrue(self.core.should_hint("888888888888888888"))
+    def test_unlinked_hint_only_when_mentioned(self):
+        # 関係ないチャンネルでは無言（返信はメンションされたときだけ）
+        self.assertIsNone(bridge.unlinked_hint(False))
+        self.assertIsNone(bridge.unlinked_hint(False, "/baton"))
+        text = bridge.unlinked_hint(True)
+        self.assertIn("未接続", text)
+        self.assertIn("/baton link", text)
 
 
 class ProviderCommandTest(unittest.TestCase):
