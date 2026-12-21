@@ -2,6 +2,10 @@ FROM python:3.12-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1
 
+# DB モード（MariaDB）に必要。install.sh は同梱の pymysql をコピーするが、
+# イメージには無く DB 設定があると起動時に落ちるためイメージへ入れる。
+RUN pip install --no-cache-dir pymysql
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gnupg git \
     && mkdir -p /etc/apt/keyrings \
