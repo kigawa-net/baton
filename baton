@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.497"
+VERSION = "0.10.498"
 HOME = Path.home()
 
 
@@ -17991,7 +17991,7 @@ INDEX_HTML = r"""<!doctype html>
     .sendrow > * { flex:none; }
     #status { flex:1 1 30%; min-width:0; }
     .sendrow #send { min-height:44px; flex:1 0 auto; min-width:96px; }
-    .sendrow #advance, .sendrow #mergesend { order:-2; min-height:44px; }
+    .sendrow #advance { order:-2; min-height:44px; }
     .sendrow #mergelesssend { order:-3; min-height:44px; }
     .sendrow button, .sendrow select { min-height:38px; }
     .sendrow select { flex:none; max-width:170px; }
@@ -18406,7 +18406,6 @@ INDEX_HTML = r"""<!doctype html>
         <button id="attach" class="secondary" title="ファイルを選択して添付（チャット側へのドラッグ＆ドロップでも添付できます）">📎 添付</button>
         <button id="advance" class="secondary" title="「進めて」と送信する（入力中の下書きは残ります）">進めて</button>
         <button id="mergelesssend" class="secondary" title="「マージせずに進めて」と送信する（入力中の下書きは残ります）">マージせずに進め</button>
-        <button id="mergesend" class="secondary" title="「マージ」と送信する（入力中の下書きは残ります）">マージ</button>
       </div>
       <div class="sendrow">
         <span id="status" class="muted" role="status" aria-live="polite"></span>
@@ -23620,8 +23619,8 @@ async function send(quickText) {
   usageRecordServer("ui:send");
   $("send").disabled = true;
   $("send").textContent = "送信中…";
-  // 「進めて」「マージ」の定型送信ボタンも送信中は無効化する。
-  const quickBtns = ["advance", "mergelesssend", "mergesend"].map((id) => $(id)).filter(Boolean);
+  // 「進めて」「マージせずに進め」の定型送信ボタンも送信中は無効化する。
+  const quickBtns = ["advance", "mergelesssend"].map((id) => $(id)).filter(Boolean);
   quickBtns.forEach((b) => { b.disabled = true; });
   startBusyStatus("送信中…", { button: "send", buttonLabel: "送信中…" });
   // 二重送信防止用の ID。失敗して入力欄に残った本文の送り直しは同じ ID になり、
@@ -25276,7 +25275,7 @@ const USAGE_LABELS = {
   "ui:msg-copy": "発言コピー",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
-  "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信", "ui:merge-send": "「マージ」送信",
+  "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信",
   "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
@@ -27929,11 +27928,6 @@ $("advance").onclick = () => {
   usageRecord(localStorage, "ui:advance");
   usageRecordServer("ui:advance");
   send("進めて");
-};
-$("mergesend").onclick = () => {
-  usageRecord(localStorage, "ui:merge-send");
-  usageRecordServer("ui:merge-send");
-  send("マージ");
 };
 $("mergelesssend").onclick = () => {
   usageRecord(localStorage, "ui:mergeless-send");

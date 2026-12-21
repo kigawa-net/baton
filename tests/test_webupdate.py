@@ -84,7 +84,7 @@ class WebUpdateTest(unittest.TestCase):
         self.assertIn(".sendrow { flex-wrap:nowrap; overflow-x:auto; justify-content:flex-start; scrollbar-width:none; }", head)
         self.assertIn(".composer .chips, .composer .attachtags { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }", head)
         self.assertIn(".composer > textarea { min-height:44px; }", head)
-        self.assertIn(".sendrow #advance, .sendrow #mergesend { order:-2; min-height:44px; }", head)
+        self.assertIn(".sendrow #advance { order:-2; min-height:44px; }", head)  # #mergesend は v0.10.498 で削除
         # 横長コンテンツとタッチ端末向けの調整
         self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", head)
         self.assertIn(".md pre { padding:10px 12px; font-size:12px; }", head)
