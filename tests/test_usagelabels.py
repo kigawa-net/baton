@@ -16,8 +16,13 @@ LABELS_BLOCK = BLOCK.group(0)
 LABELS = dict(re.findall(r'"(ui:[a-z0-9-]+)": "([^"]*)"', LABELS_BLOCK))
 REST = SOURCE.replace(LABELS_BLOCK, "")
 
-# 記録経路: (1) キーの文字列が実装側に現れる、(2) id ループのリストに生の id がある。
-ID_LOOPS = re.findall(r"for \(const id of \[(.*?)\]\)", REST, re.S)
+# 記録経路: (1) キーの文字列が実装側に現れる、(2) usageRecord を呼ぶ id ループの生 id。
+# ループが usageRecord を呼ばないもの（絞り込みの件数集計など）は記録経路ではないため
+# 除外する。含めると ui:running のように実際には記録されない id が混ざる。
+ID_LOOPS = []
+for block in re.finditer(r"for \(const id of \[(.*?)\]\)\s*\{(.*?)\n\}", REST, re.S):
+    if "usageRecord" in block.group(2):
+        ID_LOOPS.append(block.group(1))
 LOOP_IDS = {i for lst in ID_LOOPS for i in re.findall(r'"([a-z0-9-]+)"', lst)}
 
 
@@ -38,6 +43,25 @@ class UsageLabelTest(unittest.TestCase):
 
     def test_labels_are_unique(self):
         self.assertEqual(len(LABELS), len(re.findall(r'"(ui:[a-z0-9-]+)"', LABELS_BLOCK)))
+
+    def test_recorded_keys_have_labels(self):
+        """usageRecord で記録されるキーは必ずラベルを持つ（逆方向の網羅）。
+
+        ラベルが無いと audit-usage.py が「ラベルなしで記録が残るキー」として、
+        実体をコードで読まないと分からない表示にする（v0.10.486 で17件を補完）。
+        変数で渡す呼び出し（goNextSession(key) など）は拾えないため、
+        拾えた分の網羅を保つ。
+        """
+        recorded = set()
+        pattern = r'usageRecord(?:Server)?\(\s*(?:localStorage,\s*)?"(ui:[a-z0-9-]+)"'
+        for match in re.finditer(pattern, REST):
+            recorded.add(match.group(1))
+        recorded |= {"ui:" + key for key in LOOP_IDS}
+        missing = sorted(recorded - set(LABELS))
+        self.assertEqual(
+            missing, [],
+            "USAGE_LABELS に無い記録キー（監査で「ラベルなし」になる）: " + ", ".join(missing),
+        )
 
 
 if __name__ == "__main__":

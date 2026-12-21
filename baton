@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.485"
+VERSION = "0.10.486"
 HOME = Path.home()
 
 
@@ -25182,6 +25182,16 @@ const USAGE_LABELS = {
   "ui:listkey": "一覧のキー操作", "ui:next": "一覧の次へ", "ui:next-send": "送信欄の次へ",
   "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
+  // 記録はされているがラベルが無く、監査で「ラベルなし」と出るキー（v0.10.486 で補完）。
+  "ui:code-run": "コード実行", "ui:code-run-term": "ターミナルでコード実行",
+  "ui:keyshint": "キー操作のヒントを閉じる", "ui:keys-help": "キーボード操作の一覧",
+  "ui:find": "検索", "ui:split": "分割表示切替", "ui:mark-all-read": "すべて既読",
+  "ui:session-wake": "停止中のpodを起こす", "ui:project-move": "プロジェクト並び替え",
+  "ui:reserve-open": "予約フォームを開く", "ui:reserve-mode": "予約モード",
+  "ui:mcp-save": "MCP保存", "ui:mcp-del": "MCP削除", "ui:mcp-toggle": "MCP有効切替",
+  "ui:mcp-connect": "MCP接続", "ui:mcp-signin": "MCPサインイン",
+  "ui:reserve-target": "予約の対象", "ui:reserve-onbusy": "予約の混み具合時",
+  "ui:sched-mode": "定期の実行方法", "ui:sched-onbusy": "定期の混み具合時",
 };
 function usageRecordServer(key) {
   // サーバー保存は裏で。失敗しても操作には影響させない（赤帯も出さない）。
