@@ -1266,7 +1266,10 @@ def _db_conn():
         except ImportError:
             # install.sh / 自動更新が実行ディレクトリへ置くまでの間は、
             # 自動更新が pull するリポジトリの中の同梱分を使う（mariadb() と同じ）。
-            repo = str(UPDATE_STATE.get("repo") or (HOME / "dev/kigawa-net/baton"))
+            # UPDATE_STATE は定義が後（自動アップデート節）。import 直前に
+            # _db_conn() が走ると NameError になるので globals から緩く取る。
+            repo = str((globals().get("UPDATE_STATE") or {}).get("repo")
+                       or (HOME / "dev/kigawa-net/baton"))
             if repo not in sys.path:
                 sys.path.insert(0, repo)
             try:
@@ -4570,7 +4573,10 @@ def mariadb():
         except ImportError:
             # install.sh / 自動更新が実行ディレクトリへ置くまでの間は、
             # 自動更新が pull するリポジトリの中の同梱分を使う。
-            repo = str(UPDATE_STATE.get("repo") or (HOME / "dev/kigawa-net/baton"))
+            # UPDATE_STATE は定義が後（自動アップデート節）。import 直前に
+            # _db_conn() が走ると NameError になるので globals から緩く取る。
+            repo = str((globals().get("UPDATE_STATE") or {}).get("repo")
+                       or (HOME / "dev/kigawa-net/baton"))
             if repo not in sys.path:
                 sys.path.insert(0, repo)
             try:

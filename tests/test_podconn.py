@@ -71,7 +71,10 @@ class BackendPasswordFallbackTest(unittest.TestCase):
 
     def test_reads_asset_when_file_missing(self):
         payload = json.dumps({"password": "podpw"}).encode()
+        # HOME は実行環境で違うので基準を固定する（CI でも同じ相対パスになるように）。
         with mock.patch.object(baton, "db_enabled", return_value=True), \
+                mock.patch.object(baton, "POD_PASSWORD_BASE",
+                                  Path("/home/kigawa/.local/state/opencode/pods")), \
                 mock.patch.object(baton, "asset_get", return_value=payload) as get:
             url, user, password = baton.backend_conn(self.BACKEND)
         self.assertEqual((url, password), ("http://pod:8080", "podpw"))
@@ -86,7 +89,8 @@ class BackendPasswordFallbackTest(unittest.TestCase):
 
     def test_outside_pod_base_is_not_looked_up(self):
         # POD_PASSWORD_BASE の外を指す password_file は assets に無いので探さない。
-        backend = dict(self.BACKEND, password_file="/etc/shadow")
+        # 読めない実在ファイルだと実行ユーザーの権限に依存するので、無いパスを使う。
+        backend = dict(self.BACKEND, password_file="/etc/baton-no-such-password")
         with mock.patch.object(baton, "db_enabled", return_value=True), \
                 mock.patch.object(baton, "asset_get", return_value=None) as get:
             with self.assertRaises(baton.RelayError):
