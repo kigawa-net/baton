@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.498"
+VERSION = "0.10.499"
 HOME = Path.home()
 
 
@@ -17992,6 +17992,8 @@ INDEX_HTML = r"""<!doctype html>
     #status { flex:1 1 30%; min-width:0; }
     .sendrow #send { min-height:44px; flex:1 0 auto; min-width:96px; }
     .sendrow #advance { order:-2; min-height:44px; }
+    /* 送信直後の 4 秒だけ「次へ →」を目立たせる（ui:next-send が 2 回のままだったため）。 */
+    .sendrow #next-after-send.hot { background:var(--accent); border-color:var(--accent); color:#1d211e; font-weight:600; }
     .sendrow #mergelesssend { order:-3; min-height:44px; }
     .sendrow button, .sendrow select { min-height:38px; }
     .sendrow select { flex:none; max-width:170px; }
@@ -18556,7 +18558,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0 };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, nextHotTimer: null };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -23713,6 +23715,8 @@ async function send(quickText) {
     $("send").disabled = false;
     $("send").textContent = "送信 ↵";
     quickBtns.forEach((b) => { b.disabled = false; });
+    // 届いた送信の直後だけ「次へ →」を目立たせる（delivered は受理済みのとき true）。
+    if (delivered) flashNextAfterSend();
   }
 }
 
@@ -28649,6 +28653,17 @@ function activateKbSelection() {
 // 「送ったら次へ」（利用統計で最多のフロー）をマウスで1クリックに。
 // キーボード（j/k）は利用統計で0回。導線ごとに分けて数えるため、
 // 一覧の上は ui:next、送信欄は ui:next-send。
+//
+// 送信欄の「次へ →」は送信のたびに押せる場所にあるのに 2026-12-19 の追加
+// 以来 2回しか押されていない（一方「送信 → 次のセッション選択」は 1697回と
+// 最多のフロー）。存在に気づけるよう、送信が届いた直後だけ強調する。
+function flashNextAfterSend() {
+  const btn = $("next-after-send");
+  if (!btn) return;
+  btn.classList.add("hot");
+  clearTimeout(state.nextHotTimer);
+  state.nextHotTimer = setTimeout(() => { btn.classList.remove("hot"); }, 4000);
+}
 function goNextSession(key) {
   usageRecord(localStorage, key);
   usageRecordServer(key);

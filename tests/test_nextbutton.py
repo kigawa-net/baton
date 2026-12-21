@@ -46,6 +46,22 @@ class NextButtonWiringTest(unittest.TestCase):
         # 計測ラベルは両方とも残す。
         self.assertIn('"ui:listkey": "一覧のキー操作", "ui:next": "一覧の次へ",', SOURCE)
 
+    def test_send_highlights_next_button(self):
+        # 「送信 → 次のセッション選択」は最多フロー（1697回）なのに、送信欄の
+        # 「次へ →」は 464 の追加以来 2 回しか押されていない（12/20 以降 0 回）。
+        # 送信が届いた直後だけ強調して、存在に気づけるようにする（v0.10.499）。
+        idx = SOURCE.index("function flashNextAfterSend() {")
+        block = SOURCE[idx:idx + 400]
+        self.assertIn('btn.classList.add("hot");', block)
+        self.assertIn("clearTimeout(state.nextHotTimer);", block)
+        # 4 秒後に消える（長くつきっぱなしにならない）。
+        self.assertIn('setTimeout(() => { btn.classList.remove("hot"); }, 4000);', block)
+        # 送信の finally から、受理済み（delivered）のときだけ呼ぶ。
+        self.assertIn("if (delivered) flashNextAfterSend();", SOURCE)
+        # 一覧の上（next-session）ではなく送信欄のボタンを光らせる。
+        self.assertIn(".sendrow #next-after-send.hot", SOURCE)
+        self.assertIn("nextHotTimer: null", SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main()
