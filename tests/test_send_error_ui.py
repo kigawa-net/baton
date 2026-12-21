@@ -65,6 +65,7 @@ function sendPendingId(quick) {
 }
 let modelSyncs = 0;
 function syncComposerModel() { modelSyncs += 1; }
+function flashNextAfterSend() {}  // 送信直後の「次へ」強調（スタブ）
 // シナリオごとに差し替える
 let promptResult = Promise.resolve({});
 let loadResult = Promise.resolve({});

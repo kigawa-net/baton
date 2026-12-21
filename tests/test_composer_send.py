@@ -63,6 +63,7 @@ function sendPendingId(quick) {
 }
 function syncComposerModel() {}
 async function refreshAfterSendError() {}
+function flashNextAfterSend() {}  // 送信直後の「次へ」強調（スタブ）
 let promptCalls = 0;
 let resolvers = [];
 function api(path, options) {
