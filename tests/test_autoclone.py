@@ -62,7 +62,7 @@ class AutoCloneTest(unittest.TestCase):
         self.assertIsNone(baton.clone_source_for("/home/kigawa/dev/nonexistent/zzz"))
 
     def test_ensure_runs_kubectl_with_args_and_throttles(self):
-        with mock.patch.object(baton, "clone_source_for", return_value=("github", "https://github.com/o/r.git")), \
+        with mock.patch.object(baton, "clone_plan_for", return_value=("github", "https://github.com/o/r.git", "")), \
              mock.patch.object(baton, "kubectl_run") as run:
             self.assertTrue(baton.ensure_pod_directory("kivra", D))
             self.assertFalse(baton.ensure_pod_directory("kivra", D))  # 連打しない
@@ -72,9 +72,36 @@ class AutoCloneTest(unittest.TestCase):
         self.assertIn(D, args)
 
     def test_failed_kubectl_returns_false(self):
-        with mock.patch.object(baton, "clone_source_for", return_value=("github", "https://github.com/o/r.git")), \
+        with mock.patch.object(baton, "clone_plan_for", return_value=("github", "https://github.com/o/r.git", "")), \
              mock.patch.object(baton, "kubectl_run", side_effect=baton.RelayError("x", 502)):
             self.assertFalse(baton.ensure_pod_directory("kivra", D))
+
+    def _with_table(self, table):
+        return (mock.patch.object(baton, "db_enabled", return_value=True),
+                mock.patch.object(baton, "clone_table", return_value=table))
+
+    def test_table_exact_and_worktree_fallback(self):
+        table = {"/home/kigawa/dev/one/RpgCore": {"remote": "origin",
+                 "url": "https://github.com/OneServerMC/RpgCore.git", "branch": "main"},
+                 "/home/kigawa/dev/x/y": {"remote": "origin", "url": "https://u:p@github.com/o/y.git"}}
+        a, b = self._with_table(table)
+        # ホストのチェックアウトは無い前提（k8s 版）。.git の有無だけを差し替える
+        with a, b, mock.patch.object(baton.os.path, "exists", return_value=False):
+            # 完全一致は branch もそのまま
+            self.assertEqual(baton.clone_plan_for("/home/kigawa/dev/one/RpgCore"),
+                             ("origin", "https://github.com/OneServerMC/RpgCore.git", "main"))
+            # worktree は本体の remote で既定ブランチ（branch は空）
+            self.assertEqual(baton.clone_plan_for("/home/kigawa/dev/one/RpgCore-wt-cooking"),
+                             ("origin", "https://github.com/OneServerMC/RpgCore.git", ""))
+            # 認証情報つきの URL は使わない
+            self.assertIsNone(baton.clone_plan_for("/home/kigawa/dev/x/y"))
+            # 表に無いものは None
+            self.assertIsNone(baton.clone_plan_for("/home/kigawa/dev/none/zzz"))
+            self.assertIsNone(baton.clone_plan_for("/etc"))
+
+    def test_source_for_is_first_two_of_plan(self):
+        with mock.patch.object(baton, "clone_plan_for", return_value=("a", "https://h/r.git", "b")):
+            self.assertEqual(baton.clone_source_for(D), ("a", "https://h/r.git"))
 
 
 if __name__ == "__main__":

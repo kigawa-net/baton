@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.489"
+VERSION = "0.10.490"
 HOME = Path.home()
 
 
@@ -3694,30 +3694,96 @@ def missing_location(error):
     return path or None
 
 
-def clone_source_for(directory):
-    """ホストの同じパスのチェックアウトから (リモート名, URL)。無ければ None。
+CLONE_SOURCES_ASSET = "state/clone-sources.json"
+_CLONE_TABLE = {"at": 0.0, "value": {}}
+_CLONE_TABLE_TTL_S = 60
+_WT_SUFFIX_RE = re.compile(r"^(?P<base>.+?)(?:-wt-[^/]+|\.wt-[^/]+)$")
 
-    pod の workspace は空で始まる。ホストの ~/dev 配下の git リポジトリだけを
-    対象にし、認証情報つきの URL・https 以外は使わない。
+
+def _clean_clone_url(url):
+    """認証情報つき・https 以外の URL は使わない。使えるなら URL を返す。"""
+    url = str(url or "").strip()
+    if not url.startswith("https://"):
+        return None
+    netloc = urllib.parse.urlsplit(url).netloc
+    return url if netloc and "@" not in netloc else None
+
+
+def clone_table():
+    """DB に置く「ディレクトリ -> {remote, url, branch}」の対応表。DB モードのときだけ。
+
+    k8s 版の baton には ~/dev のチェックアウトが無いので、clone 元をここから引く。
+    """
+    if not db_enabled():
+        return {}
+    now = time.time()
+    if now - _CLONE_TABLE["at"] < _CLONE_TABLE_TTL_S:
+        return _CLONE_TABLE["value"]
+    value = {}
+    try:
+        raw = asset_get(CLONE_SOURCES_ASSET)
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+        if isinstance(data, dict):
+            value = data
+    except (RelayError, ValueError, OSError):
+        value = _CLONE_TABLE["value"]  # 読めないときは直前の値を使う
+    _CLONE_TABLE.update(at=now, value=value)
+    return value
+
+
+def _clone_plan_from_table(path):
+    table = clone_table()
+    entry = table.get(path)
+    if not isinstance(entry, dict):
+        # worktree（RpgCore-wt-xxx）は、本体（RpgCore）の remote で既定ブランチを clone する。
+        match = _WT_SUFFIX_RE.match(path)
+        entry = table.get(match.group("base")) if match else None
+        if isinstance(entry, dict):
+            entry = {**entry, "branch": ""}
+    if not isinstance(entry, dict):
+        return None
+    url = _clean_clone_url(entry.get("url"))
+    remote = str(entry.get("remote") or "origin")
+    if url is None or not re.fullmatch(r"[A-Za-z0-9._-]+", remote):
+        return None
+    return remote, url, str(entry.get("branch") or "")
+
+
+def clone_plan_for(directory):
+    """(リモート名, URL, ブランチ)。ホストの同じパスのチェックアウト → 対応表の順。無ければ None。
+
+    ブランチは worktree のときだけ入る（空なら既定ブランチ）。ホストの ~/dev 配下だけが
+    対象で、認証情報つきの URL・https 以外は使わない。
     """
     path = os.path.normpath(str(directory or ""))
     if not path.startswith(POD_DEV_ROOT + "/") or path != str(directory).rstrip("/"):
         return None
     # worktree では .git はファイル。リポジトリ本体と同じく対象にする。
-    if not os.path.exists(os.path.join(path, ".git")):
-        return None
-    for remote in ("github", "origin"):
-        try:
-            proc = subprocess.run(["git", "-C", path, "remote", "get-url", remote],
-                                  capture_output=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        url = (proc.stdout or b"").decode("utf-8", "replace").strip()
-        if proc.returncode == 0 and url.startswith("https://"):
-            netloc = urllib.parse.urlsplit(url).netloc
-            if netloc and "@" not in netloc:
-                return remote, url
-    return None
+    if os.path.exists(os.path.join(path, ".git")):
+        for remote in ("github", "origin"):
+            try:
+                proc = subprocess.run(["git", "-C", path, "remote", "get-url", remote],
+                                      capture_output=True, timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                break
+            url = _clean_clone_url((proc.stdout or b"").decode("utf-8", "replace"))
+            if proc.returncode == 0 and url:
+                branch = ""
+                try:
+                    head = subprocess.run(["git", "-C", path, "symbolic-ref", "--short", "HEAD"],
+                                          capture_output=True, timeout=10)
+                    if head.returncode == 0:
+                        branch = (head.stdout or b"").decode("utf-8", "replace").strip()
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                return remote, url, branch
+    return _clone_plan_from_table(path)
+
+
+def clone_source_for(directory):
+    """(リモート名, URL)。無ければ None。clone_plan_for の先頭 2 要素。"""
+    plan = clone_plan_for(directory)
+    return plan[:2] if plan else None
 
 
 def ensure_pod_directory(name, directory):
@@ -3728,17 +3794,10 @@ def ensure_pod_directory(name, directory):
     if last is not None and now - last < CLONE_RETRY_SECONDS:
         return False
     _CLONE_TRIED[key] = now
-    source = clone_source_for(directory)
-    if source is None:
+    plan = clone_plan_for(directory)
+    if plan is None:
         return False
-    remote, url = source
-    branch = ""
-    try:
-        proc = subprocess.run(["git", "-C", str(directory), "symbolic-ref", "--short", "HEAD"],
-                              capture_output=True, timeout=10)
-        branch = (proc.stdout or b"").decode("utf-8", "replace").strip() if proc.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        pass
+    remote, url, branch = plan
     # worktree は、そのブランチがリモートにあればそれで clone する（無ければ既定ブランチ）。
     script = ('if [ -d "$2" ]; then exit 0; fi; mkdir -p "$(dirname "$2")" && '
               '{ [ -n "$4" ] && git clone -q -o "$3" -b "$4" -- "$1" "$2" 2>/dev/null; } || '
