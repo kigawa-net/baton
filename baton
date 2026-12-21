@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.495"
+VERSION = "0.10.496"
 HOME = Path.home()
 
 
@@ -30619,6 +30619,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error_json(self, error):
         status = error.status if isinstance(error, RelayError) else 500
+        if status == 404 and isinstance(error, RelayError):
+            # 生きている backend が Session not found を返したら、キャッシュの残骸を消す。
+            # 名前の変更・削除・送信など、会話を開く以外の操作でも 404 が出続けないように。
+            parsed_path = urllib.parse.urlparse(self.path)
+            parts = parsed_path.path.strip("/").split("/")
+            sid = (parts[1] if len(parts) >= 2 and parts[0] == "sessions" else
+                   (urllib.parse.parse_qs(parsed_path.query).get("sessionID") or [""])[0])
+            if sid:
+                forget_missing_session(sid, error)
         # BrokenPipe 等はクライアントが先に切った（遅い応答のfetch中断）跡で、
         # アプリの障害ではない。waking も pod 起動中の期待された信号なので、
         # どちらも原因ログのノイズにならないように残さない。

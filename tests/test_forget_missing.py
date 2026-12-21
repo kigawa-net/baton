@@ -39,6 +39,26 @@ class ForgetMissingTest(unittest.TestCase):
         with mock.patch.object(baton, "mariadb", return_value=db):
             self.assertFalse(baton.forget_missing_session(SID, baton.RelayError("Session not found", 404)))
 
+    def test_send_error_json_forgets_for_patch_path(self):
+        # PATCH /sessions/<id> の 404 でも、キャッシュの残骸を消す
+        h = baton.Handler.__new__(baton.Handler)
+        h.path = f"/sessions/{SID}"
+        h.command = "PATCH"
+        err = baton.RelayError(f"OpenCode PATCH /api/session/{SID} が 404 を返しました: Session not found: {SID}", 404)
+        with mock.patch.object(baton, "forget_missing_session") as fm, \
+             mock.patch.object(baton.Handler, "send_payload"):
+            h.send_error_json(err)
+        fm.assert_called_once_with(SID, err)
+
+    def test_send_error_json_ignores_other_status(self):
+        h = baton.Handler.__new__(baton.Handler)
+        h.path = f"/sessions/{SID}"
+        h.command = "PATCH"
+        with mock.patch.object(baton, "forget_missing_session") as fm, \
+             mock.patch.object(baton.Handler, "send_payload"):
+            h.send_error_json(baton.RelayError("停止中", 503))
+        fm.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
