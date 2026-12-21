@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.491"
+VERSION = "0.10.492"
 HOME = Path.home()
 
 
@@ -7341,9 +7341,11 @@ def resolve_attachments(items, directory: str):
         if not path.exists():
             raise RelayError(f"ファイルが見つかりません: {item}", 400)
         dev_root = HOME / "dev"
-        if path.is_file() and dev_root not in path.parents:
-            # pod 版 OpenCode からは、ホストの /tmp(アップロード置き場)などが見えない。
-            # pod と共有している ~/dev の外は、中身を data: URI にして送る。
+        upload_root = _xdg_base("XDG_CACHE_HOME", ".cache") / "baton" / "uploads"
+        if path.is_file() and (dev_root not in path.parents or upload_root in path.parents):
+            # pod 版 OpenCode からは、baton のアップロード置き場や ~/dev の外が見えない。
+            # k8s 版の baton は XDG_CACHE_HOME を ~/dev 配下に置くので、~/dev の中でも
+            # アップロード置き場のファイルは、pod の workspace に無い。中身を data: URI にして送る。
             size = path.stat().st_size
             if size > UPLOAD_MAX_BYTES:
                 raise RelayError(f"添付が大きすぎます（{UPLOAD_MAX_BYTES // (1024 * 1024)}MBまで）: {path.name}", 413)
