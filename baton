@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.498"
+VERSION = "0.10.499"
 HOME = Path.home()
 
 
@@ -7237,15 +7237,19 @@ def session_peek(session_id):
         entry = None
     # 保存済みのプレビューがあるなら、上流が止まっているときでも長く待たない
     # （プレビューは古い分で十分。15 秒待って 503 になる実測を短くする）。
-    budget = PEEK_CACHE_BUDGET if entry is not None else 15
+    budget = PEEK_CACHE_BUDGET if entry is not None else 8
     try:
         data = oc_request(
             "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
                 {"limit": "1", "order": "desc"}), timeout=budget)
         items = list((data or {}).get("data") or [])
-    except RelayError:
+    except RelayError as error:
         # 停止中の pod は、ディスクに残した最新の1件を返す。
         if entry is None:
+            # 保存済みのプレビューも無い。peek はあくまで一覧の添え物なので、停止中・
+            # 接続不可（503）は空のプレビューにして、通信エラーを画面へ返さない。
+            if getattr(error, "status", 0) == 503:
+                return {"text": "", "role": "", "at": None, "unavailable": True}
             raise
         items = list(entry["messages"])[:1]
     if not items:
