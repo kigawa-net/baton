@@ -90,6 +90,17 @@ class AuditDisabledTest(unittest.TestCase):
         out = run_audit_at(now_ms - 9 * 86400 * 1000)
         self.assertNotIn("窓の開始", out)
 
+    def test_hourly_breakdown(self):
+        # 利用が深夜に集中している（実測 2026-12-21: 深夜0-5時が39%で最多、
+        # ピーク02時682件、06時は0件）。UI を足すなら、どの時間帯の人が
+        # 見るのかを先に分かるようにする（v0.10.489）。
+        out = run_audit()
+        self.assertIn("時間帯別（JST", out)
+        self.assertIn("ピーク", out)
+        # 3区分（深夜/日中/夜）の合計が出る。
+        for part in ("深夜0-5時", "日中6-17時", "夜18-23時"):
+            self.assertIn(part, out)
+
 
 if __name__ == "__main__":
     unittest.main()

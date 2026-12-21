@@ -134,6 +134,20 @@ def main(argv: list[str]) -> int:
         if any(row):
             print(f"  {key:<20}" + " ".join(f"{n:5d}" for n in row))
 
+    # --- 時間帯別（JST）。利用が深夜に集中しているため、UI を足すなら
+    #     どの時間帯の人が見るのかを先に分かるようにする（v0.10.489）。 ---
+    hours = collections.Counter(jst(x["t"]).hour for x in items)
+    peak = max(hours, key=lambda h: hours[h]) if hours else None
+    night = sum(hours.get(h, 0) for h in range(0, 6))
+    day = sum(hours.get(h, 0) for h in range(6, 18))
+    evening = sum(hours.get(h, 0) for h in range(18, 24))
+    print(f"\n時間帯別（JST、深夜0-5時 {night} / 日中6-17時 {day} / 夜18-23時 {evening}）"
+          + (f"、ピーク {peak:02d}時" if peak is not None else ""))
+    for hour in range(24):
+        n = hours.get(hour, 0)
+        if n:
+            print(f"  {hour:02d}時 {n:5d} " + "█" * max(1, round(n * 40 / max(hours.values()))))
+
     # --- 直後の遷移（30秒以内） ---
     trans: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     for a, b in zip(items, items[1:]):
