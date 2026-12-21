@@ -30911,6 +30911,8 @@ class Handler(BaseHTTPRequestHandler):
                     "directory": self.server.directory,
                     "opencode": opencode_health(),
                     "update": update_status(),
+                    # 2 pod のうち定期送信を担当するのはこの pod（1つだけ true）。
+                    "leader": is_leader(),
                 })
                 return
             # ここより下の manifest / icon / sw.js は認証チェックの前に置く
