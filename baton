@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.496"
+VERSION = "0.10.497"
 HOME = Path.home()
 
 
@@ -1312,15 +1312,25 @@ def asset_put(path, data, mode=0):
     """1ファイルを DB に保存する（上書き）。mode は 0 で「不明」（0644 扱い）。"""
     if not isinstance(data, (bytes, bytearray)):
         data = str(data).encode("utf-8")
-    conn = _db_conn()
-    with _DB["lock"]:
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO " + ASSET_TABLE + " (path, data, mode)"
-                " VALUES (%s, %s, %s)"
-                " ON DUPLICATE KEY UPDATE data=VALUES(data), mode=VALUES(mode)",
-                (str(path), bytes(data), int(mode or 0)),
-            )
+    # 2 つの pod が同じ行を同時に書くと、MariaDB が 1213（デッドロック）/ 1205（ロック待ち
+    # 超過）で片方を落とす。どちらも再試行すれば通るので、短く待って数回やり直す。
+    for attempt in range(4):
+        try:
+            conn = _db_conn()
+            with _DB["lock"]:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO " + ASSET_TABLE + " (path, data, mode)"
+                        " VALUES (%s, %s, %s)"
+                        " ON DUPLICATE KEY UPDATE data=VALUES(data), mode=VALUES(mode)",
+                        (str(path), bytes(data), int(mode or 0)),
+                    )
+            break
+        except Exception as error:  # noqa: BLE001
+            code = error.args[0] if getattr(error, "args", None) else None
+            if code not in (1213, 1205) or attempt == 3:
+                raise
+            time.sleep(0.05 * (attempt + 1))
     return path
 
 
