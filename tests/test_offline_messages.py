@@ -523,7 +523,8 @@ class ListMessagesOfflineTest(OfflineBase):
         self.assertEqual(seen, [baton.PEEK_CACHE_BUDGET])
 
     def test_peek_keeps_long_budget_without_cache(self):
-        # 保存分が無いときは従来どおり長く待つ（他に表示する物が無いため）。
+        # 保存分が無いときも、peek は一覧の添え物なので短く待つ（v0.10.499 で 15→8）。
+        # 停止中（503）は通信エラーを画面へ返さず、空のプレビュー（unavailable）にする。
         seen = []
 
         def slow(method, path, body=None, timeout=120.0):
@@ -531,9 +532,10 @@ class ListMessagesOfflineTest(OfflineBase):
             raise baton.RelayError("上流が止まっている", 503)
 
         with mock.patch.object(baton, "oc_request", side_effect=slow):
-            with self.assertRaises(baton.RelayError):
-                baton.session_peek("ses_nocache")
-        self.assertEqual(seen, [15])
+            out = baton.session_peek("ses_nocache")
+        self.assertTrue(out.get("unavailable"))
+        self.assertEqual(out["text"], "")
+        self.assertEqual(seen, [8])
 
 
 if __name__ == "__main__":
