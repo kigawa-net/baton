@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.504"
+VERSION = "0.10.505"
 HOME = Path.home()
 
 
@@ -21788,6 +21788,28 @@ async function copyMessage(text, button) {
   setTimeout(() => { button.textContent = label; }, 1200);
   if (!ok) setStatus("コピーできませんでした");
 }
+// 発言の全文を入力欄へ入れる（コピー→貼り付けの代わり）。
+// v0.10.343 で追加 → v0.10.406 で 5日間 0回のため削除 → v0.10.505 で復活。
+// 復活の根拠: 2026-12-22 の利用統計で msg-copy の 71%（39/55）が直後に送信され、
+// 「コピー→貼り付け→送信」が定着している（4.3回/日）。
+function insertIntoComposer(text, button) {
+  const body = String(text || "").trim();
+  if (!body) {
+    setStatus("入れる内容がありません");
+    return false;
+  }
+  const ta = $("text");
+  const cur = ta.value || "";
+  const next = (cur.trim() ? cur.replace(/\s+$/, "") + "\n\n" : "") + body;
+  ta.value = next;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.selectionStart = ta.selectionEnd = next.length;
+    ta.dispatchEvent(new Event("input"));
+  } catch (error) {}
+  setStatus("全文を入力欄に入れました（編集して送れます）");
+  return true;
+}
 
 // --- code copy (shared, testable) ---
 // シェルとして実行できる言語。無記載・プレーンテキストも対象。
@@ -22395,6 +22417,18 @@ function renderMessages(messages, opts) {
     copy.title = "この発言をコピー";
     copy.onclick = () => copyMessage(fullText, copy);
     head.appendChild(copy);
+    // コピー→入力欄への貼り付けが最多ワークフロー（msg-copy の 71% が直後に送信）
+    // なので、全文をそのまま入力欄へ入れる導線を隣に置く（v0.10.505 で復活）。
+    const insert = document.createElement("button");
+    insert.className = "copybtn";
+    insert.textContent = "入力へ";
+    insert.title = "この発言の全文を入力欄に入れる（コピー→貼り付けの代わり）";
+    insert.onclick = () => {
+      usageRecord(localStorage, "ui:msg-insert");
+      usageRecordServer("ui:msg-insert");
+      insertIntoComposer(fullText, insert);
+    };
+    head.appendChild(insert);
     div.appendChild(head);
     if (qgroup) {
       for (const q of qgroup) {
@@ -25370,7 +25404,7 @@ const USAGE_LABELS = {
   "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
   "ui:hide-running": "実行中除くフィルタ",
-  "ui:msg-copy": "発言コピー",
+  "ui:msg-copy": "発言コピー", "ui:msg-insert": "発言を入力欄へ",
   "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
   "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信",
