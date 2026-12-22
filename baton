@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.499"
+VERSION = "0.10.500"
 HOME = Path.home()
 
 
@@ -3315,10 +3315,47 @@ def coldstart_mark(name):
     """「いま使った」ことを記録する。pod が上がったことが確認できたので窓も消す。"""
     if not name:
         return
+    now = time.time()
     with COLDSTART["lock"]:
-        COLDSTART["last"][str(name)] = time.time()
+        COLDSTART["last"][str(name)] = now
         COLDSTART["wakeWindow"].pop(str(name), None)
     coldstart_state_save()
+    coldstart_shared_last_put(name, now)
+
+
+# 「最終利用」は pod ごとのメモリにしか無く、停止の判定はリーダーだけが行う。
+# フォロワーが受けた操作がリーダーに見えず、使っている backend を止めてしまう
+# （2026-12-22: 起こした misc が 2 分で止まった）。DB に共有して、リーダーが読む。
+SHARED_LAST_INTERVAL = 15.0
+_SHARED_LAST_AT = {}
+
+
+def _shared_last_path(name):
+    return "state/coldstart-last/" + str(name)
+
+
+def coldstart_shared_last_put(name, at):
+    if not db_enabled():
+        return
+    key = str(name)
+    with COLDSTART["lock"]:
+        if at - _SHARED_LAST_AT.get(key, 0.0) < SHARED_LAST_INTERVAL:
+            return
+        _SHARED_LAST_AT[key] = at
+    try:
+        asset_put(_shared_last_path(key), repr(float(at)))
+    except Exception as error:  # noqa: BLE001 - 共有の失敗で操作を止めない
+        print(f"baton coldstart: 最終利用を共有できません: {error}", file=sys.stderr)
+
+
+def coldstart_shared_last_get(name):
+    if not db_enabled():
+        return None
+    try:
+        raw = asset_get(_shared_last_path(name))
+        return float(raw.decode("utf-8")) if raw else None
+    except Exception:  # noqa: BLE001 - 読めなければ自分の記録だけで判断する
+        return None
 
 
 def coldstart_state_load():
@@ -4124,6 +4161,11 @@ def coldstart_idle_tick(now=None):
             continue
         with COLDSTART["lock"]:
             last = COLDSTART["last"].get(name)
+        shared = coldstart_shared_last_get(name)
+        if shared is not None and (last is None or shared > last):
+            last = shared  # ほかの pod が受けた操作も「使った」に数える
+            with COLDSTART["lock"]:
+                COLDSTART["last"][name] = shared
         if last is None:
             # 起動直後・観測直後は今を起点にする（一斉停止を避ける）。
             with COLDSTART["lock"]:
