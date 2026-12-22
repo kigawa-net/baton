@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.505"
+VERSION = "0.10.506"
 HOME = Path.home()
 
 
@@ -18082,8 +18082,10 @@ INDEX_HTML = r"""<!doctype html>
     .sendrow > * { flex:none; }
     #status { flex:1 1 30%; min-width:0; }
     .sendrow #send { min-height:44px; flex:1 0 auto; min-width:96px; }
-    .sendrow #advance { order:-2; min-height:44px; }
-    .sendrow #mergelesssend { order:-3; min-height:44px; }
+    /* 定型送信は使用回数の多い「進めて」（733回）を先頭に、「マージせずに進め」
+       （315回）を次に置く（v0.10.506。2026-12-22 の利用統計より）。 */
+    .sendrow #advance { order:-3; min-height:44px; }
+    .sendrow #mergelesssend { order:-2; min-height:44px; }
     .sendrow button, .sendrow select { min-height:38px; }
     .sendrow select { flex:none; max-width:170px; }
     /* 最近の入力チップ・添付チップも折り返さず1行にする。 */
