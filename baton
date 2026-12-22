@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.501"
+VERSION = "0.10.502"
 HOME = Path.home()
 
 
@@ -21078,7 +21078,15 @@ async function loadMessagesInner(opts) {
       }
     } catch (error) { /* 全件取得で挽回する */ }
   }
-  const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=3000" + wakeParam);
+  // ポーリング（変化があったとき）は、表示に必要な分だけ取り直す。全件
+  // （最大3000件・数MB）を返答のたびに取ると、6時間で158件・最大30.1秒かかった
+  // （2026-12-22 の実測。limit=3000 の 18秒台が上位）。表示は messageWindow で
+  // state.messageLimit 件に絞るため、1ページ分の余裕を足せば足りる。
+  // 開いたとき・巻き戻し時は従来どおり全件（3000）を取る。
+  const pollLimit = Math.max(
+    (Number(state.messageLimit) || DEFAULT_MESSAGE_LIMIT) + MESSAGE_LIMIT_STEP, 400);
+  const fetchLimit = (opts && opts.poll) ? pollLimit : 3000;
+  const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=" + fetchLimit + wakeParam);
   if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
   showOfflineBar(data);
   // 会話が取れた＝pod は生きている。失敗として覚えたモデル表示を取り直す。

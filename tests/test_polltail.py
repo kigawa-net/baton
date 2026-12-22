@@ -57,6 +57,21 @@ class PollTailWiringTest(unittest.TestCase):
         self.assertIn("await loadMessages({ poll: true });", block)
         # 見守り終わりの最終取得はフルのままだが、通常 tick は poll 経由。
 
+    def test_poll_full_fetch_uses_display_window(self):
+        # ポーリング（変化があったとき）のフル取得は、表示に必要な分だけ取る
+        # （v0.10.502）。全件（3000件）を返答のたびに取ると 6時間で158件・
+        # 最大30.1秒かかった（2026-12-22 の実測）。
+        idx = SOURCE.index("const pollLimit = Math.max(")
+        block = SOURCE[idx:idx + 460]
+        self.assertIn("(opts && opts.poll) ? pollLimit : 3000", block)
+        # 表示窓（state.messageLimit）に1ページ分の余裕。少なすぎないよう 400 で下支え。
+        self.assertIn("Number(state.messageLimit) || DEFAULT_MESSAGE_LIMIT", block)
+        self.assertIn("MESSAGE_LIMIT_STEP, 400", block)
+        # 開いたとき（poll でない）は従来どおり全件を取り直す（ズレ防止）。
+        self.assertIn(": 3000", block)
+        # 実際のリクエストに fetchLimit を渡している。
+        self.assertIn('"&limit=" + fetchLimit', block)
+
     def test_state_fields(self):
         self.assertIn("lastTailSig: null, lastTailMsgSig: null", SOURCE)
 
