@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.499"
+VERSION = "0.10.501"
 HOME = Path.home()
 
 
@@ -3315,10 +3315,47 @@ def coldstart_mark(name):
     """「いま使った」ことを記録する。pod が上がったことが確認できたので窓も消す。"""
     if not name:
         return
+    now = time.time()
     with COLDSTART["lock"]:
-        COLDSTART["last"][str(name)] = time.time()
+        COLDSTART["last"][str(name)] = now
         COLDSTART["wakeWindow"].pop(str(name), None)
     coldstart_state_save()
+    coldstart_shared_last_put(name, now)
+
+
+# 「最終利用」は pod ごとのメモリにしか無く、停止の判定はリーダーだけが行う。
+# フォロワーが受けた操作がリーダーに見えず、使っている backend を止めてしまう
+# （2026-12-22: 起こした misc が 2 分で止まった）。DB に共有して、リーダーが読む。
+SHARED_LAST_INTERVAL = 15.0
+_SHARED_LAST_AT = {}
+
+
+def _shared_last_path(name):
+    return "state/coldstart-last/" + str(name)
+
+
+def coldstart_shared_last_put(name, at):
+    if not db_enabled():
+        return
+    key = str(name)
+    with COLDSTART["lock"]:
+        if at - _SHARED_LAST_AT.get(key, 0.0) < SHARED_LAST_INTERVAL:
+            return
+        _SHARED_LAST_AT[key] = at
+    try:
+        asset_put(_shared_last_path(key), repr(float(at)))
+    except Exception as error:  # noqa: BLE001 - 共有の失敗で操作を止めない
+        print(f"baton coldstart: 最終利用を共有できません: {error}", file=sys.stderr)
+
+
+def coldstart_shared_last_get(name):
+    if not db_enabled():
+        return None
+    try:
+        raw = asset_get(_shared_last_path(name))
+        return float(raw.decode("utf-8")) if raw else None
+    except Exception:  # noqa: BLE001 - 読めなければ自分の記録だけで判断する
+        return None
 
 
 def coldstart_state_load():
@@ -3593,6 +3630,14 @@ def _coldstart_scale_up_coder(name):
     return True
 
 
+def _credential_sync_after_wake(name):
+    """起動した backend へ、API キーのアカウントをすぐ複製する（失敗しても起動は成功扱い）。"""
+    try:
+        sync_credentials_to(name)
+    except Exception as error:  # noqa: BLE001 - 複製の失敗で起動を失敗にしない
+        print(f"baton coldstart: {name} への認証情報の複製に失敗: {error}", file=sys.stderr)
+
+
 def coldstart_wake(name, wait=None):
     """pod backend を必要なら起動し、応答するまで待つ。
 
@@ -3621,6 +3666,7 @@ def coldstart_wake(name, wait=None):
                          timeout, COLDSTART_HTTP_POLL, "coldstart " + str(name)):
             raise _waking_error(name)
         coldstart_mark(name)
+        _credential_sync_after_wake(name)
         return True
     finally:
         with COLDSTART["lock"]:
@@ -3673,6 +3719,7 @@ def coldstart_wake_async(name):
                           file=sys.stderr)
                     return
                 coldstart_mark(name)
+                _credential_sync_after_wake(name)
                 print(f"baton coldstart: {key} を裏側で起動しました", file=sys.stderr)
         except Exception as error:  # noqa: BLE001 - 裏側の失敗で他を止めない
             print(f"baton coldstart: {key} の裏側起動でエラー: {error}", file=sys.stderr)
@@ -4124,6 +4171,11 @@ def coldstart_idle_tick(now=None):
             continue
         with COLDSTART["lock"]:
             last = COLDSTART["last"].get(name)
+        shared = coldstart_shared_last_get(name)
+        if shared is not None and (last is None or shared > last):
+            last = shared  # ほかの pod が受けた操作も「使った」に数える
+            with COLDSTART["lock"]:
+                COLDSTART["last"][name] = shared
         if last is None:
             # 起動直後・観測直後は今を起点にする（一斉停止を避ける）。
             with COLDSTART["lock"]:
@@ -5543,40 +5595,67 @@ def sync_credentials():
     if not cfg or len(cfg["order"]) < 2:
         return 0
     default = cfg["default"]
-    try:
-        src = (_oc_request_to(backend_conn(cfg["backends"][default]), "GET", "/api/credential", None, 15)
-               or {}).get("data") or []
-    except RelayError:
+    wanted = _credential_sources(cfg)
+    if wanted is None:
         return 0
-    wanted = [c for c in src if isinstance(c, dict) and isinstance(c.get("value"), dict)
-              and c["value"].get("type") == "key" and c.get("integrationID") and c.get("label")]
     added = 0
     for name in cfg["order"]:
         if name == default:
             continue
         if coldstart_asleep(name):
             continue  # 停止中の pod は起こさない（次に使うときに、この同期が追いつく）
+        added += _sync_credentials_one(cfg, name, wanted)
+    return added
+
+
+def _credential_sources(cfg):
+    """複製元（default）の API キー形式のアカウント。読めなければ None。"""
+    try:
+        src = (_oc_request_to(backend_conn(cfg["backends"][cfg["default"]]),
+                              "GET", "/api/credential", None, 15) or {}).get("data") or []
+    except RelayError:
+        return None
+    return [c for c in src if isinstance(c, dict) and isinstance(c.get("value"), dict)
+            and c["value"].get("type") == "key" and c.get("integrationID") and c.get("label")]
+
+
+def sync_credentials_to(name):
+    """起動した backend 1 つへ、すぐ複製する（60 秒の周期を待たない）。追加した件数を返す。
+
+    起動直後に使われると、キーが未設定のまま Model unavailable になるため。
+    停止中の複製元しか無いときは何もしない。"""
+    cfg = load_backends()
+    if not cfg or name == cfg["default"] or name not in cfg["backends"]:
+        return 0
+    wanted = _credential_sources(cfg)
+    if not wanted:
+        return 0
+    return _sync_credentials_one(cfg, name, wanted)
+
+
+def _sync_credentials_one(cfg, name, wanted):
+    added = 0
+    try:
+        conn = backend_conn(cfg["backends"][name])
+        have = (_oc_request_to(conn, "GET", "/api/credential", None, 15) or {}).get("data") or []
+    except RelayError:
+        return 0  # まだ起動していない。次の周期で再試行する
+    have_keys = {_credential_key(h) for h in have if isinstance(h, dict)}
+    active_integrations = {h.get("integrationID") for h in have if isinstance(h, dict) and h.get("active")}
+    for cred in wanted:
+        if _credential_key(cred) in have_keys:
+            continue
         try:
-            conn = backend_conn(cfg["backends"][name])
-            have = (_oc_request_to(conn, "GET", "/api/credential", None, 15) or {}).get("data") or []
-        except RelayError:
-            continue  # まだ起動していない。次の周期で再試行する
-        have_keys = {_credential_key(h) for h in have if isinstance(h, dict)}
-        active_integrations = {h.get("integrationID") for h in have if isinstance(h, dict) and h.get("active")}
-        for cred in wanted:
-            if _credential_key(cred) in have_keys:
-                continue
-            try:
-                _oc_request_to(conn, "POST", "/api/credential", {
-                    "integrationID": cred["integrationID"], "label": cred["label"], "value": cred["value"],
-                    # 既に有効なアカウントが有る連携は、勝手に切り替えない
-                    "activate": bool(cred.get("active")) and cred["integrationID"] not in active_integrations,
-                }, 30)
-                added += 1
-                print(f"baton: credential synced to {name}: {cred['integrationID']}/{cred['label']}",
-                      file=sys.stderr)
-            except RelayError as error:
-                print(f"baton: credential sync to {name} failed: {error}", file=sys.stderr)
+            _oc_request_to(conn, "POST", "/api/credential", {
+                "integrationID": cred["integrationID"], "label": cred["label"], "value": cred["value"],
+                # 既に有効なアカウントが有る連携は、勝手に切り替えない
+                "activate": bool(cred.get("active")) and cred["integrationID"] not in active_integrations,
+            }, 30)
+            added += 1
+            print(f"baton: credential synced to {name}: {cred['integrationID']}/{cred['label']}",
+                  file=sys.stderr)
+        except RelayError as error:
+            print(f"baton: credential sync to {name} failed: {error}", file=sys.stderr)
     return added
 
 
