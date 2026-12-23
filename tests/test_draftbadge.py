@@ -50,8 +50,7 @@ class DraftBadgeTest(unittest.TestCase):
         self.assertIn("hasDraftText(loadDraftFor(session.id))", SOURCE)
         # 畳んだプロジェクト見出しにも件数バッジを出す。
         self.assertIn('dbadge.textContent = "✎" + draftCount;', SOURCE)
-        # 「最新」（__recent）はプロジェクト行と重複するため数えない。
-        self.assertIn("const draftCount = dup ? 0 : group.sessions.filter", SOURCE)
+        self.assertIn("const draftCount = group.sessions.filter", SOURCE)
         self.assertIn("、下書き \" + drafts + \"件\"", SOURCE)
 
 

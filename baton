@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.513"
+VERSION = "0.10.514"
 HOME = Path.home()
 
 
@@ -19848,18 +19848,6 @@ function visibleGroups(sessions, projects, order, flat) {
   }
   return groupSessions(sessions, projects, order);
 }
-// --- recent sessions (shared, testable) ---
-// サイドバー（グループ表示）の先頭に出す「最新」の件数。
-const RECENT_SESSIONS_MAX = 5;
-// 全体で更新が新しい順に n 件。現在開いているセッションも含める
-// （除外すると選ぶたびに行が詰まって、次に押そうとした行がずれるため）。
-function recentSessions(sessions, n) {
-  const limit = Number(n) || 0;
-  const list = (sessions || []).filter((s) => s && s.id).slice();
-  list.sort((a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0));
-  return list.slice(0, limit);
-}
-// --- /recent sessions ---
 // --- session sort (shared, testable) ---
 function sessionRank(isPending, isUnread, isActive) {
   // 選択肢（未回答の質問）→ 未読 → 既読 → 実行中の順。
@@ -20427,18 +20415,7 @@ function renderSessions() {
   const isNew = (s) => isUnread(s, readState[s.id], currentId && s.id === currentId);
   const flagsOf = (s) => ({ unread: isNew(s) || state.selectedWasUnread === s.id, active: isActiveNow(s), pending: isPendingQ(s.id) });
   let groups = visibleGroups(visible, state.projects, state.projects.map((p) => p.id), flat);
-  if (!flat && groups.length >= 2) {
-    // グループ表示の先頭に「最新」（全体で更新が新しい順）を出し、どのプロジェクトが
-    // 動いたかはフラットへ切り替えなくても分かるようにする。逆順のときは出さない。
-    const recents = recentSessions(visible, RECENT_SESSIONS_MAX);
-    if (recents.length >= 2) {
-      groups = [{ id: "__recent", name: "最新", directory: "", sessions: recents }].concat(groups);
-    }
-  }
-  // 「最新」は更新の新しい順のまま（未読などを優先しない）。
-  groups = groups.map((group) => ({ ...group, sessions: group.id === "__recent"
-    ? group.sessions.slice()
-    : sortSessionsVisible(group.sessions, flagsOf) }));
+  groups = groups.map((group) => ({ ...group, sessions: sortSessionsVisible(group.sessions, flagsOf) }));
   if (!flat) {
     const orphans = groups.filter((g) => g.id === "__other" || String(g.id || "").startsWith("d:"));
     if (orphans.length) {
@@ -20461,32 +20438,26 @@ function renderSessions() {
   }
   for (const group of groups) {
     const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
-    // 「最新」は各プロジェクトと同じ行が重複するため、合計の集計には数えない。
-    const dup = group.id === "__recent";
     const unread = countUnread(group.sessions, readState, currentId);
     if (unread > 0) hasUnread = true;
-    if (!dup) unreadTotal += unread;
+    unreadTotal += unread;
     const running = countActive(group.sessions, isActiveNow);
     const pendingCount = group.sessions.filter((s) => isPendingQ(s.id)).length;
-    if (!dup && pendingCount > 0) pendingTotal += pendingCount;
+    if (pendingCount > 0) pendingTotal += pendingCount;
     // 畳んだプロジェクトでも下書きの存在に気づけるようにする（現在のセッションは除く）。
-    const draftCount = dup ? 0 : group.sessions.filter((s) => s.id !== currentId
+    const draftCount = group.sessions.filter((s) => s.id !== currentId
       && hasDraftText(loadDraftFor(s.id))).length;
     if (!flat) {
     const header = document.createElement("div");
-    header.className = "treenode" + (!dup && unread > 0 ? " unread" : "");
+    header.className = "treenode" + (unread > 0 ? " unread" : "");
     header.dataset.key = "g:" + group.id;
-    const movable = group.id !== "__recent" && group.id !== "__other" && !String(group.id || "").startsWith("d:");
-    header.title = dup
-      ? "全体で更新が新しいセッション（クリックで折りたたみ/展開）"
-      : (group.directory || "")
-        + (movable ? "（ドラッグで並び替え・クリックで折りたたみ/展開）" : "（クリックで折りたたみ/展開）");
+    const movable = group.id !== "__other" && !String(group.id || "").startsWith("d:");
+    header.title = (group.directory || "")
+      + (movable ? "（ドラッグで並び替え・クリックで折りたたみ/展開）" : "（クリックで折りたたみ/展開）");
     header.setAttribute("role", "button");
     header.setAttribute("tabindex", "0");
     header.setAttribute("aria-expanded", String(!collapsed));
-    header.setAttribute("aria-label", dup
-      ? "最新のセッション " + group.sessions.length + "件（全体で更新が新しい順）"
-      : projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount, pendingCount));
+    header.setAttribute("aria-label", projectHeaderLabel(group.name, group.sessions.length, unread, running, draftCount, pendingCount));
     if (movable) {
       header.draggable = true;
       header.addEventListener("dragstart", (event) => {
@@ -20548,24 +20519,24 @@ function renderSessions() {
     };
     const label = document.createElement("span");
     label.className = "t";
-    label.textContent = (dup ? "🕐 " : "") + group.name + " (" + group.sessions.length + ")";
+    label.textContent = group.name + " (" + group.sessions.length + ")";
     header.appendChild(caret);
     header.appendChild(label);
-    if (!dup && unread > 0) {
+    if (unread > 0) {
       const ubadge = document.createElement("span");
       ubadge.className = "ubadge";
       ubadge.textContent = "●" + unread;
       ubadge.title = "未読 " + unread + "件";
       header.appendChild(ubadge);
     }
-    if (!dup && running > 0) {
+    if (running > 0) {
       const rbadge = document.createElement("span");
       rbadge.className = "rbadge";
       rbadge.textContent = "▶" + running;
       rbadge.title = "実行中 " + running + "件";
       header.appendChild(rbadge);
     }
-    if (!dup && pendingCount > 0) {
+    if (pendingCount > 0) {
       const qbadge = document.createElement("button");
       qbadge.type = "button";
       qbadge.className = "pbadge";
@@ -20588,7 +20559,7 @@ function renderSessions() {
       dbadge.title = "送っていない下書きがあるセッション: " + draftCount + "件";
       header.appendChild(dbadge);
     }
-    const groupCost = dup ? -1 : sumCost(group.sessions);
+    const groupCost = sumCost(group.sessions);
     if (groupCost >= 0.01) {
       const costEl = document.createElement("span");
       costEl.className = "gcost";
@@ -20716,11 +20687,6 @@ function renderSessions() {
       item.onclick = () => {
         usageRecord(localStorage, "ui:session-select");
         usageRecordServer("ui:session-select");
-        if (group.id === "__recent") {
-          // 「最新」セクション経由の選択（フラット切替の代替として使われているかの検証用）。
-          usageRecord(localStorage, "ui:recent-select");
-          usageRecordServer("ui:recent-select");
-        }
         state.kbId = session.id;
         selectSession(session.id);
       };
@@ -25871,7 +25837,6 @@ const USAGE_LABELS = {
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
   "ui:hide-running": "実行中除くフィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-insert": "発言を入力欄へ",
-  "ui:recent-select": "最新から選択",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
   "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信",
   "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",

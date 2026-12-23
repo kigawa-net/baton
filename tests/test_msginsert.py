@@ -51,12 +51,6 @@ class MsgInsertWiringTest(unittest.TestCase):
 
     def test_usage_labels(self):
         self.assertIn('"ui:msg-insert": "発言を入力欄へ"', SOURCE)
-        self.assertIn('"ui:recent-select": "最新から選択"', SOURCE)
-
-    def test_recent_section_measured(self):
-        # 「最新」経由の選択は別キーで数える（フラット切替の代替効果の検証用）。
-        self.assertIn('if (group.id === "__recent") {', SOURCE)
-        self.assertIn('usageRecord(localStorage, "ui:recent-select");', SOURCE)
 
 
 if __name__ == "__main__":
