@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.515"
+VERSION = "0.10.516"
 HOME = Path.home()
 
 
@@ -18114,10 +18114,10 @@ INDEX_HTML = r"""<!doctype html>
   .orphan-bar button { flex:none; width:auto; font-size:12px; padding:4px 10px; }
   .filter { padding:0 14px 6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   #filter-count { flex:none; font-size:11px; color:var(--muted); white-space:nowrap; }
-  /* 絞り込みの各種はラッパーごと畳めるようにする。広い画面では
-     display:contents で透過して、従来どおり1行に並ぶ。 */
-  #filter-opts { display:contents; }
-  #filter-toggle { display:none; flex:none; }
+  /* 絞り込みは常時使うフラットだけ出し、残りはボタンで開く（v0.10.516）。 */
+  #filter-opts { display:none; flex:1 1 100%; flex-wrap:wrap; gap:8px; align-items:center; }
+  #filter-opts.open { display:flex; }
+  #filter-toggle { display:inline-block; flex:none; }
   #filter-toggle.on { color:var(--accent); border-color:var(--accent); font-weight:600; }
   #filter-count:empty { display:none; }
   #list-status { font-size:11px; color:var(--accent); padding:0 10px 6px; }
@@ -18602,11 +18602,11 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="filter">
-      <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示（スマホでは折りたたみ）">絞り込み</button>
+      <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示">絞り込み</button>
+      <label class="check" title="プロジェクトでグループ化せず一覧表示する"><input id="flat" type="checkbox"> フラット</label>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
       <div id="filter-opts">
         <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む<span id="archived-count"></span></label>
-        <label class="check"><input id="flat" type="checkbox"> フラット</label>
         <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
         <label class="check" title="実行中のセッションを一覧から隠す（開いているセッションは残す）"><input id="hide-running" type="checkbox"> 実行中除く</label>
         <label class="check"><input id="unread" type="checkbox"> 未読</label>
@@ -21314,10 +21314,10 @@ window.addEventListener("popstate", () => {
 });
 // --- /mobile view ---
 // --- filter toggle (shared, testable) ---
-// スマホでは絞り込み（チェック5種）を折りたたむ。
+// フラット以外の絞り込み（アーカイブ含む・実行中のみ・実行中除く・未読）を折りたたむ。
 // 有効な絞り込みが隠れて分からなくならないよう、ボタンに件数と色を出す。
 function filterActiveCount(prefs) {
-  return ["archived", "flat", "running", "hide-running", "unread"].filter((key) => !!(prefs && prefs[key])).length;
+  return ["archived", "running", "hide-running", "unread"].filter((key) => !!(prefs && prefs[key])).length;
 }
 function filterToggleLabel(count) {
   return count > 0 ? "絞り込み (" + count + ")" : "絞り込み";
@@ -29464,13 +29464,13 @@ $("unread").addEventListener("change", () => {
   syncFilterToggle();
   renderSessions();
 });
-// スマホでは折りたたんだ絞り込みのボタンに、有効件数と色を出す。
+// 折りたたんだ絞り込みのボタンに、隠れている有効件数と色を出す。
 // チェックは他の経路（初期化・URL 引数）でも変わるため change とは別に全再描画時に合わせる。
 function syncFilterToggle() {
   const btn = document.getElementById("filter-toggle");
   if (!btn) return;
   const prefs = {};
-  for (const id of ["archived", "flat", "running", "hide-running", "unread"]) {
+  for (const id of ["archived", "running", "hide-running", "unread"]) {
     const el = document.getElementById(id);
     prefs[id] = !!(el && el.checked);
   }
@@ -29488,7 +29488,7 @@ $("filter-toggle").onclick = () => {
   usageRecord(localStorage, "ui:filter-toggle");
   usageRecordServer("ui:filter-toggle");
 };
-["archived", "flat", "running", "unread"].forEach((id) => {
+["archived", "running", "hide-running", "unread"].forEach((id) => {
   const el = document.getElementById(id);
   if (el) el.addEventListener("change", syncFilterToggle);
 });
