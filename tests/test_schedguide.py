@@ -16,6 +16,11 @@ class SchedGuideTest(unittest.TestCase):
         self.assertIn("openReserveForm();", block)
         self.assertIn("setChatOpen(true);", block)
 
+    def test_target_missing_guide_has_no_removed_search(self):
+        # 一覧検索は v0.10.438 で削除済みなので、存在しない検索を案内しない。
+        self.assertIn('link.title = target.found ? "このセッションを開く" : "一覧に無いため開けません";', SOURCE)
+        self.assertNotIn("検索してください", SOURCE)
+
     def test_reserve_form_shared(self):
         # 開く処理は openReserveForm に集約し、トグルは開閉だけにする。
         self.assertIn("function openReserveForm()", SOURCE)

@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.526"
+VERSION = "0.10.527"
 HOME = Path.home()
 
 
@@ -20198,7 +20198,7 @@ function anchorAdjust(rowTop, containerTop, offset) {
   return (rowTop - containerTop) - offset;
 }
 function revealDelta(rowTop, rowBottom, boxTop, boxBottom, pad) {
-  // 明示操作（クイック切替など）で選んだ行を、最小限だけ見える位置へ動かす量。
+  // 明示操作（回答待ちジャンプなど）で選んだ行を、最小限だけ見える位置へ動かす量。
   const margin = pad == null ? 8 : pad;
   if (rowTop < boxTop + margin) return rowTop - boxTop - margin;
   if (rowBottom > boxBottom - margin) return rowBottom - boxBottom + margin;
@@ -24510,7 +24510,7 @@ function editSchedule(id) {
     const link = document.createElement("button");
     link.className = "secondary";
     link.textContent = "開く: " + target.text.replace(/^送信先: /, "");
-    link.title = target.found ? "このセッションを開く" : "一覧に無いため開けません（検索してください）";
+    link.title = target.found ? "このセッションを開く" : "一覧に無いため開けません";
     link.disabled = !target.found;
     link.onclick = () => gotoScheduleTarget(target.id);
     const label = document.createElement("div");
@@ -28377,7 +28377,7 @@ $("file-jump").addEventListener("keydown", (event) => {
     usageRecordServer("ui:file-jump");
   }
 });
-// 動的ボタン（発言コピー/分岐・質問回答）は委譲で拾う。id付きは上で記録済みのため除外。
+// 動的ボタン（発言コピー・入力へ・質問回答）は委譲で拾う。id付きは上で記録済みのため除外。
 document.addEventListener("click", (event) => {
   const t = event.target && event.target.closest ? event.target.closest("button") : null;
   if (!t || t.id) return;
@@ -29648,7 +29648,7 @@ uiStatePatchStorage();
     // キー操作の案内は一度だけ。j/k// が未使用ならここで初めて知る。
     if (!localStorage.getItem("baton-keys-hint")) {
       localStorage.setItem("baton-keys-hint", "1");
-      setStatus("一覧は j/k で移動・Enter で開く・/ で検索・? でショートカット一覧");
+      setStatus("一覧は j/k で移動・Enter で開く・? でショートカット一覧（会話内検索は Ctrl/⌘+F）");
       usageRecord(localStorage, "ui:keyshint");
       usageRecordServer("ui:keyshint");
     }

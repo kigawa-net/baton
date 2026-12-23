@@ -23,6 +23,9 @@ class KeysHelpTest(unittest.TestCase):
         self.assertIn("<kbd>j / k</kbd>", SOURCE)
         self.assertIn("<kbd>Alt + ↑ / ↓</kbd>", SOURCE)
         self.assertIn("? でショートカット一覧", SOURCE)
+        # v0.10.438 で削除した一覧検索の「/ で検索」を初回ヒントに残さない。
+        self.assertNotIn("/ で検索", SOURCE)
+        self.assertIn("会話内検索は Ctrl/⌘+F", SOURCE)
         self.assertIn('title="Enterで次へ・Shift+Enterで前へ・Escで閉じる"', SOURCE)
         self.assertIn("<kbd>Ctrl/⌘ + F</kbd>", SOURCE)
 
