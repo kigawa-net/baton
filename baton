@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.512"
+VERSION = "0.10.513"
 HOME = Path.home()
 
 
@@ -18522,7 +18522,7 @@ INDEX_HTML = r"""<!doctype html>
     .actions details.menu > summary { padding:7px 8px; font-size:14px; min-height:40px; display:flex; align-items:center; }
     .actions .menuitems { min-width:min(220px, 80vw); }
     .filter { flex-wrap:wrap; }
-    /* 絞り込み（チェック5種＋すべて既読）は折りたたむ。常時出していると
+    /* 絞り込み（チェック5種）は折りたたむ。常時出していると
        2〜3行消費し、一覧そのものが見えなくなる。 */
     #filter-toggle { display:inline-block; min-height:36px; }
     #filter-opts { display:none; flex:1 1 100%; flex-wrap:wrap; gap:8px; align-items:center; }
@@ -18610,7 +18610,6 @@ INDEX_HTML = r"""<!doctype html>
         <label class="check"><input id="running" type="checkbox"> 実行中のみ</label>
         <label class="check" title="実行中のセッションを一覧から隠す（開いているセッションは残す）"><input id="hide-running" type="checkbox"> 実行中除く</label>
         <label class="check"><input id="unread" type="checkbox"> 未読</label>
-        <button id="mark-read" class="secondary" title="未読をすべて既読にする（回答待ちは除く）">すべて既読</button>
       </div>
     </div>
     <div id="list-status" class="muted" role="status" aria-live="polite"></div>
@@ -19658,20 +19657,6 @@ function markSessionUnread(session, storage) {
   saveReadState(readState, storage);
   return readState;
 }
-function markAllRead(sessions, storage, skip) {
-  // 一覧の未読をまとめて既読にする。回答待ちは開いて回答を促すため除外する。
-  const skipSet = {};
-  for (const id of skip || []) skipSet[id] = true;
-  const readState = loadReadState(storage);
-  const now = Date.now();
-  let changed = 0;
-  for (const s of sessions || []) {
-    if (!s || !s.id || s.archived || skipSet[s.id]) continue;
-    if (isUnread(s, readState[s.id], false)) { readState[s.id] = now; changed += 1; }
-  }
-  if (changed) saveReadState(readState, storage);
-  return changed;
-}
 function detectFinished(prevSessions, nextSessions) {
   // 実行中→停止に変わったセッションの id を返す。一覧から消えたものは判定不能なので対象外。
   const nextById = {};
@@ -20386,16 +20371,6 @@ function renderSessions() {
   const countEl = $("filter-count");
   if (countEl && countEl.textContent !== undefined) {
     countEl.textContent = filterCountText(0, 0); // 一旦消し、後で確定値を入れる
-  }
-  const markBtn = $("mark-read");
-  if (markBtn) {
-    const unreadTotal = countUnread(state.allSessions.length ? state.allSessions : state.sessions, readState, currentId);
-    markBtn.disabled = !unreadTotal;
-    // 押す前に件数が分かるように、ボタン自体にも出す。
-    markBtn.textContent = unreadTotal ? "すべて既読 (" + unreadTotal + ")" : "すべて既読";
-    markBtn.title = unreadTotal
-      ? "未読 " + unreadTotal + "件をすべて既読にする（回答待ちは除く）"
-      : "未読はありません";
   }
   box.textContent = "";
   let visible = runningOnly ? filterRunning(state.sessions, isActiveNow) : (state.sessions || []);
@@ -21394,7 +21369,7 @@ window.addEventListener("popstate", () => {
 });
 // --- /mobile view ---
 // --- filter toggle (shared, testable) ---
-// スマホでは絞り込み（チェック5種＋すべて既読）を折りたたむ。
+// スマホでは絞り込み（チェック5種）を折りたたむ。
 // 有効な絞り込みが隠れて分からなくならないよう、ボタンに件数と色を出す。
 function filterActiveCount(prefs) {
   return ["archived", "flat", "running", "hide-running", "unread"].filter((key) => !!(prefs && prefs[key])).length;
@@ -25910,7 +25885,7 @@ const USAGE_LABELS = {
   // 記録はされているがラベルが無く、監査で「ラベルなし」と出るキー（v0.10.486 で補完）。
   "ui:code-run": "コード実行", "ui:code-run-term": "ターミナルでコード実行",
   "ui:keyshint": "キー操作のヒントを閉じる", "ui:keys-help": "キーボード操作の一覧",
-  "ui:find": "検索", "ui:split": "分割表示切替", "ui:mark-all-read": "すべて既読",
+  "ui:find": "検索", "ui:split": "分割表示切替",
   "ui:session-wake": "停止中のpodを起こす", "ui:project-move": "プロジェクト並び替え",
   "ui:reserve-open": "予約フォームを開く", "ui:reserve-mode": "予約モード",
   "ui:mcp-save": "MCP保存", "ui:mcp-del": "MCP削除", "ui:mcp-toggle": "MCP有効切替",
@@ -29576,24 +29551,6 @@ $("filter-toggle").onclick = () => {
   if (el) el.addEventListener("change", syncFilterToggle);
 });
 syncFilterToggle();
-$("mark-read").onclick = () => {
-  const all = state.allSessions.length ? state.allSessions : state.sessions;
-  const skip = (all || []).filter((s) => isPendingQ(s.id)).map((s) => s.id);
-  const changed = markAllRead(all, localStorage, skip);
-  usageRecord(localStorage, "ui:mark-all-read");
-  usageRecordServer("ui:mark-all-read");
-  // 未読のみ表示のまま既読にすると空の一覧になるため、残りが無ければ解除する。
-  const left = countUnread(all, loadReadState(localStorage),
-    state.current ? state.current.id : null);
-  if (isUnreadOnly() && !left) {
-    $("unread").checked = false;
-    setUnreadOnly(false);
-  }
-  const text = changed ? changed + "件を既読にしました" : "未読はありません";
-  setStatus(text);
-  setListStatus(text);
-  renderSessions();
-};
 function autogrow() {
   const ta = $("text");
   ta.style.height = "auto";

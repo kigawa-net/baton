@@ -22,11 +22,6 @@ class LiveStatusTest(unittest.TestCase):
         block = SOURCE[idx:idx + 350]
         self.assertIn("if (el.textContent !== next) el.textContent = next;", block)
 
-    def test_mark_read_shows_count(self):
-        idx = SOURCE.index('markBtn.disabled = !unreadTotal;')
-        block = SOURCE[idx:idx + 500]
-        self.assertIn('markBtn.textContent = unreadTotal ? "すべて既読 (" + unreadTotal + ")" : "すべて既読";', block)
-
     def test_err_banner_dismiss_sticks_until_recovery(self):
         idx = SOURCE.index("function showErrBanner(error)")
         block = SOURCE[idx:idx + 500]

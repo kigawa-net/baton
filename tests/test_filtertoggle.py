@@ -36,14 +36,14 @@ console.log("filtertoggle OK");
 class FilterToggleLayoutTest(unittest.TestCase):
     def test_dom_structure(self):
         # 広い画面では display:contents で透過し、スマホでは折りたたむ。
-        # チェック4種とすべて既読は #filter-opts の中に移した（件数表示は外）。
+        # チェック4種は #filter-opts の中に移した（件数表示は外）。
         idx = SOURCE.index('<div class="filter">')
         block = SOURCE[idx:SOURCE.index('<div id="list-status"', idx)]
         self.assertIn('id="filter-toggle"', block)
         self.assertIn('aria-controls="filter-opts"', block)
         self.assertIn('aria-expanded="false"', block)
         opt_at = block.index('id="filter-opts"')
-        self.assertLess(block.index('id="archived"', opt_at), block.index('id="mark-read"'))
+        self.assertLess(block.index('id="archived"', opt_at), block.index('id="unread"', opt_at))
         # 件数表示は折りたたまれた領域の外（開かなくても件数が見える）。
         self.assertGreater(opt_at, block.index('id="filter-count"'))
 
