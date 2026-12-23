@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.510"
+VERSION = "0.10.511"
 HOME = Path.home()
 
 
@@ -18643,7 +18643,6 @@ INDEX_HTML = r"""<!doctype html>
         <button id="filebtn" class="secondary" title="このセッションのディレクトリのファイルを編集（未選択時は既定ディレクトリ）">ファイル</button>
         <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
         <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
-        <button id="find-open" class="secondary" title="会話内を検索" aria-label="会話内を検索">🔍</button>
         <details id="moremenu" class="menu">
           <summary title="その他の操作">︙</summary>
           <div class="menuitems">
@@ -20941,7 +20940,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "rewind", "model", "inbox", "remove", "clear-chat", "send", "stop", "find-open"];
+  const buttons = ["rename", "archive", "rewind", "model", "inbox", "remove", "clear-chat", "send", "stop"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -29230,7 +29229,6 @@ $("keys-close").onclick = () => document.getElementById("keys-dialog").close();
 document.getElementById("keys-dialog").addEventListener("click", (event) => {
   if (event.target.id === "keys-dialog") event.target.close();
 });
-$("find-open").onclick = openFind;
 $("find-close").onclick = closeFind;
 $("find-prev").onclick = () => moveFind(-1);
 $("find-next").onclick = () => moveFind(1);
@@ -29281,6 +29279,8 @@ function activateKbSelection() {
   }
   return false;
 }
+// ヘッダーの 🔍（会話内検索）は10日間の利用統計で0回だったため削除した（v0.10.511）。
+// キーボードの Ctrl/⌘+F と、本文を選択しての Ctrl/⌘+F から開ける（隠れた機能は残す）。
 // 一覧のキーボード操作（j/k/Home/End/Enter）。ボタンの「次へ」は
 // 送信欄（v0.10.503）・一覧の上（v0.10.504）とも押されず（4日間で計2〜3回）、
 // マウスの行クリックが主導線なので削除した。キーボード操作は隠れた機能で

@@ -55,7 +55,8 @@ class DoubleSubmitWiringTest(unittest.TestCase):
         # 登録リクエストの承認・却下も同じガードを使う（+ 2。チャット上部の分も + 2）。
         # main から pod への移行ボタンも同じガードを使う（+ 1。v0.10.420）。
         # 巻き戻しの確定（rewind-commit）も同じガードを使う（+ 1。v0.10.463 で復帰）。
-        self.assertEqual(code_lines.count("if (!unlock) return;"), 14)
+        # 会話クリア（clear-chat）も同じガードを使う（+ 1。v0.10.508）。
+        self.assertEqual(code_lines.count("if (!unlock) return;"), 15)
 
 
 if __name__ == "__main__":

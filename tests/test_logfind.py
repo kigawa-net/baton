@@ -39,8 +39,8 @@ console.log("logfind OK");
 
 class LogFindWiringTest(unittest.TestCase):
     def test_wiring(self):
-        # ヘッダーの 🔍 と検索バー、移動・展開・強調の一通り。
-        self.assertIn('id="find-open"', SOURCE)
+        # 検索バー、移動・展開・強調の一通り（ヘッダーの 🔍 ボタンは v0.10.511 で削除）。
+        self.assertNotIn('id="find-open"', SOURCE)
         self.assertIn('id="findbar"', SOURCE)
         self.assertIn('id="find-input"', SOURCE)
         self.assertIn('id="find-count"', SOURCE)
@@ -63,13 +63,12 @@ class LogFindWiringTest(unittest.TestCase):
         # Esc は入力欄の外にフォーカスがあっても閉じる。
         self.assertIn('if (event.key === "Escape" && findState.open) {', SOURCE)
         self.assertIn('closest("#findbar")', SOURCE)
-        # 会話が無いときは 🔍 を押せない／切り替え時は先頭から探し直す。
-        self.assertIn('"inbox", "remove", "send", "stop", "find-open"]', SOURCE)
+        # 会話が無いときは操作ボタンを押せない／切り替え時は先頭から探し直す。
+        self.assertIn('"inbox", "remove", "clear-chat", "send", "stop"]', SOURCE)
         self.assertIn("if (findState.open) refreshFind(true);", SOURCE)
         # 本文を選択したまま開いたら、その語で検索を始める。
         self.assertIn("function findSelectionText()", SOURCE)
         self.assertIn("const picked = findSelectionText();", SOURCE)
-        self.assertIn('$("find-open").onclick = openFind;', SOURCE)
         self.assertIn("maybeRefreshFind();", SOURCE)
         self.assertIn('"ui:find"', SOURCE)
         self.assertIn("#log .flash", SOURCE)
