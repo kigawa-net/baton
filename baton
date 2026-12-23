@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.516"
+VERSION = "0.10.517"
 HOME = Path.home()
 
 
@@ -18638,7 +18638,6 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div class="actions">
         <button id="stop" class="secondary danger" disabled title="実行中の操作を停止">停止</button>
-        <button id="filebtn" class="secondary" title="このセッションのディレクトリのファイルを編集（未選択時は既定ディレクトリ）">ファイル</button>
         <button id="model" class="secondary" disabled title="使うモデルを変更">モデル</button>
         <button id="terminal" class="secondary" title="サーバー上でシェルを開く">ターミナル</button>
         <details id="moremenu" class="menu">
@@ -18651,6 +18650,7 @@ INDEX_HTML = r"""<!doctype html>
             <button id="rewind" class="secondary" disabled title="この会話を途中の発言の手前まで巻き戻す">巻き戻し</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
+            <button id="filebtn" class="secondary" title="このセッションのディレクトリのファイルを編集（未選択時は既定ディレクトリ）">ファイル</button>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
             <button id="notify" class="secondary" title="バックグラウンド通知: オフ">通知: オフ</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>

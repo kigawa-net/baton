@@ -23,6 +23,14 @@ class AttachIdTest(unittest.TestCase):
         self.assertIn('"filebtn", "notify", "settings", "remove",', SOURCE)
         self.assertIn('"ui:filebtn": "ファイル",', SOURCE)
 
+    def test_file_button_lives_in_more_menu(self):
+        # ヘッダー常時表示で0回/10日だったため ︙ メニューへ移動（v0.10.517）。
+        start = SOURCE.index('<details id="moremenu"')
+        menu = SOURCE[start:SOURCE.index('</details>', start)]
+        self.assertIn('id="filebtn"', menu)
+        header = SOURCE[SOURCE.index('<header>'):start]
+        self.assertNotIn('id="filebtn"', header)
+
     def test_no_duplicate_ids_in_markup(self):
         ids = [i for i in re.findall(r'\bid="([^"]+)"', SOURCE) if "${" not in i]
         dupes = sorted({i for i in ids if ids.count(i) > 1})
