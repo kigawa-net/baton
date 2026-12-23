@@ -17,6 +17,7 @@ import argparse
 import base64
 import concurrent.futures
 import datetime
+import email.utils
 import fcntl
 import gzip
 import hashlib
@@ -27,6 +28,7 @@ import io
 import json
 import mimetypes
 import os
+import posixpath
 import pty
 import re
 import secrets
@@ -52,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.508"
+VERSION = "0.10.509"
 HOME = Path.home()
 
 
@@ -11610,6 +11612,345 @@ def write_text_file(root, rel, text):
     except OSError as error:
         raise RelayError(f"書き込めません: {error}", 500)
     return {"path": norm, "size": len(raw)}
+
+
+# ------------------------------------------------ コンテナ（pod）内のファイル
+# セッションの OpenCode が pod で動いているとき、baton のファイルパネルは
+# 自分の pod の workspace ではなく、その pod の中（OpenCode の /api/fs/*）を
+# 見る。workspace は pod ごとに別の PVC なので、コンテナ内で作った画像・動画
+# などを転送してプレビュー・シーク（Range）できるようにするための経路。
+
+
+def file_backend_name(value):
+    """ファイル API の接続先名。空・main・url 無しは None（この pod のローカル FS）。"""
+    name = str(value or "").strip()
+    if not name or name == "main":
+        return None
+    cfg = load_backends()
+    if not cfg or name not in (cfg.get("backends") or {}):
+        raise RelayError(f"backend がありません: {name}", 404)
+    if not str(cfg["backends"][name].get("url") or "").strip():
+        return None
+    return name
+
+
+def _backend_file_open(backend_name, path, method="GET", data=None, headers=None, timeout=60.0):
+    """コンテナ内 OpenCode のファイル API へ生の HTTP 要求を送る。
+
+    戻り値は urllib の response（呼び出し側で with して読む）。大きな動画を
+    一気にメモリへ載せないため、ストリームのまま受け取れる形にしている。
+    """
+    cfg = load_backends()
+    if not cfg or backend_name not in (cfg.get("backends") or {}):
+        raise RelayError(f"backend がありません: {backend_name}", 404)
+    target = backend_conn(cfg["backends"][backend_name])
+    err = getattr(target, "token_error", None)
+    if err:
+        raise RelayError(err, 503)
+    url, username, password = target
+    req_headers = {
+        "Authorization": auth_header(username, password),
+        "User-Agent": f"baton/{VERSION}",
+    }
+    req_headers.update(getattr(target, "headers", None) or {})
+    req_headers.update(headers or {})
+    request = urllib.request.Request(url + path, data=data, method=method, headers=req_headers)
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        raw = error.read()
+        detail = raw.decode("utf-8", "replace")
+        try:
+            parsed = json.loads(raw)
+            detail = parsed.get("message") or parsed.get("_tag") or detail
+        except (ValueError, AttributeError):
+            pass
+        if error.code == 416:
+            raise RelayError("範囲がファイルサイズを超えています。", 416,
+                             {"content_range": error.headers.get("Content-Range") or ""})
+        status = error.code if 400 <= error.code < 500 or error.code == 503 else 502
+        raise RelayError(f"コンテナのファイル API が {error.code} を返しました: {detail[:300]}", status)
+    except (urllib.error.URLError, ConnectionError, TimeoutError,
+            http.client.HTTPException) as error:
+        reason = getattr(error, "reason", error)
+        raise RelayError(f"OpenCode に接続できません（{url}）: {reason}", 503)
+
+
+def _remote_file_root(value, default):
+    """コンテナ内の起点ディレクトリを絶対パスに正規化する。"""
+    raw = str(value or "").strip() or str(default or "")
+    if not raw.startswith("/"):
+        raise RelayError("directory は絶対パスで指定してください。", 400)
+    if "\x00" in raw:
+        raise RelayError("パスが不正です。", 400)
+    root = posixpath.normpath(raw)
+    return "/" if root == "/" else root.rstrip("/")
+
+
+def _remote_file_rel(root, rel):
+    """起点配下の相対パスに正規化する（脱出は拒否）。空文字は起点自身。"""
+    raw = str(rel or "").strip()
+    if "\x00" in raw:
+        raise RelayError("パスが不正です。", 400)
+    base = posixpath.normpath(root)
+    if raw.startswith("/"):
+        target = posixpath.normpath(raw)
+    else:
+        target = posixpath.normpath(posixpath.join(base, raw or "."))
+    prefix = base if base.endswith("/") else base + "/"
+    if target != base and not target.startswith(prefix):
+        raise RelayError("既定ディレクトリ配下のパスを指定してください。", 400)
+    if target == base:
+        return ""
+    return target[len(prefix):]
+
+
+def _fs_query(directory, **params):
+    query = {"location[directory]": directory}
+    query.update(params)
+    return urllib.parse.urlencode(query)
+
+
+def _http_mtime(value):
+    if not value:
+        return 0
+    try:
+        return int(email.utils.parsedate_to_datetime(value).timestamp())
+    except Exception:  # noqa: BLE001 - 日付ヘッダが無い・壊れているだけ
+        return 0
+
+
+def _backend_fs_json(backend_name, method, path, body=None, headers=None):
+    hdrs = dict(headers or {})
+    if body is not None:
+        hdrs.setdefault("Content-Type", "application/octet-stream")
+    with _backend_file_open(backend_name, path, method=method, data=body, headers=hdrs) as response:
+        raw = response.read()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RelayError("OpenCode の応答が JSON ではありません。", 502)
+
+
+def _backend_mime(content_type, name):
+    base = str(content_type or "").split(";", 1)[0].strip().lower()
+    if base and base != "application/octet-stream":
+        return base
+    guessed, _ = mimetypes.guess_type(name)
+    return guessed or base or "application/octet-stream"
+
+
+def backend_fs_list(backend_name, root, rel):
+    """コンテナ内のディレクトリ一覧。OpenCode の /api/fs/list を baton の形へ。"""
+    norm = _remote_file_rel(root, rel)
+    target_dir = posixpath.join(root, norm) if norm else root
+    path = "/api/fs/list?" + _fs_query(target_dir, path=".")
+    try:
+        data = _backend_fs_json(backend_name, "GET", path)
+    except RelayError as error:
+        if getattr(error, "status", 0) == 404:
+            raise RelayError("ディレクトリではありません。", 400)
+        raise
+    entries = []
+    for item in (data or {}).get("data") or []:
+        if not isinstance(item, dict):
+            continue
+        p = str(item.get("path") or "").strip()
+        if not p:
+            continue
+        is_dir = item.get("type") == "directory" or p.endswith("/")
+        name = p.rstrip("/").rsplit("/", 1)[-1]
+        if not name:
+            continue
+        entries.append({"name": name, "dir": True} if is_dir
+                       else {"name": name, "dir": False})
+    entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
+    return {"path": norm or ".", "entries": entries}
+
+
+def backend_fs_read_text(backend_name, root, rel):
+    """コンテナ内のテキストファイルを読む。バイナリ・大きすぎるものは編集用には拒否。"""
+    norm = _remote_file_rel(root, rel)
+    if not norm:
+        raise RelayError("ファイルではありません。", 400)
+    path = ("/api/fs/read/" + urllib.parse.quote(norm, safe="/")
+            + "?" + _fs_query(root))
+    try:
+        with _backend_file_open(backend_name, path) as response:
+            headers = response.headers
+            length = headers.get("Content-Length")
+            if length:
+                try:
+                    if int(length) > FILE_MAX_BYTES:
+                        raise RelayError(f"大きすぎます（{file_size_limit_text()}まで）。", 400)
+                except ValueError:
+                    pass
+            raw = response.read(FILE_MAX_BYTES + 1)
+    except RelayError as error:
+        if getattr(error, "status", 0) == 404:
+            raise RelayError("ファイルではありません。", 400)
+        raise
+    if len(raw) > FILE_MAX_BYTES:
+        raise RelayError(f"大きすぎます（{file_size_limit_text()}まで）。", 400)
+    if b"\x00" in raw:
+        raise RelayError("バイナリファイルは編集できません。", 400)
+    return {"path": norm, "size": len(raw),
+            "mtime": _http_mtime(headers.get("Last-Modified")),
+            "text": raw.decode("utf-8", "replace")}
+
+
+def backend_fs_write_text(backend_name, root, rel, text):
+    """コンテナ内へテキストを保存する（OpenCode の fs/write）。"""
+    if not isinstance(text, str):
+        raise RelayError("text は文字列で指定してください。", 400)
+    raw = text.encode("utf-8")
+    if len(raw) > FILE_MAX_BYTES:
+        raise RelayError(f"大きすぎます（{file_size_limit_text()}まで）。", 400)
+    if not (rel or "").strip() or (rel or "").strip() == ".":
+        raise RelayError("ファイルのパスを指定してください。", 400)
+    norm = _remote_file_rel(root, rel)
+    path = "/api/experimental/fs/write?" + _fs_query(root, path=norm)
+    _backend_fs_json(backend_name, "POST", path, body=raw,
+                     headers={"Content-Type": "application/octet-stream"})
+    return {"path": norm, "size": len(raw)}
+
+
+def backend_fs_raw(backend_name, root, rel, range_header=None):
+    """コンテナ内のファイルを読む（動画は Range で必要な部分だけ）。
+
+    戻り値は {"not_satisfiable": total} または
+    {"data", "mime", "name", "total", "range": (start, end)|None}。
+    """
+    norm = _remote_file_rel(root, rel)
+    if not norm:
+        raise RelayError("ファイルではありません。", 400)
+    name = posixpath.basename(norm)
+    path = ("/api/fs/read/" + urllib.parse.quote(norm, safe="/")
+            + "?" + _fs_query(root))
+
+    def fetch(headers=None, limit=None):
+        try:
+            with _backend_file_open(backend_name, path, headers=headers) as response:
+                hdrs = {k.lower(): v for k, v in response.headers.items()}
+                body = response.read(limit + 1) if limit is not None else response.read()
+                return hdrs, body
+        except RelayError as error:
+            if getattr(error, "status", 0) == 404:
+                raise RelayError("ファイルではありません。", 400)
+            raise
+
+    if range_header:
+        total = None
+        try:
+            hdrs, _ = fetch({"Range": "bytes=0-0"}, limit=1)
+            match = re.match(r"bytes\s+\d+-\d+/(\d+)$",
+                             str(hdrs.get("content-range") or "").strip())
+            if match:
+                total = int(match.group(1))
+            elif hdrs.get("content-length"):
+                try:
+                    total = int(hdrs["content-length"])
+                except ValueError:
+                    total = None
+        except RelayError as error:
+            if getattr(error, "status", 0) == 416:
+                cr = str((getattr(error, "extra", None) or {}).get("content_range") or "")
+                match = re.search(r"/(\d+)\s*$", cr)
+                total = int(match.group(1)) if match else 0
+            else:
+                raise
+        if total is not None:
+            try:
+                asked = parse_range(range_header, total)
+            except RelayError:
+                return {"not_satisfiable": total}
+            if asked is not None:
+                start, end = asked
+                if end - start + 1 > RANGE_MAX_BYTES:
+                    end = start + RANGE_MAX_BYTES - 1
+                hdrs, data = fetch({"Range": f"bytes={start}-{end}"}, limit=end - start + 1)
+                want = end - start + 1
+                if len(data) > want:
+                    data = data[:want]
+                if not data:
+                    return {"not_satisfiable": total}
+                actual_end = start + len(data) - 1
+                return {"data": data, "mime": _backend_mime(hdrs.get("content-type"), name),
+                        "name": name, "total": total, "range": (start, actual_end)}
+    hdrs, data = fetch(None, limit=FILE_MAX_BYTES)
+    if len(data) > FILE_MAX_BYTES:
+        raise RelayError(f"大きすぎます（{file_size_limit_text()}まで）。", 400)
+    return {"data": data, "mime": _backend_mime(hdrs.get("content-type"), name),
+            "name": name, "total": len(data), "range": None}
+
+
+def backend_fs_find(backend_name, root, query, limit=20):
+    path = "/api/fs/find?" + _fs_query(root, query=query, limit=str(limit))
+    data = _backend_fs_json(backend_name, "GET", path)
+    return [item for item in (data or {}).get("data") or [] if isinstance(item, dict)]
+
+
+def locate_backend_path(backend_name, session_dir, raw, limit=LOCATE_LIMIT):
+    """チャットのパスをコンテナ内で解決する（直指定 → ベース名で検索）。"""
+    result = {"matches": [], "searched": False, "truncated": False}
+    raw = str(raw or "").strip()
+    if not raw:
+        return result
+    if raw.startswith("~/"):
+        raw = "/home/kigawa/" + raw[2:]
+    root = _remote_file_root(session_dir, "/home/kigawa/dev")
+    allowed = [root, "/home/kigawa/dev", "/home/kigawa"]
+    if raw.startswith("/"):
+        target = posixpath.normpath(raw)
+    else:
+        target = posixpath.normpath(posixpath.join(root, raw))
+    inside = any(target == a or target.startswith(a.rstrip("/") + "/")
+                 for a in allowed)
+    if inside:
+        parent = posixpath.dirname(target)
+        name = posixpath.basename(target)
+        try:
+            entries = backend_fs_list(backend_name, "/", parent)["entries"]
+            result["searched"] = True
+            for entry in entries:
+                if entry["name"] == name:
+                    result["matches"] = [{"path": target, "dir": bool(entry["dir"]),
+                                          "mtime": 0, "size": 0}]
+                    return result
+        except RelayError:
+            pass
+    query = posixpath.basename(raw.rstrip("/")) or raw
+    roots = []
+    for base in (root, "/home/kigawa/dev"):
+        if base not in roots:
+            roots.append(base)
+    for base in roots:
+        try:
+            items = backend_fs_find(backend_name, base, query, limit)
+        except RelayError:
+            continue
+        result["searched"] = True
+        for item in items:
+            rel = str(item.get("path") or "").strip()
+            if not rel:
+                continue
+            path = posixpath.normpath(posixpath.join(base, rel))
+            is_dir = item.get("type") == "directory" or rel.endswith("/")
+            result["matches"].append({"path": path, "dir": is_dir,
+                                      "mtime": 0, "size": 0})
+        if result["matches"]:
+            break
+    seen = set()
+    unique = []
+    for match in result["matches"]:
+        if match["path"] in seen:
+            continue
+        seen.add(match["path"])
+        unique.append(match)
+    result["matches"] = unique[:limit]
+    return result
 
 
 EXEC_TIMEOUT = 120
@@ -26334,8 +26675,16 @@ function syncFilePreviewButton() {
 }
 const MD_PREVIEW_MAX = 2 * 1024 * 1024; // 2MB を超える Markdown はレンダリングしない
 // --- /file path ---
+function fileBackendName() {
+  const cur = (typeof state !== "undefined" && state.current) ? state.current : null;
+  return cur && cur.backend ? String(cur.backend) : "";
+}
+function fileBackendParam() {
+  const backend = fileBackendName();
+  return backend ? "&backend=" + encodeURIComponent(backend) : "";
+}
 function fileDirParam() {
-  return fileUI.root ? "&dir=" + encodeURIComponent(fileUI.root) : "";
+  return (fileUI.root ? "&dir=" + encodeURIComponent(fileUI.root) : "") + fileBackendParam();
 }
 function fileCwdLabel() {
   if (!fileUI.root) return "(既定ディレクトリ)";
@@ -26380,7 +26729,7 @@ async function goUpDir() {
 }
 async function showDirAt(abs) {
   // 絶対パスのディレクトリを一覧に開く。失敗時は root を変えない。
-  const data = await api("/files?path=.&dir=" + encodeURIComponent(abs));
+  const data = await api("/files?path=.&dir=" + encodeURIComponent(abs) + fileBackendParam());
   fileUI.root = data.root || abs;
   fileUI.cwd = data.path;
   fileUI.file = null;
@@ -26497,7 +26846,7 @@ function decorateFilePaths(container, baseDir) {
 async function locateChatPath(path, dir) {
   // セッションのディレクトリに無いパスでも、ワークスペース内から探して開けるようにする。
   const query = "/locate?path=" + encodeURIComponent(path)
-    + (dir ? "&dir=" + encodeURIComponent(dir) : "");
+    + (dir ? "&dir=" + encodeURIComponent(dir) : "") + fileBackendParam();
   try {
     return await api(query, {}, 15000);
   } catch (error) {
@@ -26784,7 +27133,7 @@ function renderFileKids(box, entries, baseRel) {
       label.textContent = entry.name;
       const size = document.createElement("span");
       size.className = "s";
-      size.textContent = fmtSize(entry.size);
+      size.textContent = entry.size == null ? "" : fmtSize(entry.size);
       row.appendChild(caret);
       row.appendChild(label);
       row.appendChild(size);
@@ -26838,7 +27187,8 @@ async function openFile(rel, rowEl) {
     document.querySelectorAll("#filelist .fnode.selected").forEach((el) => el.classList.remove("selected"));
     if (rowEl) rowEl.classList.add("selected");
     // HTML は既定でプレビュー表示にする（ソースを見たいときは「編集」で切り替え）。
-    if (isHtmlFile(data.path) && !fileUI.forceEdit) {
+    // コンテナ内の HTML は相対アセットの backend を引き継げないためソース表示。
+    if (isHtmlFile(data.path) && !fileUI.forceEdit && !fileBackendName()) {
       showHtmlPreview(data.path);
       fileStatus(data.path + " · " + fmtSize(data.size) + " · HTMLプレビュー（「編集」でソース表示）");
       return;
@@ -26885,7 +27235,7 @@ async function saveFile() {
   }
   try {
     fileStatus("保存中…");
-    const data = await api("/file", { method: "POST", body: JSON.stringify({ path: fileUI.file, text: $("filetext").value, dir: fileUI.root || undefined }) });
+    const data = await api("/file", { method: "POST", body: JSON.stringify({ path: fileUI.file, text: $("filetext").value, dir: fileUI.root || undefined, backend: fileBackendName() || undefined }) });
     fileUI.dirty = false;
     syncFileSave();
     fileStatus(data.path + " を保存しました（" + fmtSize(data.size) + "）");
@@ -26901,13 +27251,13 @@ async function createFile() {
   try {
     if (rel.endsWith("/")) {
       fileStatus("作成中…");
-      await api("/file/mkdir", { method: "POST", body: JSON.stringify({ path: rel, dir: fileUI.root || undefined }) });
+      await api("/file/mkdir", { method: "POST", body: JSON.stringify({ path: rel, dir: fileUI.root || undefined, backend: fileBackendName() || undefined }) });
       fileStatus(rel + " を作成しました");
       await renderFileTree();
       return;
     }
     fileStatus("作成中…");
-    const data = await api("/file", { method: "POST", body: JSON.stringify({ path: rel, text: "", dir: fileUI.root || undefined }) });
+    const data = await api("/file", { method: "POST", body: JSON.stringify({ path: rel, text: "", dir: fileUI.root || undefined, backend: fileBackendName() || undefined }) });
     if (data.root) fileUI.root = data.root;
     await renderFileTree();
     await openFile(data.path);
@@ -26924,7 +27274,7 @@ async function renameFile() {
   if (!name || !name.trim() || name.trim() === fileUI.file) return;
   try {
     fileStatus("変更中…");
-    const data = await api("/file/move", { method: "POST", body: JSON.stringify({ from: fileUI.file, to: name.trim(), dir: fileUI.root || undefined }) });
+    const data = await api("/file/move", { method: "POST", body: JSON.stringify({ from: fileUI.file, to: name.trim(), dir: fileUI.root || undefined, backend: fileBackendName() || undefined }) });
     fileUI.file = data.path;
     fileStatus(data.from + " → " + data.path);
     await renderFileTree();
@@ -29746,11 +30096,22 @@ def _get_attachment(self, query):
 def _get_locate(self, query):
     rel = (query.get("path") or [""])[0]
     session = (query.get("dir") or [""])[0]
+    backend = file_backend_name((query.get("backend") or [""])[0])
+    if backend:
+        self.send_payload(200, locate_backend_path(backend, session, rel))
+        return
     self.send_payload(200, locate_path(session, rel, self.server.directory))
 
 
 def _get_files(self, query):
     rel = (query.get("path") or [""])[0]
+    backend = file_backend_name((query.get("backend") or [""])[0])
+    if backend:
+        root = _remote_file_root((query.get("dir") or [""])[0], self.server.directory)
+        result = backend_fs_list(backend, root, rel)
+        result["root"] = root
+        self.send_payload(200, result)
+        return
     root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
     result = list_files(root, rel)
     result["root"] = root
@@ -29759,6 +30120,13 @@ def _get_files(self, query):
 
 def _get_file(self, query):
     rel = (query.get("path") or [""])[0]
+    backend = file_backend_name((query.get("backend") or [""])[0])
+    if backend:
+        root = _remote_file_root((query.get("dir") or [""])[0], self.server.directory)
+        result = backend_fs_read_text(backend, root, rel)
+        result["root"] = root
+        self.send_payload(200, result)
+        return
     root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
     result = read_text_file(root, rel)
     result["root"] = root
@@ -29767,8 +30135,19 @@ def _get_file(self, query):
 
 def _get_raw(self, query):
     rel = (query.get("path") or [""])[0]
-    root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
     download = bool((query.get("download") or [""])[0])
+    backend = file_backend_name((query.get("backend") or [""])[0])
+    if backend:
+        root = _remote_file_root((query.get("dir") or [""])[0], self.server.directory)
+        result = backend_fs_raw(backend, root, rel, self.headers.get("Range"))
+        if "not_satisfiable" in result:
+            self.send_file_range_error(result["not_satisfiable"])
+            return
+        self.send_file_bytes(result["data"], result["mime"], result["name"],
+                             result["total"], content_range=result.get("range"),
+                             download=download)
+        return
+    root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
     # Range 指定時は必要な部分だけを読み、50MB 上限を超える
     # ファイルのプレビュー・シークにも対応する。
     asked = None
@@ -30253,22 +30632,36 @@ def _post_usage(self, body):
 
 
 def _post_file(self, body):
-    root = validate_directory((body or {}).get("dir")) or self.server.directory
+    body = body or {}
+    backend = file_backend_name(body.get("backend"))
+    if backend:
+        root = _remote_file_root(body.get("dir"), self.server.directory)
+        result = backend_fs_write_text(backend, root, body.get("path"), body.get("text"))
+        result["root"] = root
+        self.send_payload(200, result)
+        return
+    root = validate_directory(body.get("dir")) or self.server.directory
     result = write_text_file(root, body.get("path"), body.get("text"))
     result["root"] = root
     self.send_payload(200, result)
 
 
 def _post_file_move(self, body):
-    root = validate_directory((body or {}).get("dir")) or self.server.directory
-    result = move_path(root, (body or {}).get("from"), (body or {}).get("to"))
+    body = body or {}
+    if file_backend_name(body.get("backend")):
+        raise RelayError("コンテナ内のファイルでは移動は未対応です（閲覧と保存はできます）。", 400)
+    root = validate_directory(body.get("dir")) or self.server.directory
+    result = move_path(root, body.get("from"), body.get("to"))
     result["root"] = root
     self.send_payload(200, result)
 
 
 def _post_file_mkdir(self, body):
-    root = validate_directory((body or {}).get("dir")) or self.server.directory
-    result = make_dirs(root, (body or {}).get("path"))
+    body = body or {}
+    if file_backend_name(body.get("backend")):
+        raise RelayError("コンテナ内のファイルではディレクトリ作成は未対応です（閲覧と保存はできます）。", 400)
+    root = validate_directory(body.get("dir")) or self.server.directory
+    result = make_dirs(root, body.get("path"))
     result["root"] = root
     self.send_payload(200, result)
 
@@ -30397,6 +30790,8 @@ PATCH_ROUTES = {
 
 
 def _delete_file(self, query):
+    if file_backend_name((query.get("backend") or [""])[0]):
+        raise RelayError("コンテナ内のファイルでは削除は未対応です（閲覧と保存はできます）。", 400)
     root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
     result = delete_path(root, (query.get("path") or [""])[0])
     result["root"] = root
