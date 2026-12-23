@@ -51,6 +51,18 @@ class WebUpdateTest(unittest.TestCase):
         ]:
             self.assertIn(f'id="{element_id}"', head, element_id)
 
+    def test_manual_update_check_lives_in_settings(self):
+        # ui:upd-check は10日間で2回・直近6日間0回。常時見えるサイドバーから
+        # 外し、設定の「自動アップデート」に置く（自動更新の状態表示は残す）。
+        html = baton.index_html()
+        side = html[html.index('<div class="tokenbox">'):html.index("</aside>")]
+        self.assertNotIn('id="upd-check"', side)
+        self.assertIn('id="upd-ver"', side)
+        cfg = html[html.index('id="config-detail"'):html.index("</dialog>", html.index('id="config-detail"'))]
+        self.assertIn('id="upd-check"', cfg)
+        self.assertIn('id="cfg-upd-status"', cfg)
+        self.assertIn('for (const id of ["upd-status", "cfg-upd-status"])', html)
+
     def test_dialog_hidden_when_closed(self):
         html = baton.index_html()
         self.assertIn("dialog#create-dialog:not([open])", html)

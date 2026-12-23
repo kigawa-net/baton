@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.519"
+VERSION = "0.10.520"
 HOME = Path.home()
 
 
@@ -18628,7 +18628,7 @@ INDEX_HTML = r"""<!doctype html>
 
     <div class="tokenbox">
       <input id="token" type="password" autocomplete="off" placeholder="トークン（通常は空）">
-      <div class="updrow muted"><span id="upd-ver"></span><button id="upd-check" class="secondary">更新チェック</button></div>
+      <div class="updrow muted"><span id="upd-ver"></span></div>
       <div id="upd-status" class="muted"></div>
     </div>
   </aside>
@@ -18788,7 +18788,9 @@ INDEX_HTML = r"""<!doctype html>
         <div class="schedrow">
           <label class="check"><input id="cfg-auto" type="checkbox"> 自動アップデート</label>
           <label>間隔（分） <input id="cfg-interval" inputmode="numeric" placeholder="60"></label>
+          <button id="upd-check" class="secondary" type="button">更新チェック</button>
         </div>
+        <div id="cfg-upd-status" class="muted" role="status" aria-live="polite"></div>
         <div class="schedrow">
           <button id="config-save" class="secondary">保存</button>
           <button id="config-restart" class="secondary">保存して再起動</button>
@@ -24750,10 +24752,15 @@ async function reserveFromComposer() {
   }
 }
 function updStatus(text, title) {
-  const box = $("upd-status");
-  box.textContent = text || "";
-  if (title !== undefined) box.title = title;
-  else box.removeAttribute("title");
+  // サイドバーの版表示の下と、設定の「自動アップデート」の下の両方に出す
+  // （手動チェックは設定へ移したため、開いている画面で結果が見えるように）。
+  for (const id of ["upd-status", "cfg-upd-status"]) {
+    const box = $(id);
+    if (!box) continue;
+    box.textContent = text || "";
+    if (title !== undefined) box.title = title;
+    else box.removeAttribute("title");
+  }
 }
 async function checkUpdate() {
   try {
