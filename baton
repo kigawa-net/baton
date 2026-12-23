@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.518"
+VERSION = "0.10.519"
 HOME = Path.home()
 
 
@@ -6015,13 +6015,18 @@ def opencode_health():
     except RelayError:
         cfg = None
     default = cfg["default"] if cfg else "main"
+    if coldstart_asleep(default) or coldstart_waking(default):
+        # 止まっている・上がりかけの pod は接続を試さない。k8s Service は
+        # endpoint が無いと接続が timeout まで黙るため、/health が監視のたびに
+        # 2 秒待たされていた（実測）。状態は coldstart.json で引き継ぐ。
+        return {"ok": True, "sleeping": True,
+                "note": "pod はコールドスタートで停止中（アクセスで起動します）"}
     try:
         # 応答しない pod への待ちを短くする（/health は監視側の 5 秒に収める）。
         data = oc_request("GET", "/api/info", timeout=2)
         return {"ok": True, "version": (data or {}).get("version")}
     except RelayError as error:
-        if (coldstart_asleep(default) or coldstart_waking(default)
-                or coldstart_is_target(default)):
+        if coldstart_is_target(default):
             # 意図して止めている pod。health の --strict を失敗させない。
             return {"ok": True, "sleeping": True,
                     "note": "pod はコールドスタートで停止中（アクセスで起動します）"}

@@ -608,10 +608,20 @@ class HealthTest(ColdBase):
     def test_sleeping_default_counts_as_ok(self):
         baton.coldstart_note("main", 0)
         with mock.patch.object(baton, "oc_request",
-                               side_effect=baton.RelayError("down", 503)):
+                               side_effect=baton.RelayError("down", 503)) as req:
             health = baton.opencode_health()
         self.assertTrue(health["ok"])
         self.assertTrue(health["sleeping"])
+        req.assert_not_called()  # endpoint の無い Service への接続待ち（2秒）を避ける
+
+    def test_waking_default_skips_probe(self):
+        with baton.COLDSTART["lock"]:
+            baton.COLDSTART["waking"]["main"] = time.time()
+        with mock.patch.object(baton, "oc_request") as req:
+            health = baton.opencode_health()
+        self.assertTrue(health["ok"])
+        self.assertTrue(health["sleeping"])
+        req.assert_not_called()
 
     def test_real_failure_is_not_ok(self):
         baton.coldstart_note("main", 1)
