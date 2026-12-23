@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.517"
+VERSION = "0.10.518"
 HOME = Path.home()
 
 
@@ -18364,9 +18364,8 @@ INDEX_HTML = r"""<!doctype html>
   .md .codemore { display:block; width:auto; margin:-6px 0 10px; padding:2px 10px; font-size:11px;
     background:#2a312a; color:var(--muted); border:1px solid var(--line); border-radius:0 0 6px 6px; cursor:pointer; }
   .md .codemore:hover { color:var(--fg); border-color:var(--accent); }
-  /* 右上に [対話][実行][コピー] の順で並べる（right が大きいほど左）。 */
+  /* 右上に [実行][コピー] の順で並べる（right が大きいほど左）。 */
   .md pre .runbtn { right:64px; }
-  .md pre .termbtn { right:112px; }
   .md blockquote { border-left:3px solid var(--line); margin:.6em 0; padding:.2em 0 .2em 12px; color:var(--muted); }
   .md a { color:var(--blue); }
   .md table { border-collapse:collapse; margin:.5em 0; display:block; overflow:auto; }
@@ -22281,13 +22280,6 @@ function decorateCodeBlocks(container) {
       if (pre.parentNode) pre.parentNode.insertBefore(more, pre.nextSibling);
     }
     if (CODE_RUN_LANGS.indexOf(codeBlockLanguage(code)) >= 0) {
-      const tty = document.createElement("button");
-      tty.type = "button";
-      tty.className = "copybtn termbtn";
-      tty.textContent = "対話";
-      tty.title = "このコードをターミナルで実行（入力を求められたら応答できる）";
-      tty.onclick = () => runCodeBlockInTerminal(code.textContent);
-      pre.insertBefore(tty, pre.firstChild);
       const run = document.createElement("button");
       run.type = "button";
       run.className = "copybtn runbtn";
@@ -22376,55 +22368,6 @@ async function runCodeBlock(command, button) {
     if (typeof fail === "function") fail(error);
   } finally {
     if (button) button.disabled = false;
-  }
-}
-// ターミナルで対話的に実行する（入力を求められたら応答できる）。
-function termSendText(entry, text) {
-  if (!entry || !entry.ws || entry.ws.readyState !== 1) return false;
-  try {
-    entry.ws.send(new TextEncoder().encode(text));
-    return true;
-  } catch (error) {
-    return false;
-  }
-}
-function waitTermReady(entry, timeoutMs) {
-  const deadline = Date.now() + Math.max(500, timeoutMs || 10000);
-  return new Promise((resolve) => {
-    const tick = () => {
-      if (entry && entry.ws && entry.ws.readyState === 1) return resolve(true);
-      if (Date.now() >= deadline) return resolve(false);
-      setTimeout(tick, 100);
-    };
-    tick();
-  });
-}
-async function runCodeBlockInTerminal(command) {
-  const text = stripShellPrompts(String(command || "").replace(/\s+$/, ""));
-  if (!text.trim()) return;
-  if (!state.current) {
-    if (typeof setStatus === "function") setStatus("セッションを選んでから実行してください");
-    return;
-  }
-  if (typeof usageRecord === "function" && typeof localStorage !== "undefined") {
-    usageRecord(localStorage, "ui:code-run-term");
-  }
-  if (typeof usageRecordServer === "function") usageRecordServer("ui:code-run-term");
-  try {
-    // 端末はセッションのディレクトリ（pod のセッションなら pod 内）で開く。
-    if (!termOpen()) await toggleTerminal();
-    else await openTerm({ focus: true });
-    const entry = activeTerm();
-    if (!entry) throw new Error("ターミナルを開けませんでした");
-    if (!(await waitTermReady(entry, 10000))) {
-      throw new Error("ターミナルに接続できませんでした（接続状態を確認してください）");
-    }
-    entry.term.focus();
-    if (!termSendText(entry, text + "\r")) throw new Error("ターミナルへ送信できませんでした");
-    if (typeof setStatus === "function") setStatus("ターミナルで実行しました");
-  } catch (error) {
-    if (typeof fail === "function") fail(error);
-    else if (typeof setStatus === "function") setStatus("実行できませんでした: " + error.message);
   }
 }
 // --- /code copy ---
@@ -25826,7 +25769,7 @@ const USAGE_LABELS = {
   "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
   // 記録はされているがラベルが無く、監査で「ラベルなし」と出るキー（v0.10.486 で補完）。
-  "ui:code-run": "コード実行", "ui:code-run-term": "ターミナルでコード実行",
+  "ui:code-run": "コード実行",
   "ui:keyshint": "キー操作のヒントを閉じる", "ui:keys-help": "キーボード操作の一覧",
   "ui:find": "検索", "ui:split": "分割表示切替",
   "ui:session-wake": "停止中のpodを起こす", "ui:project-move": "プロジェクト並び替え",

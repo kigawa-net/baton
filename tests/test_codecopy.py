@@ -107,12 +107,12 @@ decorateCodeBlocks(box);
 const btnLabels = (pre) => pre.children
   .filter((c) => c.className.split(" ").includes("copybtn"))
   .map((c) => c.textContent);
-check("shell-labels", btnLabels(preShell), ["実行", "対話", "コピー"]);
+check("shell-labels", btnLabels(preShell), ["実行", "コピー"]);
 check("python-labels", btnLabels(prePy), ["コピー"]);
-check("plain-labels", btnLabels(prePlain), ["実行", "対話", "コピー"]);
+check("plain-labels", btnLabels(prePlain), ["実行", "コピー"]);
 check("nocode-skipped", preNoCode.children.length, 0);
 // copy still works
-preShell.children[2].onclick();
+preShell.children[1].onclick();
 check("copies-code", copied, ["echo hi"]);
 // run posts to /exec with session directory, result inline after the pre
 await preShell.children[0].onclick();
@@ -151,8 +151,8 @@ check("no-confirm", confirmed.length, 0);
 // idempotent
 decorateCodeBlocks(box);
 check("no-dup", preShell.children.filter((c) => c.textContent === "実行").length, 1);
-check("no-dup-term", preShell.children.filter((c) => c.textContent === "対話").length, 1);
 check("no-dup-copy", preShell.children.filter((c) => c.textContent === "コピー").length, 1);
+check("no-term-btn", preShell.children.filter((c) => c.textContent === "対話").length, 0);
 // result blocks are not decorated
 inline1 = preShell.nextSibling;
 check("result-no-btn", inline1.children[1].children.length, 0);
