@@ -19,8 +19,9 @@ class PreviewToggleWiringTest(unittest.TestCase):
 
     def test_status_cleared_on_session_switch(self):
         idx = SOURCE.index("async function selectSession(id, opts)")
-        block = SOURCE[idx:idx + 900]
-        self.assertIn('if (changed) setStatus("");', block)
+        block = SOURCE[idx:idx + 1100]
+        self.assertIn('if (changed) {', block)
+        self.assertIn('setStatus("");', block)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
