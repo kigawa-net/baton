@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.527"
+VERSION = "0.10.528"
 HOME = Path.home()
 
 
@@ -21263,6 +21263,10 @@ async function selectSession(id, opts) {
   }
   // 会話内検索を開いたまま切り替えたら、前の会話の位置ではなく新しい会話の先頭から探し直す。
   if (findState.open) refreshFind(true);
+  // 入力欄のフォーカスは会話の取得を待たずに移す（時間が空くと、選んだ直後に打った
+  // 文字が j/k などの一覧ショートカットとして効いたり、入力欄に入らず消えたりする）。
+  // 狭幅では選択直後の自動フォーカスでキーボードが出て履歴が読めないため抑止する。
+  if (!isNarrowScreen()) focusComposer();
   // 記憶位置の復元があるときは、先出し表示で位置がずれるため全件を待つ。
   try { await loadMessages({fast: !cached && !state.restoreScrollFor, loading: true}); } catch (error) {
     fail(error);
@@ -21272,8 +21276,6 @@ async function selectSession(id, opts) {
     if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   }
   startPolling();
-  // 狭幅では選択直後の自動フォーカスでキーボードが出て履歴が読めないため抑止する。
-  if (!isNarrowScreen()) focusComposer();
   return true;
 }
 

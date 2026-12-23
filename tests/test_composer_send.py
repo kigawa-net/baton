@@ -121,5 +121,17 @@ class ComposerSendWiringTest(unittest.TestCase):
         self.assertIn("if (!isNarrowScreen()) focusComposer();", SOURCE)
 
 
+class SelectFocusTest(unittest.TestCase):
+    def test_focus_before_loading_messages(self):
+        # セッションを選んだら会話の取得を待たずに入力欄へフォーカスする
+        # （待つ間に打った文字が一覧ショートカットとして効かないように）。
+        start = SOURCE.index("async function selectSession(")
+        end = SOURCE.index("// --- mobile view", start)
+        block = SOURCE[start:end]
+        focus_at = block.index("if (!isNarrowScreen()) focusComposer();")
+        self.assertLess(focus_at, block.index("await loadMessages("))
+        self.assertEqual(block.count("focusComposer();"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
