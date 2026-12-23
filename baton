@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.522"
+VERSION = "0.10.523"
 HOME = Path.home()
 
 
@@ -18596,6 +18596,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="filter">
       <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示">絞り込み</button>
       <label class="check" title="プロジェクトでグループ化せず一覧表示する"><input id="flat" type="checkbox"> フラット</label>
+      <button id="tree-toggle" class="secondary" type="button" title="プロジェクトをすべて折りたたむ／開く">全て閉じる</button>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
       <div id="filter-opts">
         <label class="check" title="アーカイブしたセッションも一覧に含める"><input id="archived" type="checkbox"> アーカイブ含む<span id="archived-count"></span></label>
@@ -19865,6 +19866,26 @@ function loadTreeCollapsed(storage) {
     return (parsed && typeof parsed === "object") ? parsed : {};
   } catch (error) { return {}; }
 }
+// --- tree toggle (shared, testable) ---
+// 見出しを折りたためるプロジェクトの id だけ（「その他」・ディレクトリ孤立分は除く）。
+function treeGroupIds(groups) {
+  return (groups || [])
+    .filter((g) => g && g.id !== "__other" && !String(g.id || "").startsWith("d:"))
+    .map((g) => String(g.id));
+}
+function allTreeCollapsed(ids, collapsed) {
+  const list = (ids || []).map(String);
+  if (!list.length) return false;
+  return list.every((id) => !!(collapsed || {})[id]);
+}
+function treeToggleNext(ids, collapsed) {
+  // すべて畳んでいれば開く、そうでなければ畳む（1クリックで一括）。
+  const closed = !allTreeCollapsed(ids, collapsed);
+  const out = {};
+  for (const id of ids || []) out[String(id)] = closed;
+  return out;
+}
+// --- /tree toggle ---
 function isFlatView() {
   try { return localStorage.getItem("baton-flat") === "1"; } catch (error) { return false; }
 }
@@ -20326,6 +20347,7 @@ function renderSessions() {
     return;
   }
   state.sessionsSig = sig;
+  syncTreeToggle();
   const box = $("sessions");
   const scrollTop = box.scrollTop;
   const anchor = listScrollAnchor(box, state.revealOnRender);
@@ -25667,6 +25689,7 @@ const USAGE_LABELS = {
   "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
   "ui:listkey": "一覧のキー操作",
+  "ui:tree-toggle": "全プロジェクト開閉",
   "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
   // 記録はされているがラベルが無く、監査で「ラベルなし」と出るキー（v0.10.486 で補完）。
@@ -29270,6 +29293,28 @@ function clearListFilters() {
   renderSessions();
   loadSessions(true);
 }
+function syncTreeToggle() {
+  const btn = $("tree-toggle");
+  if (!btn) return;
+  const flat = isFlatView();
+  const groups = flat ? [] : visibleGroups(state.sessions || [], state.projects,
+    state.projects.map((p) => p.id), false);
+  const ids = treeGroupIds(groups);
+  btn.hidden = flat || !ids.length;
+  if (btn.hidden) return;
+  btn.textContent = allTreeCollapsed(ids, state.treeCollapsed) ? "全て開く" : "全て閉じる";
+}
+$("tree-toggle").onclick = () => {
+  const groups = visibleGroups(state.sessions || [], state.projects,
+    state.projects.map((p) => p.id), false);
+  const ids = treeGroupIds(groups);
+  const next = treeToggleNext(ids, state.treeCollapsed);
+  for (const id of ids) state.treeCollapsed[id] = !!next[id];
+  try { localStorage.setItem("baton-tree", JSON.stringify(state.treeCollapsed)); } catch (error) {}
+  usageRecord(localStorage, "ui:tree-toggle");
+  usageRecordServer("ui:tree-toggle");
+  renderSessions();
+};
 $("archived").addEventListener("change", () => {
   setArchivedView($("archived").checked);
   loadSessions(true);
