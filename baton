@@ -52,7 +52,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.507"
+VERSION = "0.10.508"
 HOME = Path.home()
 
 
@@ -4616,6 +4616,12 @@ class MariaDBCache:
             return None
         return {"messages": messages, "at": (row[0][0] if row else 0)}
 
+    def messages_delete(self, session_id):
+        self._run([
+            ("DELETE FROM `messages` WHERE `session_id` = %s", (str(session_id),)),
+            ("DELETE FROM `message_at` WHERE `session_id` = %s", (str(session_id),)),
+        ])
+
     def prune(self, now):
         if now - _MSG_DISK.get("pruned", 0.0) < 600:
             return
@@ -8347,6 +8353,17 @@ def message_cache_put(session_id, messages, full=False):
 def message_cache_drop(session_id):
     with MESSAGE_CACHE_LOCK:
         MESSAGE_CACHE.pop(session_id, None)
+    _MESSAGES_PACK.pop(session_id, None)
+    _MESSAGES_FULL_AT.pop(session_id, None)
+    with _CACHE_LOCK:
+        _MSG_DISK["pending"].pop(session_id, None)
+        _MSG_DISK["seen"].pop(session_id, None)
+    db = mariadb()
+    if db is not None:
+        try:
+            db.messages_delete(session_id)
+        except Exception:  # noqa: BLE001 - 掃除に失敗しても操作は成功させる
+            pass
 
 
 # --- 停止中の pod でも会話を読めるように、表示用の会話を DB に残す ---
@@ -18192,6 +18209,7 @@ INDEX_HTML = r"""<!doctype html>
             <button id="notify" class="secondary" title="バックグラウンド通知: オフ">通知: オフ</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
             <div class="menusec danger">危険</div>
+            <button id="clear-chat" class="secondary danger" disabled title="この会話の発言をすべて消して空にする">会話をクリア</button>
             <button id="remove" class="secondary danger" disabled>削除</button>
           </div>
         </details>
@@ -20474,7 +20492,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "rewind", "model", "inbox", "remove", "send", "stop", "find-open"];
+  const buttons = ["rename", "archive", "rewind", "model", "inbox", "remove", "clear-chat", "send", "stop", "find-open"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -21280,6 +21298,29 @@ async function cancelRewind() {
     rewindStaged = null;
   }
   $("rewind-confirm").style.display = "none";
+}
+async function clearChat() {
+  if (!state.current) return;
+  // 実行中に消すと進行中のターンと競合する。停止してから行う。
+  if (isActiveNow(state.current)) {
+    setStatus("実行中は会話をクリアできません。停止してから行ってください");
+    return;
+  }
+  if (!confirm("このセッションの会話履歴をすべて削除して空にしますか？\n元に戻せません。")) return;
+  const unlock = lockButton($("clear-chat"), "クリア中…");
+  if (!unlock) return;
+  const sid = state.current.id;
+  try {
+    setStatus("会話をクリア中…");
+    await api("/sessions/" + sid + "/clear", { method: "POST", body: "{}" });
+    setStatus("会話をクリアしました");
+    await loadMessages();
+    await loadSessions(true);
+  } catch (error) {
+    fail(error);
+  } finally {
+    unlock();
+  }
 }
 async function cancelInboxItem(itemID, button) {
   if (!state.current) return;
@@ -25394,7 +25435,7 @@ function mcpDelete(server, button) {
   })();
 }
 const USAGE_LABELS = {
-  "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:reserve-toggle": "予約開閉",
+  "ui:send": "送信", "ui:attach": "添付", "ui:rewind": "巻き戻し", "ui:clear-chat": "会話クリア", "ui:reserve-toggle": "予約開閉",
   "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "送信待ち一覧", "ui:model": "モデル変更",
   "ui:rename": "名前変更", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:term-clear": "ターミナル表示クリア", "ui:filebtn": "ファイル",
   "ui:notify": "通知切替", "ui:notify-denied": "通知が拒否されている", "ui:notified": "通知が届いた",
@@ -27997,7 +28038,7 @@ $("urls").addEventListener("input", renderAttachTags);
 $("clip").addEventListener("change", renderAttachTags);
 // 操作の利用率を端末内に記録する（レイアウト判断の材料）。
 for (const id of ["attach", "rewind", "reserve-toggle", "reserve-save", "stop",
-    "inbox", "model", "rename", "archive",
+    "inbox", "model", "rename", "archive", "clear-chat",
     "terminal", "filebtn", "notify", "settings", "remove",
     "sched-save", "sched-run", "sched-del",
     "file-save", "file-new", "file-rename", "file-del",
@@ -28693,6 +28734,7 @@ $("model").onclick = openModelDialog;
 $("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
 $("rewind").onclick = openRewind;
+$("clear-chat").onclick = clearChat;
 // 名前を入れて Enter ですぐ作れるようにする（毎回ボタンまで移動しない）。
 $("new-title").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
@@ -31466,7 +31508,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_payload(200, self.run_schedule(parts[1]))
             return True
         if len(parts) == 3 and parts[0] == "sessions" and parts[2] in (
-                "interrupt", "fork", "model", "move"):
+                "interrupt", "fork", "model", "move", "clear"):
             sid = self._session_id_of(parts, path)
             if sid is None:
                 return True
@@ -31476,6 +31518,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_payload(200, self.fork_session(sid, (body or {}).get("before")))
             elif parts[2] == "model":
                 self.send_payload(200, self.switch_session_model(sid, body or {}))
+            elif parts[2] == "clear":
+                self.send_payload(200, self.clear_session(sid))
             else:
                 self.send_payload(200, self.move_session(sid, (body or {}).get("directory")))
             return True
@@ -31491,7 +31535,9 @@ class Handler(BaseHTTPRequestHandler):
             if sid is None:
                 return True
             if parts[3] == "stage":
-                self.send_payload(200, self.revert_stage(sid, (body or {}).get("messageID")))
+                self.send_payload(200, self.revert_stage(
+                    sid, (body or {}).get("messageID"),
+                    files=(body or {}).get("files")))
             else:
                 self.send_payload(200, self.revert_commit(sid))
             return True
@@ -32047,14 +32093,20 @@ class Handler(BaseHTTPRequestHandler):
         })
         return {"sessionID": result.get("sessionID") or session_id, "itemID": result.get("itemID")}
 
-    def revert_stage(self, session_id, message_id):
-        """指定メッセージまで巻き戻す準備をする。戻るファイル一覧を返す。"""
+    def revert_stage(self, session_id, message_id, files=None):
+        """指定メッセージまで巻き戻す準備をする。戻るファイル一覧を返す。
+
+        files=False はファイルを戻さない（会話だけ消すとき）。
+        """
         if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
             raise RelayError("sessionID の形式が不正です。", 400)
         if not message_id:
             raise RelayError("messageID を指定してください。", 400)
+        payload = {"messageID": message_id}
+        if files is False:
+            payload["files"] = False
         data = oc_request("POST", f"/api/session/{session_id}/revert/stage",
-                          {"messageID": message_id}, timeout=30)
+                          payload, timeout=30)
         info = (data or {}).get("data") or {}
         files = info.get("files") or []
         return {"sessionID": session_id, "messageID": info.get("messageID") or message_id,
@@ -32073,6 +32125,26 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
             raise RelayError("sessionID の形式が不正です。", 400)
         oc_request("DELETE", f"/api/session/{session_id}/revert", timeout=30)
+        message_cache_drop(session_id)
+        return {"sessionID": session_id, "ok": True}
+
+    def clear_session(self, session_id):
+        """会話履歴をすべて消して空にする（ファイルは戻さない）。"""
+        if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+            raise RelayError("sessionID の形式が不正です。", 400)
+        messages = fetch_session_messages(session_id, message_page_max())
+        first_user = None
+        for message in reversed(messages):
+            if (isinstance(message, dict) and message.get("type") == "user"
+                    and message.get("id")):
+                first_user = message["id"]
+                break
+        if not first_user:
+            raise RelayError("消せる会話がありません。", 409)
+        # 最初の発言を境界に巻き戻すと全部消える。files=False でファイルは戻さない。
+        oc_request("POST", f"/api/session/{session_id}/revert/stage",
+                   {"messageID": first_user, "files": False}, timeout=30)
+        oc_request("POST", f"/api/session/{session_id}/revert/commit", {}, timeout=60)
         message_cache_drop(session_id)
         return {"sessionID": session_id, "ok": True}
 
