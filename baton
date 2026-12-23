@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.511"
+VERSION = "0.10.512"
 HOME = Path.home()
 
 
@@ -18602,7 +18602,6 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="filter">
-      <button id="keys-open" class="secondary" title="キーボードショートカット（?）" aria-label="キーボードショートカット一覧">?</button>
       <button id="filter-toggle" class="secondary" type="button" aria-expanded="false" aria-controls="filter-opts" title="絞り込みの表示・非表示（スマホでは折りたたみ）">絞り込み</button>
       <span id="filter-count" class="muted" title="表示件数" role="status" aria-live="polite"></span>
       <div id="filter-opts">
@@ -29224,7 +29223,6 @@ $("new-project").addEventListener("change", () => {
 $("new-backend").addEventListener("change", () => {
   updateNewBackendNote();
 });
-$("keys-open").onclick = openKeysHelp;
 $("keys-close").onclick = () => document.getElementById("keys-dialog").close();
 document.getElementById("keys-dialog").addEventListener("click", (event) => {
   if (event.target.id === "keys-dialog") event.target.close();
@@ -29330,6 +29328,8 @@ document.addEventListener("keydown", (event) => {
       return;
     }
   }
+  // 一覧の上の「?」ボタンは10日間の利用統計で0回だったため削除した（v0.10.512）。
+  // キーボードの ? から開ける（隠れた機能は残す）。
   if (event.key === "?") {
     event.preventDefault();
     openKeysHelp();

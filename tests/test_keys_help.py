@@ -9,12 +9,12 @@ SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 
 class KeysHelpTest(unittest.TestCase):
     def test_wiring(self):
-        # 一覧横の ? ボタンとダイアログ、? キーで開く。
-        self.assertIn('id="keys-open"', SOURCE)
+        # ダイアログと ? キーで開く（一覧横の ? ボタンは v0.10.512 で削除）。
+        self.assertNotIn('id="keys-open"', SOURCE)
         self.assertIn('id="keys-dialog"', SOURCE)
         self.assertIn('id="keys-close"', SOURCE)
         self.assertIn("function openKeysHelp()", SOURCE)
-        self.assertIn('$("keys-open").onclick = openKeysHelp;', SOURCE)
+        self.assertNotIn('$("keys-open").onclick = openKeysHelp;', SOURCE)
         self.assertIn('$("keys-close").onclick', SOURCE)
         self.assertIn('event.key === "?"', SOURCE)
         self.assertIn("openKeysHelp();", SOURCE)
