@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.521"
+VERSION = "0.10.522"
 HOME = Path.home()
 
 
@@ -18047,16 +18047,6 @@ INDEX_HTML = r"""<!doctype html>
   dialog#exec-dialog pre { background:#181d18; padding:12px 14px; border-radius:6px; overflow:auto; margin:0; max-height:50vh; white-space:pre-wrap; word-break:break-word; font-size:13px; }
   dialog#create-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#exec-dialog::backdrop { background:rgba(0,0,0,.5); }
-  /* コードブロックの実行結果（チャット内のインライン表示）。 */
-  .exec-inline { margin:6px 0 12px; border:1px solid var(--line); border-radius:6px; overflow:hidden; }
-  .exec-inline .exec-head { display:flex; gap:8px; align-items:center; padding:6px 10px; background:var(--input); font-size:12px; }
-  .exec-inline .exec-head code { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:transparent; padding:0; }
-  .exec-badge { flex:none; font-size:11px; border:1px solid var(--line); border-radius:10px; padding:1px 8px; color:var(--muted); }
-  .exec-badge.ok { color:var(--accent); border-color:var(--accent); }
-  .exec-badge.ng { color:var(--danger); border-color:var(--danger); }
-  .exec-inline .exec-out { margin:0; padding:8px 10px; background:#181d18; max-height:30vh; overflow:auto; white-space:pre-wrap; word-break:break-word; font-size:12px; }
-  .exec-inline .execcopy { flex:none; font-size:11px; padding:1px 8px; border-radius:4px; background:transparent; color:var(--muted); border:1px solid var(--line); cursor:pointer; }
-  .exec-inline .execcopy:hover { color:var(--fg); }
   dialog#create-dialog h3 { margin:0; font-size:14px; }
   dialog#model-dialog:not([open]) { display:none; }
   dialog#model-dialog[open] { background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:20px; width:min(420px, 90vw); display:grid; gap:10px; }
@@ -18369,8 +18359,6 @@ INDEX_HTML = r"""<!doctype html>
   .md .codemore { display:block; width:auto; margin:-6px 0 10px; padding:2px 10px; font-size:11px;
     background:#2a312a; color:var(--muted); border:1px solid var(--line); border-radius:0 0 6px 6px; cursor:pointer; }
   .md .codemore:hover { color:var(--fg); border-color:var(--accent); }
-  /* 右上に [実行][コピー] の順で並べる（right が大きいほど左）。 */
-  .md pre .runbtn { right:64px; }
   .md blockquote { border-left:3px solid var(--line); margin:.6em 0; padding:.2em 0 .2em 12px; color:var(--muted); }
   .md a { color:var(--blue); }
   .md table { border-collapse:collapse; margin:.5em 0; display:block; overflow:auto; }
@@ -22231,11 +22219,7 @@ function insertIntoComposer(text, button) {
 }
 
 // --- code copy (shared, testable) ---
-// シェルとして実行できる言語。無記載・プレーンテキストも対象。
-// python 等は shell=True でそのまま動かないため実行ボタンを出さない。
-const CODE_RUN_LANGS = ["", "bash", "sh", "shell", "zsh", "ash", "dash", "ksh",
-  "console", "terminal", "shellsession", "text", "plaintext"];
-// 長いコードは会話を覆い隠すので、既定で折りたたむ行数のしきい値。
+// 長いコードは会話を覆い隠すので、既定で折りたたむ行数をしきい値。
 const CODE_COLLAPSE_LINES = 30;
 function codeLineCount(text) {
   const src = String(text || "");
@@ -22249,18 +22233,10 @@ function codeBlockLanguage(code) {
   const m = (code.className || "").match(/language-([A-Za-z0-9_+-]+)/);
   return (m ? m[1] : "").toLowerCase();
 }
-function stripShellPrompts(text) {
-  // `$ cmd` 形式の写しはプロンプトを外す（全行にあるときだけ）。
-  const lines = String(text || "").split("\n");
-  if (lines.some((line) => line.trim() !== "" && !/^\$\s/.test(line))) return text;
-  return lines.map((line) => line.replace(/^\$\s?/, "")).join("\n");
-}
 function decorateCodeBlocks(container) {
   if (!container || !container.querySelectorAll) return;
   const blocks = container.querySelectorAll("pre");
   for (const pre of blocks) {
-    // 実行結果の表示（.exec-inline 内）は装飾対象外。
-    if (pre.closest && pre.closest(".exec-inline")) continue;
     if (pre.querySelector(":scope > .copybtn")) continue;
     const code = pre.querySelector("code");
     if (!code) continue;
@@ -22288,95 +22264,6 @@ function decorateCodeBlocks(container) {
       };
       if (pre.parentNode) pre.parentNode.insertBefore(more, pre.nextSibling);
     }
-    if (CODE_RUN_LANGS.indexOf(codeBlockLanguage(code)) >= 0) {
-      const run = document.createElement("button");
-      run.type = "button";
-      run.className = "copybtn runbtn";
-      run.textContent = "実行";
-      run.title = "このコードを選択中セッションのディレクトリで実行";
-      run.onclick = () => runCodeBlock(code.textContent, run);
-      pre.insertBefore(run, pre.firstChild);
-    }
-  }
-}
-function execInlineClass(el) {
-  return !!(el && typeof el.className === "string"
-    && el.className.split(" ").indexOf("exec-inline") >= 0);
-}
-function execInlineResult(pre, head, body, exitCode) {
-  // 実行結果をコードブロック直後のチャット内に置く。
-  // pre を辿れないときは null（呼び出し元がダイアログ等に退避する）。
-  if (!pre || !pre.parentNode || typeof document === "undefined") return null;
-  let next = pre.nextSibling;
-  while (execInlineClass(next)) {
-    const rm = next;
-    next = next.nextSibling;
-    if (rm.parentNode) rm.parentNode.removeChild(rm);
-  }
-  const box = document.createElement("div");
-  box.className = "exec-inline";
-  const header = document.createElement("div");
-  header.className = "exec-head";
-  const cmd = document.createElement("code");
-  cmd.textContent = head;
-  if (header.appendChild) header.appendChild(cmd);
-  const badge = document.createElement("span");
-  badge.className = "exec-badge" + (exitCode === 0 ? " ok" : (exitCode == null ? "" : " ng"));
-  badge.textContent = exitCode == null ? "実行中…" : "exit " + exitCode;
-  if (header.appendChild) header.appendChild(badge);
-  if (exitCode != null) {
-    // 実行結果（標準出力＋標準エラー）をコピーできるようにする。
-    const copy = document.createElement("button");
-    copy.type = "button";
-    copy.className = "execcopy";
-    copy.textContent = "コピー";
-    copy.title = "実行結果をコピー";
-    copy.onclick = () => copyMessage(body, copy);
-    if (header.appendChild) header.appendChild(copy);
-  }
-  if (box.appendChild) { box.appendChild(header); }
-  const out = document.createElement("pre");
-  out.className = "exec-out";
-  out.textContent = body;
-  if (box.appendChild) box.appendChild(out);
-  else { box.children.push(header, out); }
-  pre.parentNode.insertBefore(box, pre.nextSibling);
-  return box;
-}
-async function runCodeBlock(command, button) {
-  const text = stripShellPrompts(String(command || "").replace(/\s+$/, ""));
-  if (!text.trim()) return;
-  const dir = (typeof state !== "undefined" && state.current && state.current.directory)
-    ? state.current.directory : null;
-  if (!dir) {
-    if (typeof setStatus === "function") setStatus("セッションを選んでから実行してください");
-    return;
-  }
-  if (typeof usageRecord === "function" && typeof localStorage !== "undefined") {
-    usageRecord(localStorage, "ui:code-run");
-  }
-  if (typeof usageRecordServer === "function") usageRecordServer("ui:code-run");
-  const pre = (button && typeof button.closest === "function") ? button.closest("pre") : null;
-  const cmdHead = "$ " + text.split("\n")[0] + (text.indexOf("\n") >= 0 ? " …" : "") + "  （" + dir + ")";
-  execInlineResult(pre, cmdHead, "実行中…", null);
-  if (button) button.disabled = true;
-  if (typeof setStatus === "function") setStatus("実行中…");
-  try {
-    const data = await api("/exec", {method: "POST",
-      body: JSON.stringify({command: text, directory: dir})});
-    const out = (data.stdout || "") + (data.stderr ? "\n[stderr]\n" + data.stderr : "")
-      + (data.truncated ? "\n…（省略）" : "");
-    const doneHead = "$ " + data.command + "  （" + (data.directory || dir) + ")";
-    if (!execInlineResult(pre, doneHead, out || "(出力なし)", data.exit)) {
-      showExecResult(data);
-    } else if (typeof setStatus === "function") {
-      setStatus("実行しました（exit " + data.exit + "）");
-    }
-  } catch (error) {
-    execInlineResult(pre, cmdHead, "失敗: " + ((error && error.message) || error), null);
-    if (typeof fail === "function") fail(error);
-  } finally {
-    if (button) button.disabled = false;
   }
 }
 // --- /code copy ---
@@ -25783,7 +25670,6 @@ const USAGE_LABELS = {
   "ui:row-archive": "行のアーカイブ", "ui:undo": "元に戻す", "ui:recent": "最近の入力を使う",
   "ui:retry": "失敗した入力の再送",
   // 記録はされているがラベルが無く、監査で「ラベルなし」と出るキー（v0.10.486 で補完）。
-  "ui:code-run": "コード実行",
   "ui:keyshint": "キー操作のヒントを閉じる", "ui:keys-help": "キーボード操作の一覧",
   "ui:find": "検索", "ui:split": "分割表示切替",
   "ui:session-wake": "停止中のpodを起こす", "ui:project-move": "プロジェクト並び替え",

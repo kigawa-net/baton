@@ -18,7 +18,7 @@ class CodeCollapseWiringTest(unittest.TestCase):
         self.assertIn("if (shouldCollapseCode(code.textContent)) {", block)
         self.assertIn('more.className = "codemore";', block)
         self.assertIn("pre.classList.toggle(\"collapsed\")", block)
-        # 折りたたみ中でもコピー・実行ボタンは使える（pre の子のまま）。
+        # 折りたたみ中でもコピーボタンは使える（pre の子のまま）。
         self.assertIn('btn.className = "copybtn";', block)
 
 

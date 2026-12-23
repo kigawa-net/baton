@@ -22,9 +22,6 @@ function check(name, actual, expected) {
 }
 // minimal DOM stub
 const copied = [];
-const apiCalls = [];
-const statuses = [];
-let confirmed = [];
 function makeEl(tag) {
   const el = {
     tag, children: [], textContent: "", className: "", title: "", type: "", onclick: null,
@@ -87,13 +84,7 @@ function makePre(codeText, lang) {
 }
 globalThis.document = { createElement: (tag) => makeEl(tag) };
 globalThis.copyMessage = (text, btn) => { copied.push(text); };
-globalThis.confirm = (msg) => { confirmed.push(msg); return true; };
-globalThis.api = async (path, opts) => { apiCalls.push([path, JSON.parse(opts.body)]); return {ok: true, command: JSON.parse(opts.body).command, directory: "/tmp/work", stdout: "hi\n", stderr: "", exit: 0, truncated: false}; };
-globalThis.showExecResult = (data) => { globalThis.shown = data; };
-globalThis.setStatus = (t) => { statuses.push(t); };
-globalThis.fail = (e) => { statuses.push("fail:" + e); };
-globalThis.usageRecord = () => {};
-globalThis.usageRecordServer = () => {};
+globalThis.api = async () => { throw new Error("unexpected api call"); };
 globalThis.localStorage = { getItem: () => null, setItem: () => {} };
 globalThis.state = { current: { id: "ses_1", directory: "/tmp/work" } };
 const box = makeEl("div");
@@ -107,55 +98,19 @@ decorateCodeBlocks(box);
 const btnLabels = (pre) => pre.children
   .filter((c) => c.className.split(" ").includes("copybtn"))
   .map((c) => c.textContent);
-check("shell-labels", btnLabels(preShell), ["実行", "コピー"]);
+check("shell-labels", btnLabels(preShell), ["コピー"]);
 check("python-labels", btnLabels(prePy), ["コピー"]);
-check("plain-labels", btnLabels(prePlain), ["実行", "コピー"]);
+check("plain-labels", btnLabels(prePlain), ["コピー"]);
 check("nocode-skipped", preNoCode.children.length, 0);
+// 実行ボタンは10日間の利用統計で12/14以降9日間0回だったため削除（v0.10.522）。
+// /run コマンドと POST /exec は残す。
+check("no-run-btn", btnLabels(preShell), ["コピー"]);
 // copy still works
-preShell.children[1].onclick();
+preShell.children[0].onclick();
 check("copies-code", copied, ["echo hi"]);
-// run posts to /exec with session directory, result inline after the pre
-await preShell.children[0].onclick();
-check("exec-path", apiCalls[0][0], "/exec");
-check("exec-command", apiCalls[0][1].command, "echo hi");
-check("exec-dir", apiCalls[0][1].directory, "/tmp/work");
-let inline1 = preShell.nextSibling;
-check("inline-class", inline1 && inline1.className, "exec-inline");
-check("inline-badge", inline1.children[0].children[1].textContent, "exit 0");
-check("inline-out", inline1.children[1].textContent, "hi\n");
-// 実行結果をコピーできる（ヘッダーの「コピー」）
-inline1.children[0].children[2].onclick();
-check("copies-output", copied[copied.length - 1], "hi\n");
-check("copy-label", inline1.children[0].children[2].textContent, "コピー");
-// 実行中（exit なし）はコピーボタンを出さない
-const preExtra = makePre("echo z", "bash");
-box.children.push(preExtra);
-preExtra.parentNode = box;
-const running = execInlineResult(preExtra, "$ echo z", "実行中…", null);
-check("running-no-copy", running.children[0].children.length, 2);
-check("dialog-unused", globalThis.shown, undefined);
-// re-run replaces the previous inline result (no duplicates)
-await preShell.children[0].onclick();
-let inlineCount = 0;
-for (let sib = preShell.nextSibling; sib && sib.className.split(" ").includes("exec-inline"); sib = sib.nextSibling) inlineCount++;
-check("inline-single", inlineCount, 1);
-// $ prompts are stripped
-const prePrompt = makePre("$ echo a\n$ echo b", "console");
-box.children.push(prePrompt);
-prePrompt.parentNode = box;
-decorateCodeBlocks(box);
-await prePrompt.children[0].onclick();
-check("prompt-stripped", apiCalls[2][1].command, "echo a\necho b");
-// confirm は出さない（そのまま実行する）
-check("no-confirm", confirmed.length, 0);
 // idempotent
 decorateCodeBlocks(box);
-check("no-dup", preShell.children.filter((c) => c.textContent === "実行").length, 1);
 check("no-dup-copy", preShell.children.filter((c) => c.textContent === "コピー").length, 1);
-check("no-term-btn", preShell.children.filter((c) => c.textContent === "対話").length, 0);
-// result blocks are not decorated
-inline1 = preShell.nextSibling;
-check("result-no-btn", inline1.children[1].children.length, 0);
 decorateCodeBlocks(null);
 decorateCodeBlocks({});
 check("null-safe", true, true);
