@@ -13,7 +13,8 @@ class TimeTipTest(unittest.TestCase):
 
     def test_composer_selects_have_labels(self):
         self.assertIn('id="model-sel" title="使うモデル" aria-label="使うモデル"', SOURCE)
-        self.assertIn('id="delivery" title="実行中のセッションへの送り方" aria-label="実行中のセッションへの送り方"', SOURCE)
+        # 送り方の選択は10日間0回のため v0.10.515 で削除（実行中は既定でキュー）。
+        self.assertNotIn('id="delivery"', SOURCE)
 
 
 if __name__ == "__main__":

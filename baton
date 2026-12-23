@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.514"
+VERSION = "0.10.515"
 HOME = Path.home()
 
 
@@ -18542,7 +18542,7 @@ INDEX_HTML = r"""<!doctype html>
     html, body { overflow:hidden; overscroll-behavior-y:none; }
     /* 送信欄まわりは折り返すと1〜2行ずつ高さを消費し、会話の表示領域が
        狭くなる。1行の横スクロールにして送信欄の高さを固定する（v0.10.395）。
-       先頭に送信系ボタン、後ろにモデル・送り方・添付。 */
+       先頭に送信系ボタン、後ろにモデル・添付。 */
     .sendrow { flex-wrap:nowrap; overflow-x:auto; justify-content:flex-start; scrollbar-width:none; }
     .sendrow::-webkit-scrollbar { display:none; }
     .sendrow > * { flex:none; }
@@ -18954,11 +18954,6 @@ INDEX_HTML = r"""<!doctype html>
       </details>
       <div class="sendrow tools">
         <select id="model-sel" title="使うモデル" aria-label="使うモデル"><option>モデル</option></select>
-        <select id="delivery" title="実行中のセッションへの送り方" aria-label="実行中のセッションへの送り方">
-          <option value="">自動</option>
-          <option value="queue">キュー</option>
-          <option value="steer">割り込む</option>
-        </select>
         <input id="picker" type="file" multiple style="display:none">
         <button id="attach" class="secondary" title="ファイルを選択して添付（チャット側へのドラッグ＆ドロップでも添付できます）">📎 添付</button>
         <button id="advance" class="secondary" title="「進めて」と送信する（入力中の下書きは残ります）">進めて</button>
@@ -19919,22 +19914,6 @@ function setArchivedView(on) {
     else localStorage.removeItem("baton-archived");
   } catch (error) {}
 }
-// --- send prefs (shared, testable) ---
-function loadDeliveryPref(storage) {
-  // 送信欄の送り方（自動/キュー/割り込む）の記憶。端末を変えても同じ送り方になる。
-  try {
-    const v = (storage.getItem("baton-delivery") || "").trim();
-    if (v === "steer" || v === "queue") return v;
-  } catch (error) {}
-  return "";
-}
-function saveDeliveryPref(storage, value) {
-  try {
-    if (value === "steer" || value === "queue") storage.setItem("baton-delivery", value);
-    else storage.removeItem("baton-delivery");
-  } catch (error) {}
-}
-// --- /send prefs ---
 function kbMoveIndex(ids, at, delta) {
   // 一覧のキーボード移動。行の id 配列と現在の添字から次を返す（端で止める）。
   const n = (ids || []).length;
@@ -24196,10 +24175,9 @@ async function send(quickText) {
       delivered = true;
       return;
     }
-    const delivery = $("delivery").value;
     const payload = {text, sessionID: state.current.id, files, urls, clipboard};
-    if (delivery) payload.delivery = delivery;
-    else if (state.current.active) payload.delivery = "queue";
+    // 送信欄の送り方選択は v0.10.515 で削除（0回/10日）。実行中は従来どおり既定でキュー。
+    if (state.current.active) payload.delivery = "queue";
     payload.pendingId = pendingId;
     const data = await api("/prompt", {
       method: "POST",
@@ -24233,8 +24211,8 @@ async function send(quickText) {
       setStatus("送信しました");
     } else if (data.steered) {
       setStatus(switchedTo + "実行中のセッションに割り込みました");
-    } else if (state.current.active && !delivery) {
-      setStatus(switchedTo + "送信しました。実行中のため、返答は現在の実行が終わってから出ます（すぐ割り込むなら「割り込む」）");
+    } else if (state.current.active) {
+      setStatus(switchedTo + "送信しました。実行中のため、返答は現在の実行が終わってから出ます");
     } else {
       setStatus(switchedTo + "送信しました" + (data.expanded ? "（/" + data.expanded + " を展開）" : ""));
     }
@@ -25833,7 +25811,7 @@ const USAGE_LABELS = {
   "ui:file-del": "ファイル削除", "ui:file-attach": "添付に追加", "ui:file-preview": "HTMLプレビュー切替", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
   "ui:acct-add": "アカウント追加", "ui:acct-switch": "アカウント切替", "ui:acct-del": "アカウント削除",
   "ui:model-allow": "許可リスト変更", "ui:model-disable": "モデル無効化",
-  "ui:model-sel": "送信モデル切替", "ui:delivery": "送り方切替",
+  "ui:model-sel": "送信モデル切替",
   "ui:flat": "フラット切替", "ui:archived": "アーカイブ表示切替", "ui:unread": "未読フィルタ", "ui:run-filter": "実行中フィルタ", "ui:filter-toggle": "絞り込み開閉",
   "ui:hide-running": "実行中除くフィルタ",
   "ui:msg-copy": "発言コピー", "ui:msg-insert": "発言を入力欄へ",
@@ -28446,13 +28424,12 @@ for (const id of ["attach", "rewind", "reserve-toggle", "reserve-save", "stop",
     usageRecordServer("ui:" + id);
   });
 }
-for (const id of ["model-sel", "delivery", "reserve-mode", "reserve-target", "reserve-onbusy",
+for (const id of ["model-sel", "reserve-mode", "reserve-target", "reserve-onbusy",
     "sched-mode", "sched-onbusy", "flat", "archived"]) {
   const el = document.getElementById(id);
   if (el) el.addEventListener("change", () => {
     usageRecord(localStorage, "ui:" + id);
     usageRecordServer("ui:" + id);
-    if (id === "delivery") saveDeliveryPref(localStorage, el.value);
   });
 }
 // 会話の空表示（未選択）からもセッションを作れる。
@@ -29668,7 +29645,6 @@ uiStatePatchStorage();
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
   await safe(async () => { $("archived").checked = isArchivedView(); });
   await safe(async () => { syncFilterToggle(); });
-  await safe(async () => { $("delivery").value = loadDeliveryPref(localStorage); });
   await safe(loadHealth);
   // /usage/limits は OpenCode の集計中だと最大20秒塞がる。起動処理
   // （セッション一覧・自動選択）を待たせないため、ここでは待たない。

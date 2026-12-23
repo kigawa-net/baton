@@ -29,7 +29,7 @@ class WebUpdateTest(unittest.TestCase):
         for element_id in [
             "new-title", "new-dir", "create", "create-cancel", "create-dialog",
             "token", "archived", "flat", "running", "sessions", "log", "text",
-            "send", "delivery", "status", "title", "meta", "backlist",
+            "send", "status", "title", "meta", "backlist",
             "rename", "archive", "stop", "remove", "settings", "notify", "moremenu",
             "update-banner", "update-now", "update-msg", "health", "chips",
             "files", "urls", "clip",
