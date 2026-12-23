@@ -33,6 +33,8 @@ check("read", sessionsSig("s1", false, {}, sessions, projects, {s1: 200}) === a,
 check("pendingver", sessionsSig("s1", false, {}, sessions, projects, {}, false, 1) === a, false);
 check("pendingver-stable", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0) === a, true);
 check("unreadonly", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, true) === a, false);
+check("snippets", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, false, false, {s1: "x"}) === a, false);
+check("snippets-stable", sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, false, false, {s1: "x"}) === sessionsSig("s1", false, {}, sessions, projects, {}, false, 0, false, false, false, {s1: "x"}), true);
 const msgs = [{role: "user", id: "m1", text: "hi"}];
 const c = messagesSig(msgs, false);
 check("msame", messagesSig(msgs, false) === c, true);

@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.525"
+VERSION = "0.10.526"
 HOME = Path.home()
 
 
@@ -19101,7 +19101,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pollBusy: false, wakeFor: null, autoWakeTimer: null, autoWoke: {} };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, snippets: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pollBusy: false, wakeFor: null, autoWakeTimer: null, autoWoke: {} };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -20071,7 +20071,7 @@ function fmtElapsed(ms) {
 
 
 // --- render skip (shared, testable) ---
-function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, unreadOnly, hideRunning) {
+function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, liveRunning, pendingVer, runningOnly, unreadOnly, hideRunning, snippets) {
   const parts = [currentId || "", flat ? "1" : "0", liveRunning ? "1" : "0", String(pendingVer || 0), runningOnly ? "1" : "0", unreadOnly ? "1" : "0", hideRunning ? "1" : "0"];
   const ckeys = Object.keys(collapsed || {}).sort();
   parts.push(ckeys.map((k) => k + ":" + (collapsed[k] ? 1 : 0)).join(","));
@@ -20080,6 +20080,8 @@ function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, 
     (s.scheduled && s.scheduled.lastStatus && s.scheduled.lastStatus.at) || ""].join("|")).join(","));
   parts.push((projects || []).map((p) => [p.id, p.name, p.directory].join("|")).join(","));
   parts.push(JSON.stringify(readState || {}));
+  // 行の要点が増えた・変わったときも描き直す（会話キャッシュは12件で入れ替わるため）。
+  parts.push(Object.keys(snippets || {}).sort().map((k) => k + ":" + snippets[k]).join(","));
   return parts.join("\n");
 }
 function messagesSig(messages, active, limit) {
@@ -20134,10 +20136,8 @@ function cachedMessages(cache, sessionId) {
 // --- row snippet (shared, testable) ---
 // 一覧の行に出す最終発言の要点。クライアントの会話キャッシュがあるセッションだけ
 // （開いたことがあるセッション。追加の通信はしない）。空行・空textの発言は飛ばす。
-function lastMessageSnippet(cache, sessionId, max) {
-  const entry = cachedMessages(cache, sessionId);
-  const messages = (entry && entry.messages) || [];
-  for (let i = messages.length - 1; i >= 0; i--) {
+function snippetFromMessages(messages, max) {
+  for (let i = (messages || []).length - 1; i >= 0; i--) {
     const m = messages[i];
     if (!m || m.role === "question") continue;
     const text = String(m.text || "").replace(/\s+/g, " ").trim();
@@ -20146,6 +20146,51 @@ function lastMessageSnippet(cache, sessionId, max) {
     return text.length > limit ? text.slice(0, limit) + "…" : text;
   }
   return "";
+}
+function lastMessageSnippet(cache, sessionId, max) {
+  const entry = cachedMessages(cache, sessionId);
+  return snippetFromMessages((entry && entry.messages) || [], max);
+}
+// 会話キャッシュは直近12件しか持たないため、行の要点はセッションごとに別に残す。
+// よく開く多数のセッションを一覧で見比べるとき、12件より古い行にも要点を出す。
+// ui-state（baton-* キー）に乗るので再読み込み・別端末でも残る。
+const SNIPPET_STORE_KEY = "baton-snippets";
+const SNIPPET_STORE_MAX = 200;
+function loadSnippetStore(storage) {
+  try {
+    const raw = storage && storage.getItem ? storage.getItem(SNIPPET_STORE_KEY) : null;
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const key of Object.keys(parsed)) {
+      if (typeof parsed[key] === "string" && parsed[key]) out[key] = parsed[key];
+    }
+    return out;
+  } catch (error) { return {}; }
+}
+function snippetStorePut(store, sessionId, text, max) {
+  if (!sessionId) return store || {};
+  const current = store || {};
+  const value = String(text || "");
+  if (!value) {
+    if (!(sessionId in current)) return current;
+    const out = {};
+    for (const key of Object.keys(current)) if (key !== sessionId) out[key] = current[key];
+    return out;
+  }
+  if (current[sessionId] === value) return current;
+  const out = {};
+  for (const key of Object.keys(current)) if (key !== sessionId) out[key] = current[key];
+  out[sessionId] = value;
+  const keep = Math.max(1, Number(max) || SNIPPET_STORE_MAX);
+  const keys = Object.keys(out);
+  for (let i = 0; i < keys.length - keep; i++) delete out[keys[i]];
+  return out;
+}
+function saveSnippetStore(storage, store) {
+  try {
+    if (storage && storage.setItem) storage.setItem(SNIPPET_STORE_KEY, JSON.stringify(store || {}));
+  } catch (error) {}
 }
 // --- /row snippet ---
 function anchorAdjust(rowTop, containerTop, offset) {
@@ -20342,7 +20387,7 @@ function renderSessions() {
   const runningOnly = isRunningOnly();
   const hideRunning = isHideRunning();
   const unreadOnly = isUnreadOnly();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, unreadOnly, hideRunning);
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, unreadOnly, hideRunning, state.snippets);
   if (sig === state.sessionsSig) {
     if (state.revealOnRender) {
       const only = state.revealOnRender;
@@ -20627,7 +20672,8 @@ function renderSessions() {
       if (session.updated) when.title = new Date(session.updated).toLocaleString("ja-JP");
       meta.appendChild(when);
       // 最終発言の要点（キャッシュがあるセッションのみ）。開かずに状況が分かる。
-      const snippet = lastMessageSnippet(state.msgCache, session.id, 40);
+      const snippet = lastMessageSnippet(state.msgCache, session.id, 40)
+        || ((state.snippets && state.snippets[session.id]) || "");
       if (snippet) {
         meta.appendChild(document.createTextNode(" · "));
         const snippetEl = document.createElement("span");
@@ -21510,6 +21556,12 @@ async function loadMessagesInner(opts) {
     inbox: data.inbox,
     at: Date.now(),
   }, MESSAGE_CACHE_MAX);
+  const nextSnippets = snippetStorePut(
+    state.snippets, sid, snippetFromMessages(data.messages || [], 40));
+  if (nextSnippets !== state.snippets) {
+    state.snippets = nextSnippets;
+    saveSnippetStore(localStorage, state.snippets);
+  }
   // 回答待ちは pendingQ に先に反映してから描画する（描画後に回すと
   // 質問待ちの初回表示で実行中バナーが1回出てしまう）。
   const pendingNow = hasPendingQuestion(data.messages);
@@ -29540,6 +29592,7 @@ uiStatePatchStorage();
   await safe(registerServiceWorker);
   await safe(async () => { watchAppHeight(window); });
   await safe(async () => { state.treeCollapsed = loadTreeCollapsed(localStorage); });
+  await safe(async () => { state.snippets = loadSnippetStore(localStorage); });
   await safe(async () => { $("flat").checked = isFlatView(); });
   await safe(async () => { $("running").checked = isRunningOnly(); });
   await safe(async () => { $("hide-running").checked = isHideRunning(); });
