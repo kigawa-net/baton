@@ -84,42 +84,15 @@ class ProjectPanelWiringTest(unittest.TestCase):
         # 新規プロジェクトは存在しないディレクトリも作ってセッションを作成する。
         self.assertIn("createDirectory: true", SOURCE)
 
-    def test_header_settings_button(self):
-        # サイドバーのプロジェクト見出しに設定ボタンを出す。
-        self.assertIn('setBtn.className = "pset";', SOURCE)
-        self.assertIn("openProjectSettings(group.id);", SOURCE)
-        self.assertIn("async function openProjectSettings(id)", SOURCE)
-        self.assertIn('line.dataset.pid = row.id;', SOURCE)
-        self.assertIn('#cfg-projects .prow[data-pid="', SOURCE)
-        self.assertIn(".prow.flash", SOURCE)
-        self.assertIn('"ui:project-settings": "プロジェクト設定"', SOURCE)
-        # showConfigTab は読み込みの完了を返す（設定を開いて対象行へ飛ぶため）。
-        idx = SOURCE.index("function showConfigTab(name)")
-        block = SOURCE[idx:idx + 2500]
-        self.assertIn("return pending;", block)
-
-    @unittest.skipUnless(shutil.which("node"), "node is required")
-    def test_settings_opener_syntax(self):
-        # DOM 依存のため実行はしないが、構文は node で確認する。
-        start = SOURCE.index("async function openProjectSettings(id)")
-        depth, i = 0, SOURCE.index("{", start)
-        while True:
-            ch = SOURCE[i]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            i += 1
-        code = "const document = null, $ = () => null;\n" + SOURCE[start:i + 1]
-        script = (
-            "const vm = require('vm');\n"
-            "new vm.Script(%s);\nconsole.log('opener OK');\n" % repr(code)
-        )
-        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("opener OK", result.stdout)
+    def test_header_settings_button_removed(self):
+        # プロジェクト見出しの⚙は10日間の利用統計で0回のため削除した。
+        # 設定はヘッダーの「⚙ 設定」→「プロジェクト」タブから開ける。
+        self.assertNotIn('setBtn.className = "pset";', SOURCE)
+        self.assertNotIn("openProjectSettings", SOURCE)
+        self.assertNotIn("line.dataset.pid = row.id;", SOURCE)
+        self.assertNotIn(".prow.flash", SOURCE)
+        self.assertNotIn('"ui:project-settings"', SOURCE)
+        self.assertIn('data-tab="projects"', SOURCE)
 
     def test_tree_reorder(self):
         # サイドバーの見出しはドラッグと Alt+↑/↓ で並び替えられる（ボタンは置かない）。

@@ -32,12 +32,13 @@ class SettingsUxTest(unittest.TestCase):
         self.assertIn("ArrowLeft", SOURCE)
         self.assertIn('aria-selected', SOURCE)
 
-    def test_settings_deeplink_and_jump_clears_filter(self):
+    def test_settings_deeplink(self):
         self.assertIn('params.get("settings")', SOURCE)
         self.assertIn("openConfig(settingsTab)", SOURCE)
-        idx = SOURCE.index("async function openProjectSettings(id)")
-        block = SOURCE[idx:idx + 600]
-        self.assertIn('cfgFilters.projects = "";', block)
+        # showConfigTab は読み込みの完了を返す。
+        idx = SOURCE.index("function showConfigTab(name)")
+        block = SOURCE[idx:idx + 2500]
+        self.assertIn("return pending;", block)
 
     def test_usage_header_not_misleading(self):
         self.assertNotIn("利用状況（この端末のみ）", SOURCE)

@@ -124,8 +124,8 @@ class MobileLayoutTest(unittest.TestCase):
         self.assertIn("html, body { overflow:hidden; overscroll-behavior-y:none; }", source)
         self.assertIn(".md pre { overflow-x:auto; }", source)
         self.assertIn(".sessionrow { min-width:0; }", source)
-        # 見出しの小ボタン（⚙・＋・バッジ）は40px化せず、行の高さを保つ。
-        self.assertIn(".treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }", source)
+        # 見出しの小ボタン（＋・バッジ）は40px化せず、行の高さを保つ。
+        self.assertIn(".treenode .padd, .treenode .pbadge { min-height:0; }", source)
         self.assertIn(".composer { border-top:1px solid var(--line); padding:10px 14px 8px; display:grid; grid-template-columns:minmax(0,1fr);", source)
 
     def test_touch_and_scroll_tuning(self):

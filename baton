@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.524"
+VERSION = "0.10.525"
 HOME = Path.home()
 
 
@@ -18132,8 +18132,6 @@ INDEX_HTML = r"""<!doctype html>
   .treenode.drop-after { box-shadow:0 2px 0 var(--accent); }
   .treenode .t { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
   .treenode .gcost { margin-left:auto; flex:none; padding-left:6px; font-size:11px; font-weight:600; color:var(--muted); }
-  .treenode .pset { flex:none; width:auto; min-height:0; padding:2px 7px; font-size:12px; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--muted); }
-  .treenode .pset:hover { color:var(--fg); border-color:var(--line); }
   .treenode .padd { flex:none; width:auto; min-height:0; padding:2px 7px; font-size:12px; background:transparent; border:1px solid transparent; border-radius:4px; color:var(--muted); }
   .treenode .padd:hover { color:var(--fg); border-color:var(--line); }
   .treenode .pbadge { flex:none; margin-left:4px; padding:2px 6px; font-size:11px; font-weight:700; color:var(--accent); cursor:pointer; background:transparent; border:1px solid var(--line); border-radius:4px; width:auto; min-height:0; }
@@ -18234,7 +18232,6 @@ INDEX_HTML = r"""<!doctype html>
   #config-detail .prow .pdir { font-size:11px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #config-detail .prow .pmove { flex:none; display:flex; gap:4px; }
   #config-detail .prow .pmove button { width:auto; padding:2px 8px; font-size:12px; }
-  #config-detail .prow.flash { outline:2px solid var(--accent); outline-offset:2px; border-radius:8px; }
   #config-detail .keyrow { display:flex; gap:6px; }
   #config-detail .keyrow input { flex:1; min-width:0; }
   #config-detail .keyrow button { flex:none; width:auto; }
@@ -18503,7 +18500,7 @@ INDEX_HTML = r"""<!doctype html>
     /* タップ領域を広げる（小さい付属ボタンは除外） */
     button { min-height:40px; }
     .msg .copybtn, .md pre .copybtn, .md .mermaidbox .copybtn, .inbox-item .m button,
-    .treenode .pset, .treenode .padd, .treenode .pbadge { min-height:0; }
+    .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
     header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
     header .titles { flex:1 1 auto; min-width:0; }
@@ -20587,19 +20584,6 @@ function renderSessions() {
         openCreateModal(group.directory || "");
       };
       header.appendChild(addBtn);
-      const setBtn = document.createElement("button");
-      setBtn.type = "button";
-      setBtn.className = "pset";
-      setBtn.textContent = "⚙";
-      setBtn.title = "プロジェクト設定";
-      setBtn.setAttribute("aria-label", "プロジェクト設定: " + group.name);
-      setBtn.onclick = (event) => {
-        event.stopPropagation();
-        usageRecord(localStorage, "ui:project-settings");
-        usageRecordServer("ui:project-settings");
-        openProjectSettings(group.id);
-      };
-      header.appendChild(setBtn);
     }
     box.appendChild(header);
     } // if (!flat)
@@ -23433,7 +23417,6 @@ function renderProjectsPanel() {
   rows.forEach((row, index) => {
     const line = document.createElement("div");
     line.className = "prow";
-    line.dataset.pid = row.id;
     const meta = document.createElement("div");
     meta.className = "pmeta";
     const name = document.createElement("div");
@@ -25707,7 +25690,6 @@ const USAGE_LABELS = {
   "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
-  "ui:project-settings": "プロジェクト設定",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
   "ui:listkey": "一覧のキー操作",
   "ui:session-auto-wake": "停止中のpodを自動で起こす",
@@ -28246,26 +28228,6 @@ function stepConfigTab(delta) {
   const next = CONFIG_TABS[(i + delta + CONFIG_TABS.length) % CONFIG_TABS.length];
   showConfigTab(next);
   focusConfigTab(next);
-}
-let projectSettingsTarget = null;
-async function openProjectSettings(id) {
-  projectSettingsTarget = id || null;
-  const dialog = $("config-detail");
-  if (!dialog.open) dialog.showModal();
-  $("sched-detail").style.display = "none";
-  // 絞り込み中は対象行が隠れて飛べないため、ジャンプ時は絞り込みを外す。
-  cfgFilters.projects = "";
-  const pf = $("cfg-projects-filter");
-  if (pf) pf.value = "";
-  await showConfigTab("projects");
-  const target = projectSettingsTarget;
-  projectSettingsTarget = null;
-  if (!target) return;
-  const row = document.querySelector('#cfg-projects .prow[data-pid="' + target + '"]');
-  if (!row) return;
-  row.scrollIntoView({block: "nearest"});
-  row.classList.add("flash");
-  setTimeout(() => row.classList.remove("flash"), 2000);
 }
 document.querySelectorAll("#config-detail .cfgtab").forEach((b) => {
   b.addEventListener("click", () => showConfigTab(b.dataset.tab));
