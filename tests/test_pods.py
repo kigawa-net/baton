@@ -581,3 +581,122 @@ class PodSyncImageTest(unittest.TestCase):
             self.assertIsNone(baton.pod_sync_image("main"))
         get.assert_not_called()
         run.assert_not_called()
+
+
+class EnsurePodSpreadTest(unittest.TestCase):
+    """project pod の main 固定を外し、複数ノードへ分散させる配置に揃える。"""
+
+    @staticmethod
+    def _deploy(**spec_extra):
+        d = json.loads(json.dumps(DEPLOY_FIXTURE))
+        d["spec"]["template"]["spec"]["nodeSelector"] = {
+            "kubernetes.io/hostname": "main"}
+        d["spec"]["template"]["spec"].update(spec_extra)
+        return d
+
+    def test_removes_hostname_pin_and_adds_spread(self):
+        out = baton.ensure_pod_spread(self._deploy())
+        tmpl = out["spec"]["template"]
+        self.assertNotIn("nodeSelector", tmpl["spec"])
+        self.assertEqual(tmpl["metadata"]["labels"][baton.POD_SPREAD_LABEL], "true")
+        self.assertEqual(tmpl["metadata"]["labels"]["app"],
+                         "opencode-backend-baton")
+        constraints = tmpl["spec"]["topologySpreadConstraints"]
+        self.assertEqual(len(constraints), 1)
+        self.assertEqual(constraints[0]["maxSkew"], 1)
+        self.assertEqual(constraints[0]["topologyKey"], "kubernetes.io/hostname")
+        self.assertEqual(constraints[0]["whenUnsatisfiable"], "ScheduleAnyway")
+        self.assertEqual(constraints[0]["labelSelector"]["matchLabels"],
+                         {baton.POD_SPREAD_LABEL: "true"})
+
+    def test_keeps_other_node_selector_keys(self):
+        d = self._deploy()
+        d["spec"]["template"]["spec"]["nodeSelector"]["disktype"] = "ssd"
+        out = baton.ensure_pod_spread(d)
+        self.assertEqual(out["spec"]["template"]["spec"]["nodeSelector"],
+                         {"disktype": "ssd"})
+
+    def test_idempotent(self):
+        once = baton.ensure_pod_spread(self._deploy())
+        twice = baton.ensure_pod_spread(json.loads(json.dumps(once)))
+        self.assertEqual(once, twice)
+
+    def test_keeps_unrelated_spread_constraint(self):
+        other = {"maxSkew": 1, "topologyKey": "topology.kubernetes.io/zone",
+                 "whenUnsatisfiable": "ScheduleAnyway",
+                 "labelSelector": {"matchLabels": {"app": "x"}}}
+        out = baton.ensure_pod_spread(self._deploy(
+            topologySpreadConstraints=[other]))
+        constraints = out["spec"]["template"]["spec"]["topologySpreadConstraints"]
+        self.assertEqual(len(constraints), 2)
+        self.assertIn(other, constraints)
+
+    def test_missing_spec_is_500(self):
+        with self.assertRaises(baton.RelayError) as ctx:
+            baton.ensure_pod_spread({"spec": {}})
+        self.assertEqual(ctx.exception.status, 500)
+
+    def test_template_has_spread(self):
+        dep = baton._pod_template_deploy("docs")
+        tmpl = dep["spec"]["template"]
+        self.assertEqual(tmpl["metadata"]["labels"][baton.POD_SPREAD_LABEL], "true")
+        self.assertEqual(
+            tmpl["spec"]["topologySpreadConstraints"][0]["labelSelector"]["matchLabels"],
+            {baton.POD_SPREAD_LABEL: "true"})
+
+
+class PodSyncPlacementTest(unittest.TestCase):
+    """停止中の deployment だけ配置を分散形へ寄せる（稼働中は触らない）。"""
+
+    @staticmethod
+    def _deploy(replicas):
+        d = json.loads(json.dumps(DEPLOY_FIXTURE))
+        d["spec"]["replicas"] = replicas
+        d["spec"]["template"]["spec"]["nodeSelector"] = {
+            "kubernetes.io/hostname": "main"}
+        return d
+
+    def test_patches_stopped_deployment(self):
+        proj = self._deploy(0)
+        with mock.patch.object(baton, "kubectl_get", return_value=proj), \
+             mock.patch.object(baton, "kubectl_run") as run:
+            note = baton.pod_sync_placement("docs")
+        self.assertIn("ノード分散", note)
+        run.assert_called_once()
+        args = run.call_args.args[0]
+        self.assertEqual(args[:5],
+                         ["patch", "deploy", "opencode-backend-docs", "--type", "merge"])
+        self.assertEqual(args[5], "-p")
+        patch = json.loads(args[6])
+        self.assertIsNone(patch["spec"]["template"]["spec"]["nodeSelector"])
+        self.assertEqual(
+            patch["spec"]["template"]["metadata"]["labels"][baton.POD_SPREAD_LABEL],
+            "true")
+
+    def test_running_deployment_is_untouched(self):
+        with mock.patch.object(baton, "kubectl_get",
+                               return_value=self._deploy(1)), \
+             mock.patch.object(baton, "kubectl_run") as run:
+            self.assertIsNone(baton.pod_sync_placement("docs"))
+        run.assert_not_called()
+
+    def test_noop_when_already_spread(self):
+        fixed = baton.ensure_pod_spread(self._deploy(0))
+        with mock.patch.object(baton, "kubectl_get", return_value=fixed), \
+             mock.patch.object(baton, "kubectl_run") as run:
+            self.assertIsNone(baton.pod_sync_placement("docs"))
+        run.assert_not_called()
+
+    def test_missing_deployment_is_noop(self):
+        with mock.patch.object(baton, "kubectl_get", return_value=None), \
+             mock.patch.object(baton, "kubectl_run") as run:
+            self.assertIsNone(baton.pod_sync_placement("docs"))
+        run.assert_not_called()
+
+    def test_main_is_skipped(self):
+        with mock.patch.object(baton, "kubectl_get") as get, \
+             mock.patch.object(baton, "kubectl_run") as run:
+            self.assertIsNone(baton.pod_sync_placement("main"))
+        get.assert_not_called()
+        run.assert_not_called()
+

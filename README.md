@@ -250,7 +250,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 - 「逆順」チェック（回答待ち・未読を下へ、更新が古いものが上へ）も7日間で1回も使われていないため削除（v0.10.443。12/16に「実行中除く」と同時に追加した絞り込みの1つ。同じ行の「実行中除く」は1回の使用があるため残す。`sortSessionsVisible` の reverse 引数・localStorage の保存・計測ラベル・再描画署名の項目も撤去）
 - 行のホバー「↔」と︙メニューの「移動」（別プロジェクトへの移動ダイアログ）も5.5日間で1回も使われていないため削除（v0.10.430。ホバーで毎回見える↔も0回。サーバー側の POST /sessions/{id}/move は API として残す）
 - ︙メニューの「IDをコピー」とヘッダーIDのクリックコピーも5.5日間で1回も使われていないため削除（v0.10.428。ヘッダーのID表示自体は残す。発言コピーは残る）
-- ターミナルの「A−」「A＋」「クリア」も5.3日間で1回も使われていないため削除（v0.10.422。ターミナル自体も12/14以降未使用・分割表示409後も0回。保存済みの文字サイズは開き直したときもそのまま適用される）
+- ターミナルの「A−」「A＋」「クリア」も5.3日間で1回も使われていないため削除（v0.10.422。ターミナル自体も12/14以降未使用・分割表示409後も0回。保存済みの文字サイズは開き直したときもそのまま適用される）。「クリア」だけ v0.10.507 で復帰（表示だけを消し、シェルは続行）
 - ︙メニューの「全プロジェクトを閉じる／開く」も5日間で1回も使われていないため削除（v0.10.416。v0.10.124で追加。見出しクリックでの開閉・折りたたみ記憶・畳んだ見出しの●未読▶実行中❓回答待ちバッジは残る）
 - モデル欄の「既定にする」（選んだモデルを新規セッションの既定に保存）も2つの計測窓にわたり0回のため削除（v0.10.416）
 - ︙メニューの「巻き戻し」ダイアログも5.5日間で1回も使われていないため削除（v0.10.411。巻き戻し・ここから分岐・開閉の配線とCSSをまとめて撤去。forkStatusText/openFork は巻き戻しが唯一の呼び出し元だったため一緒に削除。v0.10.463 で巻き戻しだけ復帰）
@@ -1216,6 +1216,7 @@ Service の NodePort は自動採番し、読み戻した URL と
 
 - 設定の「接続先」→「Pod」で一覧（起動状態・replicas・NodePort・登録状況）と起動/停止・削除ができます。削除は既定で PVC を残し、`backends.json` から外します。
 - 環境変数で変更可: `BATON_POD_NAMESPACE`（既定 `kigawa-net-opencode`）、`BATON_KUBECTL`（既定 `kubectl`）、`BATON_KUBECTL_CONTEXT`（既定 `prod`）、`BATON_NODE_HOST`（既定 `192.168.1.242`）、`BATON_POD_PASSWORD_BASE`、`BATON_POD_REF`（既定の複製元 `baton`）。
+- project pod は複数ノードに分散配置します（v0.10.508）。全 `opencode-backend-*` の pod template に共通ラベル `opencode-backend: "true"` を付け、`nodeSelector` の `kubernetes.io/hostname`（main 固定）を外して、`topologySpreadConstraints`（`maxSkew: 1`・`topologyKey: kubernetes.io/hostname`・`whenUnsatisfiable: ScheduleAnyway`）で同じラベルの pod をノードに散らします。新規作成は作成時に、既存の手動 deployment は停止中（`replicas=0`）の起動直前（コールドスタート・起動ボタン）に揃えます。稼働中の pod は作り直さないため、停止→起動のタイミングで順次反映されます
 - kubectl が無い環境では Pod 欄は取得失敗ですが、Coder backend の一覧・起動・停止・削除は動きます（接続先の管理は使えます）。
 - API: `GET /pods`、`POST /pods`（`name`, `from?`, `image?`, `start?=true`, `nodePort?`, `waitReadyS?`, `waitPasswordS?`）、`POST /pods/{name}/start|/stop`、`DELETE /pods/{name}?keepPvc=1&keepBackend=0`。
 
