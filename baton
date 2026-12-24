@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.548"
+VERSION = "0.10.549"
 HOME = Path.home()
 
 
@@ -6143,6 +6143,15 @@ def backends_status():
         try:
             conn = backend_conn(backend)
             item["url"] = conn[0]
+        except RelayError as error:
+            item["error"] = str(error)[:200]
+            return item
+        # 停止中・起動中の pod は接続しに行かない（endpoint の無い Service は
+        # timeout まで黙り、/backends が数秒〜十数秒かかる原因になる）。
+        if item["asleep"] or item["waking"]:
+            item["error"] = "停止中です" if item["asleep"] else "起動中です"
+            return item
+        try:
             data = _oc_request_to(conn, "GET", "/api/info", None, 5)
             item["ok"] = True
             item["version"] = (data or {}).get("version")
@@ -6152,8 +6161,9 @@ def backends_status():
         return item
 
     # 接続確認は直列だと「5秒 × 接続先の数」で 10-30 秒になる（実測）。
-    # 並列に探して、待ちは最悪でも1接続分（5秒）にする。
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(entries))) as pool:
+    # 並列に探して、待ちは最悪でも1接続分（5秒）にする。worker を 8 に
+    # 絞ると接続先が多いとき ceil(N/8) 回待つので、件数分の worker を使う。
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(1, len(entries)))) as pool:
         out = list(pool.map(probe, entries))
     return {"backends": out, "default": default, "managed": cfg is not None,
             "newSessionsToPods": new_sessions_to_pods_enabled()}
@@ -24100,18 +24110,20 @@ async function createSession() {
       + "作成しました: " + (data.session.title || data.session.id);
     setStatus(createdNote);
     document.getElementById("create-dialog").close();
-    await loadSessions(true);
-    await refreshBackends();
     // 作成直後は一覧が新しいセッションを返さないことがある（停止中 pod のキャッシュ一覧など）。
     // そのままだと selectSession が見つけられずに黙って切り替わらないので、
     // 作成直後のオブジェクトを一覧に入れてから開く。
     ensureSessionListed(data.session);
+    // 一覧（停止中 backend の待ちで数秒）と接続先（5秒×件数/並列数）の取り直しを
+    // 開く前に待つと、作成が十数秒固まったように見える。開いてから裏で更新する。
     const opened = await selectSession(data.session.id);
     if (opened && !statusText()) setStatus(createdNote);
     if (!opened) {
       setStatus("作成しましたが開けませんでした（一覧を更新してください）: "
         + (data.session.title || data.session.id));
     }
+    loadSessions(true);
+    refreshBackends();
   } catch (error) { fail(error); } finally { unlock(); }
 }
 // 作成直後のセッションを一覧に入れる。selectSession は一覧に無いと黙って false を返すため、

@@ -60,6 +60,18 @@ class CreateSessionClientTest(unittest.TestCase):
         # 一覧の取得が追いついていないときの保険であること。
         self.assertIn("state.allSessions = [item].concat(state.allSessions || []);", SOURCE)
 
+    def test_does_not_wait_for_list_and_backends_before_opening(self):
+        # 一覧の取り直し（停止中 backend の待ちで数秒）と /backends（並列の
+        # 待ちで十数秒）を開く前に待つと、作成が固まったように見える。
+        idx = SOURCE.index("async function createSession()")
+        block = SOURCE[idx:idx + 3000]
+        self.assertNotIn("await loadSessions(true);", block)
+        self.assertNotIn("await refreshBackends();", block)
+        self.assertLess(block.index("const opened = await selectSession(data.session.id);"),
+                        block.index("loadSessions(true);"))
+        self.assertLess(block.index("loadSessions(true);"),
+                        block.index("refreshBackends();"))
+
     def test_created_status_survives_select_session(self):
         # selectSession が切り替え時にステータスを消すため、作成結果の一言を戻す。
         idx = SOURCE.index("async function createSession()")

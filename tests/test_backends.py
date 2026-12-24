@@ -237,6 +237,58 @@ class BackendsStatusTest(unittest.TestCase):
         self.assertTrue(all(item["ok"] for item in out["backends"]))
         self.assertGreater(state["max"], 1)  # 同時に複数を確認している
 
+    def test_probes_scale_with_many_backends(self):
+        # worker が 8 固定だと 30 件で 4 回並列に分かれ、5秒×4回待たされる。
+        names = [f"b{i}" for i in range(12)]
+        cfg = {"default": "b0", "order": names,
+               "backends": {n: {"name": n, "url": f"http://{n}"} for n in names}}
+        state = {"now": 0, "max": 0}
+        lock = threading.Lock()
+
+        def fake(conn, *args, **kwargs):
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.15)
+            with lock:
+                state["now"] -= 1
+            return {"version": "1"}
+
+        with mock.patch.object(baton, "load_backends", return_value=cfg), \
+                mock.patch.object(baton, "coldstart_targets", return_value={}), \
+                mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            out = baton.backends_status()
+        self.assertEqual(len(out["backends"]), 12)
+        self.assertGreater(state["max"], 8)
+
+    def test_asleep_and_waking_backends_are_not_probed(self):
+        cfg = {"default": "a", "order": ["a", "b", "c"],
+               "backends": {n: {"name": n, "url": f"http://{n}"} for n in "abc"}}
+        calls = []
+
+        def fake(conn, *args, **kwargs):
+            calls.append(conn[0])
+            return {"version": "1"}
+
+        def asleep(name):
+            return name == "b"
+
+        def waking(name):
+            return name == "c"
+
+        with mock.patch.object(baton, "load_backends", return_value=cfg), \
+                mock.patch.object(baton, "coldstart_targets", return_value={}), \
+                mock.patch.object(baton, "coldstart_asleep", side_effect=asleep), \
+                mock.patch.object(baton, "coldstart_waking", side_effect=waking), \
+                mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            out = baton.backends_status()["backends"]
+        self.assertEqual(calls, ["http://a"])
+        self.assertTrue(out[0]["ok"])
+        self.assertFalse(out[1]["ok"])
+        self.assertTrue(out[1]["asleep"])
+        self.assertFalse(out[2]["ok"])
+        self.assertTrue(out[2]["waking"])
+
     def test_down_backend_reports_error(self):
         cfg = {"default": "a", "order": ["a", "b"],
                "backends": {"a": {"name": "a", "url": "http://a"}, "b": {"name": "b", "url": "http://b", "directories": ["/d"]}}}
