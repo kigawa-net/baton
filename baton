@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.533"
+VERSION = "0.10.534"
 HOME = Path.home()
 
 
@@ -20675,10 +20675,16 @@ function renderSessions() {
       const meta = document.createElement("div");
       meta.className = "d";
       const active = flags.active;
-      const dirText = document.createElement("span");
-      dirText.textContent = shortDir(session.directory);
-      meta.appendChild(dirText);
-      meta.appendChild(document.createTextNode(" · "));
+      // プロジェクト表示では見出しと同じディレクトリを繰り返さず、行の要点に幅を回す。
+      // フラット表示や見出しと違うディレクトリのときだけ出す。
+      const showDir = !group.directory || normDir(session.directory) !== normDir(group.directory);
+      const dirLabel = shortDir(session.directory);
+      if (showDir && dirLabel) {
+        const dirText = document.createElement("span");
+        dirText.textContent = dirLabel;
+        meta.appendChild(dirText);
+        meta.appendChild(document.createTextNode(" · "));
+      }
       const when = document.createElement("span");
       when.className = "reltime";
       when.dataset.at = String(session.updated || 0);
@@ -20731,7 +20737,7 @@ function renderSessions() {
         }
         meta.appendChild(document.createTextNode(String(item)));
       }
-      meta.title = costTitle(session);
+      meta.title = [snippet, costTitle(session)].filter(Boolean).join("\n");
       item.appendChild(title);
       item.appendChild(meta);
       item.onclick = () => {
