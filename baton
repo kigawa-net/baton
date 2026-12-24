@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.556"
+VERSION = "0.10.557"
 HOME = Path.home()
 
 
@@ -3735,6 +3735,13 @@ def _coldstart_scale_up(name):
         pod_sync_placement(name)
     except RelayError as error:
         print(f"baton coldstart: {name} の配置を揃えられません（起動は続行します）: {error}",
+              file=sys.stderr)
+    # project の deployment は CI のタグ更新から取り残されるので、
+    # 停止中のうちに base image に追従させる（手動起動と同じ扱い）。
+    try:
+        pod_sync_image(name)
+    except RelayError as error:
+        print(f"baton coldstart: {name} の image を追従できません（起動は続行します）: {error}",
               file=sys.stderr)
     try:
         kubectl_scale(full, 1)
