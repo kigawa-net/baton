@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.550"
+VERSION = "0.10.551"
 HOME = Path.home()
 
 
@@ -6362,6 +6362,14 @@ AUTH_TEXT_MARKERS = ("api key has expired", "invalid api key",
                      "unauthorized", "authentication required")
 AVOID_AUTH_MS = 60 * 60 * 1000  # 認証エラー回避の期間
 _auth_avoid_until = {}  # provider_id -> epoch ms
+# モデルが利用不可（provider.no-route / "Model unavailable: provider/model"）。
+# 一時的なことも、そのバックエンドに認証情報が無いこともあるため、一定時間
+# そのモデルだけを候補から外し、別モデルへ逃がす。
+UNAVAILABLE_ERROR_TYPES = {"provider.no-route"}
+UNAVAILABLE_TEXT_MARKERS = ("model unavailable", "provider.no-route")
+UNAVAILABLE_RE = re.compile(
+    r"model\s+unavailable:\s*([^\s/]+)/([^\s,;]+)", re.IGNORECASE)
+AVOID_UNAVAILABLE_MS = 30 * 60 * 1000  # 利用不可回避の期間
 AVOID_LOCK = threading.Lock()
 _limit_state = {"providers": {}, "models": {}}
 _limit_checked_at = 0.0
@@ -7054,6 +7062,56 @@ def is_avoided(provider_id, model_id=None):
         return bool(until)
 
 
+def has_model_avoid():
+    """有効なモデル単位の回避記録があるか。期限切れは捨てる。"""
+    now_ms = int(time.time() * 1000)
+    with AVOID_LOCK:
+        stale = [key for key, until in _avoid_until.items()
+                 if until <= now_ms]
+        for key in stale:
+            _avoid_until.pop(key, None)
+        return bool(_avoid_until)
+
+
+def looks_like_model_unavailable(text, etype=""):
+    """モデルが利用不可（provider.no-route / Model unavailable）なら True。"""
+    if (etype or "") in UNAVAILABLE_ERROR_TYPES:
+        return True
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in UNAVAILABLE_TEXT_MARKERS)
+
+
+def note_unavailable_text(text, provider_id=None, model_id=None):
+    """利用不可の文面からモデルを特定して回避記録に入れる。判定できたら True。
+
+    文面の "Model unavailable: p/m" を優先する（メッセージに model が
+    無い履歴の idle 行でも特定できる）。
+    """
+    if not looks_like_model_unavailable(text):
+        return False
+    match = UNAVAILABLE_RE.search(str(text or ""))
+    if match:
+        provider_id, model_id = match.group(1), match.group(2)
+    if not provider_id or not model_id:
+        return False
+    note_avoid(provider_id, model_id, duration_ms=AVOID_UNAVAILABLE_MS)
+    return True
+
+
+def note_unavailable_error(message):
+    """失敗メッセージからモデル利用不可を記録する。該当すれば True。"""
+    if not isinstance(message, dict):
+        return False
+    err = message.get("error")
+    if not isinstance(err, dict):
+        return False
+    text = str(err.get("message") or "")
+    if not looks_like_model_unavailable(text, str(err.get("type") or "")):
+        return False
+    model = message.get("model") if isinstance(message.get("model"), dict) else {}
+    return note_unavailable_text(text, model.get("providerID"), model.get("id"))
+
+
 def looks_like_auth_error(text, etype=""):
     """API キーの期限切れ等の認証エラーなら True。"""
     if (etype or "") in AUTH_ERROR_TYPES:
@@ -7192,6 +7250,8 @@ def note_limit_error(message):
         return True
     if note_auth_error(message):
         return True
+    if note_unavailable_error(message):
+        return True
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
     observed = (message.get("time") or {}).get("created") \
         if isinstance(message.get("time"), dict) else None
@@ -7321,6 +7381,15 @@ def async_watch_tick(now_ms=None):
                 if resend_after_auth(session_id, entry, newest):
                     resent += 1
                 continue
+            if looks_like_model_unavailable(text, str(err.get("type") or "")):
+                # 利用不可のモデルを避けて、別モデルで再送する。
+                if entry["attempts"] >= ASYNC_RESEND_MAX:
+                    note_unavailable_error(newest)
+                    drop_async_watch(session_id)
+                    continue
+                if resend_after_unavailable(session_id, entry, newest):
+                    resent += 1
+                continue
             if not looks_like_limit(text, for_routing=True):
                 drop_async_watch(session_id)  # 上限・廃止以外の失敗は従来どおり
                 continue
@@ -7398,6 +7467,60 @@ def resend_after_auth(session_id, entry, message):
         drop_async_watch(session_id)
         return False
     print(f"baton auto-resend (auth): session={session_id} "
+          f"{current_key} -> {alt_key}", file=sys.stderr)
+    with ASYNC_WATCH_LOCK:
+        ASYNC_WATCH[session_id] = {"at": int(time.time() * 1000),
+                                   "payload": payload,
+                                   "attempts": entry["attempts"] + 1}
+    return True
+
+
+def resend_after_unavailable(session_id, entry, message):
+    """モデル利用不可を受けたセッションを別モデルへ切り替え、同じ内容を送り直す。"""
+    note_unavailable_error(message)
+    try:
+        current = precheck_session_model(session_id).get("model") or {}
+    except RelayError:
+        drop_async_watch(session_id)
+        return False
+    if not current.get("id"):
+        drop_async_watch(session_id)
+        return False
+    current_provider = current.get("providerID") or ""
+    current_key = f"{current_provider}/{current['id']}"
+    err_model = message.get("model") if isinstance(message.get("model"), dict) else {}
+    err_key = (f"{err_model.get('providerID')}/{err_model.get('id')}"
+               if err_model.get("id") else None)
+    if err_key and err_key != current_key:
+        # 利用者が既にモデルを変えている。触らない。
+        drop_async_watch(session_id)
+        return False
+    err = message.get("error") if isinstance(message.get("error"), dict) else {}
+    note_unavailable_text(str(err.get("message") or ""),
+                          current_provider, current["id"])
+    alt = fallback_model(exclude=current_key, session_id=session_id)
+    if not alt:
+        drop_async_watch(session_id)
+        return False
+    alt_key = f"{alt['providerID']}/{alt['id']}"
+    try:
+        switch_session_model(session_id, alt["providerID"], alt["id"])
+    except RelayError:
+        drop_async_watch(session_id)
+        return False
+    payload = dict(entry["payload"])
+    payload["metadata"] = {"autoResend": {"from": current_key, "to": alt_key,
+                                          "reason": "unavailable",
+                                          "at": int(time.time() * 1000)}}
+    try:
+        oc_request("POST", f"/api/session/{session_id}/prompt", payload)
+    except RelayError as error:
+        print(f"baton auto-resend failed: {session_id}: {error}", file=sys.stderr)
+        if looks_like_model_unavailable(str(error)):
+            note_unavailable_text(str(error), alt.get("providerID"), alt.get("id"))
+        drop_async_watch(session_id)
+        return False
+    print(f"baton auto-resend (unavailable): session={session_id} "
           f"{current_key} -> {alt_key}", file=sys.stderr)
     with ASYNC_WATCH_LOCK:
         ASYNC_WATCH[session_id] = {"at": int(time.time() * 1000),
@@ -11159,6 +11282,30 @@ def maybe_return_model(session_id):
         save_routing_state()
     return {"from": entry["to"], "to": entry["from"], "reason": "restored",
             "retryAt": 0, "retryAfterMs": 0}
+
+
+def switch_if_unavailable(session_id):
+    """現在のモデルが利用不可の回避中なら、別モデルへ替える。"""
+    if not has_model_avoid():
+        return None  # モデル回避の記録が無ければ何も見ない（API 呼び出しを省く）
+    try:
+        current = precheck_session_model(session_id).get("model") or {}
+    except RelayError:
+        return None
+    if not current.get("id"):
+        return None
+    current_key = f"{current['providerID']}/{current['id']}"
+    if not is_avoided(current.get("providerID"), current.get("id")):
+        return None
+    alt = fallback_model(exclude=current_key, session_id=session_id)
+    if not alt:
+        return None
+    try:
+        switch_session_model(session_id, alt["providerID"], alt["id"])
+    except RelayError:
+        return None
+    return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+            "reason": "unavailable", "retryAt": 0, "retryAfterMs": 0}
 
 
 def switch_if_auth(session_id):
@@ -20287,6 +20434,9 @@ function switchedMessage(switched) {
   if (switched.reason === "auth") {
     return "認証の失敗のため " + switched.to + " に切り替えました。";
   }
+  if (switched.reason === "unavailable") {
+    return "このモデルは利用できないため " + switched.to + " に切り替えました。";
+  }
   if (switched.reason === "preferred") {
     if (switched.rule === "routing") {
       return "routing.preferred に従い " + switched.to + " に切り替えました。";
@@ -23233,7 +23383,9 @@ function renderMessages(messages, opts) {
         ? "廃止のため、この内容を "
         : message.autoResend.reason === "auth"
           ? "認証エラーのため、この内容を "
-          : "上限のため、この内容を ")
+          : message.autoResend.reason === "unavailable"
+            ? "利用できないモデルのため、この内容を "
+            : "上限のため、この内容を ")
         + (to || "別のモデル") + " で自動再送しました";
       div.appendChild(note);
     }
@@ -31524,7 +31676,7 @@ def _preset_escape_switch(session_id):
     """
     switched = None
     for step in (switch_if_deprecated, switch_if_limited, switch_if_auth,
-                 switch_if_blocked, maybe_return_model):
+                 switch_if_blocked, switch_if_unavailable, maybe_return_model):
         if switched is not None:
             break
         try:
@@ -33436,7 +33588,8 @@ class Handler(BaseHTTPRequestHandler):
         （余計な API 呼び出しをしない）。
         """
         state = limit_state()
-        if not state["providers"] and not state["models"] and not has_auth_avoid():
+        if (not state["providers"] and not state["models"]
+                and not has_auth_avoid()):
             return
         try:
             current = precheck_session_model(session_id).get("model") or {}
@@ -33463,6 +33616,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.prompt_retry_deprecated(session_id, payload, error)
             if looks_like_auth_error(str(error)):
                 return self.prompt_retry_auth(session_id, payload, error)
+            if looks_like_model_unavailable(str(error)):
+                return self.prompt_retry_unavailable(session_id, payload, error)
             if looks_like_limit(str(error), for_routing=True):
                 # 優先順があるときは、送信前に替えた先の上限でも次へ逃がす。
                 if not switched or routing_preferred():
@@ -33540,6 +33695,33 @@ class Handler(BaseHTTPRequestHandler):
         except RelayError:
             # 逃がし先でも失敗した。モデルを替えたままにしない。
             # 認証回避の記録は残す（次の送信の事前切り替えに使う）。
+            self.restore_session_model(session_id, current_key, switched["to"])
+            raise
+
+    def prompt_retry_unavailable(self, session_id, payload, error):
+        """送信時にモデル利用不可へ当たった。そのモデルを避けて替え、1回だけ再送する。"""
+        try:
+            current = precheck_session_model(session_id).get("model") or {}
+        except RelayError:
+            raise error
+        current_key = (f"{current['providerID']}/{current['id']}"
+                       if current.get("id") else None)
+        if current.get("id"):
+            note_unavailable_text(str(error), current["providerID"], current["id"])
+        alt = fallback_model(exclude=current_key, session_id=session_id)
+        if not alt:
+            raise error
+        try:
+            switch_session_model(session_id, alt["providerID"], alt["id"])
+        except RelayError:
+            raise error
+        switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
+                    "reason": "unavailable", "retryAt": 0, "retryAfterMs": 0}
+        try:
+            return oc_request("POST", f"/api/session/{session_id}/prompt", payload), switched
+        except RelayError:
+            # 逃がし先でも失敗した。モデルを替えたままにしない。
+            # 利用不可の記録は残す（次の送信の事前切り替えに使う）。
             self.restore_session_model(session_id, current_key, switched["to"])
             raise
 

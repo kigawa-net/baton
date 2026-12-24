@@ -1066,6 +1066,15 @@ if (text !== "認証の失敗のため p2/m2 に切り替えました。") {
 console.log("ok");
 ''')
 
+    def test_unavailable_message(self):
+        self.run_script(r'''
+const text = switchedMessage({ from: "p1/m1", to: "p2/m2", reason: "unavailable" });
+if (text !== "このモデルは利用できないため p2/m2 に切り替えました。") {
+  console.error(text); process.exit(1);
+}
+console.log("ok");
+''')
+
     def test_preferred_message(self):
         self.run_script(r'''
 const text = switchedMessage({ from: "p1/m1", to: "p2/m2", reason: "preferred" });
