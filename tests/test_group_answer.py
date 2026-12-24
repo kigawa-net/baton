@@ -58,16 +58,29 @@ function check(name, actual, expected) {
   check("btn-label-restored", button.textContent, "まとめて回答");
   // 未回答が残る場合は送信せずボタンも触らない。
   const button2 = { disabled: false, textContent: "まとめて回答" };
+  const added = [];
+  let scrolled = 0;
   const itemEmpty = {
     querySelector: (sel) => sel === ".qopts" ? {} : { value: "" },
+    classList: { add: (c) => added.push(c), remove: () => {} },
+    scrollIntoView: () => { scrolled += 1; },
   };
   const cardStub2 = { querySelectorAll: () => [itemStub, itemEmpty] };
   await submitGroupAnswers(cardStub2,
     [{ id: "q1", pending: true, header: "H1" }, { id: "q2", pending: true, header: "H2" }],
     button2);
   check("missing-no-send", answerCalls, 1);
-  check("missing-status", statusText, "すべての質問に回答してください");
+  check("missing-status", statusText, "未回答の質問があります（H2）");
+  check("missing-highlight", added, ["missing"]);
+  check("missing-scrolled", scrolled, 1);
   check("missing-btn-untouched", [button2.disabled, button2.textContent], [false, "まとめて回答"]);
+  // ヘッダーの無い質問は従来の案内にする。
+  const itemEmpty2 = {
+    querySelector: (sel) => sel === ".qopts" ? {} : { value: "" },
+  };
+  await submitGroupAnswers({ querySelectorAll: () => [itemEmpty2] },
+    [{ id: "q3", pending: true, header: "" }], button2);
+  check("missing-status-nohead", statusText, "すべての質問に回答してください");
   console.log("group-answer OK");
 })().catch((e) => { console.error("FAILED: " + (e && e.stack || e)); process.exit(1); });
 '''
@@ -80,6 +93,12 @@ class GroupAnswerWiringTest(unittest.TestCase):
     def test_wiring(self):
         self.assertIn("if (button && button.disabled) return;", SOURCE)
         self.assertIn('button.textContent = "回答中…";', SOURCE)
+        # 未回答の質問を枠で強調し、その項目までスクロールする（v0.10.531）。
+        self.assertIn(".qitem.missing { outline:2px solid var(--danger);", SOURCE)
+        self.assertIn("未回答の質問があります（", SOURCE)
+        self.assertIn("item.scrollIntoView({block: \"nearest\", behavior: \"smooth\"});", SOURCE)
+        self.assertIn('box.addEventListener("click", clearMissing);', SOURCE)
+        self.assertIn('box.addEventListener("input", clearMissing);', SOURCE)
 
 
 if __name__ == "__main__":

@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.530"
+VERSION = "0.10.531"
 HOME = Path.home()
 
 
@@ -18300,6 +18300,7 @@ INDEX_HTML = r"""<!doctype html>
   .qfree button { width:auto; font-size:12px; flex:none; }
   .qitem { display:grid; gap:6px; }
   .qitem + .qitem { border-top:1px solid var(--line); margin-top:10px; padding-top:10px; }
+  .qitem.missing { outline:2px solid var(--danger); outline-offset:4px; border-radius:6px; }
   .qsubmit { margin-top:10px; display:flex; }
   .qsubmit button { width:auto; }
   .qitem .qhead { font-size:12px; font-weight:bold; }
@@ -22521,6 +22522,14 @@ function combineGroupAnswers(answers) {
 // --- /question multi ---
 function appendQuestionUI(box, qmsg, defer) {
   if (qmsg.pending) {
+    // 未回答の強調は、その質問に触れたら外す（まとめて回答の再検証まで残さない）。
+    if (box && box.addEventListener) {
+      const clearMissing = () => {
+        if (box.classList) box.classList.remove("missing");
+      };
+      box.addEventListener("click", clearMissing);
+      box.addEventListener("input", clearMissing);
+    }
     if (qmsg.options && qmsg.options.length) {
       const opts = document.createElement("div");
       opts.className = "qopts";
@@ -22633,7 +22642,9 @@ async function submitGroupAnswers(card, qgroup, button) {
   if (button && button.disabled) return;
   const items = card && card.querySelectorAll
     ? Array.from(card.querySelectorAll(":scope > .qitem")) : [];
+  items.forEach((item) => { if (item && item.classList) item.classList.remove("missing"); });
   const answers = [];
+  const pending = [];
   (qgroup || []).forEach((q, i) => {
     if (!q || !q.pending) return;
     const item = items[i];
@@ -22644,10 +22655,21 @@ async function submitGroupAnswers(card, qgroup, button) {
       labels: collectSelectedLabels(opts),
       free: input && typeof input.value === "string" ? input.value : "",
     });
+    pending.push({ q, item });
   });
   const combined = combineGroupAnswers(answers);
   if (combined.missing !== undefined) {
-    setStatus("すべての質問に回答してください");
+    // 複数質問のカードで、どの質問が未回答か分かるようにその項目を強調して見せる。
+    const miss = pending[combined.missing] || {};
+    const item = miss.item;
+    if (item && item.classList) item.classList.add("missing");
+    if (item && item.scrollIntoView) {
+      try { item.scrollIntoView({block: "nearest", behavior: "smooth"}); } catch (error) {}
+    }
+    const head = String((miss.q && miss.q.header) || "").trim();
+    setStatus(head
+      ? "未回答の質問があります（" + head + "）"
+      : "すべての質問に回答してください");
     return;
   }
   if (button) {

@@ -166,7 +166,7 @@ async function main() {
   card.children[1].children[0].children[0].onclick(); // H2: C off
   await submitGroupAnswers(card, qgroup, makeEl("button"));
   check("group-missing-no-call", calls.length, 0);
-  check("group-missing-status", statuses[statuses.length - 1], "すべての質問に回答してください");
+  check("group-missing-status", statuses[statuses.length - 1], "未回答の質問があります（H2）");
   console.log("qmulti OK");
 }
 main().catch((e) => { console.error("ERR " + (e && e.stack)); process.exit(1); });
