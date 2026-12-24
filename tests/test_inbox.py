@@ -122,7 +122,7 @@ class ResendTest(unittest.TestCase):
                 return None
             if path == "/api/session/ses_1/prompt":
                 self.assertEqual(body["text"], "hello again")
-                self.assertNotIn("delivery", body)
+                self.assertEqual(body.get("delivery"), "queue")
                 return {"data": {"id": "msg_new"}}
             raise AssertionError("unexpected: " + path)
         baton.oc_request = fake

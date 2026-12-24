@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.545"
+VERSION = "0.10.546"
 HOME = Path.home()
 
 
@@ -10341,7 +10341,8 @@ MCP_TOOLS = [
         "description": ("OpenCode のセッションにプロンプトを送る。"
                         "sessionID 省略時はそのディレクトリの最新セッションへ。"
                         "newSession=true で新規。先頭が /名前 のショートカットは展開される。"
-                        "実行中のセッションへの既定は割り込み（steer）。"),
+                        "実行中のセッションへの既定は待機（queue・次のターンで実行）。"
+                        "割り込むときは delivery=steer を指定する。"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -10355,7 +10356,7 @@ MCP_TOOLS = [
                 "urls": {"type": "array", "items": {"type": "string"},
                          "description": "内容を取得して添付する http(s) URL の配列"},
                 "clipboard": {"type": "boolean", "description": "true でサーバーのクリップボードを本文末尾に添える"},
-                "delivery": {"type": "string", "description": "steer（割り込み・既定）か queue（次のターンで実行）"},
+                "delivery": {"type": "string", "description": "queue（次のターンで実行・既定）か steer（割り込み）"},
                 "resume": {"type": "boolean", "description": "false でエージェントを起動せず受信箱に入れる"},
                 "model": {"type": "string", "description": "provider/model 形式（新規セッション時）"},
                 "agent": {"type": "string", "description": "エージェント名（新規セッション時）"},
@@ -31453,21 +31454,26 @@ def _preset_model_switch(session_id):
 def _prompt_payload(session_id, body, text, files, how):
     # OpenCode へ渡す payload を組み立てる。実行中への steer は inbox に溜まる
     # だけで割り込まないため、先に割り込んでから通常送信する（再送と同じ手順）。
+    # delivery 省略時は queue（割り込まず次のターンで実行）。OpenCode の既定は
+    # steer なので、省略をそのまま渡すと実行中の作業を中断してしまう。
     # 戻り値は (payload, steered)。
     payload = {"text": text}
     if files:
         payload["files"] = files
     if body.get("id"):
         payload["id"] = body["id"]
+    delivery = body.get("delivery")
+    if delivery not in ("steer", "queue"):
+        delivery = "queue"
     steered = False
-    if body.get("delivery") == "steer" and how != "new" and session_id in active_sessions():
+    if delivery == "steer" and how != "new" and session_id in active_sessions():
         try:
             oc_request("POST", f"/api/session/{session_id}/interrupt", timeout=30)
             steered = True
         except RelayError:
             pass
-    if body.get("delivery") in ("steer", "queue") and not steered:
-        payload["delivery"] = body["delivery"]
+    if not steered:
+        payload["delivery"] = delivery
     if body.get("resume") is not None:
         payload["resume"] = bool(body["resume"])
     if isinstance(body.get("metadata"), dict):

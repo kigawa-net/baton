@@ -463,7 +463,8 @@ TOOLS = [
         "description": ("OpenCode のセッションにプロンプトを送る（POST /prompt）。"
                         "sessionID 省略時はそのディレクトリの最新セッションへ。"
                         "newSession=true で新規。先頭が /名前 のショートカットは展開される。"
-                        "実行中のセッションへの既定は割り込み（steer）。"),
+                        "実行中のセッションへの既定は待機（queue・次のターンで実行）。"
+                        "割り込むときは delivery=steer を指定する。"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -477,7 +478,7 @@ TOOLS = [
                 "urls": {"type": "array", "items": {"type": "string"},
                          "description": "内容を取得して添付する http(s) URL の配列"},
                 "clipboard": {"type": "boolean", "description": "true でサーバーのクリップボードを本文末尾に添える"},
-                "delivery": {"type": "string", "description": "steer（割り込み・既定）か queue（次のターンで実行）"},
+                "delivery": {"type": "string", "description": "queue（次のターンで実行・既定）か steer（割り込み）"},
                 "resume": {"type": "boolean", "description": "false でエージェントを起動せず受信箱に入れる"},
                 "model": {"type": "string", "description": "provider/model 形式（新規セッション時）"},
                 "agent": {"type": "string", "description": "エージェント名（新規セッション時）"},

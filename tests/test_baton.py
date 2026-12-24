@@ -345,6 +345,15 @@ class SteerPromptTest(unittest.TestCase):
         _, _, body = self.calls[-1]
         self.assertEqual(body.get("delivery"), "queue")
 
+    def test_omitted_delivery_defaults_to_queue(self):
+        # API/MCP/外部連携で delivery を省略しても割り込まない（queue）。
+        self.fake(["ses_1"])
+        result = self.handler().prompt({"text": "hi", "sessionID": "ses_1"})
+        self.assertFalse(result["steered"])
+        self.assertNotIn(("POST", "/api/session/ses_1/interrupt"), self.paths())
+        _, _, body = self.calls[-1]
+        self.assertEqual(body.get("delivery"), "queue")
+
     def test_interrupt_failure_falls_back_to_steer(self):
         self.fake(["ses_1"], interrupt_ok=False)
         result = self.handler().prompt({"text": "hi", "sessionID": "ses_1", "delivery": "steer"})

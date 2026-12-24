@@ -115,7 +115,9 @@ class SendQueueTest(unittest.TestCase):
         self.patch("limit_state", return_value={"providers": {}, "models": {}})
         baton.send_queue_tick(self.directory)
         self.assertEqual(baton.list_send_queue()["queue"], [])
-        self.upstream.assert_called_with("POST", "/api/session/ses_a/prompt", {"text": "こんにちは"})
+        self.upstream.assert_called_with(
+            "POST", "/api/session/ses_a/prompt",
+            {"text": "こんにちは", "delivery": "queue"})
         self.assertEqual(self.post(pendingId="pending-1")[1]["itemID"], "msg_sent")
         self.assertEqual(self.upstream.call_count, 2)
 
