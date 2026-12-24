@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.547"
+VERSION = "0.10.548"
 HOME = Path.home()
 
 
@@ -11494,6 +11494,29 @@ def _answer_value_text(value):
     return ""
 
 
+# 質問のツールが止まった時刻と、その直後のユーザー発言の間隔の上限（秒）。
+# 回答は steer でその場に流れるので実測は 0〜54 秒（12-21 時点で73件中の最大54秒）。
+# これより離れた発言は、pod の停止・再起動で質問が切られた後に別件で入った
+# シンだとして、回答とみなさない（11時間後の発言が回答と出る事故を防ぐ）。
+QUESTION_ANSWER_GAP_MAX = 120.0
+# タイムスタンプの誤差分。回答の発言がツール停止よりわずかに先に来る場合がある。
+QUESTION_ANSWER_GAP_SLACK = 30.0
+
+
+def question_answer_near(part, next_user_at):
+    """直後のユーザー発言が質問の停止に近ければ、それが回答とみなせるか。"""
+    if not next_user_at:
+        # 時刻を渡さない呼び出し・時刻の無い古いデータでは従来どおり信じる。
+        return True
+    times = part.get("time") if isinstance(part.get("time"), dict) else {}
+    completed = times.get("completed")
+    if not isinstance(completed, (int, float)) or isinstance(completed, bool):
+        # 停止時刻が取れない版があるので、取れないときは従来どおり発言を信じる。
+        return True
+    gap = (next_user_at - completed) / 1000.0
+    return -QUESTION_ANSWER_GAP_SLACK <= gap <= QUESTION_ANSWER_GAP_MAX
+
+
 def question_answer(state, fallback=""):
     """質問への回答文。ツール出力を優先し、無ければ直後のユーザー発言を使う。
 
@@ -11518,7 +11541,7 @@ def question_answer(state, fallback=""):
     return text
 
 
-def question_entries(part, superseded=False, next_user=""):
+def question_entries(part, superseded=False, next_user="", next_user_at=0):
     """OpenCode の question ツール呼び出しを表示用に整形する。戻り値はリスト。
 
     superseded が真のとき（この質問より後にユーザーの発言があるとき）は、
@@ -11526,8 +11549,10 @@ def question_entries(part, superseded=False, next_user=""):
     OpenCode 側の part は running のまま残ることがあるため、
     放置された質問が一覧の先頭に居座るのを防ぐ。
 
-    next_user はこの質問より後の最初のユーザー発言。回答の控えとして添える
-    （過去の質問を見返せるようにするため）。
+    next_user はこの質問より後の最初のユーザー発言、next_user_at はその時刻
+    （エポックミリ秒）。回答の控えとして添える（過去の質問を見返せるようにするため）。
+    ただし質問が pod の停止・再起動で切られたあとに別件で入った発言は、
+    離れすぎているので回答とみなさない（interrupted が真になる）。
     """
     if not isinstance(part, dict):
         return []
@@ -11551,7 +11576,14 @@ def question_entries(part, superseded=False, next_user=""):
         return []
     pending = (state.get("status") or "") == "running" and not part.get("executed") and not superseded
     # 回答済みの質問も見返せるように、回答の控えを添える（未回答なら空）。
-    answer = "" if pending else question_answer(state, next_user)
+    if pending:
+        answer = ""
+    else:
+        fallback = next_user if question_answer_near(part, next_user_at) else ""
+        answer = question_answer(state, fallback)
+    # 停止しても回答が1つも届いていない＝質問は中断されたまま消えた。
+    # UI はこれを「回答済み」と出さず、再出題できるようにする。
+    interrupted = not pending and not answer
     out = []
     for index, raw in enumerate(questions):
         if not isinstance(raw, dict):
@@ -11572,6 +11604,7 @@ def question_entries(part, superseded=False, next_user=""):
             "options": options,
             "pending": pending,
             "answer": answer,
+            "interrupted": interrupted,
         })
     return out
 
@@ -20378,7 +20411,8 @@ function sessionsSig(currentId, flat, collapsed, sessions, projects, readState, 
 }
 function messagesSig(messages, active, limit) {
   return (active ? "1" : "0") + "|" + String(limit || 0) + "\n" + (messages || []).map(
-    (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0", (m.options || []).length, m.answer || ""].join("|")).join("\n");
+    (m) => [m.role, m.id, m.index == null ? "" : m.index, m.text || "", m.pending ? "1" : "0",
+      m.interrupted ? "1" : "0", (m.options || []).length, m.answer || ""].join("|")).join("\n");
 }
 function messagesContentSig(messages) {
   // 発言の中身（役割・ID・本文）だけの署名。pending や options の変化は含めない。
@@ -20604,7 +20638,7 @@ function msgDivSig(m, group, resent) {
   // エラーの「再送」が出せるかどうか（後で同じ本文が送られていないか）も
   // 状態の一部。変わったら要素を作り直す。
   return (resent ? "resent:1\n" : "") + list.map((q) => [q.role, q.id, q.index == null ? "" : q.index, q.header || "", q.text || "",
-    q.pending ? "1" : "0", q.retryable ? "1" : "0", q.hint || "",
+    q.pending ? "1" : "0", q.interrupted ? "1" : "0", q.retryable ? "1" : "0", q.hint || "",
     ((q.options || []).map((o) => o.label || "")).join(","),
     q.answer || "",
     q.files || 0, ((q.attachments || []).map((a) => (a.name || "") + ":" + (a.mime || "") + ":" + (a.size || 0))).join(",")
@@ -22957,11 +22991,29 @@ function appendQuestionUI(box, qmsg, defer) {
     if (qmsg.answer) {
       done.className = "qanswer";
       done.textContent = "回答: " + qmsg.answer;
+      box.appendChild(done);
+    } else if (qmsg.interrupted) {
+      // pod の停止・再起動で質問が切られ、回答が1つも届いていない。
+      // 「回答済み」と出すと利用者が答えなかったことに気づけないので、
+      // その場で出し直してもらえるようにする。
+      done.className = "muted qinterrupted";
+      done.textContent = "未回答（質問が中断されました）";
+      box.appendChild(done);
+      const reask = document.createElement("button");
+      reask.className = "secondary qreask";
+      reask.textContent = "質問を再出してもらう";
+      reask.title = "中断された質問と同じものを、エージェントに再度出してもらう";
+      reask.onclick = () => {
+        usageRecord(localStorage, "ui:q-reask");
+        usageRecordServer("ui:q-reask");
+        send("先ほどの質問が中断されて未回答のままです。同じ質問をもう一度出してください。");
+      };
+      box.appendChild(reask);
     } else {
       done.className = "muted";
       done.textContent = "回答済み";
+      box.appendChild(done);
     }
-    box.appendChild(done);
   }
 }
 
@@ -26149,7 +26201,7 @@ const USAGE_LABELS = {
   "ui:msg-copy": "発言コピー", "ui:msg-insert": "発言を入力欄へ",
   "ui:qjump": "回答待ちへ移動", "ui:logbottom": "最新へ移動",
   "ui:advance": "「進めて」送信", "ui:mergeless-send": "「マージせずに進め」送信",
-  "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-jump": "回答待ちへ移動", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
+  "ui:q-answer": "選択肢回答", "ui:q-free": "自由回答", "ui:q-reask": "中断した質問の再出題", "ui:q-jump": "回答待ちへ移動", "ui:file-jump": "パス直接移動", "ui:path-open": "チャットのパスを開く", "ui:upd-check": "更新チェック",
   "ui:sched-preset": "定期プリセット", "ui:reserve-preset": "予約プリセット",
   "ui:session-select": "セッション選択", "ui:project-toggle": "プロジェクト開閉",
   "ui:sched-open": "定期編集", "ui:menu": "メニュー表示", "ui:session-create": "セッション作成", "ui:create-dir-changed": "作成時にディレクトリ変更",
@@ -31284,11 +31336,14 @@ def _render_conversation(messages):
     # 進んでいる）。
     later_user = [False] * len(messages)
     next_user_text = [""] * len(messages)
+    next_user_at = [0] * len(messages)
     seen_user = False
     following_user_text = ""
+    following_user_at = 0
     for i in range(len(messages) - 1, -1, -1):
         later_user[i] = seen_user
         next_user_text[i] = following_user_text
+        next_user_at[i] = following_user_at
         m = messages[i]
         if isinstance(m, dict) and m.get("type") == "user":
             seen_user = True
@@ -31298,6 +31353,7 @@ def _render_conversation(messages):
             if text is None:
                 text = payload.get("text") or ""
             following_user_text = str(text or "")
+            following_user_at = message_time(m)
     result = []
     for index, message in enumerate(messages):
         kind = message.get("type")
@@ -31347,7 +31403,8 @@ def _render_conversation(messages):
                 result.append({"role": "assistant", "id": message.get("id"), "text": text, "time": created})
             for part in message.get("content") or []:
                 for entry in question_entries(part, superseded=later_user[index],
-                                              next_user=next_user_text[index]):
+                                              next_user=next_user_text[index],
+                                              next_user_at=next_user_at[index]):
                     entry["time"] = created
                     result.append(entry)
             entry = error_entry(message)
