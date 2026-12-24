@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.511"
+VERSION = "0.10.512"
 HOME = Path.home()
 
 
@@ -6300,7 +6300,10 @@ LIMIT_MESSAGE_STALE_MS = 3600 * 1000  # これより古い文面は既定値で�
 # これで失敗していたら、別プロバイダへ逃がしてから送る（「ブロック時も逃がす」）。
 # 上限表示は出さず、フォールバック候補から一定時間だけ外す。
 BLOCK_ERROR_TYPES = {"provider.content-filter"}
-BLOCK_TEXT_MARKERS = ("blocked the response", "content filter")
+BLOCK_TEXT_MARKERS = ("blocked the response", "content filter",
+                      # Alibaba（Token Plan）の入力検査。会話履歴のどこかが引っかかると、
+                      # 同じ履歴では何度送っても通らない。
+                      "data_inspection_failed", "may contain inappropriate content")
 AVOID_BLOCK_MS = 10 * 60 * 1000  # ブロック回避の期間
 _avoid_until = {}  # "provider/id" -> epoch ms
 AVOID_LOCK = threading.Lock()
