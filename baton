@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.537"
+VERSION = "0.10.538"
 HOME = Path.home()
 
 
@@ -24019,6 +24019,9 @@ async function toggleArchive(target, button) {
       : "復元しました";
     setStatus(note);
     // 元に戻す（トグルなので、復元のあとならアーカイブへ戻せる）。
+    // 次のセッションへ移ると selectSession が setStatus("") で消すため、結果の一言を戻す。
+    // 失敗などで別のステータスが出ているときは上書きしない。
+    const keepNote = () => { if (!statusText()) setStatus(note); };
     const undo = async () => {
       const pool = state.allSessions.length ? state.allSessions : state.sessions;
       await toggleArchive(archiveUndoTarget(pool, session, archived));
@@ -24028,6 +24031,7 @@ async function toggleArchive(target, button) {
       if (shouldReopenAfterArchiveUndo(archived, wasCurrent,
         state.current && state.current.id, id, restored)) {
         await selectSession(id);
+        keepNote();
       }
     };
     setListStatus(note, undefined, undefined, {
@@ -24037,13 +24041,16 @@ async function toggleArchive(target, button) {
     await loadSessions(true);
     if (!wasCurrent) return;
     const all = (state.allSessions.length ? state.allSessions : state.sessions);
-    if (all.some((s) => s.id === id)) await selectSession(id);
-    else {
+    if (all.some((s) => s.id === id)) {
+      await selectSession(id);
+      keepNote();
+    } else {
       // アーカイブ直後に別のセッションを選ぶ流れが最多（利用統計）なので、
       // 同じプロジェクトの次のセッションをその場で開く。
       const next = pickNextAfterArchive(all, id, dir);
       if (next) await selectSession(next.id);
       else clearSelection();
+      keepNote();
     }
   } catch (error) { fail(error); }
   finally { if (button) button.disabled = false; }

@@ -53,6 +53,10 @@ class ArchiveAdvanceWiringTest(unittest.TestCase):
         self.assertIn("await selectSession(next.id);", block)
         # 復元時（一覧に残る）は従来どおり選択し直すだけ。
         self.assertIn("await selectSession(id);", block)
+        # 自動で次を開くと selectSession がステータスを消すので、結果の一言を戻す（v0.10.538）。
+        self.assertIn("const keepNote = () => { if (!statusText()) setStatus(note); };", block)
+        self.assertIn("if (next) await selectSession(next.id);\n      else clearSelection();\n      keepNote();", block)
+        self.assertIn("await selectSession(id);\n      keepNote();", block)
 
 
 if __name__ == "__main__":
