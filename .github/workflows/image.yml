@@ -5,9 +5,9 @@
 # マニフェストの更新は自前で行う。kigawa-net-k8s の正本は Forgejo で、
 # Forgejo→GitHub の push mirror（sync_on_commit・最長1時間）が GitHub main を
 # 上書きするため、release.yml の GitHub 向け manifest 更新（GIT_TOKEN / app token）
-# は使わない（毎回 mirror に戻されて失敗扱いになる）。書き込みは
-# kigawa-net-k8s に登録した deploy key（FORGEJO_DEPLOY_KEY・このリポジトリのみ
-# 書き込み可）で Forgejo の main に直接 push し、mirror → ArgoCD で反映する。
+# は使わない（毎回 mirror に戻されて失敗扱いになる）。書き込みは Forgejo の
+# contents API（baton-ci ユーザーのトークン・FORGEJO_TOKEN、kigawa-net-k8s への
+# 書き込みのみ許可）で Forgejo の main に直接 commit し、mirror → ArgoCD で反映する。
 name: image
 
 on:
@@ -20,8 +20,8 @@ on:
       - '.github/workflows/image.yml'
   workflow_dispatch:
 
-# manifest 更新（Forgejo main への push）を直列化する。並行で走ると
-# clone と push の間に他の更新が入って非 fast-forward で失敗する。
+# manifest 更新（Forgejo main への commit）を直列化する。並行で走ると
+# GET と PUT の間に他の更新が入って sha 競合で失敗する。
 concurrency:
   group: image-${{ github.ref }}
   cancel-in-progress: false
@@ -48,41 +48,40 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - name: Install yq
-        run: |
-          sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
-          sudo chmod +x /usr/local/bin/yq
-          yq --version
-
       - name: Update manifest on Forgejo (source of truth)
         env:
-          FORGEJO_DEPLOY_KEY: ${{ secrets.FORGEJO_DEPLOY_KEY }}
+          API: https://git.kigawa.net/api/v1/repos/kigawa-net/kigawa-net-k8s
+          FILE: opencode/baton/deployment.yaml
+          # baton-ci ユーザーの Forgejo トークン（write:repository スコープ）。
+          # kigawa-net-k8s だけに書き込み権限のコラボレータとして登録している。
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
           IMAGE: harbor.kigawa.net/private/baton:main-${{ github.sha }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$FORGEJO_DEPLOY_KEY" > /tmp/forgejo_key
-          chmod 600 /tmp/forgejo_key
-          export GIT_SSH_COMMAND="ssh -i /tmp/forgejo_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          sudo chmod +x /usr/local/bin/yq
+          # SSH（git-ssh.kigawa.net:22）は GitHub の runner から届かないため、
+          # Forgejo の contents API（HTTPS・Cloudflare 経由）で main に直接 commit する。
           # 他の更新（手動の Forgejo PR など）と競合したら、取り直して再試行する。
           for attempt in 1 2 3; do
-            rm -rf /tmp/k8s
-            git clone --depth 1 ssh://git@git-ssh.kigawa.net/kigawa-net/kigawa-net-k8s.git /tmp/k8s
-            cd /tmp/k8s
-            yq -i '(select(.kind == "Deployment") | .spec.template.spec.containers[0].image) = strenv(IMAGE)' \
-              opencode/baton/deployment.yaml
-            if git diff --quiet -- opencode/baton/deployment.yaml; then
+            curl -sfS -H "Authorization: token $FORGEJO_TOKEN" \
+              "$API/contents/$FILE" > /tmp/current.json
+            python3 -c 'import base64,json; d=base64.b64decode(json.load(open("/tmp/current.json"))["content"]); open("/tmp/before.yaml","wb").write(d); open("/tmp/after.yaml","wb").write(d)'
+            yq -i '(select(.kind == "Deployment") | .spec.template.spec.containers[0].image) = strenv(IMAGE)' /tmp/after.yaml
+            if cmp -s /tmp/before.yaml /tmp/after.yaml; then
               echo "manifest already points at ${IMAGE##*:}"
               exit 0
             fi
-            git config user.name batonCI
-            git config user.email bot@kigawa.net
-            git add opencode/baton/deployment.yaml
-            git commit --author=. -m "baton: イメージを ${IMAGE##*:} に更新する"
-            if git push origin main; then
+            python3 -c 'import base64,json,os; cur=json.load(open("/tmp/current.json")); msg="baton: イメージを "+os.environ["IMAGE"].rsplit(":",1)[-1]+" に更新する"; payload={"branch":"main","sha":cur["sha"],"content":base64.b64encode(open("/tmp/after.yaml","rb").read()).decode(),"message":msg}; open("/tmp/payload.json","w").write(json.dumps(payload))'
+            code=$(curl -sS -o /tmp/put.json -w '%{http_code}' \
+              -H "Authorization: token $FORGEJO_TOKEN" \
+              -H "Content-Type: application/json" \
+              -X PUT "$API/contents/$FILE" --data-binary @/tmp/payload.json)
+            if [ "$code" = 200 ]; then
               echo "manifest updated"
               exit 0
             fi
-            echo "push failed (attempt ${attempt}), retrying"
+            echo "put failed with $code (attempt ${attempt}), retrying"
           done
           echo "manifest update failed after retries"
           exit 1
