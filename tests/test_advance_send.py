@@ -30,7 +30,6 @@ const els = {
   send: { disabled: false, textContent: "送信 ↵" },
   advance: { disabled: false },
   mergelesssend: { disabled: false },
-  mergesend: { disabled: false },
   delivery: { value: "" },
   status: { textContent: "" },
 };
@@ -83,7 +82,7 @@ function check(name, actual, expected) {
 }
 (async () => {
   const p = send("進めて");
-  check("disabled-while-sending", [els.send.disabled, els.advance.disabled, els.mergelesssend.disabled, els.mergesend.disabled], [true, true, true, true]);
+  check("disabled-while-sending", [els.send.disabled, els.advance.disabled, els.mergelesssend.disabled], [true, true, true]);
   await p;
   check("sent-text", bodies[0].text, "進めて");
   check("sent-files", bodies[0].files, ["/tmp/a.txt"]);
@@ -92,7 +91,7 @@ function check(name, actual, expected) {
   check("files-cleared", els.files.value, "");
   check("hist", state.hist, ["進めて"]);
   check("hist-draft", state.histDraft, "下書きの本文");
-  check("advance-enabled", [els.advance.disabled, els.mergelesssend.disabled, els.mergesend.disabled], [false, false, false]);
+  check("advance-enabled", [els.advance.disabled, els.mergelesssend.disabled], [false, false]);
   // 通常の送信は従来どおり入力欄を空にする。
   const p2 = send();
   await p2;
@@ -114,12 +113,22 @@ class AdvanceSendWiringTest(unittest.TestCase):
         self.assertIn('send("進めて")', SOURCE)
         self.assertIn('"ui:advance"', SOURCE)
 
-    def test_merge_button_and_handler_exist(self):
-        # 「マージ」は「進めて」と同じく、本文だけを送る定型送信ボタン。
-        self.assertIn('<button id="mergesend"', SOURCE)
-        self.assertIn('$("mergesend").onclick', SOURCE)
-        self.assertIn('send("マージ")', SOURCE)
-        self.assertIn('"ui:merge-send"', SOURCE)
+    def test_merge_button_is_removed(self):
+        # 送信欄の「マージ」ボタンは利用統計で窓9日間のうち1回（12/19以降の
+        # 4日間は0回）しか使われず、「マージせずに進め」232回が定着していた
+        # ため削除した（v0.10.498）。送信欄の操作段は折り返さず横スクロールの
+        # 1行なので、1つ減ると押しやすくなる。本文は入力欄に「マージ」と
+        # 打って送れるので代替は効く。
+        self.assertNotIn('id="mergesend"', SOURCE)
+        self.assertNotIn('$("mergesend")', SOURCE)
+        self.assertNotIn('send("マージ")', SOURCE)
+        self.assertNotIn('"ui:merge-send"', SOURCE)
+        # 送信中の無効化対象（quickBtns）からも外す。
+        self.assertNotIn('"mergesend"', SOURCE)
+        # 「進めて」「マージせずに進め」は残す（717回・232回）。
+        self.assertIn('id="advance"', SOURCE)
+        self.assertIn('id="mergelesssend"', SOURCE)
+        self.assertIn('"ui:mergeless-send"', SOURCE)
 
     def test_mergeless_button_and_handler_exist(self):
         # 「マージせずに進め」: worktree での作業を続けたいときの定型文。

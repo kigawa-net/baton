@@ -44,6 +44,21 @@ class RewindTest(unittest.TestCase):
         self.assertEqual(len(out["files"]), 1)
         self.assertEqual(out["files"][0]["path"], "a.txt")
 
+    def test_stage_without_files(self):
+        orig = baton.oc_request
+        calls = []
+
+        def fake(method, path, body=None, timeout=120):
+            calls.append((method, path, body))
+            return {"data": {"messageID": "msg_1", "files": []}}
+        baton.oc_request = fake
+        try:
+            make_handler().revert_stage("ses_1", "msg_1", files=False)
+        finally:
+            baton.oc_request = orig
+        self.assertEqual(calls[0][1], "/api/session/ses_1/revert/stage")
+        self.assertEqual(calls[0][2], {"messageID": "msg_1", "files": False})
+
     def test_stage_validation(self):
         h = make_handler()
         with self.assertRaises(baton.RelayError):
