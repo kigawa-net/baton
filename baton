@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.535"
+VERSION = "0.10.536"
 HOME = Path.home()
 
 
@@ -20776,7 +20776,7 @@ function renderSessions() {
         // 行ボタンはメニューの「アーカイブ」と分けて数える（442の効果測定のため）。
         usageRecord(localStorage, "ui:row-archive");
         usageRecordServer("ui:row-archive");
-        toggleArchive(session);
+        toggleArchive(session, arch);
       };
       row.appendChild(arch);
       item.addEventListener("mouseenter", () => showPeek(session, item));
@@ -23996,9 +23996,11 @@ function shouldReopenAfterArchiveUndo(archived, wasCurrent, currentId, id, resto
 }
 
 // target は一覧の行ボタンから渡すセッション（省略時は開いているセッション）。
-async function toggleArchive(target) {
+async function toggleArchive(target, button) {
   const session = (target && target.id && !target.type) ? target : state.current;
   if (!session) return;
+  // 行ボタンの連打・ダブルクリックで同じアーカイブを2回送らないようにする。
+  if (button && button.disabled) return;
   const id = session.id;
   const dir = session.directory || "";
   const archived = !session.archived;
@@ -24006,6 +24008,7 @@ async function toggleArchive(target) {
   // 行のボタンでアーカイブしたときは、いま開いているセッションのときだけ次を開く。
   const wasCurrent = !!(state.current && state.current.id === id);
   if (archived && active && !confirm("実行中です。アーカイブしますか？（実行は続きます）")) return;
+  if (button) button.disabled = true;
   try {
     await api("/sessions/" + id, {method: "PATCH", body: JSON.stringify({archived})});
     // 一覧から消える条件（「アーカイブ含む」がオフ）のときは、どこへ行ったかを伝える。
@@ -24043,6 +24046,7 @@ async function toggleArchive(target) {
       else clearSelection();
     }
   } catch (error) { fail(error); }
+  finally { if (button) button.disabled = false; }
 }
 
 async function removeSession() {

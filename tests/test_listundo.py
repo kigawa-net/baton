@@ -20,7 +20,7 @@ class ListUndoWiringTest(unittest.TestCase):
         self.assertIn("const btn = document.createElement(\"button\");", SOURCE)
 
     def test_toggle_archive_offers_undo(self):
-        idx = SOURCE.index("async function toggleArchive(target)")
+        idx = SOURCE.index("async function toggleArchive(target, button)")
         block = SOURCE[idx:SOURCE.index("async function removeSession()", idx)]
         # トグルなので、復元のあとならアーカイブへ戻せる。
         self.assertIn('label: archived ? "元に戻す" : "アーカイブに戻す",', block)

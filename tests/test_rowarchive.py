@@ -24,7 +24,13 @@ class RowArchiveWiringTest(unittest.TestCase):
         # 効果測定のため、メニューの archive と別のキーで数える。
         self.assertIn('usageRecord(localStorage, "ui:row-archive");', block)
         self.assertIn('"ui:row-archive": "行のアーカイブ",', SOURCE)
-        self.assertIn("toggleArchive(session);", block)
+        # 行ボタンを渡して、ダブルクリック中は無効化して二重送信を防ぐ（v0.10.536）。
+        self.assertIn("toggleArchive(session, arch);", block)
+        idx = SOURCE.index("async function toggleArchive(target, button)")
+        tblock = SOURCE[idx:SOURCE.index("async function removeSession()", idx)]
+        self.assertIn("if (button && button.disabled) return;", tblock)
+        self.assertIn("if (button) button.disabled = true;", tblock)
+        self.assertIn("finally { if (button) button.disabled = false; }", tblock)
 
     def test_menu_archive_is_first(self):
         # メニューの「アーカイブ」はメニュー操作の65%（menu 85回中 archive 55回）で
@@ -45,7 +51,7 @@ class RowArchiveWiringTest(unittest.TestCase):
         self.assertNotIn("ui:archived-badge", SOURCE)
 
     def test_toggle_takes_target_session(self):
-        idx = SOURCE.index("async function toggleArchive(target)")
+        idx = SOURCE.index("async function toggleArchive(target, button)")
         block = SOURCE[idx:SOURCE.index("async function removeSession()", idx)]
         # 行のボタンで別のセッションをアーカイブしても、いま開いているものを
         # 勝手に切り替えない（対象がいま開いているセッションのときだけ次を開く）。

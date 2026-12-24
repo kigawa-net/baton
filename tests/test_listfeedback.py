@@ -8,7 +8,7 @@ SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
 class ListFeedbackTest(unittest.TestCase):
     def test_archive_and_delete_visible_in_list(self):
         # アーカイブ・削除は一覧へ戻るため、結果を一覧側にも出す（スマホ対策）。
-        idx = SOURCE.index("async function toggleArchive(target)")
+        idx = SOURCE.index("async function toggleArchive(target, button)")
         block = SOURCE[idx:SOURCE.index("async function removeSession()", idx)]
         # 元に戻すボタンを添える（復元導線が0回のため）。
         self.assertIn("setListStatus(note, undefined, undefined, {", block)
