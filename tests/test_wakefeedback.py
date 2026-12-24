@@ -26,7 +26,7 @@ class WakeFeedbackTest(unittest.TestCase):
         # 保存が無い停止中セッションは選ぶだけで起こす（連続クリック対策で400ms待つ）。
         self.assertIn("const AUTO_WAKE_DELAY_MS = 400;", SOURCE)
         idx = SOURCE.index("if (tail.offline) {")
-        block = SOURCE[idx:idx + 160]
+        block = SOURCE[idx:idx + 240]
         self.assertIn("if (snippetChanged) renderSessions();", block)
         self.assertIn("maybeAutoWake(tail);", block)
         self.assertIn("return;", block)

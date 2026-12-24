@@ -263,8 +263,9 @@ class RunningDetailSourceTest(unittest.TestCase):
         self.assertIn('items.push({key: "__running", sig: "last", done: true});', SOURCE)
         self.assertIn('el.className = "running" + (done ? " done" : "");', SOURCE)
         self.assertIn("直近の実行の記録", SOURCE)
-        # 停止ボタンは実行中だけ出す。記録表示では点滅を止めて薄くする。
-        self.assertIn("if (!done) {", SOURCE)
+        # 停止ボタンは実行中だけ出す（起動待ち・記録表示では出さない）。
+        # 記録表示では点滅を止めて薄くする。
+        self.assertIn("if (!done && !item.wake) {", SOURCE)
         self.assertIn(".running.done .runtext::before { animation:none;", SOURCE)
 
     def test_limits_match_server(self):

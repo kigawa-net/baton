@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.556"
+VERSION = "0.10.558"
 HOME = Path.home()
 
 
@@ -16815,6 +16815,22 @@ def list_send_queue():
         return _load_send_queue()
 
 
+def queued_count_for_session(session_id):
+    """このセッション宛の baton 送信待ち（send-queue）の件数。
+
+    停止中 pod 宛の送信は baton が預かっているため、上流へ聞かずに数えられる。
+    会話表示の「起動待ち」バーだけに使うおまけの値で、壊れても 0 を返す。"""
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        return 0
+    try:
+        with SEND_QUEUE_LOCK:
+            state = _load_send_queue()
+        return sum(1 for item in state.get("queue") or []
+                   if isinstance(item, dict) and item.get("sessionID") == session_id)
+    except Exception:  # noqa: BLE001 - 件数はおまけ。読めなくても会話は返す
+        return 0
+
+
 def cancel_send_queue(queue_id):
     if not isinstance(queue_id, str) or not queue_id:
         raise RelayError("id を指定してください。", 400)
@@ -19715,7 +19731,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, snippets: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pollBusy: false, wakeFor: null, autoWakeTimer: null, autoWoke: {}, splicedPolls: 0 };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, currentOffline: false, currentWaking: false, currentQueued: 0, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, snippets: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, lastTailBarSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pollBusy: false, wakeFor: null, autoWakeTimer: null, autoWoke: {}, splicedPolls: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -19938,9 +19954,11 @@ function hideErrBanner() {
 function showOfflineBar(data) {
   // 停止中の pod の会話を、ディスクに残した内容で表示している間の案内。
   // 起動中は出さない（起動は裏側で進み、完了はポーリングが自動で反映する）。
+  // 送信を預かっている間（queued>0）も出さない。baton が裏側で起動して
+  // 届けるため、本文の「起動待ち」バー（生成中と同じ見た目）で案内する。
   const bar = $("offline-bar");
   if (!bar) return;
-  if (!(data && data.offline) || data.waking) {
+  if (!(data && data.offline) || data.waking || (Number(data.queued) || 0) > 0) {
     bar.style.display = "none";
     return;
   }
@@ -21833,6 +21851,9 @@ async function selectSession(id, opts) {
   // 予約フォームは「いまのセッション」を参照するので、切り替えたら閉じる（誤予約の防止）。
   if (changed && $("reservebox").style.display !== "none") closeReserveForm({focus: false});
   state.messageRunning = cached ? !!cached.running : false;
+  state.currentOffline = cached ? !!cached.offline : false;
+  state.currentWaking = false;
+  state.currentQueued = cached && typeof cached.queued === "number" ? cached.queued : 0;
   state.run = cached ? (cached.run || null) : null;
   state.steps = cached && Array.isArray(cached.steps) ? cached.steps : [];
   state.restoreScrollFor = null;
@@ -22101,6 +22122,13 @@ function tailSigOf(tail) {
   const messages = Array.isArray(tail && tail.messages) ? tail.messages : [];
   return JSON.stringify({ m: messages.slice(-3), r: !!(tail && tail.running) });
 }
+// 表示バー（実行中／起動待ち）の入力だけを取り出す。発言が同じでもバーが
+// 変わったら再描画が必要（起動待ちバーの出し忘れ・消し忘れを避ける）。
+function tailBarSigOf(tail) {
+  return JSON.stringify({ r: !!(tail && tail.running), o: !!(tail && tail.offline),
+    w: !!(tail && tail.waking),
+    q: typeof (tail && tail.queued) === "number" ? tail.queued : 0 });
+}
 // --- /poll tail signature ---
 
 // --- poll tail splice (shared, testable) ---
@@ -22179,7 +22207,8 @@ async function loadMessagesInner(opts) {
       const sig = tailSigOf(tail);
       if (sig === state.lastTailSig) return;
       const msgSig = JSON.stringify((tail.messages || []).slice(-3));
-      if (msgSig === state.lastTailMsgSig && !!tail.running === state.messageRunning) {
+      if (msgSig === state.lastTailMsgSig && !!tail.running === state.messageRunning
+        && tailBarSigOf(tail) === state.lastTailBarSig) {
         // 発言はそのままでツールの進捗だけが動いた。実行中バーだけ更新する。
         state.lastTailSig = sig;
         state.messageRunning = !!tail.running;
@@ -22202,7 +22231,9 @@ async function loadMessagesInner(opts) {
           data = { sessionID: sid, messages: spliced, running: !!tail.running,
             run: tail.run || null,
             steps: Array.isArray(tail.steps) ? tail.steps : [],
-            inbox: state.inboxCount, spliced: true };
+            inbox: state.inboxCount, spliced: true,
+            offline: !!tail.offline, waking: !!tail.waking,
+            queued: typeof tail.queued === "number" ? tail.queued : 0 };
         }
       }
     } catch (error) { /* フル取得で挽回する */ }
@@ -22216,6 +22247,9 @@ async function loadMessagesInner(opts) {
         if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
         const fastWasRunning = state.messageRunning;
         state.messageRunning = !!tail.running;
+        state.currentOffline = !!tail.offline;
+        state.currentWaking = !!tail.waking;
+        state.currentQueued = typeof tail.queued === "number" ? tail.queued : 0;
         state.run = tail.run || null;
         state.steps = Array.isArray(tail.steps) ? tail.steps : [];
         if (state.current && state.current.id === sid) setPendingQ(sid, hasPendingQuestion(tail.messages), state.current.updated);
@@ -22227,6 +22261,8 @@ async function loadMessagesInner(opts) {
           sessionID: sid,
           messages: (tail.messages || []).slice(-MESSAGE_CACHE_MAX_MSGS),
           running: !!tail.running,
+          offline: !!tail.offline,
+          queued: typeof tail.queued === "number" ? tail.queued : 0,
           run: tail.run || null,
           steps: Array.isArray(tail.steps) ? tail.steps : [],
           inbox: tail.inbox,
@@ -22236,6 +22272,7 @@ async function loadMessagesInner(opts) {
         // 停止中は保存した内容を出して終わり（続きは「起動して読み込む」で取り直す）。
         // 保存が無い（cachedAt が無い）停止中セッションは、選んだ時点で自動で起こす。
         if (tail.offline) {
+          state.lastTailBarSig = tailBarSigOf(tail);
           if (snippetChanged) renderSessions();
           maybeAutoWake(tail);
           return;
@@ -22255,6 +22292,7 @@ async function loadMessagesInner(opts) {
           notifyCheck(tail);
           state.lastTailSig = tailSigOf({ messages: tail.messages || [], running: !!tail.running });
           state.lastTailMsgSig = JSON.stringify((tail.messages || []).slice(-3));
+          state.lastTailBarSig = tailBarSigOf(tail);
           renderSessions();
           updateHeader();
           paintRunningDetail();
@@ -22286,6 +22324,9 @@ async function loadMessagesInner(opts) {
   let wasRunning = state.messageRunning;
   if (data.sessionID === state.current.id) {
     state.messageRunning = !!data.running;
+    state.currentOffline = !!data.offline;
+    state.currentWaking = !!data.waking;
+    state.currentQueued = typeof data.queued === "number" ? data.queued : 0;
     state.run = data.run || null;
     state.steps = Array.isArray(data.steps) ? data.steps : [];
     if (typeof data.inbox === "number") state.inboxCount = data.inbox;
@@ -22294,6 +22335,8 @@ async function loadMessagesInner(opts) {
     sessionID: sid,
     messages: (data.messages || []).slice(-MESSAGE_CACHE_MAX_MSGS),
     running: !!data.running,
+    offline: !!data.offline,
+    queued: typeof data.queued === "number" ? data.queued : 0,
     run: data.run || null,
     steps: Array.isArray(data.steps) ? data.steps : [],
     inbox: data.inbox,
@@ -22314,6 +22357,7 @@ async function loadMessagesInner(opts) {
   notifyCheck(data);
   state.lastTailSig = tailSigOf({ messages: data.messages || [], running: !!data.running });
   state.lastTailMsgSig = JSON.stringify((data.messages || []).slice(-3));
+  state.lastTailBarSig = tailBarSigOf(data);
   renderSessions();
   updateHeader();
   paintRunningDetail();
@@ -23456,6 +23500,20 @@ function logBottomAway(scrollHeight, scrollTop, clientHeight) {
 }
 // --- /log bottom button ---
 
+// --- startup wait (shared, testable) ---
+// 停止中 pod の会話（保存分を表示している間）で、起動を待っている状態か。
+// pod が上がればポーリングが続きを取り、実行中バーへそのまま入れ替わる。
+// 送信の預かり（queued）がある間は起動の窓が切れても待ち続ける
+// （送信した内容が消えたように見せないため）。
+function startupWaitActive(offline, waking, queued) {
+  if (!offline) return false;
+  return !!waking || (Number(queued) || 0) > 0;
+}
+// --- /startup wait ---
+function startupWaitNow() {
+  return startupWaitActive(state.currentOffline, state.currentWaking, state.currentQueued);
+}
+
 function renderMessages(messages, opts) {
   state.lastMessages = messages;
   // どのセッションの会話を描いたかを覚える（切替中に別セッションの内容を描き直さないため）。
@@ -23471,7 +23529,12 @@ function renderMessages(messages, opts) {
       .map((r) => secretRequestKey(r) + "@" + (r.requestedAt || 0) + ":" + (r.reason || ""))
       .join("|")
     // 空の会話に作業ディレクトリを出しているため、移動で変わったら描き直す。
-    + "|dir:" + ((state.current && state.current.directory) || "");
+    + "|dir:" + ((state.current && state.current.directory) || "")
+    // 実行中・起動待ちのバーの入れ替わりは発言の変化が無くても描き直す。
+    // 起動待ちの間は預かり件数（queued）も見る（0→1でバーを出す）。
+    + "|bar:" + (active ? "run"
+      : (startupWaitNow() ? "wake:" + (Number(state.currentQueued) || 0)
+        + ":" + (state.currentWaking ? "w" : "") : "none"));
   const contentSig = messagesContentSig(messages);
   const stateOnly = state.messagesContentSig === contentSig;
   state.messagesContentSig = contentSig;
@@ -23700,8 +23763,13 @@ function renderAttachments(box, message) {
   }
   // 実行中は動作バーを出す。終了後も裏側の動作を確認できるよう、
   // 直近のターンにツール実行があれば薄い記録バーを出す（質問待ちでは質問を優先）。
+  // 停止中 pod 宛に送った内容は baton が預かって起動後に届けるため、
+  // 起動の待ちも生成中と同じバーで応える。
   if (state.current && !hasPendingQuestion(messages)) {
     if (isActiveNow(state.current)) items.push({key: "__running", sig: "run", done: false});
+    else if (startupWaitNow()) {
+      items.push({key: "__running", sig: "wake" + ((Number(state.currentQueued) || 0) > 0 ? ":q" : ""), done: false, wake: true});
+    }
     else if (Array.isArray(state.steps) && state.steps.length) {
       items.push({key: "__running", sig: "last", done: true});
     }
@@ -23751,14 +23819,18 @@ function renderAttachments(box, message) {
         text.className = "runtext";
         text.textContent = done
           ? "直近の実行の記録（詳細 ▾ で裏側の動作を確認できます）"
-          : "OpenCode が実行中…（返答が来るまで自動更新します）";
+          : (item.wake
+            ? ((Number(state.currentQueued) || 0) > 0
+              ? "OpenCode を起動中…（送信した内容は起動後に自動で届きます）"
+              : "OpenCode を起動中…（起動後に会話を読み込みます）")
+            : "OpenCode が実行中…（返答が来るまで自動更新します）");
         line.appendChild(text);
         const detail = document.createElement("div");
         detail.className = "rundetailbox";
         const detailBtn = document.createElement("button");
         detailBtn.type = "button";
         detailBtn.className = "secondary rundetail";
-        detailBtn.title = (done ? "直近の実行" : "実行中") + "の詳細を開閉（経過時間・モデル・直近のツール）";
+        detailBtn.title = (done ? "直近の実行" : (item.wake ? "起動前の直近の実行" : "実行中")) + "の詳細を開閉（経過時間・モデル・直近のツール）";
         const syncDetail = (open) => {
           state.runDetailOpen = open;
           detail.hidden = !open;
@@ -23771,8 +23843,8 @@ function renderAttachments(box, message) {
           try { localStorage.setItem("baton-rundetail", state.runDetailOpen ? "1" : "0"); } catch (error) {}
         };
         line.appendChild(detailBtn);
-        if (!done) {
-          // 停止は実行中だけ。終了後の記録表示では出さない。
+        if (!done && !item.wake) {
+          // 停止は実行中だけ。起動待ち・終了後の記録表示では出さない。
           const stop = document.createElement("button");
           stop.className = "secondary danger stoprunning";
           stop.textContent = "停止";
@@ -33653,6 +33725,9 @@ class Handler(BaseHTTPRequestHandler):
             payload.update({"offline": True, "cachedAt": cached_at})
             if waking_now:
                 payload["waking"] = True
+            # baton が預かっている送信待ち（send-queue）。UI はこの件数で
+            # 「起動待ち＝生成中と同じ画面」を出す。上流へは聞かない。
+            payload["queued"] = queued_count_for_session(session_id)
             return payload, None
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         pack = {
