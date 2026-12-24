@@ -499,6 +499,12 @@ class BlockEscapeTest(unittest.TestCase):
         self.assertTrue(baton.looks_like_block("Provider blocked the response"))
         self.assertTrue(baton.looks_like_block("content filter matched"))
         self.assertFalse(baton.looks_like_block("quota exhausted", "provider.quota"))
+        # Alibaba の入力検査（400）。上限ではないので制限にはせず、別プロバイダへ逃がす。
+        alibaba = ('Provider request failed with HTTP 400: data: {"error":{"code":'
+                   '"data_inspection_failed","message":"Input text data may contain '
+                   'inappropriate content."}}')
+        self.assertTrue(baton.looks_like_block(alibaba))
+        self.assertFalse(baton.looks_like_limit(alibaba, for_routing=True))
         self.assertFalse(baton.looks_like_block("boom"))
         self.assertFalse(baton.looks_like_block(None))
 

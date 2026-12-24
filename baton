@@ -3960,8 +3960,61 @@ def clone_source_for(directory):
     return plan[:2] if plan else None
 
 
+GROUP_CLONE_MAX = 200  # 1 つのグループ用フォルダから clone するリポジトリ数の上限
+
+
+def group_clone_plans(directory):
+    """グループ用フォルダ（~/dev/one など、それ自体はリポジトリでない）の直下のリポジトリ。
+
+    対応表で、directory の直下に 1 階層だけ並ぶ項目を [(パス, リモート名, URL)] で返す。
+    worktree（-wt-）は含めない。directory 自体が表にある（リポジトリ）、~/dev の外、
+    ~/dev そのもの、のときは空。
+    """
+    path = os.path.normpath(str(directory or ""))
+    if (not path.startswith(POD_DEV_ROOT + "/") or path != str(directory).rstrip("/")
+            or path == POD_DEV_ROOT or path in clone_table()):
+        return []
+    plans = []
+    for child in sorted(clone_table()):
+        rest = child[len(path) + 1:]
+        if (not child.startswith(path + "/") or "/" in rest or _WT_SUFFIX_RE.match(child)):
+            continue
+        plan = _clone_plan_from_table(child)
+        if plan is not None:
+            plans.append((child, plan[0], plan[1]))
+    return plans[:GROUP_CLONE_MAX]
+
+
+def ensure_group_directory(name, directory, plans):
+    """グループ用フォルダを作り、直下のリポジトリを pod の中で裏側で順に clone する。
+
+    フォルダは先に作るので、呼び出し元はすぐ再送できる。リポジトリはできた順に現れる。
+    すでにあるものは飛ばし、失敗した clone の残りは消す。
+    """
+    script = ('g="$1"; shift; mkdir -p "$g" || exit 1; '
+              'nohup sh -c \'while [ $# -ge 3 ]; do u="$1"; d="$2"; r="$3"; shift 3; '
+              '[ -e "$d" ] || git clone -q -o "$r" -- "$u" "$d" || rm -rf "$d"; done\' '
+              'sh "$@" >/dev/null 2>&1 &')
+    args = [str(directory)]
+    for child, remote, url in plans:
+        args += [url, child, remote]
+    try:
+        kubectl_run(["exec", "deploy/" + pod_full_of(name), "--", "sh", "-c", script, "sh"] + args,
+                    timeout=60)
+    except RelayError as error:
+        print(f"baton: {name} に {directory} を作れません: {error}", file=sys.stderr)
+        return False
+    print(f"baton: {name} に {directory} を作り、直下の {len(plans)} 件を裏で clone します",
+          file=sys.stderr)
+    return True
+
+
 def ensure_pod_directory(name, directory):
-    """pod に directory が無ければ、ホストのリモートから clone する。True=用意できた。"""
+    """pod に directory が無ければ、ホストのリモートから clone する。True=用意できた。
+
+    リポジトリでない（対応表の直下にリポジトリが並ぶ）グループ用フォルダなら、
+    フォルダを作って直下を裏で clone する。
+    """
     key = (str(name), str(directory))
     now = time.time()
     last = _CLONE_TRIED.get(key)
@@ -3970,7 +4023,8 @@ def ensure_pod_directory(name, directory):
     _CLONE_TRIED[key] = now
     plan = clone_plan_for(directory)
     if plan is None:
-        return False
+        group = group_clone_plans(directory)
+        return bool(group) and ensure_group_directory(name, directory, group)
     remote, url, branch = plan
     # worktree は、そのブランチがリモートにあればそれで clone する（無ければ既定ブランチ）。
     script = ('if [ -d "$2" ]; then exit 0; fi; mkdir -p "$(dirname "$2")" && '
@@ -6251,7 +6305,10 @@ LIMIT_MESSAGE_STALE_MS = 3600 * 1000  # これより古い文面は既定値で�
 # これで失敗していたら、別プロバイダへ逃がしてから送る（「ブロック時も逃がす」）。
 # 上限表示は出さず、フォールバック候補から一定時間だけ外す。
 BLOCK_ERROR_TYPES = {"provider.content-filter"}
-BLOCK_TEXT_MARKERS = ("blocked the response", "content filter")
+BLOCK_TEXT_MARKERS = ("blocked the response", "content filter",
+                      # Alibaba（Token Plan）の入力検査。会話履歴のどこかが引っかかると、
+                      # 同じ履歴では何度送っても通らない。
+                      "data_inspection_failed", "may contain inappropriate content")
 AVOID_BLOCK_MS = 10 * 60 * 1000  # ブロック回避の期間
 _avoid_until = {}  # "provider/id" -> epoch ms
 AVOID_LOCK = threading.Lock()
