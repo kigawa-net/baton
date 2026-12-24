@@ -25,6 +25,14 @@ class StickyHeadersTest(unittest.TestCase):
         self.assertNotIn("box.appendChild(header);", block)
         self.assertNotIn("box.appendChild(kids);", block)
 
+    def test_scroll_anchor_skips_sticky_project_header(self):
+        # sticky な見出しは常に上端にいるため、スクロール位置の基準はセッション行にする
+        # （v0.10.539。見出しを基準にすると再描画で上の高さが変わっても補正できない）。
+        idx = SOURCE.index("function listAnchor(box)")
+        block = SOURCE[idx:SOURCE.index("function applyListAnchor", idx)]
+        self.assertIn("""querySelectorAll('[data-key^="s:"]')""", block)
+        self.assertNotIn('querySelectorAll("[data-key]")', block)
+
 
 if __name__ == "__main__":
     unittest.main()

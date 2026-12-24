@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.538"
+VERSION = "0.10.539"
 HOME = Path.home()
 
 
@@ -20227,9 +20227,10 @@ function listAnchor(box) {
   // 一覧の上端に見えている最初の行を基準にする。再描画で上の内容の高さが変わっても
   // 同じ行が同じ位置に残るよう、スクロール量を後で補正する。
   // 最上部にいるときは基準を作らない（新着が上に増えても勝手に下へ動かさない）。
+  // プロジェクト見出しは sticky で常に上端に居るため、基準はセッション行だけにする。
   if (!box || box.scrollTop <= 1) return null;
   const top = box.getBoundingClientRect().top;
-  for (const el of box.querySelectorAll("[data-key]")) {
+  for (const el of box.querySelectorAll('[data-key^="s:"]')) {
     const r = el.getBoundingClientRect();
     if (r.bottom > top + 1) return {key: el.dataset.key, offset: r.top - top};
   }
