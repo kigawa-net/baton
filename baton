@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.541"
+VERSION = "0.10.542"
 HOME = Path.home()
 
 
@@ -23751,7 +23751,11 @@ async function createSession() {
     }
     $("new-title").value = "";
     if (body.directory) localStorage.setItem("baton-dir", body.directory);
-    setStatus((statusText() ? statusText() + " / " : "") + "作成しました: " + (data.session.title || data.session.id));
+    // selectSession は切り替え時にステータスを消すため、作成結果の一言は
+    // 開けたあとに戻す（アーカイブと同じ扱い。v0.10.542）。
+    const createdNote = (statusText() ? statusText() + " / " : "")
+      + "作成しました: " + (data.session.title || data.session.id);
+    setStatus(createdNote);
     document.getElementById("create-dialog").close();
     await loadSessions(true);
     await refreshBackends();
@@ -23760,6 +23764,7 @@ async function createSession() {
     // 作成直後のオブジェクトを一覧に入れてから開く。
     ensureSessionListed(data.session);
     const opened = await selectSession(data.session.id);
+    if (opened && !statusText()) setStatus(createdNote);
     if (!opened) {
       setStatus("作成しましたが開けませんでした（一覧を更新してください）: "
         + (data.session.title || data.session.id));

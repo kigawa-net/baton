@@ -60,6 +60,15 @@ class CreateSessionClientTest(unittest.TestCase):
         # 一覧の取得が追いついていないときの保険であること。
         self.assertIn("state.allSessions = [item].concat(state.allSessions || []);", SOURCE)
 
+    def test_created_status_survives_select_session(self):
+        # selectSession が切り替え時にステータスを消すため、作成結果の一言を戻す。
+        idx = SOURCE.index("async function createSession()")
+        block = SOURCE[idx:idx + 3000]
+        self.assertIn("const createdNote =", block)
+        self.assertIn("setStatus(createdNote);", block)
+        self.assertIn("const opened = await selectSession(data.session.id);", block)
+        self.assertIn("if (opened && !statusText()) setStatus(createdNote);", block)
+
 
 if __name__ == "__main__":
     unittest.main()
