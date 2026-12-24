@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.546"
+VERSION = "0.10.547"
 HOME = Path.home()
 
 
@@ -1246,13 +1246,41 @@ def db_enabled():
     return db_settings() is not None
 
 
+DB_READONLY_CHECK_S = 5.0  # 接続先が読み取り専用になっていないかを確かめる間隔（秒）
+
+
+def _db_is_read_only(conn):
+    """接続先が読み取り専用（降格した旧 primary など）か。確かめられないときは False。"""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT @@read_only")
+            row = cur.fetchone()
+    except Exception:  # noqa: BLE001 - 確認の失敗は接続の切れとして ping 側が扱う
+        return False
+    return bool(row and row[0])
+
+
 def _db_conn():
-    """使い回す1本の接続。切れていれば張り直す。"""
+    """使い回す1本の接続。切れていれば張り直す。
+
+    レプリケーション構成（baton-cache-repl）では、primary の切り替え（operator の
+    switchover）で、張りっぱなしの接続が降格した旧 primary に残る。旧 primary は
+    読み取り専用なので、書き込みが 1290 で失敗し、リーダーのロックもそこに残る。
+    使い回す前に、一定間隔で @@read_only を確かめ、読み取り専用なら捨てて、
+    primary の Service へ張り直す（リーダーは接続 ID の不一致で取り直される）。
+    """
     with _DB["lock"]:
         conn = _DB["conn"]
         if conn is not None:
             try:
                 conn.ping(reconnect=True)
+                now = time.monotonic()
+                if now - _DB.get("ro_at", 0.0) >= DB_READONLY_CHECK_S:
+                    _DB["ro_at"] = now
+                    if _db_is_read_only(conn):
+                        print("baton: DB の接続先が読み取り専用です。張り直します",
+                              file=sys.stderr)
+                        raise ConnectionError("read-only")
                 return conn
             except Exception:  # noqa: BLE001 - 切れたら張り直す
                 try:
