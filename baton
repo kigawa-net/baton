@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.536"
+VERSION = "0.10.537"
 HOME = Path.home()
 
 
@@ -27377,13 +27377,20 @@ $("usage-badge").onclick = () => openConfig("usage");
 function startWake() {
   if (!state.current) return Promise.resolve();
   const sid = state.current.id;
+  // 自動起動のタイマーが残っていれば取り消す（手動クリック直後の二重起動を防ぐ）。
+  if (state.autoWakeTimer) { clearTimeout(state.autoWakeTimer); state.autoWakeTimer = null; }
+  if (state.wakeFor === sid) return Promise.resolve();
   state.wakeFor = sid;
   // 起動は数十秒かかることがある（本番ログで50秒級の読み込みを確認）。
   // 待っている間、何が起きているかをステータスに出す。
   setStatus("pod を起動しています…（数十秒かかることがあります）");
   setOfflineWaking(true);
   return loadMessages({wake: true, loading: true})
-    .catch((error) => fail(error))
+    .catch((error) => {
+      // 自動起動が失敗したら次の選択でまた試せるようにする。
+      if (state.autoWoke) delete state.autoWoke[sid];
+      fail(error);
+    })
     .finally(() => {
       if (state.wakeFor === sid) state.wakeFor = null;
       if (state.current && state.current.id === sid) setOfflineWaking(false);

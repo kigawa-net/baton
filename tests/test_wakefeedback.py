@@ -17,6 +17,10 @@ class WakeFeedbackTest(unittest.TestCase):
         fn = fn[:fn.index("\nfunction maybeAutoWake")]
         self.assertIn("pod を起動しています…", fn)
         self.assertIn("setOfflineWaking(true);", fn)
+        # 自動起動のタイマーが残っていても二重起動しない（v0.10.537）。
+        self.assertIn("if (state.autoWakeTimer) { clearTimeout(state.autoWakeTimer); state.autoWakeTimer = null; }", fn)
+        self.assertIn("if (state.wakeFor === sid) return Promise.resolve();", fn)
+        self.assertIn("if (state.autoWoke) delete state.autoWoke[sid];", fn)
 
     def test_auto_wake_without_cache(self):
         # 保存が無い停止中セッションは選ぶだけで起こす（連続クリック対策で400ms待つ）。
