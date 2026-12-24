@@ -94,6 +94,22 @@ class ActiveCacheTest(unittest.TestCase):
         baton.active_session_ids()
         self.assertEqual(len(calls), 2)
 
+    def test_active_fetch_uses_short_timeout(self):
+        # 上流の1接続先が遅いだけで tail が5秒待たないよう、active の待ちを短くする。
+        seen = []
+
+        def fake(method, path, body=None, timeout=120):
+            seen.append(timeout)
+            return {"data": {}}
+
+        orig = baton.oc_request
+        baton.oc_request = fake
+        try:
+            baton.active_session_ids()
+        finally:
+            baton.oc_request = orig
+        self.assertEqual(seen, [baton.ACTIVE_CACHE_TIMEOUT])
+
 
 class InboxCacheTest(unittest.TestCase):
     def setUp(self):
@@ -145,6 +161,27 @@ class InboxCacheTest(unittest.TestCase):
         finally:
             baton.oc_request = orig
         self.assertEqual(len(calls), 3)
+
+    def test_cached_fetch_short_timeout_and_stale_fallback(self):
+        seen = []
+        state = {"fail": False, "orig": baton.oc_request}
+
+        def fake(method, path, body=None, timeout=120):
+            seen.append(timeout)
+            if state["fail"]:
+                raise baton.RelayError("down", 503)
+            return {"data": [{"id": "m1", "time": {"created": 1}, "payload": {}}]}
+
+        baton.oc_request = fake
+        try:
+            first = baton.session_inbox_cached("ses_a")
+            baton._INBOX_CACHE["ses_a"]["at"] = 0
+            state["fail"] = True
+            second = baton.session_inbox_cached("ses_a")
+        finally:
+            baton.oc_request = state["orig"]
+        self.assertEqual(seen, [baton.INBOX_CACHE_TIMEOUT, baton.INBOX_CACHE_TIMEOUT])
+        self.assertEqual(second, first)
 
 
 class PollCacheWiringTest(unittest.TestCase):

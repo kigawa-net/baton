@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.553"
+VERSION = "0.10.554"
 HOME = Path.home()
 
 
@@ -8189,11 +8189,11 @@ def choose_session(directory, session_id=None, new_session=False, title=None, ag
     return create_session(directory, title, agent, model)["id"], "new"
 
 
-def session_inbox(session_id):
+def session_inbox(session_id, timeout=15):
     """送信待ち（受信箱）の一覧。"""
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
         raise RelayError("sessionID の形式が不正です。", 400)
-    data = oc_request("GET", f"/api/session/{session_id}/inbox", timeout=15)
+    data = oc_request("GET", f"/api/session/{session_id}/inbox", timeout=timeout)
     items = []
     for m in (data or {}).get("data") or []:
         if not isinstance(m, dict):
@@ -8209,6 +8209,9 @@ def session_inbox(session_id):
 
 
 _INBOX_CACHE_TTL = 2.0  # 秒。tail ポーリングの件数表示用。開封・取消しの画面は素通りのまま
+# 表示の件数用の待ち。送信待ち件数はおまけなので、上流が遅いときに
+# 15秒待たせて tail 全体を遅くしない。
+INBOX_CACHE_TIMEOUT = 3.0
 _INBOX_CACHE = {}
 _INBOX_CACHE_MAX = 64
 
@@ -8243,7 +8246,13 @@ def session_inbox_cached(session_id):
     if (entry and entry["fn"] is oc_request
             and now - entry["at"] < _INBOX_CACHE_TTL):
         return entry["data"]
-    data = session_inbox(session_id)
+    try:
+        data = session_inbox(session_id, timeout=INBOX_CACHE_TIMEOUT)
+    except RelayError:
+        # 取り直しに失敗しても、直前の件数があればそれを返す（表示を空にしない）。
+        if entry and entry["fn"] is oc_request:
+            return entry["data"]
+        raise
     if len(_INBOX_CACHE) >= _INBOX_CACHE_MAX:
         _INBOX_CACHE.clear()
     _INBOX_CACHE[session_id] = {"at": now, "fn": oc_request, "data": data}
@@ -9441,6 +9450,9 @@ def running_tool_info(messages):
 
 
 _ACTIVE_CACHE_TTL = 2.0  # 秒。tail ポーリング(3秒)より短いので古さは表示に見えない
+# 表示の実行中判定用の待ち。上流が遅い pod 1 つで tail が5秒待つのを避け、
+# 間に合わなかった分は前回の集合で代替する（_merge_active が引き継ぐ）。
+ACTIVE_CACHE_TIMEOUT = 3.0
 _ACTIVE_CACHE = {"at": 0.0, "fn": None, "ids": frozenset()}
 
 
@@ -9465,7 +9477,7 @@ def active_session_ids():
     if _ACTIVE_CACHE["fn"] is fn and now - _ACTIVE_CACHE["at"] < _ACTIVE_CACHE_TTL:
         return _ACTIVE_CACHE["ids"]
     try:
-        data = fn("GET", "/api/session/active", timeout=10) or {}
+        data = fn("GET", "/api/session/active", timeout=ACTIVE_CACHE_TIMEOUT) or {}
     except RelayError:
         # 失敗はキャッシュしない（次の呼び出しが再試行する）。直近の値があればそれを使う。
         return _ACTIVE_CACHE["ids"]
@@ -22140,6 +22152,7 @@ async function loadMessagesInner(opts) {
       if (tail.sessionID === sid) {
         // 先に出せたので「読込中…」のタイマーは止める。
         if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
+        const fastWasRunning = state.messageRunning;
         state.messageRunning = !!tail.running;
         state.run = tail.run || null;
         state.steps = Array.isArray(tail.steps) ? tail.steps : [];
@@ -22166,6 +22179,26 @@ async function loadMessagesInner(opts) {
           return;
         }
         noteModelInfoReachable(sid, Date.now());
+        // 100件未満しか返らなかった＝全履歴がこの1ページに収まっている。
+        // 重い全件取得（limit=3000）を待たず確定する（作成直後の空セッションや
+        // 短い会話で、開くたびに余分な上流往復を待たされていた）。
+        if ((tail.messages || []).length < 100) {
+          if (typeof tail.inbox === "number") state.inboxCount = tail.inbox;
+          const pendingNow = hasPendingQuestion(tail.messages);
+          if (state.current && state.current.id === sid) {
+            setPendingQ(sid, pendingNow, state.current.updated);
+            if (!pendingNow) markSessionRead(state.current, localStorage);
+            if (fastWasRunning && !tail.running) markSessionUnread(state.current, localStorage);
+          }
+          notifyCheck(tail);
+          state.lastTailSig = tailSigOf({ messages: tail.messages || [], running: !!tail.running });
+          state.lastTailMsgSig = JSON.stringify((tail.messages || []).slice(-3));
+          renderSessions();
+          updateHeader();
+          paintRunningDetail();
+          maybeRefreshFind();
+          return;
+        }
       }
     } catch (error) { /* 全件取得で挽回する */ }
   }

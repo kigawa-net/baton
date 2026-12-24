@@ -72,6 +72,16 @@ class PollTailWiringTest(unittest.TestCase):
         # 実際のリクエストに fetchLimit を渡している。
         self.assertIn('"&limit=" + fetchLimit', block)
 
+    def test_fast_tail_short_history_skips_full_fetch(self):
+        # 100件未満＝全履歴が1ページに収まっている。作成直後の空セッションや
+        # 短い会話で余分な全件取得（limit=3000）を待たない。
+        self.assertIn("if ((tail.messages || []).length < 100) {", SOURCE)
+        idx = SOURCE.index("if ((tail.messages || []).length < 100) {")
+        block = SOURCE[idx:idx + 1200]
+        self.assertIn("state.lastTailSig = tailSigOf", block)
+        self.assertIn("markSessionRead(state.current, localStorage);", block)
+        self.assertIn("return;", block)
+
     def test_state_fields(self):
         self.assertIn("lastTailSig: null, lastTailMsgSig: null", SOURCE)
 
