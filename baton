@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.531"
+VERSION = "0.10.532"
 HOME = Path.home()
 
 
@@ -20193,6 +20193,15 @@ function saveSnippetStore(storage, store) {
     if (storage && storage.setItem) storage.setItem(SNIPPET_STORE_KEY, JSON.stringify(store || {}));
   } catch (error) {}
 }
+// 会話の更新から行の要点を覚え直す。変わったときだけ保存し、呼び出し側で再描画する。
+function rememberSnippet(sessionId, messages) {
+  const nextSnippets = snippetStorePut(
+    state.snippets, sessionId, snippetFromMessages(messages || [], 40));
+  if (nextSnippets === state.snippets) return false;
+  state.snippets = nextSnippets;
+  saveSnippetStore(localStorage, state.snippets);
+  return true;
+}
 // --- /row snippet ---
 function anchorAdjust(rowTop, containerTop, offset) {
   // 基準にした行が元の位置に戻るためのスクロール補正量。
@@ -21521,9 +21530,25 @@ async function loadMessagesInner(opts) {
         if (state.current && state.current.id === sid) setPendingQ(sid, hasPendingQuestion(tail.messages), state.current.updated);
         showOfflineBar(tail);
         renderMessages(tail.messages || []);
+        // 先に出した末尾は会話キャッシュにも入れる（次回の選択で即表示でき、
+        // 行の要点も会話キャッシュから拾える）。停止中は全件取得に進まないため。
+        state.msgCache = cacheMessages(state.msgCache, sid, {
+          sessionID: sid,
+          messages: (tail.messages || []).slice(-MESSAGE_CACHE_MAX_MSGS),
+          running: !!tail.running,
+          run: tail.run || null,
+          steps: Array.isArray(tail.steps) ? tail.steps : [],
+          inbox: tail.inbox,
+          at: Date.now(),
+        }, MESSAGE_CACHE_MAX);
+        const snippetChanged = rememberSnippet(sid, tail.messages || []);
         // 停止中は保存した内容を出して終わり（続きは「起動して読み込む」で取り直す）。
         // 保存が無い（cachedAt が無い）停止中セッションは、選んだ時点で自動で起こす。
-        if (tail.offline) { maybeAutoWake(tail); return; }
+        if (tail.offline) {
+          if (snippetChanged) renderSessions();
+          maybeAutoWake(tail);
+          return;
+        }
         noteModelInfoReachable(sid, Date.now());
       }
     } catch (error) { /* 全件取得で挽回する */ }
@@ -21559,12 +21584,7 @@ async function loadMessagesInner(opts) {
     inbox: data.inbox,
     at: Date.now(),
   }, MESSAGE_CACHE_MAX);
-  const nextSnippets = snippetStorePut(
-    state.snippets, sid, snippetFromMessages(data.messages || [], 40));
-  if (nextSnippets !== state.snippets) {
-    state.snippets = nextSnippets;
-    saveSnippetStore(localStorage, state.snippets);
-  }
+  rememberSnippet(sid, data.messages || []);
   // 回答待ちは pendingQ に先に反映してから描画する（描画後に回すと
   // 質問待ちの初回表示で実行中バナーが1回出てしまう）。
   const pendingNow = hasPendingQuestion(data.messages);

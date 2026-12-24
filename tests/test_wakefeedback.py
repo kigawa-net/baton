@@ -21,7 +21,11 @@ class WakeFeedbackTest(unittest.TestCase):
     def test_auto_wake_without_cache(self):
         # 保存が無い停止中セッションは選ぶだけで起こす（連続クリック対策で400ms待つ）。
         self.assertIn("const AUTO_WAKE_DELAY_MS = 400;", SOURCE)
-        self.assertIn("if (tail.offline) { maybeAutoWake(tail); return; }", SOURCE)
+        idx = SOURCE.index("if (tail.offline) {")
+        block = SOURCE[idx:idx + 160]
+        self.assertIn("if (snippetChanged) renderSessions();", block)
+        self.assertIn("maybeAutoWake(tail);", block)
+        self.assertIn("return;", block)
         self.assertIn('usageRecordServer("ui:session-auto-wake");', SOURCE)
         self.assertIn('"ui:session-auto-wake": "停止中のpodを自動で起こす",', SOURCE)
         fn = SOURCE[SOURCE.index("function maybeAutoWake(data)"):]

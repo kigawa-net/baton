@@ -76,6 +76,15 @@ const mock = storeWith(null);
 saveSnippetStore(mock, {s1: "A"});
 check("save-key", Object.keys(mock.writes), ["baton-snippets"]);
 check("save-json", JSON.parse(mock.writes["baton-snippets"]), {s1: "A"});
+// rememberSnippet: 変わったときだけ state と storage を更新する。
+const st = { snippets: {} };
+globalThis.state = st;
+globalThis.localStorage = storeWith(null);
+const msg = [{ role: "assistant", id: "m1", text: "要点です" }];
+check("remember-add", rememberSnippet("s1", msg), true);
+check("remember-state", st.snippets, {s1: "要点です"});
+check("remember-saved", JSON.parse(localStorage.writes["baton-snippets"]), {s1: "要点です"});
+check("remember-same", rememberSnippet("s1", msg), false);
 console.log("snippet OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
@@ -93,6 +102,13 @@ class RowSnippetWiringTest(unittest.TestCase):
         self.assertIn("state.snippets = loadSnippetStore(localStorage);", SOURCE)
         self.assertIn("state.snippets = nextSnippets;", SOURCE)
         self.assertIn("saveSnippetStore(localStorage, state.snippets);", SOURCE)
+        # 停止中セッションの先出し（fast）でも要点を残し、末尾を次の表示に使う（v0.10.532）。
+        self.assertIn("rememberSnippet(sid, tail.messages || [])", SOURCE)
+        self.assertIn("rememberSnippet(sid, data.messages || [])", SOURCE)
+        idx = SOURCE.index("if (opts && opts.fast)")
+        block = SOURCE[idx:idx + 2200]
+        self.assertIn("cacheMessages(state.msgCache, sid, {", block)
+        self.assertIn("if (snippetChanged) renderSessions();", block)
         self.assertIn("hideRunning, snippets) {", SOURCE)
         self.assertIn("hideRunning, state.snippets);", SOURCE)
         self.assertIn('snippetEl.className = "snippet";', SOURCE)
