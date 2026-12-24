@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.554"
+VERSION = "0.10.555"
 HOME = Path.home()
 
 
@@ -12998,7 +12998,11 @@ def history_get(session_id):
 # ------------------------------------------------------------------ 操作利用率（サーバー保存）
 USAGE_FILE = CONFIG_DIR / "usage.json"
 USAGE_LOCK = StoreLock("usage")
-USAGE_LOG_MAX = 10000
+# 操作記録の保持上限。監査（scripts/audit-usage.py）の「0回判定」は窓全体を使う
+# ため、窓が短いと使われた可能性を「0回」と誤判定する（12/25 実測: 10000件で
+# 約12日分。直近のペースでは上限到達まで10日前後）。保存は1件ごとの全体書き換え
+# なので、伸ばしすぎると既知の保存遅延（ストアのロック待ち）に響く。2倍に留める。
+USAGE_LOG_MAX = 20000
 USAGE_KEY_RE = re.compile(r"^ui:[A-Za-z0-9_-]{1,48}$")
 
 

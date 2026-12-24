@@ -27,11 +27,11 @@ class UsageServerTest(unittest.TestCase):
         baton.USAGE_FILE = Path(self.tmp.name) / "usage.json"
         baton.USAGE_LOG_MAX = 5
 
-    def test_log_cap_is_10000(self):
-        # 利用履歴は分析用に約1週間分を残す（v0.10.354 で README だけ更新して
-        # 本体の変更が漏れていたので、定数を明示的に固定する）。
-        # setUp が上書きする前の値（import 直後）を見る。
-        self.assertEqual(USAGE_LOG_MAX_DEFAULT, 10000)
+    def test_log_cap_is_20000(self):
+        # 利用履歴は監査の0回判定用に約4週間分を残す（20000件・約25日）。
+        # v0.10.354 で README だけ更新して本体の変更が漏れていたので、
+        # 定数を明示的に固定する。setUp が上書きする前の値（import 直後）を見る。
+        self.assertEqual(USAGE_LOG_MAX_DEFAULT, 20000)
 
     def tearDown(self):
         baton.USAGE_FILE = self.orig_file

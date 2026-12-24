@@ -74,7 +74,7 @@ class AuditDisabledTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("audit_usage", SCRIPT)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        self.assertEqual(mod.usage_limit(ROOT / "baton"), 10000)
+        self.assertEqual(mod.usage_limit(ROOT / "baton"), 20000)
 
     def test_narrow_window_warns(self):
         # 窓の開始が FOCUS_DAYS(8日)より新しい＝古い記録が上限で落ちた可能性。
