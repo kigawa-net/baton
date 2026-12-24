@@ -1,7 +1,13 @@
 # baton のイメージをビルドして harbor に push する。
 # k8s の Deployment（kigawa-net-k8s の opencode/baton/）はこのイメージで動く。
-# release.yml（kigawa-net-k8s）を再利用し、タグは latest / main / main-<sha>。
-# マニフェストのタグ更新も release.yml が行う（main-<sha> に固定する）。
+# ビルド本体は release.yml（kigawa-net-k8s）を再利用し、タグは latest / main / main-<sha>。
+#
+# マニフェストの更新は自前で行う。kigawa-net-k8s の正本は Forgejo で、
+# Forgejo→GitHub の push mirror（sync_on_commit・最長1時間）が GitHub main を
+# 上書きするため、release.yml の GitHub 向け manifest 更新（GIT_TOKEN / app token）
+# は使わない（毎回 mirror に戻されて失敗扱いになる）。書き込みは
+# kigawa-net-k8s に登録した deploy key（FORGEJO_DEPLOY_KEY・このリポジトリのみ
+# 書き込み可）で Forgejo の main に直接 push し、mirror → ArgoCD で反映する。
 name: image
 
 on:
@@ -14,6 +20,12 @@ on:
       - '.github/workflows/image.yml'
   workflow_dispatch:
 
+# manifest 更新（Forgejo main への push）を直列化する。並行で走ると
+# clone と push の間に他の更新が入って非 fast-forward で失敗する。
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     uses: kigawa-net/kigawa-net-k8s/.github/workflows/release.yml@main
@@ -21,7 +33,8 @@ jobs:
       name: baton
       harborProject: private
       harborUser: 'robot$kigawa-net'
-      manifestFile: opencode/baton/deployment.yaml
+      # release.yml 側の manifest 更新は使わない（上記の理由）。
+      manifestFile: ''
       repository: kigawa-net/kigawa-net-k8s
       dockerFile: ./Dockerfile
       # Deployment が複数になっても全コンテナのタグを更新する。
@@ -30,3 +43,46 @@ jobs:
     # GitHub がワークフローを起動できず startup_failure になる（jobs が空のまま2秒で終了）。
     # release.yml 側の受け取り口が無いため、受け渡しは inherit に合わせる。
     secrets: inherit
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install yq
+        run: |
+          sudo wget -qO /usr/local/bin/yq https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          sudo chmod +x /usr/local/bin/yq
+          yq --version
+
+      - name: Update manifest on Forgejo (source of truth)
+        env:
+          FORGEJO_DEPLOY_KEY: ${{ secrets.FORGEJO_DEPLOY_KEY }}
+          IMAGE: harbor.kigawa.net/private/baton:main-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$FORGEJO_DEPLOY_KEY" > /tmp/forgejo_key
+          chmod 600 /tmp/forgejo_key
+          export GIT_SSH_COMMAND="ssh -i /tmp/forgejo_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          # 他の更新（手動の Forgejo PR など）と競合したら、取り直して再試行する。
+          for attempt in 1 2 3; do
+            rm -rf /tmp/k8s
+            git clone --depth 1 ssh://git@git-ssh.kigawa.net/kigawa-net/kigawa-net-k8s.git /tmp/k8s
+            cd /tmp/k8s
+            yq -i '(select(.kind == "Deployment") | .spec.template.spec.containers[0].image) = strenv(IMAGE)' \
+              opencode/baton/deployment.yaml
+            if git diff --quiet -- opencode/baton/deployment.yaml; then
+              echo "manifest already points at ${IMAGE##*:}"
+              exit 0
+            fi
+            git config user.name batonCI
+            git config user.email bot@kigawa.net
+            git add opencode/baton/deployment.yaml
+            git commit --author=. -m "baton: イメージを ${IMAGE##*:} に更新する"
+            if git push origin main; then
+              echo "manifest updated"
+              exit 0
+            fi
+            echo "push failed (attempt ${attempt}), retrying"
+          done
+          echo "manifest update failed after retries"
+          exit 1
