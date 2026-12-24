@@ -292,6 +292,7 @@ class PodCreateDeleteTest(unittest.TestCase):
                 mock.patch.object(baton, "pod_seed", return_value=[]), \
                 mock.patch.object(baton, "POD_PASSWORD_BASE",
                                   pathlib.Path(self.d.name) / "pods"), \
+                mock.patch.dict(os.environ, {"KUBERNETES_SERVICE_HOST": "10.0.0.1"}), \
                 mock.patch.object(baton, "Path") as path_cls:
             path_cls.side_effect = lambda *a, **k: pathlib.Path(*a, **k)
             res = baton.pod_create("docs", from_short="baton",

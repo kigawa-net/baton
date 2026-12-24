@@ -459,18 +459,20 @@ class ColdstartTest(unittest.TestCase):
 
     def test_pod_up_treats_proxy_errors_as_down(self):
         self._register()
-        # 停止中のワークスペースは 400（"Workspace Offline"）を返す（実機確認）。
-        for code in (400, 404, 502, 503, 504):
-            with self.subTest(code=code):
-                err = baton.RelayError(f"OpenCode GET /api/info が {code} を返しました", code)
-                with mock.patch.object(baton, "_oc_request_to", side_effect=err):
-                    self.assertFalse(baton.coldstart_pod_up("kodel", timeout=1))
-        # OpenCode 側の拒否（401/403）は「動いている」とみなす。
-        for code in (401, 403):
-            with self.subTest(code=code):
-                err = baton.RelayError(f"OpenCode GET /api/info が {code} を返しました", code)
-                with mock.patch.object(baton, "_oc_request_to", side_effect=err):
-                    self.assertTrue(baton.coldstart_pod_up("kodel", timeout=1))
+        # トークンの有無は環境依存なので固定する（CI には coder の設定が無い）。
+        with mock.patch.object(baton, "coder_token", return_value="tok"):
+            # 停止中のワークスペースは 400（"Workspace Offline"）を返す（実機確認）。
+            for code in (400, 404, 502, 503, 504):
+                with self.subTest(code=code):
+                    err = baton.RelayError(f"OpenCode GET /api/info が {code} を返しました", code)
+                    with mock.patch.object(baton, "_oc_request_to", side_effect=err):
+                        self.assertFalse(baton.coldstart_pod_up("kodel", timeout=1))
+            # OpenCode 側の拒否（401/403）は「動いている」とみなす。
+            for code in (401, 403):
+                with self.subTest(code=code):
+                    err = baton.RelayError(f"OpenCode GET /api/info が {code} を返しました", code)
+                    with mock.patch.object(baton, "_oc_request_to", side_effect=err):
+                        self.assertTrue(baton.coldstart_pod_up("kodel", timeout=1))
 
     def test_idle_tick_stops_idle_coder_backend(self):
         self._register()
