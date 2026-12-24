@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.543"
+VERSION = "0.10.544"
 HOME = Path.home()
 
 
@@ -22616,7 +22616,16 @@ function appendQuestionUI(box, qmsg, defer) {
           b.title = opt.description || "";
           b.setAttribute("aria-pressed", "false");
           b.dataset.label = opt.label || "";
-          b.onclick = () => { toggleOptionButton(b); };
+          b.onclick = () => {
+            if (qmsg.multiple) { toggleOptionButton(b); return; }
+            // 単一選択の質問は1つだけ選べる（同じものをもう一度押すと解除）。
+            // 複数のまま選択されると意図しない回答がまとめて送られるため。
+            const wasOn = b.getAttribute("aria-pressed") === "true";
+            for (const other of opts.querySelectorAll("button")) {
+              other.setAttribute("aria-pressed", "false");
+            }
+            if (!wasOn) b.setAttribute("aria-pressed", "true");
+          };
           opts.appendChild(b);
         }
       } else {

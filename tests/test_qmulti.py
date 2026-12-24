@@ -44,6 +44,7 @@ function makeEl(tag) {
     listeners: {},
     querySelectorAll(sel) {
       if (sel === ":scope > .qitem") return this.children.filter((c) => c.className === "qitem");
+      if (sel === "button") return this.children.filter((c) => c.tag === "button");
       const m = sel.match(/^button\[aria-pressed="([^"]+)"\]$/);
       if (!m) return [];
       return this.children.filter((c) => c.tag === "button" && c.attrs["aria-pressed"] === m[1]);
@@ -130,6 +131,22 @@ async function main() {
   check("defer-pressed", gbox.children[0].children[0].attrs["aria-pressed"], "false");
   check("defer-free", gbox.children[1].children.length, 1);
   check("defer-free-tag", gbox.children[1].children[0].tag, "input");
+  // 単一選択のグループ内質問: 別の選択肢を押すと前の選択が外れる
+  gbox.children[0].children[0].onclick();
+  gbox.children[0].children[1].onclick();
+  check("defer-single-pressed",
+    gbox.children[0].children.map((b) => b.attrs["aria-pressed"]), ["false", "true"]);
+  gbox.children[0].children[1].onclick();
+  check("defer-single-off",
+    gbox.children[0].children.map((b) => b.attrs["aria-pressed"]), ["false", "false"]);
+  // 複数選択のグループ内質問: トグルで複数選べる
+  const mgbox = makeEl("div");
+  appendQuestionUI(mgbox, { id: "g2", index: 0, pending: true, multiple: true,
+    options: [{ label: "A" }, { label: "B" }] }, true);
+  mgbox.children[0].children[0].onclick();
+  mgbox.children[0].children[1].onclick();
+  check("defer-multi-pressed",
+    mgbox.children[0].children.map((b) => b.attrs["aria-pressed"]), ["true", "true"]);
 
   // group submit: answers collected from all items into one call
   const qgroup = [
