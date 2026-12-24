@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.552"
+VERSION = "0.10.553"
 HOME = Path.home()
 
 
@@ -28500,16 +28500,21 @@ async function refreshSecretRequestBadge() {
   try {
     const first = await api("/secret-requests");
     const items = (first.requests || []).map((r) => Object.assign({}, r, {backend: first.backend}));
-    for (const name of first.backends || []) {
-      if (name === first.backend) continue;
-      try {
-        const data = await api("/secret-requests?backend=" + encodeURIComponent(name));
-        for (const r of data.requests || []) {
-          items.push(Object.assign({}, r, {backend: name}));
+    // 接続先ごとに直列で待つと、1件1秒×20接続先で20秒かかる（実測 2026-12-25）。
+    // 6件ずつ並列に取得して待ち時間を縮める。
+    const names = (first.backends || []).filter((name) => name !== first.backend);
+    for (let start = 0; start < names.length; start += 6) {
+      const chunk = names.slice(start, start + 6);
+      const groups = await Promise.all(chunk.map(async (name) => {
+        try {
+          const data = await api("/secret-requests?backend=" + encodeURIComponent(name));
+          return (data.requests || []).map((r) => Object.assign({}, r, {backend: name}));
+        } catch (error) {
+          // 1つの接続先が落ちていても、他は数える。
+          return [];
         }
-      } catch (error) {
-        // 1つの接続先が落ちていても、他は数える。
-      }
+      }));
+      for (const group of groups) items.push(...group);
     }
     secretRequestsAll = items;
     secretRequestCount = items.length;
