@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.540"
+VERSION = "0.10.541"
 HOME = Path.home()
 
 
@@ -8200,7 +8200,10 @@ def shrink_message_page_limit():
 # /messages は開いている間ずっと呼ばれる。毎回全履歴（数百件×十数ページ）を
 # 取り直すと1回0.7秒かかるため、セッションごとに全履歴を保持し、
 # 先頭ページだけ取り直して差分マージする。
-MESSAGE_CACHE_MAX = 4
+# クライアントの会話キャッシュ（12件）に合わせる。利用統計で2分間に39回
+# セッションを切り替える見比べがあり、4件では直近12件に入っていても
+# サーバー側で溢れて全件を取り直していた（v0.10.541）。
+MESSAGE_CACHE_MAX = 12
 MESSAGE_CACHE_TTL = 300  # 秒。古いキャッシュは全件取り直してズレを解消する
 MESSAGE_CACHE = {}
 MESSAGE_CACHE_LOCK = threading.Lock()
@@ -8208,7 +8211,7 @@ MESSAGE_CACHE_LOCK = threading.Lock()
 # /messages の配信分（JSON と gzip をまとめたもの）。会話が変わっていないときは
 # 作り直さずそのまま返す。実行中のポーリングは3秒ごとに来るため、
 # 毎回の JSON 化（3000件で約45ms）と gzip（約25ms）を避ける。
-MESSAGES_PACK_MAX = 8
+MESSAGES_PACK_MAX = 12
 _MESSAGES_PACK = {}
 _MESSAGES_TAIL_INFLIGHT = {}
 _MESSAGES_TAIL_LOCK = threading.Lock()
