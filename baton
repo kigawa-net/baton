@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.549"
+VERSION = "0.10.550"
 HOME = Path.home()
 
 
@@ -5498,7 +5498,8 @@ def backend_for_session(cfg, session_id):
 # 停止中の可能性がある pod への一覧取得の待ち時間の上限（秒）。
 # 無応答の pod（replicas=0 の NodePort）を、既定の 20 秒まで待たないための値。
 FANOUT_COLD_TIMEOUT = 5.0
-FANOUT_MAX_WORKERS = 8
+# 接続先が多い環境（30件前後）で 8 固定だと ceil(N/8) 回待つ。
+FANOUT_MAX_WORKERS = 32
 
 
 def _fanout_get(cfg, jobs, timeout):
@@ -5511,6 +5512,10 @@ def _fanout_get(cfg, jobs, timeout):
         name, path = job
         if coldstart_asleep(name):
             return name, None, RelayError("pod は停止中です。", 503)
+        # 起動中の pod も接続しに行かない（endpoint が上がるまで TCP が
+        # 待たされ、一覧取得が5秒前後伸びる）。
+        if coldstart_waking(name) or coldstart_wake_window(name):
+            return name, None, RelayError("pod は起動中です。", 503)
         wait = min(timeout, FANOUT_COLD_TIMEOUT) if coldstart_is_target(name) else timeout
         try:
             conn = backend_conn(cfg["backends"][name])
