@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.539"
+VERSION = "0.10.540"
 HOME = Path.home()
 
 
@@ -29709,7 +29709,9 @@ uiStatePatchStorage();
   await safe(async () => { $("unread").checked = isUnreadOnly(); });
   await safe(async () => { $("archived").checked = isArchivedView(); });
   await safe(async () => { syncFilterToggle(); });
-  await safe(loadHealth);
+  // /health は停止中の backend が居ると最大4秒かかる（48時間で717回が1秒超）。
+  // 起動時の一覧表示・自動選択を待たせないため、ここでは待たない。
+  safe(loadHealth);
   // /usage/limits は OpenCode の集計中だと最大20秒塞がる。起動処理
   // （セッション一覧・自動選択）を待たせないため、ここでは待たない。
   safe(loadUsageBadge);
