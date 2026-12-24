@@ -403,6 +403,20 @@ class ColdstartSeedTest(unittest.TestCase):
         seed.assert_called_once()
         scale.assert_called_once_with("opencode-backend-docs", 1)
 
+    def test_scale_up_follows_base_image(self):
+        # コールドスタートの起動でも base image に追従する（手動起動と同じ扱い）。
+        deploy = {"spec": {"replicas": 0}}
+        with mock.patch.object(baton, "kubectl_get", return_value=deploy), \
+                mock.patch.object(baton, "kubectl_scale",
+                                  return_value="scaled"), \
+                mock.patch.object(baton, "pods_invalidate"), \
+                mock.patch.object(baton, "pod_seed", return_value=[]), \
+                mock.patch.object(baton, "pod_sync_placement", return_value=None), \
+                mock.patch.object(baton, "pod_sync_image",
+                                  return_value="image を base に追従: a -> b") as sync:
+            self.assertTrue(baton._coldstart_scale_up("docs"))
+        sync.assert_called_once_with("docs")
+
     def test_scale_up_continues_when_seed_fails(self):
         deploy = {"spec": {"replicas": 0}}
         with mock.patch.object(baton, "kubectl_get", return_value=deploy), \
