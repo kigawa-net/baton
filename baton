@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.558"
+VERSION = "0.10.559"
 HOME = Path.home()
 
 
@@ -19787,6 +19787,9 @@ function startBusyStatus(label, opts) {
 // 隠れているため、サイドバーの一覧の下にも出す。しばらくすると自動で消す。
 // danger=true は接続エラー等（消えるまで残す）。
 let listStatusTimer = null;
+// アーカイブ直後の「元に戻す」は、実測で押されるまで4.4〜4.7秒かかっており
+// 5秒の表示では間に合わないことがある（v0.10.559）。
+const LIST_UNDO_MS = 10000;
 function setListStatus(text, ms, danger, undo) {
   const el = $("list-status");
   if (!el) return;
@@ -24855,7 +24858,7 @@ async function toggleArchive(target, button) {
         keepNote();
       }
     };
-    setListStatus(note, undefined, undefined, {
+    setListStatus(note, LIST_UNDO_MS, undefined, {
       label: archived ? "元に戻す" : "アーカイブに戻す",
       run: undo,
     });

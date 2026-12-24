@@ -18,6 +18,12 @@ class ListUndoWiringTest(unittest.TestCase):
         self.assertIn('"ui:undo": "元に戻す",', SOURCE)
         self.assertIn("#list-status .listundo {", SOURCE)
         self.assertIn("const btn = document.createElement(\"button\");", SOURCE)
+        # 元に戻すは実際に4.4〜4.7秒後に押された（10日間で ui:undo 2回）。
+        # 5秒だと間に合わないことがあるため10秒表示する。
+        self.assertIn("const LIST_UNDO_MS = 10000;", SOURCE)
+        archive_block = SOURCE[SOURCE.index("async function toggleArchive(target, button)"):
+                               SOURCE.index("async function removeSession()")]
+        self.assertIn("setListStatus(note, LIST_UNDO_MS, undefined, {", archive_block)
 
     def test_toggle_archive_offers_undo(self):
         idx = SOURCE.index("async function toggleArchive(target, button)")

@@ -11,7 +11,7 @@ class ListFeedbackTest(unittest.TestCase):
         idx = SOURCE.index("async function toggleArchive(target, button)")
         block = SOURCE[idx:SOURCE.index("async function removeSession()", idx)]
         # 元に戻すボタンを添える（復元導線が0回のため）。
-        self.assertIn("setListStatus(note, undefined, undefined, {", block)
+        self.assertIn("setListStatus(note, LIST_UNDO_MS, undefined, {", block)
         self.assertIn('label: archived ? "元に戻す" : "アーカイブに戻す",', block)
         idx = SOURCE.index("async function removeSession()")
         block = SOURCE[idx:idx + 900]
