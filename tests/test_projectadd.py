@@ -85,6 +85,20 @@ console.log(JSON.stringify(answer));
         out = self._run("openCreateModal('/repo/proj'); answer.push($('new-dir').value);", "/old", current="/cur")
         self.assertEqual(out, ["/repo/proj"])
 
+    def test_subdirectory_list_is_collapsed_by_default(self):
+        # 作成の97.6%は既定のディレクトリのまま。一覧は閉じておき、必要時だけ開く。
+        self.assertIn('id="new-list-box"', SOURCE)
+        self.assertIn("<summary>サブディレクトリから選ぶ</summary>", SOURCE)
+        idx = SOURCE.index("async function openCreateModal") if "async function openCreateModal" in SOURCE else SOURCE.index("function openCreateModal(dir) {")
+        block = SOURCE[idx:idx + 1800]
+        self.assertIn("setNewListOpen(false);", block)
+        self.assertIn("function setNewListOpen(open)", SOURCE)
+        self.assertIn('document.getElementById("new-list-box")', SOURCE)
+        for action in ['$("new-up").onclick', '$("new-browse").onclick',
+                       '$("new-project").addEventListener']:
+            pos = SOURCE.index(action)
+            self.assertIn("setNewListOpen(true);", SOURCE[pos:pos + 500])
+
 
 if __name__ == "__main__":
     unittest.main()

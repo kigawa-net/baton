@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.542"
+VERSION = "0.10.543"
 HOME = Path.home()
 
 
@@ -18056,7 +18056,10 @@ INDEX_HTML = r"""<!doctype html>
   dialog#model-dialog::backdrop { background:rgba(0,0,0,.5); }
   dialog#model-dialog h3 { margin:0; font-size:14px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
   dialog#model-dialog .muted { font-size:12px; }
-  #new-list { border:1px solid var(--line); border-radius:6px; max-height:28vh; overflow:auto; background:var(--input); }
+  #new-list-box { border:1px solid var(--line); border-radius:6px; background:var(--input); }
+  #new-list-box > summary { cursor:pointer; font-size:12px; color:var(--muted); padding:6px 9px; }
+  #new-list-box[open] > summary { border-bottom:1px solid var(--line); }
+  #new-list { max-height:28vh; overflow:auto; }
   #new-list .mrow { display:block; width:100%; text-align:left; background:transparent; border:0; border-radius:0; border-bottom:1px solid var(--line); padding:7px 9px; color:var(--fg); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #new-list .mrow:last-child { border-bottom:0; }
   #new-list .mrow:hover, #new-list .mrow:focus-visible { background:var(--line); }
@@ -19012,7 +19015,10 @@ INDEX_HTML = r"""<!doctype html>
     <input id="new-dir" placeholder="ディレクトリ（例: /home/kigawa/dev/repo）">
     <button id="new-browse" class="secondary" title="入力したパスを開く">開く</button>
   </div>
-  <div id="new-list"></div>
+  <details id="new-list-box">
+    <summary>サブディレクトリから選ぶ</summary>
+    <div id="new-list"></div>
+  </details>
   <label for="new-backend">接続先（pod。自動ならディレクトリ一致で選ぶ）</label>
   <select id="new-backend" title="接続先（pod）"></select>
   <div id="new-backend-note" class="muted"></div>
@@ -23846,12 +23852,20 @@ function openCreateModal(dir) {
   newUI.dir = start;
   newUI.prefill = start;
   $("new-dir").value = start;
+  setNewListOpen(false);
   loadNewDir(start);
   refreshBackends().then(() => { syncNewBackendOptions(); updateNewBackendNote(); });
   syncNewBackendOptions();
   const dialog = document.getElementById("create-dialog");
   if (typeof dialog.showModal === "function") dialog.showModal();
   setTimeout(() => $("new-title").focus(), 0);
+}
+// サブディレクトリ一覧は既定で閉じておく（作成の97.6%は既定のディレクトリの
+// まま。10日間で作成164回に対しディレクトリ変更4回）。パス移動・プロジェクト
+// 変更・「上へ」「開く」を押したときだけ開く（v0.10.543）。
+function setNewListOpen(open) {
+  const box = document.getElementById("new-list-box");
+  if (box) box.open = !!open;
 }
 // --- new session directory browser (shared, testable) ---
 const newUI = { dir: "", seq: 0, prefill: "" };
@@ -29164,27 +29178,30 @@ $("new-title").addEventListener("keydown", (event) => {
     createSession();
   }
 });
-$("new-up").onclick = () => { loadNewDir(parentDir(newUI.dir || newDefaultDir() || "/")); };
+$("new-up").onclick = () => {
+  setNewListOpen(true);
+  loadNewDir(parentDir(newUI.dir || newDefaultDir() || "/"));
+};
 $("new-browse").onclick = () => {
   const value = moveNormalize($("new-dir").value);
-  if (value) loadNewDir(value);
+  if (value) { setNewListOpen(true); loadNewDir(value); }
 };
 $("new-dir").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     const value = moveNormalize($("new-dir").value);
-    if (value) loadNewDir(value);
+    if (value) { setNewListOpen(true); loadNewDir(value); }
   }
 });
 $("new-dir").addEventListener("change", () => {
   const value = moveNormalize($("new-dir").value);
-  if (value && value !== newUI.dir) loadNewDir(value);
+  if (value && value !== newUI.dir) { setNewListOpen(true); loadNewDir(value); }
   syncNewProjectSelect();
   syncNewBackendOptions();
 });
 $("new-project").addEventListener("change", () => {
   const value = $("new-project").value;
-  if (value) loadNewDir(value);
+  if (value) { setNewListOpen(true); loadNewDir(value); }
 });
 $("new-backend").addEventListener("change", () => {
   updateNewBackendNote();
