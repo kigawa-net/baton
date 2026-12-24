@@ -19715,7 +19715,7 @@ const __nullEl = new Proxy(function () {}, {
 const $ = (id) => document.getElementById(id) || __nullEl;
 // サーバーの RUN_STEPS_LIMIT と揃える（これを超えると「直近N件」と出す）。
 const RUN_STEPS_DISPLAY = 12;
-const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, snippets: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pollBusy: false, wakeFor: null, autoWakeTimer: null, autoWoke: {} };
+const state = { sessions: [], allSessions: [], projects: [], backends: [], backendDefault: "", pods: [], current: null, poll: null, loadTimer: null, hist: [], histIdx: 0, histDraft: "", lastMessages: [], messagesFor: null, updateNotified: null, treeCollapsed: {}, scrollRestored: false, messageRunning: false, run: null, steps: [], runDetailOpen: false, sessionsSig: null, messagesSig: null, apiFails: 0, inboxCount: 0, pendingQ: {}, pendingQVer: 0, errDismissed: false, configSaving: false, notifyInit: null, notifyRunning: false, notifyQ: false, messageLimit: 200, logScroll: {}, logLimit: {}, restoreScrollFor: null, pollFails: 0, jumpToBottom: false, expectTop: null, messagesContentSig: null, selectedWasUnread: null, msgCache: {}, snippets: {}, revealOnRender: null, loadSeq: 0, sending: false, lastTailSig: null, lastTailMsgSig: null, bottomMsgCount: 0, bottomSeenFor: null, listScroll: 0, pollBusy: false, wakeFor: null, autoWakeTimer: null, autoWoke: {}, splicedPolls: 0 };
 
 function token() { return localStorage.getItem("baton-token") || ""; }
 function setStatus(text) {
@@ -22103,6 +22103,39 @@ function tailSigOf(tail) {
 }
 // --- /poll tail signature ---
 
+// --- poll tail splice (shared, testable) ---
+// 末尾取得（最大15件）の結果を、いま表示している配列に継ぎ足して全配列を作る。
+// 並びが確認できない（前回の描画が無い・会話が短い・ずれた）ときは null を返し、
+// 呼び出し側は従来どおりフル取得に落ちる。実行中のポーリングが変化のたびに
+// 数百件（数MB）を取り直さないための差し替え。
+function msgTailKey(m) {
+  return (m ? m.role : "?") + ":" + (m && m.id != null ? m.id : "")
+    + ":" + (m && m.index == null ? "" : m.index);
+}
+function spliceTailMessages(cached, tail, tailLimit) {
+  const m = (cached || []).length;
+  const n = (tail || []).length;
+  if (!m || !n) return null;
+  // 会話全体が tailLimit 以下のときは縮み（巻き戻し等）を見抜けないので
+  // 安全面へ倒してフル取得に任せる。このサイズならフル取得も軽い。
+  if (n < (Number(tailLimit) || 15)) return null;
+  // tail の先頭が cached の後ろのどこにあるかを探し、そこから cached の
+  // 末尾までが tail の先頭と全部一致するときだけ継ぎ足す。1件でも違えば
+  // ずれ（巻き戻し・編集）なのでフル取得で直す。
+  for (let p = m - 1; p >= 0; p--) {
+    if (m - p > n) break;
+    if (msgTailKey(cached[p]) !== msgTailKey(tail[0])) continue;
+    let ok = true;
+    for (let i = 0; i < m - p; i++) {
+      if (msgTailKey(cached[p + i]) !== msgTailKey(tail[i])) { ok = false; break; }
+    }
+    if (!ok) continue;
+    return cached.slice(0, p).concat(tail);
+  }
+  return null;
+}
+// --- /poll tail splice ---
+
 async function loadMessages(opts) {
   // 会話の取得中は上部に細いバーを出す（ポーリングでは出さない）。
   // 速い取得でちらつかないよう、200ms を超えたときだけ表示する。
@@ -22135,6 +22168,7 @@ async function loadMessagesInner(opts) {
   // 初めて開くセッションは全履歴（数百件）の取得に時間がかかる。
   // 先に最新100件だけ取って表示し、重い全件は後から差し替える。
   const wakeParam = (opts && opts.wake) ? "&wake=1" : "";
+  let data = null;
   if (opts && opts.poll) {
     // ポーリングは末尾15件だけで変化を判定する。フル取得（最大3000件・数MB）
     // を3秒おきに繰り返すと応答が重くなるため、変化が無ければここで終わる。
@@ -22154,8 +22188,23 @@ async function loadMessagesInner(opts) {
         paintRunningDetail();
         return;
       }
-      // 発言が変わった／実行状態が変わった → 下のフル取得に落ちる
-      // （未読化・完了通知を必ず通すため、シグネチャはフル取得後だけ更新する）。
+      // 発言が変わった／実行状態が変わった。表示中の配列へ末尾を継ぎ足せる
+      // ときは、数百件（数MB）のフル取得をせずに済ませる。継ぎ足せない
+      // ときだけフル取得に落ちる。未読化・完了通知はどちらの経路も
+      // 下の共通部で通し、シグネチャも共通部で更新する。
+      // 継ぎ足しを続けると inbox などの周辺情報が古くなるので、連続8回で
+      // 一回フル取得に戻す（1.5秒ポーリングなら約12秒に1回）。
+      if (state.messagesFor === sid && Array.isArray(tail.messages) && tail.messages.length
+        && (state.splicedPolls || 0) < 8) {
+        const spliced = spliceTailMessages(state.lastMessages, tail.messages, 15);
+        if (spliced) {
+          state.splicedPolls = (state.splicedPolls || 0) + 1;
+          data = { sessionID: sid, messages: spliced, running: !!tail.running,
+            run: tail.run || null,
+            steps: Array.isArray(tail.steps) ? tail.steps : [],
+            inbox: state.inboxCount, spliced: true };
+        }
+      }
     } catch (error) { /* フル取得で挽回する */ }
   }
   if (opts && opts.fast) {
@@ -22220,11 +22269,15 @@ async function loadMessagesInner(opts) {
   // （2026-12-22 の実測。limit=3000 の 18秒台が上位）。表示は messageWindow で
   // state.messageLimit 件に絞るため、1ページ分の余裕を足せば足りる。
   // 開いたとき・巻き戻し時は従来どおり全件（3000）を取る。
-  const pollLimit = Math.max(
-    (Number(state.messageLimit) || DEFAULT_MESSAGE_LIMIT) + MESSAGE_LIMIT_STEP, 400);
-  const fetchLimit = (opts && opts.poll) ? pollLimit : 3000;
-  const data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=" + fetchLimit + wakeParam,
-    (opts && opts.poll) ? {noWakeRetry: true} : undefined);
+  // 末尾を継ぎ足せた（data が既にある）ときはこのフル取得を飛ばす。
+  if (!data) {
+    const pollLimit = Math.max(
+      (Number(state.messageLimit) || DEFAULT_MESSAGE_LIMIT) + MESSAGE_LIMIT_STEP, 400);
+    const fetchLimit = (opts && opts.poll) ? pollLimit : 3000;
+    data = await api("/messages?sessionID=" + encodeURIComponent(sid) + "&limit=" + fetchLimit + wakeParam,
+      (opts && opts.poll) ? {noWakeRetry: true} : undefined);
+    state.splicedPolls = 0;  // フル取得できたので継ぎ足し連続数は戻す
+  }
   if (seq !== state.loadSeq || !state.current || state.current.id !== sid) return;  // 切替済みなら古い応答を破棄
   showOfflineBar(data);
   maybeAutoWake(data);
