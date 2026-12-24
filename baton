@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.528"
+VERSION = "0.10.529"
 HOME = Path.home()
 
 
@@ -23917,6 +23917,15 @@ function pickNextAfterArchive(pool, excludeId, directory) {
 }
 // --- /archive next pick ---
 
+// アーカイブ／復元の「元に戻す」で操作する対象。古い session オブジェクトは
+// archived が操作前のままなので、最新の一覧から同じ ID を引き直す（一覧から
+// 消えているときは操作後の archived を持たせた写しを使う）。
+function archiveUndoTarget(pool, session, archivedAfter) {
+  if (!session || !session.id) return session;
+  for (const s of pool || []) if (s && s.id === session.id) return s;
+  return Object.assign({}, session, {archived: !!archivedAfter});
+}
+
 // target は一覧の行ボタンから渡すセッション（省略時は開いているセッション）。
 async function toggleArchive(target) {
   const session = (target && target.id && !target.type) ? target : state.current;
@@ -23940,7 +23949,9 @@ async function toggleArchive(target) {
     // 元に戻す（トグルなので、復元のあとならアーカイブへ戻せる）。
     setListStatus(note, undefined, undefined, {
       label: archived ? "元に戻す" : "アーカイブに戻す",
-      run: () => toggleArchive(session),
+      run: () => toggleArchive(archiveUndoTarget(
+        state.allSessions.length ? state.allSessions : state.sessions,
+        session, archived)),
     });
     await loadSessions(true);
     if (!wasCurrent) return;

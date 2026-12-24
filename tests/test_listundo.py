@@ -24,7 +24,12 @@ class ListUndoWiringTest(unittest.TestCase):
         block = SOURCE[idx:idx + 1600]
         # トグルなので、復元のあとならアーカイブへ戻せる。
         self.assertIn('label: archived ? "元に戻す" : "アーカイブに戻す",', block)
-        self.assertIn("run: () => toggleArchive(session),", block)
+        # 古い session のままだと archived が操作前のままで元に戻せないため、
+        # 最新の一覧から引き直す（v0.10.529）。
+        self.assertIn("function archiveUndoTarget(pool, session, archivedAfter)", SOURCE)
+        self.assertIn("run: () => toggleArchive(archiveUndoTarget(", block)
+        self.assertIn("session, archived)),", block)
+        self.assertNotIn("run: () => toggleArchive(session),", block)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
@@ -79,6 +84,34 @@ console.log("listundo OK");
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("listundo OK", result.stdout)
+
+    def test_archive_undo_uses_fresh_archived_state(self):
+        start = SOURCE.index("function archiveUndoTarget(pool, session, archivedAfter)")
+        end = SOURCE.index("// target は一覧の行ボタンから渡すセッション", start)
+        block = SOURCE[start:end]
+        script = r'''
+''' + block + r'''
+const old = { id: "s1", archived: false, title: "old" };
+// 一覧に残っている（アーカイブ表示中など）なら最新のオブジェクトを使う。
+const fresh = { id: "s1", archived: true, title: "fresh" };
+if (archiveUndoTarget([fresh], old, true) !== fresh) {
+  console.error("fresh not used"); process.exit(1);
+}
+// 一覧から消えていても、操作後の archived を持たせる（これで次は復元になる）。
+const hidden = archiveUndoTarget([], old, true);
+if (hidden === old || hidden.archived !== true || hidden.id !== "s1") {
+  console.error("hidden fallback wrong: " + JSON.stringify(hidden)); process.exit(1);
+}
+// 復元のあとに「アーカイブに戻す」を押したら、操作後の false を持たせる。
+const restored = archiveUndoTarget([], { id: "s1", archived: true }, false);
+if (restored.archived !== false) {
+  console.error("restore undo wrong: " + JSON.stringify(restored)); process.exit(1);
+}
+console.log("archiveUndoTarget OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("archiveUndoTarget OK", result.stdout)
 
 
 if __name__ == "__main__":
