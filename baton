@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.532"
+VERSION = "0.10.533"
 HOME = Path.home()
 
 
@@ -18123,7 +18123,7 @@ INDEX_HTML = r"""<!doctype html>
   #projbox { padding:0 14px 10px; }
   #projbox summary { cursor:pointer; font-size:12px; color:var(--muted); padding:2px 0; }
   #projects { display:grid; gap:6px; margin-top:6px; max-height:24vh; overflow:auto; }
-  .treenode { display:flex; align-items:center; gap:6px; width:100%; text-align:left; background:transparent; border:0; border-radius:6px; padding:8px 10px; color:var(--fg); cursor:pointer; }
+  .treenode { display:flex; align-items:center; gap:6px; width:100%; text-align:left; position:sticky; top:0; z-index:3; background:var(--panel); border:0; border-radius:6px; padding:8px 10px; color:var(--fg); cursor:pointer; }
   .treenode:hover { background:var(--input); }
   .treenode:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
   .treenode .caret { color:var(--muted); font-size:10px; width:14px; flex:none; cursor:move; }
@@ -20494,6 +20494,8 @@ function renderSessions() {
     }
   }
   for (const group of groups) {
+    const groupBox = document.createElement("div");
+    groupBox.className = "treegroup";
     const collapsed = !flat && group.id !== "__other" && !!state.treeCollapsed[group.id];
     const unread = countUnread(group.sessions, readState, currentId);
     if (unread > 0) hasUnread = true;
@@ -20640,8 +20642,11 @@ function renderSessions() {
       };
       header.appendChild(addBtn);
     }
-    box.appendChild(header);
+    groupBox.appendChild(header);
     } // if (!flat)
+    // プロジェクトごとに包み、見出しを上端に固定する（長い一覧でスクロール中も
+    // どのプロジェクトを見ているか分かるように）。
+    box.appendChild(groupBox);
     if (collapsed) continue;
     const kids = document.createElement("div");
     kids.className = "tree-children";
@@ -20765,7 +20770,7 @@ function renderSessions() {
       item.addEventListener("blur", hidePeek);
       kids.appendChild(row);
     }
-    box.appendChild(kids);
+    groupBox.appendChild(kids);
   }
   document.title = composeTitle(hasUnread, !!(state.current && isActiveNow(state.current)), pendingTotal, unreadTotal);
   paintKbActive(box);
