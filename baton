@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.534"
+VERSION = "0.10.535"
 HOME = Path.home()
 
 
@@ -20008,12 +20008,15 @@ function hidePeek() {
 function paintPeek(el, session, data, anchor) {
   const meta = document.createElement("div");
   meta.className = "pmeta";
-  const role = data.role === "user" ? "あなた" : (data.role === "assistant" ? "AI" : "エージェント");
+  const role = data.role === "user" ? "あなた" : (data.role === "assistant" ? "AI" : (data.role ? "エージェント" : ""));
   const when = data.at ? fmtTime(data.at) : "";
-  meta.textContent = (session.title || session.id) + " · " + role + (when ? " · " + when : "");
+  const metaParts = [session.title || session.id];
+  if (role) metaParts.push(role);
+  if (when) metaParts.push(when);
+  meta.textContent = metaParts.join(" · ");
   const text = document.createElement("div");
   text.className = "ptext";
-  text.textContent = data.text || "（本文なし）";
+  text.textContent = data.text || (data.hint ? "…" : "（本文なし）");
   el.textContent = "";
   el.appendChild(meta);
   el.appendChild(text);
@@ -20039,6 +20042,11 @@ async function showPeek(session, anchor) {
   const seq = ++peekSeq;
   await new Promise((resolve) => setTimeout(resolve, 250));
   if (seq !== peekSeq) return;
+  // /peek の応答を待つ間、手元の最終発言の要点（会話キャッシュまたは baton-snippets）を
+  // 先に出す。待たされずに内容が見え、取得できなかったときも要点が残る。
+  const hint = lastMessageSnippet(state.msgCache, session.id, 120)
+    || ((state.snippets && state.snippets[session.id]) || "");
+  if (hint) paintPeek(el, session, {text: hint, role: "", at: null, hint: true}, anchor);
   try {
     const headers = {};
     if (token()) headers["X-Prompt-Token"] = token();
@@ -20046,6 +20054,7 @@ async function showPeek(session, anchor) {
     if (!response.ok) return;
     const data = await response.json();
     if (seq !== peekSeq) return;
+    if (data && data.text === "" && hint) return;
     peekCache[session.id] = { data, at: Date.now() };
     paintPeek(el, session, data, anchor);
   } catch (error) {}

@@ -52,6 +52,11 @@ class PeekWiringTest(unittest.TestCase):
         self.assertIn("showPeek", SOURCE)
         self.assertIn("hidePeek", SOURCE)
         self.assertIn("/peek?sessionID=", SOURCE)
+        # 応答を待つ間に要点を先出しし、空の応答では要点を消さない（v0.10.535）。
+        self.assertIn("lastMessageSnippet(state.msgCache, session.id, 120)", SOURCE)
+        self.assertIn('{text: hint, role: "", at: null, hint: true}', SOURCE)
+        self.assertIn('if (data && data.text === "" && hint) return;', SOURCE)
+        self.assertIn("if (role) metaParts.push(role);", SOURCE)
 
 
 if __name__ == "__main__":
