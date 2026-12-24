@@ -340,10 +340,12 @@ class PodCreateDeleteTest(unittest.TestCase):
     def test_scale(self):
         with mock.patch.object(baton, "kubectl_get",
                                return_value={"metadata": {}}), \
-                mock.patch.object(baton, "kubectl_scale", return_value="s") as sc:
+                mock.patch.object(baton, "kubectl_scale", return_value="s") as sc, \
+                mock.patch.object(baton, "flush_messages_before_stop") as flush:
             res = baton.pod_set_running("docs", False)
             self.assertFalse(res["running"])
             sc.assert_called_once_with("opencode-backend-docs", 0)
+            flush.assert_called_once_with("docs")
 
 
 class PodGuiWiringTest(unittest.TestCase):

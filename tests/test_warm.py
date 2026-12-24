@@ -60,6 +60,15 @@ class WarmTest(unittest.TestCase):
         self.up["http://a:1"] = True
         self.assertEqual(baton.warm_backends(), ["a"])      # 再起動(落ちて戻る)でもう一度
 
+    def test_response_clears_asleep_memory(self):
+        # 別の baton pod が起こした pod に応答できたら、休止の記憶を直す。
+        baton.coldstart_note("a", 0)
+        self.addCleanup(baton.COLDSTART["replicas"].pop, "a", None)
+        self.addCleanup(baton.COLDSTART["replicas"].pop, "b", None)
+        self.assertTrue(baton.coldstart_asleep("a"))
+        self.assertEqual(baton.warm_backends(), ["a"])
+        self.assertFalse(baton.coldstart_asleep("a"))
+
 
 if __name__ == "__main__":
     unittest.main()

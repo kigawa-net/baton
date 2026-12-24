@@ -92,6 +92,14 @@ class DiskCacheTest(OfflineBase):
     def test_missing_is_none(self):
         self.assertIsNone(baton.message_cache_disk_get("ses_zzz"))
 
+    def test_keeps_more_than_100_sessions(self):
+        # 稼働中のセッションを見るたびに書き込まれても、停止中 pod の
+        # 保存分が 100 件の上限で押し出されないようにする（v0.10.552）。
+        for i in range(101):
+            message = dict(MESSAGES[0], id="m%d" % i)
+            baton.message_cache_disk_put("ses_%03d" % i, [message])
+        self.assertEqual(len(self.store._messages), 101)
+
     def test_trim_long_text_and_cap_count(self):
         long_text = "x" * 20000
         messages = [{"id": "m%d" % i, "type": "assistant", "time": {"created": i},
@@ -184,6 +192,44 @@ class DiskCacheTest(OfflineBase):
             self.assertEqual(baton.coldstart_flush_messages("b"), 1)
         got = baton.message_cache_disk_get("ses_a")
         self.assertEqual(got["messages"][0]["content"][0]["text"], "眠る直前の返事")
+
+    def test_flush_before_stop_saves_many_sessions(self):
+        # 停止前の保存は直近 10 件ではなく 50 件まで（停止中に開いても
+        # 保存分があるチャットを増やす）。上限時間を超えたら打ち切る。
+        seen_limits = []
+
+        def fake(conn, method, path, body=None, timeout=1):
+            if path.startswith("/api/session?"):
+                seen_limits.append(path)
+                return {"data": [{"id": "ses_%02d" % i} for i in range(20)]}
+            return {"data": [MESSAGES[0]]}
+
+        with mock.patch.object(baton, "load_backends",
+                               return_value={"default": "b", "order": ["b"],
+                                             "backends": {"b": CFG["backends"][1]}}), \
+                mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            saved = baton.coldstart_flush_messages("b")
+        self.assertEqual(saved, 20)
+        self.assertIn("limit=50", seen_limits[0])
+        self.assertIsNotNone(baton.message_cache_disk_get("ses_00"))
+        self.assertIsNotNone(baton.message_cache_disk_get("ses_19"))
+
+    def test_flush_before_stop_respects_budget(self):
+        clock = {"now": 0.0}
+
+        def fake(conn, method, path, body=None, timeout=1):
+            if path.startswith("/api/session?"):
+                return {"data": [{"id": "ses_%02d" % i} for i in range(5)]}
+            clock["now"] += 20.0
+            return {"data": [MESSAGES[0]]}
+
+        with mock.patch.object(baton, "load_backends",
+                               return_value={"default": "b", "order": ["b"],
+                                             "backends": {"b": CFG["backends"][1]}}), \
+                mock.patch.object(baton, "_oc_request_to", side_effect=fake), \
+                mock.patch.object(baton.time, "time", side_effect=lambda: clock["now"]):
+            saved = baton.coldstart_flush_messages("b")
+        self.assertEqual(saved, 1)
 
 
 class MariaDBStoreTest(OfflineBase):
@@ -417,6 +463,32 @@ class ListMessagesOfflineTest(OfflineBase):
         self.assertEqual(out["messages"], [])
         self.assertEqual(out["cachedAt"], 0)
 
+    def test_asleep_serves_cache_without_upstream(self):
+        # 停止中と分かっている backend の表示取得は接続を試さず即返す
+        # （endpoint の無い Service への接続が数秒黙ることがある）。
+        with mock.patch.object(baton, "coldstart_asleep", return_value=True), \
+                mock.patch.object(baton, "oc_request",
+                                  side_effect=AssertionError("接続しない")):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_a"], "limit": ["100"], "tail": ["1"]})
+            full = self.handler.list_messages(
+                {"sessionID": ["ses_a"], "limit": ["3000"]})
+        for payload in (out, full):
+            self.assertTrue(payload["offline"])
+            self.assertEqual([m["role"] for m in payload["messages"]],
+                             ["user", "assistant"])
+
+    def test_asleep_without_cache_skips_upstream(self):
+        baton.SESSION_BACKEND["ses_none"] = "b"
+        with mock.patch.object(baton, "coldstart_asleep", return_value=True), \
+                mock.patch.object(baton, "oc_request",
+                                  side_effect=AssertionError("接続しない")):
+            out = self.handler.list_messages(
+                {"sessionID": ["ses_none"], "limit": ["100"], "tail": ["1"]})
+        self.assertTrue(out["offline"])
+        self.assertEqual(out["messages"], [])
+        self.assertEqual(out["cachedAt"], 0)
+
     def test_wedged_noncold_backend_serves_cache(self):
         # 固まった（停止中でない）サーバーの500でチャットを壊さない。
         # 2026-12-17、/messages の500が14時以降41回の実測。
@@ -450,6 +522,16 @@ class ListMessagesOfflineTest(OfflineBase):
                                side_effect=baton.RelayError("接続できません", 503)):
             out = baton.session_peek("ses_a")
         self.assertEqual(out["text"], "最新の返事")
+
+    def test_peek_asleep_does_not_connect(self):
+        baton.SESSION_BACKEND["ses_nocache"] = "b"
+        with mock.patch.object(baton, "coldstart_asleep", return_value=True), \
+                mock.patch.object(baton, "oc_request",
+                                  side_effect=AssertionError("接続しない")):
+            out = baton.session_peek("ses_a")
+            empty = baton.session_peek("ses_nocache")
+        self.assertEqual(out["text"], "最新の返事")
+        self.assertTrue(empty["unavailable"])
 
     def test_offline_does_not_touch_active_or_inbox(self):
         # 保存分を表示している間は上流へ行わない（会話取得の失敗のあとに

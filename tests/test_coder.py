@@ -355,9 +355,11 @@ class PodLifecycleTest(unittest.TestCase):
                 mock.patch.object(baton, "coder_workspaces_invalidate"), \
                 mock.patch.object(baton, "pods_invalidate"), \
                 mock.patch.object(baton, "coldstart_note"), \
-                mock.patch.object(baton, "coldstart_mark"):
+                mock.patch.object(baton, "coldstart_mark"), \
+                mock.patch.object(baton, "flush_messages_before_stop") as flush:
             res = baton.pod_set_running("kodel", False)
         trans.assert_called_once_with("kodel", "stop", wait_s=0)
+        flush.assert_called_once_with("kodel")
         self.assertFalse(res["running"])
 
 

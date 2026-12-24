@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.551"
+VERSION = "0.10.552"
 HOME = Path.home()
 
 
@@ -2646,6 +2646,9 @@ def pod_set_running(short, running):
                 notes.append(note)
         except RelayError as error:
             notes.append(f"配置の分散に失敗（そのまま起動します）: {error}")
+    if not running and replicas > 0:
+        # 手動の停止でも、停止中に開けるよう会話を保存してから止める。
+        flush_messages_before_stop(short)
     msg = kubectl_scale(full, 1 if running else 0)
     pods_invalidate()
     coldstart_note(short, 1 if running else 0)
@@ -3306,6 +3309,7 @@ def pod_set_running_coder(short, running):
         coder_workspace_transition(short, "start", wait_s=0)
         notes.append("起動を指示しました")
     elif not running and state in ("starting", "running", "failed"):
+        flush_messages_before_stop(short)
         coder_workspace_transition(short, "stop", wait_s=0)
         notes.append("停止を指示しました")
     elif running:
@@ -3341,6 +3345,12 @@ COLDSTART_WAKE_WAIT_LONG = 110  # 秒。定期送信など、待てる呼び出�
 COLDSTART_HTTP_POLL = 2         # 秒。起動待ちの問い合わせ間隔
 COLDSTART_SESSION_CACHE_MAX = 200   # backend ごとに残すセッション数
 COLDSTART_INDEX_MAX = 20000         # 覚えておくセッション ID の数
+COLDSTART_FLUSH_SESSIONS = 50       # 停止前に会話を保存するセッション数（新しい順）
+COLDSTART_FLUSH_BUDGET = 15.0       # 秒。停止前の保存に使う上限（停止を遅らせすぎない）
+CACHE_PREFETCH_SESSIONS = 30        # 1 backend で先回りして保存する最近のセッション数
+CACHE_PREFETCH_PER_TICK = 6         # 1 回の巡回で新たに保存するセッション数（全体）
+CACHE_PREFETCH_REFRESH = 600        # 秒。更新されたセッションを取り直す最小間隔
+CACHE_PREFETCH_RETRY = 600          # 秒。取得に失敗したセッションの再試行間隔
 # 固まった run を実行中扱いしない境界。/active に載った run は、上流の応答停止
 # などで完了も中断も書かれないまま残ることがあり、その間 pod を止められず
 # 「数時間実行したまま」になる。進捗（メッセージ更新・run 開始）がこれより古い
@@ -4083,6 +4093,10 @@ def coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=T
                 or not ensure_pod_directory(name, directory)):
             raise
         data = _coldstart_request(name, conn, method, path, body, timeout, wake)
+    if coldstart_asleep(name):
+        # 停止中と覚えていたが実際には応答した（別 pod が起こした等）。
+        # 休止の記憶を更新して、以降も保存分だけを返し続けるのを防ぐ。
+        coldstart_note(name, 1)
     backend_mark_ok(name)
     return data
 
@@ -4262,11 +4276,12 @@ def coldstart_pending_question(name, sessions=5, per_session=4):
     return False
 
 
-def coldstart_flush_messages(name, sessions=10):
+def coldstart_flush_messages(name, sessions=COLDSTART_FLUSH_SESSIONS):
     """停止する前に、その pod の会話を最新のまま DB へ残す。
 
     表示に使った会話は 60 秒間隔でしか書けないので、止める直前に取り直して
     確実に保存する。最後に誰も開いていない会話もここで保存される。
+    停止が長引かないよう、保存に使う時間は COLDSTART_FLUSH_BUDGET まで。
     戻り値は保存したセッション数。
     """
     cfg = load_backends()
@@ -4281,15 +4296,20 @@ def coldstart_flush_messages(name, sessions=10):
     except RelayError:
         return 0
     saved = 0
+    started = time.time()
     for session in listing:
         sid = session.get("id") if isinstance(session, dict) else None
         if not sid:
             continue
+        if time.time() - started >= COLDSTART_FLUSH_BUDGET:
+            print(f"baton coldstart: {name} の会話保存は時間上限のため打ち切ります"
+                  f"（{saved} 件保存）", file=sys.stderr)
+            break
         try:
             data = _oc_request_to(
                 conn, "GET",
                 "/api/session/%s/message?limit=%d&order=desc"
-                % (sid, MESSAGE_DISK_MAX), None, 15) or {}
+                % (sid, MESSAGE_DISK_MAX), None, 10) or {}
         except RelayError:
             continue
         messages = list((data or {}).get("data") or [])
@@ -4297,6 +4317,94 @@ def coldstart_flush_messages(name, sessions=10):
             message_cache_disk_put(sid, messages, force=True)
             saved += 1
     return saved
+
+
+def flush_messages_before_stop(name):
+    """pod を止める前に表示用の会話を保存する（失敗しても停止は続ける）。"""
+    try:
+        coldstart_flush_messages(name)
+        message_cache_disk_flush()
+    except Exception as error:  # noqa: BLE001 - 保存の失敗で停止を止めない
+        print(f"baton coldstart: {name} の会話の保存に失敗しました: {error}",
+              file=sys.stderr)
+
+
+def coldstart_cache_tick(now=None):
+    """稼働中の pod の最近の会話を裏で DB へ保存する。
+
+    停止時に取り逃した pod（ArgoCD 同期や手動 kubectl scale など）でも、
+    チャットを開いた瞬間に保存分を出せるようにするため、停止を待たずに
+    最近のセッションを少しずつ先回りして保存する。1 回に取る件数は
+    CACHE_PREFETCH_PER_TICK に絞り、負荷を抑える。戻り値は保存した件数。
+    """
+    cfg = load_backends()
+    if not cfg:
+        return 0
+    targets = coldstart_targets()
+    if not targets:
+        return 0
+    now = time.time() if now is None else now
+    candidates = []
+    for name in cfg["order"]:
+        if name not in targets or coldstart_asleep(name) or coldstart_waking(name):
+            continue
+        try:
+            conn = backend_conn(cfg["backends"][name])
+            data = _oc_request_to(
+                conn, "GET",
+                "/api/session?limit=%d&order=desc&archived=false"
+                % CACHE_PREFETCH_SESSIONS, None, 8) or {}
+        except RelayError:
+            continue
+        for item in (data.get("data") or []):
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            if item.get("archived"):
+                continue
+            times = item.get("time") if isinstance(item.get("time"), dict) else {}
+            updated = float(times.get("updated") or 0)
+            candidates.append((updated, name, str(item["id"])))
+    candidates.sort(reverse=True)
+    state = _CACHE_PREFETCH
+    saved = 0
+    fetched = 0
+    for updated, name, sid in candidates:
+        if fetched >= CACHE_PREFETCH_PER_TICK:
+            break
+        seen = state["seen"].get(sid)
+        if seen is not None:
+            if seen[0] == updated:
+                continue
+            if now - seen[1] < CACHE_PREFETCH_REFRESH:
+                continue
+        tried = state["tried"].get(sid)
+        if tried is not None and tried[0] == updated and now - tried[1] < CACHE_PREFETCH_RETRY:
+            continue
+        fetched += 1
+        try:
+            conn = backend_conn(cfg["backends"][name])
+            data = _oc_request_to(
+                conn, "GET",
+                "/api/session/%s/message?limit=%d&order=desc"
+                % (sid, MESSAGE_DISK_MAX), None, 10) or {}
+        except RelayError:
+            state["tried"][sid] = (updated, now)
+            continue
+        messages = list((data or {}).get("data") or [])
+        if not messages:
+            state["tried"][sid] = (updated, now)
+            continue
+        message_cache_disk_put(sid, messages, force=True)
+        state["seen"][sid] = (updated, now)
+        state["tried"].pop(sid, None)
+        saved += 1
+    for table in ("seen", "tried"):
+        while len(state[table]) > 2000:
+            state[table].pop(next(iter(state[table])))
+    return saved
+
+
+_CACHE_PREFETCH = {"seen": {}, "tried": {}}
 
 
 def coldstart_idle_tick(now=None):
@@ -4394,12 +4502,7 @@ def coldstart_idle_tick(now=None):
         # 停止する直前に、その pod の会話を取り直して DB へ残す。
         # 書き込みは 60 秒間隔で間引いているため、そのままでは眠る直前の
         # やり取りがキャッシュに残らない（停止中に古い会話しか出ない）ため。
-        try:
-            coldstart_flush_messages(name)
-            message_cache_disk_flush()
-        except Exception as error:  # noqa: BLE001 - 保存の失敗で停止を止めない
-            print(f"baton coldstart: {name} の会話の保存に失敗しました: {error}",
-                  file=sys.stderr)
+        flush_messages_before_stop(name)
         try:
             if is_coder:
                 coder_workspace_transition(name, "stop", wait_s=0)
@@ -4430,6 +4533,7 @@ def coldstart_loop():
             # これは pod ローカルの処理なので全 pod で行う。休止の判定はリーダーだけ。
             message_cache_disk_flush()
             if become_leader():
+                coldstart_cache_tick()
                 coldstart_idle_tick()
         except Exception as error:  # noqa: BLE001 - 停止の失敗で baton を落とさない
             print(f"baton coldstart: {error}", file=sys.stderr)
@@ -5935,6 +6039,9 @@ def warm_backends():
             up = False
         was = _BACKEND_UP.get(name)
         _BACKEND_UP[name] = up
+        if up and coldstart_asleep(name):
+            # 別の baton pod が起こした pod に応答した。休止の記憶を直す。
+            coldstart_note(name, 1)
         if up and not was:
             def run(conn=conn, name=name):
                 try:
@@ -7808,20 +7915,27 @@ def session_peek(session_id):
     # 保存済みのプレビューがあるなら、上流が止まっているときでも長く待たない
     # （プレビューは古い分で十分。15 秒待って 503 になる実測を短くする）。
     budget = PEEK_CACHE_BUDGET if entry is not None else 8
-    try:
-        data = oc_request(
-            "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
-                {"limit": "1", "order": "desc"}), timeout=budget)
-        items = list((data or {}).get("data") or [])
-    except RelayError as error:
-        # 停止中の pod は、ディスクに残した最新の1件を返す。
+    backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
+    if backend and coldstart_asleep(backend):
+        # 停止中と分かっている pod には接続を試さない（プレビューは保存分のみ）。
         if entry is None:
-            # 保存済みのプレビューも無い。peek はあくまで一覧の添え物なので、停止中・
-            # 接続不可（503）は空のプレビューにして、通信エラーを画面へ返さない。
-            if getattr(error, "status", 0) == 503:
-                return {"text": "", "role": "", "at": None, "unavailable": True}
-            raise
+            return {"text": "", "role": "", "at": None, "unavailable": True}
         items = list(entry["messages"])[:1]
+    else:
+        try:
+            data = oc_request(
+                "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
+                    {"limit": "1", "order": "desc"}), timeout=budget)
+            items = list((data or {}).get("data") or [])
+        except RelayError as error:
+            # 停止中の pod は、ディスクに残した最新の1件を返す。
+            if entry is None:
+                # 保存済みのプレビューも無い。peek はあくまで一覧の添え物なので、停止中・
+                # 接続不可（503）は空のプレビューにして、通信エラーを画面へ返さない。
+                if getattr(error, "status", 0) == 503:
+                    return {"text": "", "role": "", "at": None, "unavailable": True}
+                raise
+            items = list(entry["messages"])[:1]
     if not items:
         return {"text": "", "role": "", "at": None}
     message = items[0]
@@ -8862,7 +8976,7 @@ MESSAGE_DISK_TEXT = 8000         # 1つの文字列の上限（文字）
 MESSAGE_DISK_ITEM_BYTES = 200000  # 1メッセージの上限（おおよそ）
 MESSAGE_DISK_BYTES = 500000      # 1セッションあたりの上限（おおよそ）
 MESSAGE_DISK_INTERVAL = 60       # 秒。同じセッションの書き込み間隔
-MESSAGE_DISK_SESSIONS = 100      # 残すセッション数（最近見た順）
+MESSAGE_DISK_SESSIONS = 500      # 残すセッション数（最近見た順）
 MESSAGE_DISK_PENDING_MAX = 20    # 間引きで書き残したまま保留するセッション数
 _MSG_DISK = {"seen": {}, "pruned": 0.0, "pending": {}}
 
@@ -31429,6 +31543,15 @@ def _fetch_conversation(session_id, limit, tail):
     offline = False
     waking_now = False
     cached_at = None
+    # 停止中と分かっている pod は、表示用の GET で接続を試しに行かない
+    # （endpoint の無い Service への接続が timeout まで黙ることがあり、
+    # 保存した会話を出せるのに数秒〜数十秒待たされていた）。wake=1 は除く。
+    backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
+    if backend and not wake_wanted() and coldstart_asleep(backend):
+        entry = message_cache_disk_get(session_id)
+        if entry is not None:
+            return list(entry["messages"]), True, False, entry.get("at") or 0
+        return [], True, False, 0
     try:
         if tail:
             # 回答待ち検知用。最新 limit 件だけを1ページで取る。

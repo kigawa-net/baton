@@ -281,6 +281,54 @@ class RequestTest(ColdBase):
         self.assertFalse(baton._wake_for_post("/restart"))
         self.assertFalse(baton._wake_for_post("/pods/b/start"))
 
+    def test_success_clears_asleep_memory(self):
+        # 停止中と覚えていた backend に応答できた（別 pod が起こした等）ときは
+        # 休止の記憶を直し、以後も保存分だけを返し続けない。
+        baton.coldstart_note("b", 0)
+        self.assertTrue(baton.coldstart_asleep("b"))
+        with mock.patch.object(baton, "_oc_request_to", return_value={"data": {}}):
+            baton.coldstart_request("b", ("http://b:1", "u", "p"),
+                                    "GET", "/api/session/ses_x/message", wake=False)
+        self.assertFalse(baton.coldstart_asleep("b"))
+
+
+class CachePrefetchTest(ColdBase):
+    def setUp(self):
+        super().setUp()
+        baton._CACHE_PREFETCH["seen"].clear()
+        baton._CACHE_PREFETCH["tried"].clear()
+        self.addCleanup(baton._CACHE_PREFETCH["seen"].clear)
+        self.addCleanup(baton._CACHE_PREFETCH["tried"].clear)
+
+    def test_prefetches_recent_messages_for_running_pod(self):
+        calls = []
+
+        def fake(conn, method, path, body=None, timeout=1):
+            calls.append(path)
+            if path.startswith("/api/session?"):
+                return {"data": [{"id": "ses_x", "time": {"updated": 1000}}]}
+            return {"data": [{"id": "m1", "type": "assistant",
+                              "time": {"created": 1},
+                              "content": [{"type": "text", "text": "hi"}]}]}
+
+        with mock.patch.object(baton, "coldstart_targets",
+                               return_value={"b": "opencode-backend-b"}), \
+                mock.patch.object(baton, "coldstart_asleep", return_value=False), \
+                mock.patch.object(baton, "coldstart_waking", return_value=False), \
+                mock.patch.object(baton, "_oc_request_to", side_effect=fake):
+            self.assertEqual(baton.coldstart_cache_tick(), 1)
+            self.assertEqual(baton.coldstart_cache_tick(), 0)  # 同じ更新なら取り直さない
+        self.assertIsNotNone(self.store.messages_get("ses_x"))
+        self.assertEqual(sum(1 for path in calls if "/message?" in path), 1)
+
+    def test_skips_sleeping_pod(self):
+        with mock.patch.object(baton, "coldstart_targets",
+                               return_value={"b": "opencode-backend-b"}), \
+                mock.patch.object(baton, "coldstart_asleep", return_value=True), \
+                mock.patch.object(baton, "_oc_request_to") as req:
+            self.assertEqual(baton.coldstart_cache_tick(), 0)
+        req.assert_not_called()
+
 
 class IdleTest(ColdBase):
     DEPLOY = {"metadata": {"name": "opencode-backend-b"},
