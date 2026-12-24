@@ -48,7 +48,7 @@ class ArchiveAdvanceWiringTest(unittest.TestCase):
         # アーカイブで一覧から消えたときは次のセッションを開く（アーカイブ直後に
         # 別セッションを選ぶ流れが最多: 利用統計12/19）。
         idx = SOURCE.index("async function toggleArchive(target)")
-        block = SOURCE[idx:idx + 1600]
+        block = SOURCE[idx:SOURCE.index("async function removeSession()", idx)]
         self.assertIn("pickNextAfterArchive(all, id, dir)", block)
         self.assertIn("await selectSession(next.id);", block)
         # 復元時（一覧に残る）は従来どおり選択し直すだけ。

@@ -46,7 +46,7 @@ class RowArchiveWiringTest(unittest.TestCase):
 
     def test_toggle_takes_target_session(self):
         idx = SOURCE.index("async function toggleArchive(target)")
-        block = SOURCE[idx:idx + 1800]
+        block = SOURCE[idx:SOURCE.index("async function removeSession()", idx)]
         # 行のボタンで別のセッションをアーカイブしても、いま開いているものを
         # 勝手に切り替えない（対象がいま開いているセッションのときだけ次を開く）。
         self.assertIn("const wasCurrent = !!(state.current && state.current.id === id);", block)

@@ -21,14 +21,17 @@ class ListUndoWiringTest(unittest.TestCase):
 
     def test_toggle_archive_offers_undo(self):
         idx = SOURCE.index("async function toggleArchive(target)")
-        block = SOURCE[idx:idx + 1600]
+        block = SOURCE[idx:SOURCE.index("async function removeSession()", idx)]
         # トグルなので、復元のあとならアーカイブへ戻せる。
         self.assertIn('label: archived ? "元に戻す" : "アーカイブに戻す",', block)
         # 古い session のままだと archived が操作前のままで元に戻せないため、
-        # 最新の一覧から引き直す（v0.10.529）。
+        # 最新の一覧から引き直す（v0.10.529）。元に戻したら元のセッションへ戻す（v0.10.530）。
         self.assertIn("function archiveUndoTarget(pool, session, archivedAfter)", SOURCE)
-        self.assertIn("run: () => toggleArchive(archiveUndoTarget(", block)
-        self.assertIn("session, archived)),", block)
+        self.assertIn("function shouldReopenAfterArchiveUndo(", SOURCE)
+        self.assertIn("run: undo,", block)
+        self.assertIn("await toggleArchive(archiveUndoTarget(pool, session, archived));", block)
+        self.assertIn("if (shouldReopenAfterArchiveUndo(archived, wasCurrent,", block)
+        self.assertIn("await selectSession(id);", block)
         self.assertNotIn("run: () => toggleArchive(session),", block)
 
 
@@ -112,6 +115,34 @@ console.log("archiveUndoTarget OK");
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("archiveUndoTarget OK", result.stdout)
+
+    def test_reopen_after_undo_only_for_current_archive(self):
+        start = SOURCE.index("function shouldReopenAfterArchiveUndo(")
+        end = SOURCE.index("// target は一覧の行ボタンから渡すセッション", start)
+        block = SOURCE[start:end]
+        script = r'''
+''' + block + r'''
+const restored = { id: "s1", archived: false };
+if (!shouldReopenAfterArchiveUndo(true, true, "s2", "s1", restored)) {
+  console.error("should reopen"); process.exit(1);
+}
+if (shouldReopenAfterArchiveUndo(false, true, "s2", "s1", restored)) {
+  console.error("restore undo must not reopen"); process.exit(1);
+}
+if (shouldReopenAfterArchiveUndo(true, false, "s2", "s1", restored)) {
+  console.error("row archive must not switch"); process.exit(1);
+}
+if (shouldReopenAfterArchiveUndo(true, true, "s1", "s1", restored)) {
+  console.error("already current"); process.exit(1);
+}
+if (shouldReopenAfterArchiveUndo(true, true, "s2", "s1", { id: "s1", archived: true })) {
+  console.error("not restored"); process.exit(1);
+}
+console.log("reopen OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("reopen OK", result.stdout)
 
 
 if __name__ == "__main__":
