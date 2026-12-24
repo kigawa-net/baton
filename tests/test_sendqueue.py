@@ -16,6 +16,11 @@ loader = importlib.machinery.SourceFileLoader("baton_sendqueue", str(ROOT / "bat
 spec = importlib.util.spec_from_loader(loader.name, loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
+# import 時の load_routing_state() が、baton を動かしている環境の実記録
+# （廃止モデルなど。pod や dev では routing.json が実在する）を読むことが
+# ある。テストは空の状態から始める。
+baton._deprecated_models.clear()
+baton._auth_avoid_until.clear()
 
 
 class SendQueueTest(unittest.TestCase):
