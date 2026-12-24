@@ -64,6 +64,39 @@ class FeedOnTest(FeedBase):
             baton._MESSAGE_FEED["tail"][SID] = (at - baton.MESSAGE_FEED_MIN, limit, msgs)
         self.assertIsNone(baton.message_feed_take(SID, 15))
 
+    def test_stale_feed_is_served_while_refresh_is_pending(self):
+        # 鮮度を過ぎても、定期取り直しが進行している間は直前の配布分で応える
+        # （上流が遅いときにポーリングが並んで待つと tail が3秒前後かかった）。
+        baton.message_feed_request(SID, 15)
+        baton.message_feed_store(SID, MSGS, 15)
+        with baton._MESSAGE_FEED["lock"]:
+            at, limit, msgs = baton._MESSAGE_FEED["tail"][SID]
+            baton._MESSAGE_FEED["tail"][SID] = (
+                at - (baton.MESSAGE_FEED_MIN + 1), limit, msgs)
+        with mock.patch.object(baton, "message_cache_disk_get") as disk_get, \
+                mock.patch.object(baton, "message_cache_disk_put"), \
+                mock.patch.object(baton, "oc_request",
+                                  side_effect=AssertionError("上流を見ない")):
+            messages, offline, waking, cached_at = baton._fetch_conversation(SID, 15, True)
+        self.assertEqual(messages, MSGS)
+        self.assertFalse(offline)
+        disk_get.assert_not_called()
+
+    def test_too_old_feed_goes_upstream(self):
+        baton.message_feed_request(SID, 15)
+        baton.message_feed_store(SID, MSGS, 15)
+        with baton._MESSAGE_FEED["lock"]:
+            at, limit, msgs = baton._MESSAGE_FEED["tail"][SID]
+            baton._MESSAGE_FEED["tail"][SID] = (
+                at - (baton.MESSAGE_FEED_SERVE_MAX + 1), limit, msgs)
+        with mock.patch.object(baton, "message_cache_disk_get", return_value=None), \
+                mock.patch.object(baton, "message_cache_disk_put"), \
+                mock.patch.object(baton, "oc_request",
+                                  return_value={"data": [{"id": "m2"}]}) as oc:
+            messages, *_ = baton._fetch_conversation(SID, 15, True)
+        self.assertEqual(oc.call_count, 1)
+        self.assertEqual(messages, [{"id": "m2"}])
+
     def test_smaller_page_is_not_served(self):
         baton.message_feed_store(SID, MSGS, 15)
         self.assertIsNone(baton.message_feed_take(SID, 50))  # 要求より小さい
@@ -151,7 +184,8 @@ class FeedWiringTest(unittest.TestCase):
 
     def test_conversation_reads_feed(self):
         # tail の取り直しは配布分を先に見る（上流は baton だけが定期的に見る）。
-        self.assertIn("message_feed_take(session_id, limit)", SOURCE)
+        # 取り直しの進行中は古い配布分でも応える（MESSAGE_FEED_SERVE_MAX）。
+        self.assertIn("message_feed_take(\n                session_id, limit, MESSAGE_FEED_SERVE_MAX)", SOURCE)
         self.assertIn("message_feed_store(session_id, messages, limit)", SOURCE)
         self.assertIn("None if wake_wanted() else message_feed_take", SOURCE)
 

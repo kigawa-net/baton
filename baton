@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.555"
+VERSION = "0.10.556"
 HOME = Path.home()
 
 
@@ -8785,6 +8785,10 @@ class full_fetch_gate:
 # を毎回見るため応答と上流負荷が膨らんでいた。3.0秒なら2回に1回は配布でき、
 # 表示の鮮度は実効3.8秒と同じで維持される（2026-12-20 実績: tail=1 の遅い行 4545件/7h）。
 MESSAGE_FEED_MIN = 3.0        # 秒。配る結果の鮮度（これ以内なら上流を見ない）
+# 鮮度を過ぎても、定期取り直しが進行している間は直前の配布分で応える。
+# 上流が遅いときにポーリングが上流へ並んで待つと、tail が3秒前後かかっていた
+# （2026-12-25 実測）。裏の取り直し（3〜15秒周期）が次の応答で差し替える。
+MESSAGE_FEED_SERVE_MAX = 30.0  # 秒。取り直しの待ちでも配ってよい古さの上限
 MESSAGE_FEED_MAX = 15.0       # 秒。取り直し間隔の上限（ポーリングが間隔のとき）
 MESSAGE_FEED_WATCH = 90.0     # 秒。最後に見られてから配布を続ける
 MESSAGE_FEED_TICK = 1.0       # 秒。定期取得の巡回間隔
@@ -8826,14 +8830,19 @@ def message_feed_store(session_id, messages, limit=0):
             _MESSAGE_FEED["tail"][key] = (now, int(limit or 0), list(messages))
 
 
-def message_feed_take(session_id, limit=0):
-    """鮮度内なら配る結果を返す（無ければ None）。"""
+def message_feed_take(session_id, limit=0, max_age=None):
+    """配る結果を返す（古すぎる・無ければ None）。
+
+    max_age を省略すると鮮度内だけ。表示経路は
+    MESSAGE_FEED_SERVE_MAX を渡して、定期取り直しの進行中も直前の配布分で応える。
+    """
     if not session_id or not _MESSAGE_FEED["on"]:
         return None
+    limit_age = MESSAGE_FEED_MIN if max_age is None else max(0.0, float(max_age))
     now = time.time()
     with _MESSAGE_FEED["lock"]:
         entry = _MESSAGE_FEED["tail"].get(str(session_id))
-    if entry is None or now - entry[0] >= MESSAGE_FEED_MIN:
+    if entry is None or now - entry[0] >= limit_age:
         return None
     if entry[1] < int(limit or 0):
         return None  # 残っているページが要求より小さい
@@ -31605,7 +31614,8 @@ def _fetch_conversation(session_id, limit, tail):
             # 1本）。wake=1（利用者の「起動して読み込む」）は配布分を使わず、
             # 必ず取り直して pod を起こす。
             message_feed_request(session_id, limit)
-            served = None if wake_wanted() else message_feed_take(session_id, limit)
+            served = None if wake_wanted() else message_feed_take(
+                session_id, limit, MESSAGE_FEED_SERVE_MAX)
             if served is not None:
                 messages = served
                 return messages, offline, waking_now, cached_at
