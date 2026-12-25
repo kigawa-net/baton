@@ -121,6 +121,50 @@ class FeedOnTest(FeedBase):
             baton._MESSAGE_FEED["request"][SID] = now - 100
         self.assertFalse(baton.message_feed_due(SID, now))
 
+    def test_tick_refreshes_in_parallel(self):
+        # 見ている会話が多いとき、1件の遅い上流で後続の取り直しが詰まらない。
+        sessions = [f"ses_feed_{i}" for i in range(6)]
+        now = time.time()
+        with baton._MESSAGE_FEED["lock"]:
+            for sid in sessions:
+                baton._MESSAGE_FEED["request"][sid] = now
+                baton._MESSAGE_FEED["fetch"][sid] = 0.0
+        state = {"now": 0, "max": 0}
+        lock = baton.threading.Lock()
+
+        def slow_refresh(sid):
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.15)
+            with lock:
+                state["now"] -= 1
+
+        with mock.patch.object(baton, "message_feed_refresh", side_effect=slow_refresh):
+            t0 = time.monotonic()
+            baton.message_feed_tick()
+            elapsed = time.monotonic() - t0
+        self.assertGreater(state["max"], 1)
+        self.assertLess(elapsed, 0.8)  # 直列なら 0.9 秒
+
+    def test_tick_continues_after_one_error(self):
+        sessions = ["ses_feed_a", "ses_feed_b"]
+        now = time.time()
+        with baton._MESSAGE_FEED["lock"]:
+            for sid in sessions:
+                baton._MESSAGE_FEED["request"][sid] = now
+                baton._MESSAGE_FEED["fetch"][sid] = 0.0
+        calls = []
+
+        def partly_broken(sid):
+            calls.append(sid)
+            if sid == "ses_feed_a":
+                raise RuntimeError("boom")
+
+        with mock.patch.object(baton, "message_feed_refresh", side_effect=partly_broken):
+            baton.message_feed_tick()
+        self.assertEqual(sorted(calls), sessions)
+
     def test_tick_prunes_unwatched(self):
         baton.message_feed_request(SID, 15)
         baton.message_feed_store(SID, MSGS, 15)

@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.561"
+VERSION = "0.10.562"
 HOME = Path.home()
 
 
@@ -8800,6 +8800,9 @@ MESSAGE_FEED_MAX = 15.0       # 秒。取り直し間隔の上限（ポーリン
 MESSAGE_FEED_WATCH = 90.0     # 秒。最後に見られてから配布を続ける
 MESSAGE_FEED_TICK = 1.0       # 秒。定期取得の巡回間隔
 MESSAGE_FEED_TAIL = 15        # 件数。定期取得する tail のページの大きさ
+# 巡回は複数の会話を並列に取り直す。直列だと、20会話を見ているときに
+# 上流が遅い1件（最大12秒）で後続が詰まり、配布分が古くなって tail が待つ。
+MESSAGE_FEED_WORKERS = 6
 MESSAGE_FEED_MAX_SESSIONS = 200
 _MESSAGE_FEED = {"on": False, "lock": threading.Lock(),
                  "request": {}, "fetch": {}, "tail": {}}
@@ -8903,11 +8906,21 @@ def message_feed_tick():
             if now - _MESSAGE_FEED["request"][sid] > MESSAGE_FEED_WATCH:
                 for table in ("request", "fetch", "tail"):
                     _MESSAGE_FEED[table].pop(sid, None)
-    for sid in watched:
+    if not watched:
+        return
+
+    def refresh_one(sid):
         try:
             message_feed_refresh(sid)
+            return None
         except Exception as error:  # noqa: BLE001 - 定期取得の失敗で止めない
-            print(f"baton message feed: {sid}: {error}", file=sys.stderr)
+            return error
+
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(MESSAGE_FEED_WORKERS, len(watched))) as pool:
+        for sid, error in zip(watched, pool.map(refresh_one, watched)):
+            if error is not None:
+                print(f"baton message feed: {sid}: {error}", file=sys.stderr)
 
 
 def message_feed_loop():
