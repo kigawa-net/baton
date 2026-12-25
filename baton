@@ -7144,9 +7144,7 @@ def _switch_if_preferred(session_id):
     alt = cheapest_usable_model(provider)
     if not alt:
         return None
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         return None
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
             "reason": "preferred", "rule": "deadline", "retryAt": 0,
@@ -7699,9 +7697,7 @@ def resend_after_auth(session_id, entry, message):
         drop_async_watch(session_id)
         return False
     alt_key = f"{alt['providerID']}/{alt['id']}"
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         drop_async_watch(session_id)
         return False
     payload = dict(entry["payload"])
@@ -7753,9 +7749,7 @@ def resend_after_unavailable(session_id, entry, message):
         drop_async_watch(session_id)
         return False
     alt_key = f"{alt['providerID']}/{alt['id']}"
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         drop_async_watch(session_id)
         return False
     payload = dict(entry["payload"])
@@ -7803,9 +7797,7 @@ def resend_after_limit(session_id, entry, message):
         drop_async_watch(session_id)
         return False
     alt_key = f"{alt['providerID']}/{alt['id']}"
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         drop_async_watch(session_id)
         return False
     note_auto_return(session_id, current_key, alt_key)
@@ -7906,9 +7898,7 @@ def resend_after_deprecated(session_id, entry, message):
         drop_async_watch(session_id)
         return False
     alt_key = f"{alt['providerID']}/{alt['id']}"
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         drop_async_watch(session_id)
         return False
     payload = dict(entry["payload"])
@@ -11699,6 +11689,20 @@ def switch_session_model(session_id, provider_id, model_id):
             "model": {"providerID": provider_id, "id": model_id}}
 
 
+def try_switch_session_model(session_id, provider_id, model_id):
+    """モデルを替える。失敗しても呼び出し側の判断に戻る（成功 True）。
+
+    送信経路の逃避・自動復帰は、替えられなくても送信自体は止めない。
+    失敗したときの扱い（None を返す・記録を消さない・元のエラーを出す）は
+    呼び出し側で決める。
+    """
+    try:
+        switch_session_model(session_id, provider_id, model_id)
+        return True
+    except RelayError:
+        return False
+
+
 # ------------------------------------------- セッションごとのプロバイダー方針
 # Discord・Web UI からセッション単位でプロバイダー／モデルを固定する。正本は
 # baton（共有ストアの provider-policies.json）。固定されているあいだは、利用
@@ -11957,9 +11961,7 @@ def switch_if_unavailable(session_id):
     alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         return None
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         return None
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
             "reason": "unavailable", "retryAt": 0, "retryAfterMs": 0}
@@ -11988,9 +11990,7 @@ def switch_if_auth(session_id):
                          session_id=session_id)
     if not alt:
         return None
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         return None
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
             "reason": "auth", "retryAt": 0, "retryAfterMs": 0}
@@ -12044,9 +12044,7 @@ def switch_if_blocked(session_id):
                          session_id=session_id)
     if not alt:
         return None
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         return None
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
             "reason": "blocked", "retryAt": 0, "retryAfterMs": 0}
@@ -12203,9 +12201,7 @@ def switch_if_limited(session_id):
     alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         return None
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         return None
     now = int(time.time() * 1000)
     until = limit_until(current["providerID"], current["id"])
@@ -12243,9 +12239,7 @@ def switch_if_deprecated(session_id):
         alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         return None
-    try:
-        switch_session_model(session_id, alt["providerID"], alt["id"])
-    except RelayError:
+    if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
         return None
     return {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
             "reason": "deprecated", "retryAt": 0, "retryAfterMs": 0}
@@ -35332,9 +35326,7 @@ class Handler(BaseHTTPRequestHandler):
             alt = fallback_model(exclude=current_key, session_id=session_id)
         if not alt:
             raise error
-        try:
-            switch_session_model(session_id, alt["providerID"], alt["id"])
-        except RelayError:
+        if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
             raise error
         switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
                     "reason": "deprecated", "retryAt": 0, "retryAfterMs": 0}
@@ -35365,9 +35357,7 @@ class Handler(BaseHTTPRequestHandler):
                              session_id=session_id)
         if not alt:
             raise error
-        try:
-            switch_session_model(session_id, alt["providerID"], alt["id"])
-        except RelayError:
+        if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
             raise error
         switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
                     "reason": "auth", "retryAt": 0, "retryAfterMs": 0}
@@ -35392,9 +35382,7 @@ class Handler(BaseHTTPRequestHandler):
         alt = fallback_model(exclude=current_key, session_id=session_id)
         if not alt:
             raise error
-        try:
-            switch_session_model(session_id, alt["providerID"], alt["id"])
-        except RelayError:
+        if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
             raise error
         switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
                     "reason": "unavailable", "retryAt": 0, "retryAfterMs": 0}
@@ -35425,9 +35413,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"{format_until(soonest)} です）",
                     getattr(error, "status", 429) or 429)
             raise error
-        try:
-            switch_session_model(session_id, alt["providerID"], alt["id"])
-        except RelayError:
+        if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
             raise error
         now = int(time.time() * 1000)
         until = limit_until(current.get("providerID"), current.get("id"))
@@ -35467,9 +35453,7 @@ class Handler(BaseHTTPRequestHandler):
                              session_id=session_id)
         if not alt:
             raise error
-        try:
-            switch_session_model(session_id, alt["providerID"], alt["id"])
-        except RelayError:
+        if not try_switch_session_model(session_id, alt["providerID"], alt["id"]):
             raise error
         switched = {"from": current_key, "to": f"{alt['providerID']}/{alt['id']}",
                     "reason": "blocked", "retryAt": 0, "retryAfterMs": 0}
@@ -35495,10 +35479,7 @@ class Handler(BaseHTTPRequestHandler):
         provider_id, _, model_id = (from_key or "").partition("/")
         if not provider_id or not model_id:
             return
-        try:
-            switch_session_model(session_id, provider_id, model_id)
-        except RelayError:
-            pass
+        try_switch_session_model(session_id, provider_id, model_id)
 
 
 def main(argv):
