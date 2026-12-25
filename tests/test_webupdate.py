@@ -47,7 +47,7 @@ class WebUpdateTest(unittest.TestCase):
             "reserve-preset", "reserve-cron", "reserve-save", "reserve-status",
             "upd-ver", "upd-check", "upd-status",
             "model-dialog", "model-current", "model-select", "model-cancel", "model-save",
-            "model-sel",
+            "model-sel", "model-menu", "terminal-menu",
         ]:
             self.assertIn(f'id="{element_id}"', head, element_id)
 
@@ -87,18 +87,19 @@ class WebUpdateTest(unittest.TestCase):
         # 16px 未満だと iOS が入力時に自動ズームする。
         self.assertIn("input, textarea, select { font-size:16px; }", head)
         self.assertIn("button { min-height:40px; }", head)
-        self.assertIn("header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top));", head)
-        self.assertIn(".actions { flex:1 1 100%; justify-content:flex-end; gap:4px; }", head)
-        # ボタンが増えた（ターミナル等）ため、折り返さず1行に収める。
-        self.assertIn(".actions button { padding:7px 7px; font-size:13px; }", head)
+        self.assertIn("header { flex-wrap:nowrap; gap:6px; padding:calc(6px + env(safe-area-inset-top))", head)
+        self.assertIn(".actions { flex:none; justify-content:flex-end; gap:4px; flex-wrap:nowrap; }", head)
+        # ヘッダーは1行に収め、モデル・ターミナルは狭幅では︙メニューへ移す。
+        self.assertIn(".actions button { padding:5px 8px; font-size:13px; min-height:36px; }", head)
+        self.assertIn(".actions #model, .actions #terminal { display:none; }", head)
         self.assertIn(".sendrow select { flex:none; max-width:170px; }", head)
         # 送信欄は折り返さず1行の横スクロールにして、会話の表示領域を保つ。
         self.assertIn(".sendrow { flex-wrap:nowrap; overflow-x:auto; justify-content:flex-start; scrollbar-width:none; }", head)
         self.assertIn(".composer .chips, .composer .attachtags { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }", head)
-        self.assertIn(".composer > textarea { min-height:44px; }", head)
-        self.assertIn(".sendrow #advance { order:-3; min-height:44px; }", head)  # #mergesend は v0.10.498 で削除、order は v0.10.506 で入れ替え
+        self.assertIn(".composer > textarea { grid-column:1; grid-row:1; min-width:0; min-height:44px; }", head)
+        self.assertIn(".sendrow #advance { order:-3; min-height:38px; }", head)  # #mergesend は v0.10.498 で削除、order は v0.10.506 で入れ替え
         # 横長コンテンツとタッチ端末向けの調整
-        self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", head)
+        self.assertIn(".log { padding:8px calc(8px + env(safe-area-inset-right)) 8px calc(8px + env(safe-area-inset-left)); }", head)
         self.assertIn(".md pre { padding:10px 12px; font-size:12px; }", head)
         self.assertIn(".md pre .copybtn, .md .mermaidbox .copybtn { opacity:1; }", head)
         # キーボード・セーフエリア対応

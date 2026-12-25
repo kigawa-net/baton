@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.560"
+VERSION = "0.10.561"
 HOME = Path.home()
 
 
@@ -18896,6 +18896,8 @@ INDEX_HTML = r"""<!doctype html>
   .actions details.menu[open] > summary { background:var(--line); }
   .actions .menuitems { position:absolute; right:0; top:calc(100% + 4px); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px; display:grid; gap:4px; z-index:50; min-width:180px; max-height:70vh; overflow:auto; box-shadow:0 8px 24px rgba(0,0,0,.4); }
   .actions .menuitems button { width:100%; text-align:left; }
+  /* 狭幅ではヘッダーのモデル・ターミナルを︙メニューへ移す（v0.10.561）。 */
+  .mobile-menu-item { display:none; }
   .actions .menuitems .menusec { font-size:10px; color:var(--muted); padding:6px 6px 2px; letter-spacing:.04em; }
   .actions .menuitems .menusec:not(:first-child) { border-top:1px solid var(--line); margin-top:4px; }
   .actions .menuitems .menusec.danger { color:var(--danger); }
@@ -19140,13 +19142,16 @@ INDEX_HTML = r"""<!doctype html>
     .msg .copybtn, .md pre .copybtn, .md .mermaidbox .copybtn, .inbox-item .m button,
     .treenode .padd, .treenode .pbadge { min-height:0; }
     button.secondary { padding:7px 10px; font-size:13px; }
-    header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top)); padding-left:calc(16px + env(safe-area-inset-left)); padding-right:calc(16px + env(safe-area-inset-right)); }
+    /* ヘッダーは1行に収め、会話の表示領域を削らない（v0.10.561）。
+       狭幅ではモデル・ターミナルを︙メニューに移し、タイトルに幅を残す。 */
+    header { flex-wrap:nowrap; gap:6px; padding:calc(6px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 6px calc(10px + env(safe-area-inset-left)); }
     header .titles { flex:1 1 auto; min-width:0; }
-    /* ヘッダーの操作はボタンが増えた（停止・ファイル・モデル・ターミナル・検索・︙）。
-       折り返すと2段分の高さを食うため、間隔と横余白を詰めて1行に収める。 */
-    .actions { flex:1 1 100%; justify-content:flex-end; gap:4px; }
-    .actions button { padding:7px 7px; font-size:13px; }
-    .actions details.menu > summary { padding:7px 8px; font-size:14px; min-height:40px; display:flex; align-items:center; }
+    #backlist { flex:none; padding:5px 8px; font-size:13px; min-height:36px; }
+    .actions { flex:none; justify-content:flex-end; gap:4px; flex-wrap:nowrap; }
+    .actions button { padding:5px 8px; font-size:13px; min-height:36px; }
+    .actions #model, .actions #terminal { display:none; }
+    .actions .mobile-menu-item { display:block; }
+    .actions details.menu > summary { padding:5px 8px; font-size:14px; min-height:36px; display:flex; align-items:center; }
     .actions .menuitems { min-width:min(220px, 80vw); }
     .filter { flex-wrap:wrap; }
     /* 絞り込み（チェック5種）は折りたたむ。常時出していると
@@ -19167,29 +19172,33 @@ INDEX_HTML = r"""<!doctype html>
     body { overflow-x:hidden; }
     /* ページ自体は動かさず、内側の一覧・会話だけをスクロールさせる（引っ張りリロードも抑止）。 */
     html, body { overflow:hidden; overscroll-behavior-y:none; }
-    /* 送信欄まわりは折り返すと1〜2行ずつ高さを消費し、会話の表示領域が
-       狭くなる。1行の横スクロールにして送信欄の高さを固定する（v0.10.395）。
-       先頭に送信系ボタン、後ろにモデル・添付。 */
+    /* 送信欄は入力欄と送信ボタンを同じ行に置き、操作段だけを1行の横スクロールにする。
+       縦の行数を減らして会話の表示領域を広く保つ（v0.10.561）。
+       送信ボタンは2段目の .sendrow から display:contents で composer の grid 項目へ移す。 */
+    .composer { grid-template-columns:minmax(0,1fr) auto; align-items:start; }
+    .composer > textarea { grid-column:1; grid-row:1; min-width:0; min-height:44px; }
+    .composer > .sendrow:not(.tools) { display:contents; }
+    .composer #send { grid-column:2; grid-row:1; align-self:start; min-height:44px; min-width:76px; padding:6px 12px; flex:none; }
+    .composer > .chips, .composer > .attachtags, .composer > details, .composer > .sendrow.tools, .composer > #reservebox { grid-column:1 / -1; }
+    .composer #status { grid-column:1 / -1; min-width:0; }
     .sendrow { flex-wrap:nowrap; overflow-x:auto; justify-content:flex-start; scrollbar-width:none; }
     .sendrow::-webkit-scrollbar { display:none; }
     .sendrow > * { flex:none; }
-    #status { flex:1 1 30%; min-width:0; }
-    .sendrow #send { min-height:44px; flex:1 0 auto; min-width:96px; }
     /* 定型送信は使用回数の多い「進めて」（733回）を先頭に、「マージせずに進め」
        （315回）を次に置く（v0.10.506。2026-12-22 の利用統計より）。 */
-    .sendrow #advance { order:-3; min-height:44px; }
-    .sendrow #mergelesssend { order:-2; min-height:44px; }
+    .sendrow #advance { order:-3; min-height:38px; }
+    .sendrow #mergelesssend { order:-2; min-height:38px; }
     .sendrow button, .sendrow select { min-height:38px; }
     .sendrow select { flex:none; max-width:170px; }
     /* 最近の入力チップ・添付チップも折り返さず1行にする。 */
     .composer .chips, .composer .attachtags { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }
     .composer .chips::-webkit-scrollbar, .composer .attachtags::-webkit-scrollbar { display:none; }
     .composer .chips button, .composer .attachtags .attachtag { flex:none; }
-    /* 入力欄の最低高も詰めて、キーボード表示時の会話領域を確保する。 */
-    .composer > textarea { min-height:44px; }
+    /* 入力中（キーボード表示中）はチップと閉じた添付の案内を隠し、会話へ高さを回す。 */
+    .composer:focus-within > .chips.recent, .composer:focus-within > details:not([open]) { display:none; }
     /* 本文を画面幅いっぱいに使い、横長の表・コードは横スクロールで読む */
-    .log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }
-    .msg { padding:10px 12px; font-size:15px; }
+    .log { padding:8px calc(8px + env(safe-area-inset-right)) 8px calc(8px + env(safe-area-inset-left)); }
+    .msg { padding:8px 10px; margin-bottom:10px; font-size:15px; }
     .md pre { padding:10px 12px; font-size:12px; }
     .md th, .md td { padding:5px 8px; }
     .md table { max-width:100%; }
@@ -19198,7 +19207,7 @@ INDEX_HTML = r"""<!doctype html>
     /* キーボード表示時もモーダルが画面内に収まるようにする */
     dialog[open] { max-height:90vh; max-height:90dvh; overflow:auto; }
     /* ホームインジケータの下に送信欄が隠れないようにする */
-    .composer { padding-bottom:calc(8px + env(safe-area-inset-bottom)); padding-left:calc(14px + env(safe-area-inset-left)); padding-right:calc(14px + env(safe-area-inset-right)); }
+    .composer { padding:8px calc(10px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left)); gap:5px; }
     /* ファイル編集も16pxにして入力時の自動ズームを防ぐ */
     #filetext { font-size:16px; }
     /* ファイルのツールバーはボタンが多いので、折り返さず1行の横スクロールにする
@@ -19280,6 +19289,9 @@ INDEX_HTML = r"""<!doctype html>
             <div class="menusec">表示・ツール</div>
             <!-- 設定はメニュー経由の操作の2番目（10日間で27回、archive の73回に次ぐ）。
                  未使用のファイル(0)・通知(0)より前に置く。 -->
+            <!-- 狭幅ではヘッダーを1行に保つため、モデル・ターミナルはここから開く。 -->
+            <button id="model-menu" class="secondary mobile-menu-item" disabled title="使うモデルを変更">モデル</button>
+            <button id="terminal-menu" class="secondary mobile-menu-item" title="サーバー上でシェルを開く">ターミナル</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
             <button id="filebtn" class="secondary" title="このセッションのディレクトリのファイルを編集（未選択時は既定ディレクトリ）">ファイル</button>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
@@ -21598,7 +21610,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "rewind", "model", "inbox", "remove", "clear-chat", "send", "stop"];
+  const buttons = ["rename", "archive", "rewind", "model", "model-menu", "inbox", "remove", "clear-chat", "send", "stop"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -29959,6 +29971,7 @@ $("reservebox").addEventListener("keydown", (event) => {
   }
 });
 $("terminal").onclick = toggleTerminal;
+$("terminal-menu").onclick = () => $("terminal").click();
 $("backlist").onclick = backToList;
 $("term-split").onclick = toggleSplitPref;
 $("file-split").onclick = toggleSplitPref;
@@ -29979,6 +29992,7 @@ $("file-new-session").onclick = () => {
   openCreateModal(dir);
 };
 $("model").onclick = openModelDialog;
+$("model-menu").onclick = () => $("model").click();
 $("model-sel").addEventListener("change", changeComposerModel);
 $("inbox").onclick = openInbox;
 $("rewind").onclick = openRewind;
@@ -30397,7 +30411,10 @@ function autogrow() {
   const ta = $("text");
   ta.style.height = "auto";
   const vh = appHeightPx(window.visualViewport, window.innerHeight) || window.innerHeight;
-  ta.style.height = Math.min(ta.scrollHeight, Math.floor(vh * 0.4)) + "px";
+  // スマホはキーボード表示時の高さが小さい。入力欄の伸びを抑えて会話の表示領域を残す（v0.10.561）。
+  const narrow = isNarrowScreen();
+  const cap = Math.floor(vh * (narrow ? 0.25 : 0.4));
+  ta.style.height = Math.min(ta.scrollHeight, cap, narrow ? 140 : cap) + "px";
 }
 $("text").addEventListener("input", () => {
   if (state.histIdx === state.hist.length) state.histDraft = $("text").value;

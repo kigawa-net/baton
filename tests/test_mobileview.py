@@ -116,10 +116,24 @@ class MobileLayoutTest(unittest.TestCase):
         self.assertIn(".app { grid-template-columns:minmax(0,1fr); grid-template-rows:1fr;", source)
         self.assertIn("height:var(--app-height, 100dvh); }", source)
         self.assertIn("aside { border-right:0; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); min-width:0; }", source)
-        self.assertIn("header { flex-wrap:wrap; row-gap:6px; padding-top:calc(12px + env(safe-area-inset-top));", source)
-        self.assertIn(".log { padding:10px calc(10px + env(safe-area-inset-right)) 10px calc(10px + env(safe-area-inset-left)); }", source)
-        self.assertIn("padding-bottom:calc(8px + env(safe-area-inset-bottom)); padding-left:calc(14px + env(safe-area-inset-left));", source)
-        self.assertIn(".msg { padding:10px 12px; font-size:15px; }", source)
+        # ヘッダーを1行にして会話の表示領域を広げる（v0.10.561）。
+        self.assertIn("header { flex-wrap:nowrap; gap:6px; padding:calc(6px + env(safe-area-inset-top))", source)
+        self.assertIn(".log { padding:8px calc(8px + env(safe-area-inset-right)) 8px calc(8px + env(safe-area-inset-left)); }", source)
+        self.assertIn("padding:8px calc(10px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom))", source)
+        self.assertIn(".msg { padding:8px 10px; margin-bottom:10px; font-size:15px; }", source)
+
+    def test_mobile_chat_area_room(self):
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+        # 狭幅ではモデル・ターミナルを︙メニューへ移し、ヘッダーを1行に保つ。
+        self.assertIn(".actions #model, .actions #terminal { display:none; }", source)
+        self.assertIn(".actions .mobile-menu-item { display:block; }", source)
+        self.assertIn('id="model-menu" class="secondary mobile-menu-item"', source)
+        self.assertIn('id="terminal-menu" class="secondary mobile-menu-item"', source)
+        # 入力欄と送信ボタンを同じ行にし、縦の行数を減らす。
+        self.assertIn(".composer > .sendrow:not(.tools) { display:contents; }", source)
+        self.assertIn(".composer #send { grid-column:2; grid-row:1;", source)
+        # キーボード表示中（入力中）はチップ・閉じた添付案内を隠す。
+        self.assertIn(".composer:focus-within > .chips.recent, .composer:focus-within > details:not([open]) { display:none; }", source)
         self.assertIn("body { overflow-x:hidden; }", source)
         self.assertIn("html, body { overflow:hidden; overscroll-behavior-y:none; }", source)
         self.assertIn(".md pre { overflow-x:auto; }", source)
@@ -134,7 +148,7 @@ class MobileLayoutTest(unittest.TestCase):
         self.assertIn("touch-action: manipulation;", source)
         self.assertIn("-webkit-tap-highlight-color: transparent;", source)
         self.assertIn("overscroll-behavior: contain;", source)
-        self.assertIn(".sendrow #send { min-height:44px; flex:1 0 auto; min-width:96px; }", source)
+        self.assertIn(".composer #send { grid-column:2; grid-row:1; align-self:start; min-height:44px; min-width:76px;", source)
         self.assertIn('<textarea id="text" enterkeyhint="send"', source)
 
 
