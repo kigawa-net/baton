@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.559"
+VERSION = "0.10.560"
 HOME = Path.home()
 
 
@@ -18660,6 +18660,10 @@ INDEX_HTML = r"""<!doctype html>
   aside { border-right:1px solid var(--line); display:flex; flex-direction:column; min-height:0; background:var(--panel); }
   .brand { padding:12px 14px; font-weight:700; color:var(--accent); display:flex; justify-content:space-between; align-items:center; }
   .brand-right { display:flex; align-items:center; gap:8px; min-width:0; }
+  /* スマホの一覧では main（ヘッダーの ︙ メニュー）が非表示になるため、
+     サイドバー上部からも設定を開けるようにする。v0.10.560 */
+  .brand-settings { width:auto; min-height:30px; padding:2px 8px; font-size:14px; line-height:1.4; background:var(--input); color:var(--muted); border:1px solid var(--line); border-radius:6px; }
+  .brand-settings:hover { color:var(--fg); }
   .usagebadge { background:var(--input); color:var(--muted); border:1px solid var(--line); border-radius:10px; padding:1px 7px; font-size:11px; font-weight:600; line-height:1.5; }
   .sreqbadge { margin-left:6px; min-width:16px; padding:0 5px; border-radius:999px; background:var(--danger); color:var(--bg); font-size:11px; font-weight:700; line-height:16px; text-align:center; display:inline-block; }
   .usagebadge:hover { color:var(--fg); }
@@ -19218,7 +19222,7 @@ INDEX_HTML = r"""<!doctype html>
 <body>
 <div class="app">
   <aside>
-    <div class="brand"><span>Baton</span><span class="brand-right"><span id="health" class="muted" role="button" tabindex="0" aria-label="接続状態（クリックで再確認）">…</span><button id="usage-badge" class="usagebadge" title="利用上限" style="display:none"></button></span></div>
+    <div class="brand"><span>Baton</span><span class="brand-right"><span id="health" class="muted" role="button" tabindex="0" aria-label="接続状態（クリックで再確認）">…</span><button id="usage-badge" class="usagebadge" title="利用上限" style="display:none"></button><button id="sidebar-settings" class="brand-settings" type="button" title="設定" aria-label="設定">⚙</button></span></div>
 
     <div class="newbox">
       <button id="open-create" class="primary">＋ セッションを作成</button>
@@ -28201,6 +28205,8 @@ function closeFiles(opts) {
   if (!opts || opts.focus !== false) focusComposer();
 }
 $("settings").onclick = openConfig;
+// サイドバー上部の設定ボタン（スマホの一覧画面でも開ける）。
+$("sidebar-settings").onclick = () => openConfig();
 // 利用上限バッジは、その詳細（利用状況タブ）を開く。
 $("usage-badge").onclick = () => openConfig("usage");
 // 接続状態をクリック（または Enter/Space）したら再確認する。
