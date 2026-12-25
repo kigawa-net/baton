@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.562"
+VERSION = "0.10.563"
 HOME = Path.home()
 
 
@@ -23258,8 +23258,10 @@ async function answerQuestion(callID, label, button, qindex) {
     if (box) box.querySelectorAll(".qopts button, .qfree button, .qfree input").forEach((el) => { el.disabled = !enabled; });
     else if (button) button.disabled = !enabled;
   };
+  const prevLabel = button ? button.textContent : "";
   try {
     setBoxEnabled(false);
+    if (button) button.textContent = "回答中…";
     startBusyStatus("回答中…");
     await api("/question/answer", {method: "POST", body: JSON.stringify({sessionID: state.current.id, callID, label})});
     setStatus("回答しました");
@@ -23269,6 +23271,7 @@ async function answerQuestion(callID, label, button, qindex) {
   } catch (error) {
     fail(error);
     setBoxEnabled(true);
+    if (button) button.textContent = prevLabel;
   }
 }
 function showExecResult(data) {

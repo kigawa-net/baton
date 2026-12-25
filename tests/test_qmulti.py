@@ -184,6 +184,30 @@ async function main() {
   await submitGroupAnswers(card, qgroup, makeEl("button"));
   check("group-missing-no-call", calls.length, 0);
   check("group-missing-status", statuses[statuses.length - 1], "未回答の質問があります（H2）");
+
+  // 回答待ちの間は押したボタンを「回答中…」にして、失敗時は元に戻す
+  let resolveAnswer;
+  let rejectAnswer;
+  globalThis.api = (path, opts) => new Promise((resolve, reject) => {
+    calls.push(JSON.parse(opts.body));
+    resolveAnswer = resolve;
+    rejectAnswer = reject;
+  });
+  const busyBtn = makeEl("button");
+  busyBtn.textContent = "A";
+  const pendingAnswer = answerQuestion("c9", "A", busyBtn, 0);
+  check("answer-busy-text", busyBtn.textContent, "回答中…");
+  check("answer-busy-disabled", busyBtn.disabled, true);
+  resolveAnswer({});
+  await pendingAnswer;
+  const failBtn = makeEl("button");
+  failBtn.textContent = "B";
+  const failedAnswer = answerQuestion("c10", "B", failBtn, 0);
+  check("answer-fail-busy-text", failBtn.textContent, "回答中…");
+  rejectAnswer(new Error("boom"));
+  await failedAnswer;
+  check("answer-fail-restored-text", failBtn.textContent, "B");
+  check("answer-fail-enabled", failBtn.disabled, false);
   console.log("qmulti OK");
 }
 main().catch((e) => { console.error("ERR " + (e && e.stack)); process.exit(1); });
