@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.563"
+VERSION = "0.10.564"
 HOME = Path.home()
 
 
@@ -22082,6 +22082,7 @@ function setChatOpen(on) {
     // すでにチャットを開いているときは非表示（scrollTop=0）なので上書きしない。
     if (opening && box && body && body.classList && !body.classList.contains("chat-open")) {
       state.listScroll = box.scrollTop || 0;
+      saveListTop(state.listScroll);
     }
     if (body && body.classList) body.classList.toggle("chat-open", opening);
     if (!opening) restoreListScroll(box, state.listScroll);
@@ -22093,6 +22094,29 @@ function restoreListScroll(box, top) {
   try { box.scrollTop = top; } catch (error) {}
   // display:none から戻した直後はレイアウト前で 0 に戻るため、次フレームでもう一度置く。
   try { requestAnimationFrame(() => { box.scrollTop = top; }); } catch (error) {}
+}
+// 一覧のスクロール位置は、再読込（バージョン更新の自動再読込を含む）で
+// 先頭に戻っていた。大量のセッションをプロジェクト横断で見比べる操作
+// （session-select 3887回・project-toggle 307回・flat 327回）が最多なので、
+// タブ内の sessionStorage に覚えて同じ位置で再開する（v0.10.564）。
+const LIST_TOP_KEY = "baton-listtop";
+function loadListTop(storage) {
+  try {
+    const n = Number((storage || sessionStorage).getItem(LIST_TOP_KEY) || 0);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  } catch (error) { return 0; }
+}
+function saveListTop(top, storage) {
+  try {
+    const n = Math.max(0, Math.floor(Number(top) || 0));
+    (storage || sessionStorage).setItem(LIST_TOP_KEY, String(n));
+  } catch (error) {}
+}
+function restoreListTop(box, storage) {
+  const top = loadListTop(storage);
+  if (!box || !top) return 0;
+  try { box.scrollTop = top; } catch (error) { return 0; }
+  return box.scrollTop || 0;
 }
 function backToList() {
   clearSelection();
@@ -29535,6 +29559,12 @@ $("log").addEventListener("scroll", () => {
   noteLogScroll($("log").scrollTop);
   scheduleAutoOlder();
 });
+$("sessions").addEventListener("scroll", () => {
+  const box = $("sessions");
+  if (!box) return;
+  state.listScroll = box.scrollTop || 0;
+  saveListTop(state.listScroll);
+});
 window.addEventListener("resize", updateLogBottomBtn);
 window.addEventListener("resize", syncChatVisibility);
 $("rename").onclick = renameSession;
@@ -30640,6 +30670,9 @@ uiStatePatchStorage();
   await safe(loadProjects);
   await safe(loadSchedules);
   await safe(async () => { syncSchedMode(); syncReserveMode(); });
+  // 一覧のスクロール位置を復元してから自動選択する（スマホでチャットへ
+  // 切り替わっても、一覧へ戻るときに同じ位置へ戻せるようにする）。
+  await safe(async () => { restoreListTop($("sessions")); });
   await safe(async () => {
   const params = new URLSearchParams(location.search);
   const explicit = params.get("session");
