@@ -60,12 +60,19 @@ class WarmTest(unittest.TestCase):
         self.up["http://a:1"] = True
         self.assertEqual(baton.warm_backends(), ["a"])      # 再起動(落ちて戻る)でもう一度
 
-    def test_response_clears_asleep_memory(self):
-        # 別の baton pod が起こした pod に応答できたら、休止の記憶を直す。
+    def test_asleep_backend_is_not_probed_and_observation_clears_memory(self):
+        # 停止中の backend には繋がない (endpoint が無いので、繋いでも timeout
+        # まで待つだけで IPVS が no destination available の kernel log を出す)。
+        # 休止の記憶は replicas の観測 (coldstart_observe_replicas) で直し、
+        # 戻ったことが分かったあとの周期で温め直す。
         baton.coldstart_note("a", 0)
         self.addCleanup(baton.COLDSTART["replicas"].pop, "a", None)
         self.addCleanup(baton.COLDSTART["replicas"].pop, "b", None)
         self.assertTrue(baton.coldstart_asleep("a"))
+        self.assertEqual(baton.warm_backends(), [])          # a には繋がらない
+        self.assertTrue(baton.coldstart_asleep("a"))
+        # 観測で replicas=1 が分かれば、up と判定して温める (休止の記憶も直る)。
+        baton.coldstart_note("a", 1)
         self.assertEqual(baton.warm_backends(), ["a"])
         self.assertFalse(baton.coldstart_asleep("a"))
 

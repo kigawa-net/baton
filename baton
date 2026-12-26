@@ -4414,6 +4414,44 @@ def coldstart_cache_tick(now=None):
 _CACHE_PREFETCH = {"seen": {}, "tried": {}}
 
 
+def coldstart_observe_replicas():
+    """全 pod で k8s backend の replicas を観測して覚える。
+
+    観測をリーダーだけにしていると、ほかの pod は「停止中」を知らず、fan-out
+    (_fanout_get) や warm (warm_backends) が停止中 pod の Service に繋がる。
+    endpoint が無いので応答は返らず、IPVS が毎回 no destination available の
+    kernel log を出し、待ち時間も timeout まで積み上がる（2026-12-26 実測:
+    停止中 21 の backend に 10 秒ごとに繋ぎに行って node の kernel log が
+    約 80 行/分になった）。停止の判定は従来どおりリーダーだけが行う。
+    """
+    try:
+        targets = coldstart_targets()
+    except RelayError:
+        return None
+    k8s_targets = {name: full for name, full in targets.items()
+                   if pod_provider(name) != "coder"}
+    if not k8s_targets:
+        return None
+    # kubectl が無い環境でも Coder 側の停止は続けられるようにする。
+    try:
+        items = json.loads(kubectl_run(["get", "deploy", "-o", "json"],
+                                       timeout=30)).get("items") or []
+    except (RelayError, ValueError, AttributeError):
+        return None
+    by_name = {}
+    for item in items:
+        if isinstance(item, dict):
+            by_name[(item.get("metadata") or {}).get("name") or ""] = item
+    for name, full in k8s_targets.items():
+        deploy = by_name.get(full)
+        if deploy is None:
+            coldstart_note(name, None)
+            continue
+        replicas = (deploy.get("spec") or {}).get("replicas", 1)
+        coldstart_note(name, 1 if replicas is None else int(replicas))
+    return by_name
+
+
 def coldstart_idle_tick(now=None):
     """アイドルの pod backend を replicas=0（Coder は停止）にする。止めた名前を返す。"""
     cfg = load_backends()
@@ -4542,6 +4580,11 @@ def coldstart_loop():
             if become_leader():
                 coldstart_cache_tick()
                 coldstart_idle_tick()
+            else:
+                # リーダーでない pod も replicas を観測する。「停止中」を知る必要が
+                # あるのは各 pod 自身（fan-out や warm が停止中の Service に繋がら
+                # ないように）。停止の判定は従来どおりリーダーだけが行う。
+                coldstart_observe_replicas()
         except Exception as error:  # noqa: BLE001 - 停止の失敗で baton を落とさない
             print(f"baton coldstart: {error}", file=sys.stderr)
         time.sleep(COLDSTART_TICK)
@@ -6038,6 +6081,13 @@ def warm_backends():
     if not cfg:
         return started
     for name in cfg["order"]:
+        # 停止中の pod には endpoint が無く、繋いでも timeout まで待つだけ
+        # （IPVS が no destination available の kernel log を出す）。
+        # 戻ったことは replicas の観測で分かるので、そのあとの周期で温め直す。
+        if (coldstart_asleep(name) or coldstart_waking(name)
+                or coldstart_wake_window(name)):
+            _BACKEND_UP[name] = False
+            continue
         try:
             conn = backend_conn(cfg["backends"][name])
             _oc_request_to(conn, "GET", "/api/credential", None, 5)

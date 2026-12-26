@@ -702,5 +702,58 @@ class OfflineSessionTest(ColdBase):
         self.assertFalse(out["offline"])
 
 
+class ObserveReplicasTest(ColdBase):
+    """replicas の観測 (全 pod) と、停止中 backend を繋がない wire-up。"""
+
+    DEPLOY_B = {"metadata": {"name": "opencode-backend-b"}, "spec": {"replicas": 0}}
+    DEPLOY_C = {"metadata": {"name": "opencode-backend-c"}, "spec": {"replicas": 1}}
+
+    def test_notes_replicas_for_k8s_backends(self):
+        with mock.patch.object(baton, "kubectl_run", return_value=json.dumps(
+                {"items": [self.DEPLOY_B, self.DEPLOY_C]})):
+            out = baton.coldstart_observe_replicas()
+        self.assertEqual(set(out), {"opencode-backend-b", "opencode-backend-c"})
+        self.assertEqual(baton.COLDSTART["replicas"], {"b": 0, "c": 1})
+        self.assertTrue(baton.coldstart_asleep("b"))
+        self.assertFalse(baton.coldstart_asleep("c"))
+
+    def test_missing_deployment_is_unknown(self):
+        with mock.patch.object(baton, "kubectl_run",
+                               return_value=json.dumps({"items": []})):
+            baton.coldstart_observe_replicas()
+        self.assertEqual(baton.COLDSTART["replicas"], {"b": None, "c": None})
+
+    def test_kubectl_failure_keeps_previous(self):
+        baton.coldstart_note("b", 0)
+        with mock.patch.object(baton, "kubectl_run",
+                               side_effect=baton.RelayError("だめ", 502)):
+            self.assertIsNone(baton.coldstart_observe_replicas())
+        self.assertEqual(baton.COLDSTART["replicas"].get("b"), 0)
+
+    def test_fanout_skips_asleep_backend(self):
+        baton.coldstart_note("b", 0)
+        cfg = baton.load_backends()
+        with mock.patch.object(baton, "_oc_request_to",
+                               return_value={"data": []}) as req:
+            results = baton._fanout_get(
+                cfg, [("b", "/api/session/active"), ("c", "/api/session/active")], 3)
+        req.assert_called_once()  # 停止中の b には繋がらない
+        self.assertIn("停止中", str(results["b"][1]))
+        self.assertIsNone(results["c"][1])
+
+    def test_warm_backends_skips_asleep(self):
+        baton.coldstart_note("b", 0)
+        baton._BACKEND_UP.clear()
+        with mock.patch.object(baton, "backend_conn",
+                               side_effect=lambda b: ("conn", b["name"])), \
+                mock.patch.object(baton, "_oc_request_to", return_value={}) as req:
+            baton.warm_backends()
+        probed = [c.args[0][1] for c in req.call_args_list
+                  if c.args[1] == "GET" and c.args[2] == "/api/credential"]
+        self.assertNotIn("b", probed)  # 停止中の b には繋がない
+        self.assertIn("c", probed)
+        self.assertIs(baton._BACKEND_UP.get("b"), False)
+
+
 if __name__ == "__main__":
     unittest.main()
