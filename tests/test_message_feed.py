@@ -20,11 +20,19 @@ MSGS = [{"id": "m1", "type": "user", "text": "hi"}]
 class FeedBase(unittest.TestCase):
     def setUp(self):
         baton._MESSAGE_FEED.update(
-            on=False, request={}, fetch={}, tail={})
+            on=False, request={}, fetch={}, tail={}, want={})
         baton.SESSION_BACKEND.clear()
         self.addCleanup(baton.wake_context, False)
         self.addCleanup(lambda: baton._MESSAGE_FEED.update(
-            on=False, request={}, fetch={}, tail={}))
+            on=False, request={}, fetch={}, tail={}, want={}))
+
+    def age_feed(self, seconds):
+        """配布分を取り直した時刻だけ戻す（古くなった状態を作る）。"""
+        with baton._MESSAGE_FEED["lock"]:
+            at, limit, msgs = baton._MESSAGE_FEED["tail"][SID]
+            baton._MESSAGE_FEED["tail"][SID] = (at - seconds, limit, msgs)
+            if SID in baton._MESSAGE_FEED["fetch"]:
+                baton._MESSAGE_FEED["fetch"][SID] -= seconds
 
 
 class FeedOffTest(FeedBase):
@@ -59,9 +67,7 @@ class FeedOnTest(FeedBase):
         baton.message_feed_store(SID, MSGS, 15)
         self.assertEqual(baton.message_feed_take(SID, 15), MSGS)
         # 古くなったら配らない（取り直しへ回す）。
-        with baton._MESSAGE_FEED["lock"]:
-            at, limit, msgs = baton._MESSAGE_FEED["tail"][SID]
-            baton._MESSAGE_FEED["tail"][SID] = (at - baton.MESSAGE_FEED_MIN, limit, msgs)
+        self.age_feed(baton.MESSAGE_FEED_MIN)
         self.assertIsNone(baton.message_feed_take(SID, 15))
 
     def test_stale_feed_is_served_while_refresh_is_pending(self):
@@ -69,26 +75,38 @@ class FeedOnTest(FeedBase):
         # （上流が遅いときにポーリングが並んで待つと tail が3秒前後かかった）。
         baton.message_feed_request(SID, 15)
         baton.message_feed_store(SID, MSGS, 15)
-        with baton._MESSAGE_FEED["lock"]:
-            at, limit, msgs = baton._MESSAGE_FEED["tail"][SID]
-            baton._MESSAGE_FEED["tail"][SID] = (
-                at - (baton.MESSAGE_FEED_MIN + 1), limit, msgs)
-        with mock.patch.object(baton, "message_cache_disk_get") as disk_get, \
-                mock.patch.object(baton, "message_cache_disk_put"), \
-                mock.patch.object(baton, "oc_request",
-                                  side_effect=AssertionError("上流を見ない")):
-            messages, offline, waking, cached_at = baton._fetch_conversation(SID, 15, True)
+        self.age_feed(baton.MESSAGE_FEED_MIN + 1)
+        # 定期取り直し（別スレッド）が進行している間だけ古い配布分で応える。
+        with baton.messages_tail_gate(SID) as leader:
+            self.assertTrue(leader)
+            with mock.patch.object(baton, "message_cache_disk_get") as disk_get, \
+                    mock.patch.object(baton, "message_cache_disk_put"), \
+                    mock.patch.object(baton, "oc_request",
+                                      side_effect=AssertionError("上流を見ない")):
+                messages, offline, waking, cached_at = baton._fetch_conversation(SID, 15, True)
         self.assertEqual(messages, MSGS)
         self.assertFalse(offline)
         disk_get.assert_not_called()
 
+    def test_stale_feed_is_refetched_when_nothing_is_in_flight(self):
+        # 鮮度を過ぎて、誰も取り直していなければ自分で取り直す。誰も取り直して
+        # いない古い配布分を 30 秒まで使い続けると、待機中（15秒おき）のポーリング
+        # が 30 秒前の会話を見せ続ける（v0.10.566）。
+        baton.message_feed_request(SID, 15)
+        baton.message_feed_store(SID, MSGS, 15)
+        self.age_feed(baton.MESSAGE_FEED_MIN + 1)
+        with mock.patch.object(baton, "message_cache_disk_get", return_value=None), \
+                mock.patch.object(baton, "message_cache_disk_put"), \
+                mock.patch.object(baton, "oc_request",
+                                  return_value={"data": [{"id": "m2"}]}) as oc:
+            messages, *_ = baton._fetch_conversation(SID, 15, True)
+        self.assertEqual(oc.call_count, 1)
+        self.assertEqual(messages, [{"id": "m2"}])
+
     def test_too_old_feed_goes_upstream(self):
         baton.message_feed_request(SID, 15)
         baton.message_feed_store(SID, MSGS, 15)
-        with baton._MESSAGE_FEED["lock"]:
-            at, limit, msgs = baton._MESSAGE_FEED["tail"][SID]
-            baton._MESSAGE_FEED["tail"][SID] = (
-                at - (baton.MESSAGE_FEED_SERVE_MAX + 1), limit, msgs)
+        self.age_feed(baton.MESSAGE_FEED_SERVE_MAX + 1)
         with mock.patch.object(baton, "message_cache_disk_get", return_value=None), \
                 mock.patch.object(baton, "message_cache_disk_put"), \
                 mock.patch.object(baton, "oc_request",
@@ -101,6 +119,26 @@ class FeedOnTest(FeedBase):
         baton.message_feed_store(SID, MSGS, 15)
         self.assertIsNone(baton.message_feed_take(SID, 50))  # 要求より小さい
         self.assertEqual(baton.message_feed_take(SID, 15), MSGS)
+
+    def test_new_smaller_page_replaces_stale_bigger_page(self):
+        # 鮮度を過ぎた大きいページは、小さくても新しい取り直しで置き換える。
+        # 「大きいページを優先して残す」だけだと、開いた直後の先出し（tail=100）が
+        # 配布分に残り、そのあとの定期取り直し（15件）は毎回捨てられていた。
+        baton.message_feed_store(SID, [{"id": "big"}], 100)
+        with baton._MESSAGE_FEED["lock"]:
+            at, limit, msgs = baton._MESSAGE_FEED["tail"][SID]
+            baton._MESSAGE_FEED["tail"][SID] = (
+                at - (baton.MESSAGE_FEED_MIN + 1), limit, msgs)
+        baton.message_feed_store(SID, MSGS, 15)
+        self.assertEqual(baton.message_feed_take(SID, 15), MSGS)
+        self.assertIsNone(baton.message_feed_take(SID, 100))
+
+    def test_fresh_bigger_page_is_kept_over_smaller_page(self):
+        # 鮮度内の大きいページは、小さい取り直しで上書きしない（100件で見る
+        # 利用者への配布を保つ）。
+        baton.message_feed_store(SID, [{"id": "big"}], 100)
+        baton.message_feed_store(SID, MSGS, 15)
+        self.assertEqual(baton.message_feed_take(SID, 100), [{"id": "big"}])
 
     def test_due_follows_viewer_pace(self):
         now = time.time()
@@ -218,6 +256,45 @@ class FeedOnTest(FeedBase):
         disk_put.assert_called_once()
         self.assertEqual(baton.message_feed_take(SID, 15), MSGS)
 
+    def test_refresh_fetches_the_page_size_consumers_ask(self):
+        # 100件で見る利用者（Discord 連携の巡回など）がいるときは、定期取り直しも
+        # 100件で取る。15件で取り直すと「小さいページ」で捨てられて、配布分が
+        # 古くなるまで（30秒）その利用者と 15件のポーリングが古い会話を見続ける。
+        baton.message_feed_request(SID, 100)
+        with mock.patch.object(baton, "coldstart_asleep", return_value=False), \
+                mock.patch.object(baton, "message_cache_disk_put"), \
+                mock.patch.object(baton, "oc_request",
+                                  return_value={"data": MSGS}) as oc:
+            baton.message_feed_refresh(SID)
+        self.assertIn("limit=100", oc.call_args[0][1])
+        self.assertEqual(baton.message_feed_take(SID, 100), MSGS)
+
+    def test_refresh_replaces_stale_bigger_page_after_open(self):
+        # 開いた直後の先出し（tail=100）のあと、ポーリング（15件）が続くときの
+        # 定期取り直しで配布分が新しい会話に置き換わる（実行中の会話が
+        # 開いた時点のまま 30 秒止まって見えた）。
+        baton.message_feed_request(SID, 100)
+        baton.message_feed_store(SID, [{"id": "m1"}, {"id": "m2"}], 100)
+        baton.message_feed_request(SID, 15)
+        self.age_feed(baton.MESSAGE_FEED_MIN + 1)
+        newer = [{"id": "m2"}, {"id": "m3"}]
+        with mock.patch.object(baton, "coldstart_asleep", return_value=False), \
+                mock.patch.object(baton, "message_cache_disk_put"), \
+                mock.patch.object(baton, "oc_request",
+                                  return_value={"data": newer}) as oc:
+            baton.message_feed_refresh(SID)
+        self.assertEqual(oc.call_count, 1)
+        self.assertIn("limit=15", oc.call_args[0][1])
+        self.assertEqual(baton.message_feed_take(SID, 15), newer)
+
+    def test_requested_page_size_is_forgotten_with_session(self):
+        # 見られなくなった会話の要求ページサイズも捨てる（次に見るときは既定）。
+        baton.message_feed_request(SID, 100)
+        with baton._MESSAGE_FEED["lock"]:
+            baton._MESSAGE_FEED["request"][SID] = time.time() - 100
+        baton.message_feed_tick()
+        self.assertEqual(baton._MESSAGE_FEED["want"], {})
+
 
 class FeedWiringTest(unittest.TestCase):
     def test_server_starts_feed(self):
@@ -228,10 +305,15 @@ class FeedWiringTest(unittest.TestCase):
 
     def test_conversation_reads_feed(self):
         # tail の取り直しは配布分を先に見る（上流は baton だけが定期的に見る）。
-        # 取り直しの進行中は古い配布分でも応える（MESSAGE_FEED_SERVE_MAX）。
-        self.assertIn("message_feed_take(\n                session_id, limit, MESSAGE_FEED_SERVE_MAX)", SOURCE)
-        self.assertIn("message_feed_store(session_id, messages, limit)", SOURCE)
-        self.assertIn("None if wake_wanted() else message_feed_take", SOURCE)
+        # 鮮度内の配布分で応え、鮮度を過ぎたら取り直しの進行中だけ直前の配布分で
+        # 応える（MESSAGE_FEED_SERVE_MAX）。誰も取り直していなければ自分で取り直す。
+        head = SOURCE[SOURCE.index("def _fetch_conversation("):]
+        head = head[:head.index("\ndef _render_conversation(")]
+        self.assertIn("served = message_feed_take(session_id, limit)", head)
+        self.assertIn("message_feed_take(\n                        session_id, limit, MESSAGE_FEED_SERVE_MAX)", head)
+        self.assertIn("message_feed_store(session_id, messages, limit)", head)
+        # 「起動して読み込む」（wake=1）は配布分を使わない。
+        self.assertIn("if not wake_wanted():\n                served = message_feed_take(session_id, limit)", head)
 
 
 if __name__ == "__main__":

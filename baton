@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.565"
+VERSION = "0.10.566"
 HOME = Path.home()
 
 
@@ -8855,7 +8855,7 @@ MESSAGE_FEED_TAIL = 15        # 件数。定期取得する tail のページの
 MESSAGE_FEED_WORKERS = 6
 MESSAGE_FEED_MAX_SESSIONS = 200
 _MESSAGE_FEED = {"on": False, "lock": threading.Lock(),
-                 "request": {}, "fetch": {}, "tail": {}}
+                 "request": {}, "fetch": {}, "tail": {}, "want": {}}
 
 
 def message_feed_start():
@@ -8864,21 +8864,34 @@ def message_feed_start():
 
 
 def message_feed_request(session_id, limit=0):
-    """この会話が見られていると覚える（取り直しの間隔を見る人のペースにする）。"""
+    """この会話が見られていると覚える（取り直しの間隔を見る人のペースにする）。
+
+    limit は見る人が必要とするページの大きさ（最後に見た人の分）。定期取り直しは
+    これを満たす大きさで取る（100件で見る利用者に 15件の配布分を出さない）。
+    """
     if not session_id or not _MESSAGE_FEED["on"]:
         return
     now = time.time()
     with _MESSAGE_FEED["lock"]:
         state = _MESSAGE_FEED
-        state["request"][str(session_id)] = now
+        key = str(session_id)
+        state["request"][key] = now
+        state["want"][key] = int(limit or 0)
         while len(state["request"]) > MESSAGE_FEED_MAX_SESSIONS:
-            oldest = min(state["request"], key=lambda key: state["request"][key])
-            for table in ("request", "fetch", "tail"):
+            oldest = min(state["request"], key=lambda k: state["request"][k])
+            for table in ("request", "fetch", "tail", "want"):
                 state[table].pop(oldest, None)
 
 
 def message_feed_store(session_id, messages, limit=0):
-    """取り直した結果を配る用に置く（大きいページを優先して残す）。"""
+    """取り直した結果を配る用に置く。
+
+    鮮度内なら大きいページを優先して残す（100件で見る利用者への配布を保つ）。
+    鮮度を過ぎた大きいページは、小さくても新しい取り直しで置き換える。
+    「大きいページを残す」だけだと、開いた直後の先出し（tail=100）が配布分に
+    残り、そのあとの定期取り直し（15件）は毎回捨てられて、15件のポーリングが
+    配布分が古くなるまで（30秒）開いた時点の会話を見せ続けていた（v0.10.566）。
+    """
     if not session_id or not _MESSAGE_FEED["on"]:
         return
     now = time.time()
@@ -8886,8 +8899,10 @@ def message_feed_store(session_id, messages, limit=0):
         key = str(session_id)
         _MESSAGE_FEED["fetch"][key] = now
         entry = _MESSAGE_FEED["tail"].get(key)
-        if entry is None or int(limit or 0) >= entry[1]:
-            _MESSAGE_FEED["tail"][key] = (now, int(limit or 0), list(messages))
+        size = int(limit or 0)
+        if (entry is None or size >= entry[1]
+                or now - entry[0] >= MESSAGE_FEED_MIN):
+            _MESSAGE_FEED["tail"][key] = (now, size, list(messages))
 
 
 def message_feed_take(session_id, limit=0, max_age=None):
@@ -8923,14 +8938,33 @@ def message_feed_due(session_id, now=None):
     return now - fetched >= gap
 
 
+def message_feed_wanted(session_id):
+    """見ている人が必要とするページの大きさ（誰も見ていなければ既定）。"""
+    with _MESSAGE_FEED["lock"]:
+        want = int(_MESSAGE_FEED["want"].get(str(session_id), 0))
+    return min(max(MESSAGE_FEED_TAIL, want), message_page_max())
+
+
+def messages_tail_inflight(session_id):
+    """この会話の tail の取り直しが誰かによって進行中か。"""
+    with _MESSAGES_TAIL_LOCK:
+        return bool(_MESSAGES_TAIL_INFLIGHT.get(str(session_id)))
+
+
 def message_feed_refresh(session_id):
-    """1 セッション分を取り直して配る（失敗は外に出さず、次の巡回で再試行）。"""
+    """1 セッション分を取り直して配る（失敗は外に出さず、次の巡回で再試行）。
+
+    取る大きさは見ている人の必要なページ（15〜200件）。小さいページで取り直すと
+    配布分が「要求より小さい」となり、100件で見る利用者（Discord 連携の巡回）が
+    毎回上流を見ていた。
+    """
     backend = SESSION_BACKEND.get(str(session_id)) or ""
     if backend and (coldstart_asleep(backend) or coldstart_waking(backend)):
         # 停止中・起動中は起こさない（定期取得は利用者の操作ではない）。
         return
+    limit = message_feed_wanted(session_id)
     params = urllib.parse.urlencode(
-        {"limit": str(MESSAGE_FEED_TAIL), "order": "desc"})
+        {"limit": str(limit), "order": "desc"})
     with messages_tail_gate(session_id) as leader:
         if not leader:
             return  # 取り直し中（ポーリング側が取り直している）
@@ -8944,7 +8978,7 @@ def message_feed_refresh(session_id):
             return  # 上流が止まっている（次に見られるとき再試行）
         messages = list((data or {}).get("data") or [])[:MESSAGE_ALL_MAX]
         message_cache_disk_put(session_id, messages)
-        message_feed_store(session_id, messages, MESSAGE_FEED_TAIL)
+        message_feed_store(session_id, messages, limit)
 
 
 def message_feed_tick():
@@ -8954,7 +8988,7 @@ def message_feed_tick():
                    if now - _MESSAGE_FEED["request"][sid] <= MESSAGE_FEED_WATCH]
         for sid in list(_MESSAGE_FEED["request"]):
             if now - _MESSAGE_FEED["request"][sid] > MESSAGE_FEED_WATCH:
-                for table in ("request", "fetch", "tail"):
+                for table in ("request", "fetch", "tail", "want"):
                     _MESSAGE_FEED[table].pop(sid, None)
     if not watched:
         return
@@ -31900,8 +31934,16 @@ def _fetch_conversation(session_id, limit, tail):
             # 1本）。wake=1（利用者の「起動して読み込む」）は配布分を使わず、
             # 必ず取り直して pod を起こす。
             message_feed_request(session_id, limit)
-            served = None if wake_wanted() else message_feed_take(
-                session_id, limit, MESSAGE_FEED_SERVE_MAX)
+            served = None
+            if not wake_wanted():
+                served = message_feed_take(session_id, limit)
+                if served is None and messages_tail_inflight(session_id):
+                    # 鮮度を過ぎていても、取り直しが進行している間は直前の配布分で
+                    # 応える（上流が遅いときにポーリングが上流へ並んで待つのを避ける）。
+                    # 誰も取り直していない古い配布分は使わない。使うと待機中（15秒
+                    # おき）のポーリングが 30 秒前の会話を見せ続ける（v0.10.566）。
+                    served = message_feed_take(
+                        session_id, limit, MESSAGE_FEED_SERVE_MAX)
             if served is not None:
                 messages = served
                 return messages, offline, waking_now, cached_at
