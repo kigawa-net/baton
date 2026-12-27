@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.572"
+VERSION = "0.10.573"
 HOME = Path.home()
 
 
@@ -20878,7 +20878,8 @@ function hasPendingQuestion(messages) {
   return (messages || []).some((m) => m && m.role === "question" && !!m.pending);
 }
 const PENDINGQ_TTL_MS = 90 * 1000; // 更新があったセッションの最短再確認間隔
-const PENDINGQ_IDLE_TTL_MS = 10 * 60 * 1000; // 更新が無いセッションの再確認間隔
+const PENDINGQ_IDLE_TTL_MS = 10 * 60 * 1000; // 更新が無い回答待ちセッションの再確認間隔
+const PENDINGQ_QUIET_TTL_MS = 60 * 60 * 1000; // 更新が無く回答待ちでもないセッションの再確認間隔
 const PENDINGQ_MAX_AGE_MS = 15 * 60 * 1000; // 再確認できない状態が続いたらバッジを消す上限
 function isPendingQ(sessionId) {
   const entry = state.pendingQ[sessionId];
@@ -20899,9 +20900,12 @@ function setPendingQ(sessionId, pending, updated) {
 function pendingCheckDue(entry, sessionUpdated, now) {
   // session.updated が変わっていなければ、回答待ちの状態も変わらない。
   // 変化が無いセッションは長めに、変化があったセッションは短めに再確認する。
+  // 回答待ちと分かっているセッションはバッジの鮮度（MAX_AGE 15分）を保つため
+  // 10分ごとに再確認するが、回答待ちでもない古い未読は1時間に1回でよい。
   if (!entry) return true;
   const changed = sessionUpdated != null && entry.updated !== sessionUpdated;
-  const ttl = changed ? PENDINGQ_TTL_MS : PENDINGQ_IDLE_TTL_MS;
+  const ttl = changed ? PENDINGQ_TTL_MS
+    : (entry.pending ? PENDINGQ_IDLE_TTL_MS : PENDINGQ_QUIET_TTL_MS);
   return (now - (entry.at || 0)) >= ttl;
 }
 function pendingQStale(sessionId, sessionUpdated) {
