@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.570"
+VERSION = "0.10.571"
 HOME = Path.home()
 
 
@@ -19772,6 +19772,7 @@ INDEX_HTML = r"""<!doctype html>
             <button id="model-menu" class="secondary mobile-menu-item" disabled title="使うモデルを変更">モデル</button>
             <button id="terminal-menu" class="secondary mobile-menu-item" title="サーバー上でシェルを開く">ターミナル</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
+            <button id="report" class="secondary" title="OpenCode の利用統計レポートを開く">📊 統計</button>
             <button id="filebtn" class="secondary" title="このセッションのディレクトリのファイルを編集（未選択時は既定ディレクトリ）">ファイル</button>
             <button id="reserve-toggle" class="secondary" title="この内容を予約送信する">🕐 予約</button>
             <button id="notify" class="secondary" title="バックグラウンド通知: オフ">通知: オフ</button>
@@ -20020,6 +20021,7 @@ INDEX_HTML = r"""<!doctype html>
         <div id="cfg-usage" class="muted">集計中…</div>
         <h3><span>利用統計・上限（OpenCode）</span></h3>
         <div id="cfg-ostats" class="ostats muted">集計中…</div>
+        <div class="muted"><a href="/report" style="color:var(--blue)">統計レポートを開く →</a></div>
       </section>
     </dialog>
 
@@ -27211,7 +27213,7 @@ const USAGE_LABELS = {
   "ui:reserve-save": "予約保存", "ui:stop": "停止", "ui:inbox": "送信待ち一覧", "ui:model": "モデル変更",
   "ui:rename": "名前変更", "ui:archive": "アーカイブ", "ui:terminal": "ターミナル", "ui:term-clear": "ターミナル表示クリア", "ui:filebtn": "ファイル",
   "ui:notify": "通知切替", "ui:notify-denied": "通知が拒否されている", "ui:notified": "通知が届いた",
-  "ui:notify-pending": "通知が未許可", "ui:settings": "設定", "ui:remove": "削除",
+  "ui:notify-pending": "通知が未許可", "ui:settings": "設定", "ui:report": "統計レポート", "ui:remove": "削除",
   "ui:sched-save": "定期保存", "ui:sched-run": "定期実行", "ui:sched-del": "定期削除",
   "ui:file-save": "ファイル保存", "ui:file-new": "ファイル新規", "ui:file-rename": "ファイル改名",
   "ui:file-del": "ファイル削除", "ui:file-attach": "添付に追加", "ui:file-preview": "HTMLプレビュー切替", "ui:config-save": "設定保存", "ui:model-save": "モデル保存",
@@ -28759,6 +28761,12 @@ function closeFiles(opts) {
   if (!opts || opts.focus !== false) focusComposer();
 }
 $("settings").onclick = openConfig;
+// 統計レポートは別ページ（/report）。
+$("report").onclick = () => {
+  usageRecord(localStorage, "ui:report");
+  usageRecordServer("ui:report");
+  location.href = "/report";
+};
 // サイドバー上部の設定ボタン（スマホの一覧画面でも開ける）。
 $("sidebar-settings").onclick = () => openConfig();
 // 利用上限バッジは、その詳細（利用状況タブ）を開く。
@@ -31184,6 +31192,536 @@ uiStatePatchStorage();
 """
 
 
+# ------------------------------------------------------------------ 利用統計レポート（/report）
+# OpenCode の利用統計を1枚で見る専用ページ（INDEX_HTML とは別ドキュメント）。
+# ヘッダーの「📊 統計」と設定の「利用状況」タブから開く。データは
+# /stats・/usage/limits・/sessions から取得する（認証は本体のページと同じ）。
+# 書式化の関数（formatCount/formatMoney/limitResetText/LIMIT_LABELS）は
+# 本体のシェルと同じ実装を持つ（テストが本体と同一の文面か確かめる）。
+REPORT_HTML = r"""<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d211e">
+<title>利用統計 · Baton</title>
+<style>
+  :root { color-scheme: dark; --bg:#1d211e; --panel:#242924; --fg:#e2ded1; --muted:#a2aba0; --line:#3c433c; --accent:#a7c080; --blue:#8ab4c7; --danger:#e67e80; --input:#272d27; --warm:#d8a657; --slate:#7f8c99; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.6 system-ui, "Noto Sans JP", sans-serif; }
+  .wrap { max-width:1060px; margin:0 auto; padding:14px 14px 48px; display:grid; gap:14px; }
+  header { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; flex:1 1 auto; min-width:0; }
+  a.back { color:var(--muted); text-decoration:none; border:1px solid var(--line); border-radius:6px; padding:5px 9px; font-size:12px; white-space:nowrap; }
+  a.back:hover, a.back:focus-visible { color:var(--fg); border-color:var(--accent); }
+  #status { font-size:12px; }
+  button.secondary { background:var(--input); color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:6px 11px; font:inherit; font-size:12px; cursor:pointer; }
+  button.secondary:hover { border-color:var(--accent); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px; display:grid; gap:10px; min-width:0; }
+  .panel h2 { font-size:13px; margin:0; font-weight:700; display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
+  .muted { color:var(--muted); }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:10px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:grid; gap:2px; min-width:0; }
+  .card .label { font-size:11px; color:var(--muted); }
+  .card .value { font-size:19px; font-weight:700; line-height:1.25; overflow-wrap:anywhere; }
+  .card .sub { font-size:11px; color:var(--muted); }
+  .mixbar { display:flex; height:18px; border-radius:5px; overflow:hidden; background:var(--input); border:1px solid var(--line); }
+  .mixbar span { display:block; height:100%; min-width:1px; }
+  .legend { display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:4px 14px; font-size:12px; }
+  .legend .row { display:flex; align-items:center; gap:7px; min-width:0; }
+  .legend .sw { width:10px; height:10px; border-radius:2px; flex:none; }
+  .legend .name { color:var(--muted); }
+  .legend .val { margin-left:auto; white-space:nowrap; }
+  .bars { display:flex; align-items:flex-end; gap:6px; height:150px; padding-top:14px; overflow-x:auto; }
+  .bars .col { flex:1 0 34px; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; height:100%; gap:3px; min-width:0; }
+  .bars .num { font-size:10px; color:var(--muted); white-space:nowrap; }
+  .bars .track { flex:1; width:100%; display:flex; align-items:flex-end; }
+  .bars .bar { width:100%; background:var(--accent); opacity:.62; border-radius:2px 2px 0 0; min-height:2px; }
+  .bars .bar.zero { background:var(--line); opacity:.6; }
+  .bars .day { font-size:10px; color:var(--muted); white-space:nowrap; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; font-size:12px; }
+  th, td { padding:5px 8px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; font-size:11px; }
+  th:first-child, td:first-child { text-align:left; white-space:normal; overflow-wrap:anywhere; }
+  tr.total td { font-weight:700; border-bottom:0; }
+  td.name { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:11px; }
+  .meter { display:grid; gap:3px; margin-bottom:8px; }
+  .meter:last-child { margin-bottom:0; }
+  .meter .top { display:flex; gap:8px; align-items:baseline; font-size:12px; flex-wrap:wrap; }
+  .meter .top .pct { margin-left:auto; font-weight:700; }
+  .meter .track { height:8px; border-radius:4px; background:var(--input); border:1px solid var(--line); overflow:hidden; }
+  .meter .fill { height:100%; background:var(--accent); }
+  .meter.limited .fill { background:var(--danger); }
+  .meter.limited .pct { color:var(--danger); }
+  .toolbar { display:flex; align-items:center; gap:8px; margin-top:2px; }
+  .toolbar .track { flex:1; height:10px; border-radius:5px; background:var(--input); border:1px solid var(--line); overflow:hidden; }
+  .toolbar .fill { height:100%; background:var(--accent); }
+  .rowlist { display:grid; gap:4px; font-size:12px; }
+  .rowlist .item { display:flex; gap:8px; align-items:baseline; min-width:0; }
+  .rowlist .item .t { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1 1 auto; }
+  .rowlist .item .c { margin-left:auto; white-space:nowrap; font-weight:600; }
+  .error { background:rgba(230,126,128,.12); border:1px solid var(--danger); color:var(--danger); border-radius:8px; padding:8px 12px; font-size:12px; }
+  footer { font-size:11px; }
+  code { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:11px; }
+  @media (max-width:600px) {
+    .wrap { padding:10px 10px 36px; }
+    .card .value { font-size:17px; }
+    .bars { height:120px; gap:4px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="back" href="/">‹ チャット</a>
+    <h1>利用統計</h1>
+    <span id="rp-status" class="muted" role="status" aria-live="polite">読み込み中…</span>
+    <button id="rp-reload" class="secondary" title="再読み込み">更新</button>
+  </header>
+
+  <div id="rp-error" class="error" role="alert" style="display:none"></div>
+
+  <section id="rp-cards" class="cards" aria-label="サマリー"></section>
+
+  <section class="panel">
+    <h2>トークンの内訳</h2>
+    <div id="rp-mix" class="mixbar" aria-label="トークン内訳の割合"></div>
+    <div id="rp-mixlegend" class="legend"></div>
+  </section>
+
+  <section class="panel">
+    <h2>日別のステップ <span id="rp-activity-caption" class="muted"></span></h2>
+    <div id="rp-activity" class="bars"></div>
+  </section>
+
+  <section class="panel">
+    <h2>モデル別</h2>
+    <div class="scroll"><table id="rp-models"></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>ツール</h2>
+    <div id="rp-tools"></div>
+  </section>
+
+  <section class="panel" id="rp-limits-panel" style="display:none">
+    <h2>利用上限</h2>
+    <div id="rp-limits"></div>
+  </section>
+
+  <section class="panel" id="rp-sessions-panel">
+    <h2>コスト上位のセッション</h2>
+    <div id="rp-topsessions" class="rowlist muted">読み込み中…</div>
+    <h2>プロジェクト別コスト</h2>
+    <div id="rp-projcost" class="rowlist muted">読み込み中…</div>
+  </section>
+
+  <footer class="muted">
+    出典: OpenCode <code>/api/experimental/session/stats</code> · baton v__BATON_VERSION__
+  </footer>
+</div>
+<script>
+const CLIENT_VERSION = "__BATON_VERSION__";
+// --- stats report (shared, testable) ---
+const LIMIT_LABELS = { rolling: "ローリング", weekly: "週", monthly: "月" };
+function formatCount(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e9) return (v / 1e9).toFixed(1).replace(/\.0$/, "") + "B";
+  if (v >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
+  if (v >= 1e4) return (v / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
+  return String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+function formatMoney(v) {
+  return "$" + (Number(v) || 0).toFixed(2);
+}
+function limitResetText(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return (d.getMonth() + 1) + "/" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+}
+function reportTokens(tokens) {
+  const t = tokens || {};
+  const cache = t.cache || {};
+  const rows = [
+    { key: "input", label: "入力", value: Number(t.input) || 0, color: "var(--accent)" },
+    { key: "output", label: "出力", value: Number(t.output) || 0, color: "var(--blue)" },
+    { key: "reasoning", label: "推論", value: Number(t.reasoning) || 0, color: "var(--warm)" },
+    { key: "cache", label: "キャッシュ読取", value: Number(cache.read) || 0, color: "var(--slate)" },
+  ];
+  const total = rows.reduce((sum, r) => sum + r.value, 0);
+  rows.forEach((r) => { r.percent = total ? Math.round((r.value / total) * 1000) / 10 : 0; });
+  return { rows, total };
+}
+function reportModels(stats) {
+  const list = (stats && stats.models) || [];
+  return list.map((m) => {
+    const model = (m && m.model) || {};
+    const tokens = (m && m.tokens) || {};
+    const cache = tokens.cache || {};
+    return {
+      name: (model.providerID ? model.providerID + "/" : "") + (model.id || "?"),
+      steps: Number(m && m.steps) || 0,
+      input: Number(tokens.input) || 0,
+      output: Number(tokens.output) || 0,
+      reasoning: Number(tokens.reasoning) || 0,
+      cache: Number(cache.read) || 0,
+      cost: Number(m && m.cost) || 0,
+    };
+  }).sort((a, b) => (b.input + b.output + b.reasoning) - (a.input + a.output + a.reasoning));
+}
+function reportDays(activity, n) {
+  const list = (Array.isArray(activity) ? activity : []).slice(-(n || 60));
+  const max = list.reduce((m, a) => Math.max(m, Number(a && a.steps) || 0), 0) || 1;
+  return list.map((a) => {
+    const steps = Number(a && a.steps) || 0;
+    return {
+      date: (a && a.date) || "",
+      steps: steps,
+      pct: Math.round((steps / max) * 100),
+      zero: steps === 0,
+    };
+  });
+}
+function reportTools(tools) {
+  const t = tools || {};
+  const calls = Number(t.calls) || 0;
+  const ok = Number(t.succeeded) || 0;
+  return {
+    calls: calls,
+    succeeded: ok,
+    failed: Number(t.failed) || 0,
+    unfinished: Number(t.unfinished) || 0,
+    percent: calls ? Math.round((ok / calls) * 1000) / 10 : 0,
+  };
+}
+function reportProjects(sessions, n) {
+  const by = {};
+  for (const s of sessions || []) {
+    if (!s || !s.directory) continue;
+    by[s.directory] = (by[s.directory] || 0) + (Number(s.cost) || 0);
+  }
+  return Object.keys(by).map((dir) => ({ dir: dir, cost: by[dir] }))
+    .filter((r) => r.cost >= 0.01)
+    .sort((a, b) => b.cost - a.cost)
+    .slice(0, n || 8);
+}
+function reportTopSessions(sessions, n) {
+  return (sessions || [])
+    .filter((s) => s && (Number(s.cost) || 0) >= 0.01)
+    .slice()
+    .sort((a, b) => (Number(b.cost) || 0) - (Number(a.cost) || 0))
+    .slice(0, n || 8);
+}
+// --- /stats report ---
+function shortDir(dir) {
+  const parts = String(dir || "").split("/").filter(Boolean);
+  if (parts.length <= 2) return "/" + parts.join("/");
+  return ".../" + parts.slice(-2).join("/");
+}
+const state = { stats: null, at: 0, stale: false, limits: null, sessions: null };
+function $(id) { return document.getElementById(id); }
+function token() { return localStorage.getItem("baton-token") || ""; }
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+async function getJson(path, timeoutMs) {
+  const headers = {};
+  if (token()) headers["X-Prompt-Token"] = token();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs || 60000);
+  try {
+    const res = await fetch(path, { headers: headers, signal: ctrl.signal });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && data && data.login) {
+      location.href = data.login;
+      throw new Error("ログインが必要です");
+    }
+    if (!res.ok) {
+      const err = new Error((data && data.error) || res.statusText || "error");
+      err.status = res.status;
+      err.login = data && data.login;
+      throw err;
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function setStatus(text) { $("rp-status").textContent = text || ""; }
+function showError(text) {
+  const box = $("rp-error");
+  if (!text) { box.style.display = "none"; box.textContent = ""; return; }
+  box.textContent = text;
+  box.style.display = "";
+}
+function renderCards(stats) {
+  const box = $("rp-cards");
+  box.textContent = "";
+  if (!stats) return;
+  const tokens = reportTokens(stats.tokens);
+  const tools = reportTools(stats.tools && stats.tools.totals);
+  const cards = [
+    ["コスト", formatMoney(stats.cost)],
+    ["入力", formatCount((stats.tokens || {}).input)],
+    ["出力", formatCount((stats.tokens || {}).output)],
+    ["推論", formatCount((stats.tokens || {}).reasoning)],
+    ["キャッシュ読取", formatCount(((stats.tokens || {}).cache || {}).read)],
+    ["合計トークン", formatCount(tokens.total)],
+    ["セッション", formatCount(stats.sessions)],
+    ["プロンプト", formatCount(stats.prompts)],
+    ["ステップ", formatCount(stats.steps)],
+    ["活動日", (Number(stats.activeDays) || 0) + "日"],
+    ["連続", (Number(stats.streak) || 0) + "日"],
+    ["ツール成功率", tools.percent + "%"],
+  ];
+  for (const [label, value] of cards) {
+    const card = el("div", "card");
+    card.appendChild(el("span", "label", label));
+    card.appendChild(el("span", "value", value));
+    box.appendChild(card);
+  }
+}
+function renderMix(tokens) {
+  const bar = $("rp-mix");
+  const legend = $("rp-mixlegend");
+  bar.textContent = "";
+  legend.textContent = "";
+  const info = reportTokens(tokens);
+  if (!info.total) {
+    legend.appendChild(el("span", "muted", "まだトークンの記録がありません"));
+    return;
+  }
+  for (const row of info.rows) {
+    const seg = el("span");
+    seg.style.width = row.percent + "%";
+    seg.style.background = row.color;
+    seg.title = row.label + " " + formatCount(row.value) + " (" + row.percent + "%)";
+    bar.appendChild(seg);
+    const item = el("div", "row");
+    const sw = el("span", "sw");
+    sw.style.background = row.color;
+    item.appendChild(sw);
+    item.appendChild(el("span", "name", row.label));
+    item.appendChild(el("span", "val", formatCount(row.value) + " · " + row.percent + "%"));
+    legend.appendChild(item);
+  }
+}
+function renderActivity(stats) {
+  const box = $("rp-activity");
+  box.textContent = "";
+  const days = reportDays(stats && stats.activity, 60);
+  $("rp-activity-caption").textContent = days.length ? "直近 " + days.length + " 日" : "";
+  if (!days.length) {
+    box.appendChild(el("span", "muted", "記録がありません"));
+    return;
+  }
+  for (const day of days) {
+    const col = el("div", "col");
+    col.appendChild(el("span", "num", formatCount(day.steps)));
+    const track = el("div", "track");
+    const bar = el("div", "bar" + (day.zero ? " zero" : ""));
+    bar.style.height = Math.max(day.zero ? 2 : 4, day.pct) + "%";
+    bar.title = day.date + " " + formatCount(day.steps) + " ステップ";
+    track.appendChild(bar);
+    col.appendChild(track);
+    col.appendChild(el("span", "day", day.date ? day.date.slice(5) : ""));
+    box.appendChild(col);
+  }
+}
+function renderModels(stats) {
+  const table = $("rp-models");
+  table.textContent = "";
+  const rows = reportModels(stats);
+  if (!rows.length) {
+    const tr = el("tr");
+    const td = el("td", "muted", "モデルの記録がありません");
+    td.colSpan = 7;
+    tr.appendChild(td);
+    table.appendChild(tr);
+    return;
+  }
+  const head = el("tr");
+  for (const label of ["モデル", "ステップ", "入力", "出力", "推論", "キャッシュ", "コスト"]) {
+    head.appendChild(el("th", null, label));
+  }
+  table.appendChild(head);
+  const total = { steps: 0, input: 0, output: 0, reasoning: 0, cache: 0, cost: 0 };
+  for (const r of rows) {
+    const tr = el("tr");
+    tr.appendChild(el("td", "name", r.name));
+    tr.appendChild(el("td", null, formatCount(r.steps)));
+    tr.appendChild(el("td", null, formatCount(r.input)));
+    tr.appendChild(el("td", null, formatCount(r.output)));
+    tr.appendChild(el("td", null, formatCount(r.reasoning)));
+    tr.appendChild(el("td", null, formatCount(r.cache)));
+    tr.appendChild(el("td", null, formatMoney(r.cost)));
+    table.appendChild(tr);
+    total.steps += r.steps; total.input += r.input; total.output += r.output;
+    total.reasoning += r.reasoning; total.cache += r.cache; total.cost += r.cost;
+  }
+  if (rows.length > 1) {
+    const tr = el("tr", "total");
+    tr.appendChild(el("td", null, "合計"));
+    tr.appendChild(el("td", null, formatCount(total.steps)));
+    tr.appendChild(el("td", null, formatCount(total.input)));
+    tr.appendChild(el("td", null, formatCount(total.output)));
+    tr.appendChild(el("td", null, formatCount(total.reasoning)));
+    tr.appendChild(el("td", null, formatCount(total.cache)));
+    tr.appendChild(el("td", null, formatMoney(total.cost)));
+    table.appendChild(tr);
+  }
+}
+function renderTools(stats) {
+  const box = $("rp-tools");
+  box.textContent = "";
+  const info = reportTools(stats && stats.tools && stats.tools.totals);
+  if (!info.calls) {
+    box.appendChild(el("div", "muted", "ツールの記録がありません"));
+    return;
+  }
+  const line = el("div");
+  line.appendChild(el("span", null, "呼び出し " + formatCount(info.calls)
+    + " 回・成功 " + formatCount(info.succeeded)
+    + "・失敗 " + formatCount(info.failed)
+    + "・未完了 " + formatCount(info.unfinished)));
+  box.appendChild(line);
+  const bar = el("div", "toolbar");
+  const track = el("div", "track");
+  const fill = el("div", "fill");
+  fill.style.width = info.percent + "%";
+  track.appendChild(fill);
+  bar.appendChild(track);
+  bar.appendChild(el("span", null, info.percent + "%"));
+  box.appendChild(bar);
+}
+function limitMeters(limits) {
+  const go = (limits && limits.go) || {};
+  return ["rolling", "weekly", "monthly"].map((key) => {
+    const meter = go[key] || {};
+    const raw = Number(meter.percent);
+    return {
+      key: key,
+      percent: Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : 0,
+      limited: !!meter.limited,
+      resetsAt: Number(meter.resetsAt) || 0,
+    };
+  });
+}
+function renderLimits() {
+  const panel = $("rp-limits-panel");
+  const box = $("rp-limits");
+  box.textContent = "";
+  const meters = limitMeters(state.limits);
+  if (!state.limits || !meters.some((m) => m.percent || m.resetsAt)) {
+    panel.style.display = "none";
+    return;
+  }
+  panel.style.display = "";
+  for (const m of meters) {
+    const row = el("div", "meter" + (m.limited ? " limited" : ""));
+    const top = el("div", "top");
+    top.appendChild(el("span", null, LIMIT_LABELS[m.key]));
+    if (m.resetsAt) top.appendChild(el("span", "muted", "リセット " + limitResetText(m.resetsAt)));
+    top.appendChild(el("span", "pct", m.percent + "%" + (m.limited ? "（上限）" : "")));
+    row.appendChild(top);
+    const track = el("div", "track");
+    const fill = el("div", "fill");
+    fill.style.width = m.percent + "%";
+    track.appendChild(fill);
+    row.appendChild(track);
+    box.appendChild(row);
+  }
+}
+function renderSessions(sessions) {
+  const top = $("rp-topsessions");
+  const proj = $("rp-projcost");
+  top.textContent = "";
+  proj.textContent = "";
+  top.className = "rowlist";
+  proj.className = "rowlist";
+  const tops = reportTopSessions(sessions, 8);
+  if (!tops.length) top.appendChild(el("span", "muted", "コストの記録がありません"));
+  for (const s of tops) {
+    const item = el("div", "item");
+    item.appendChild(el("span", "t", (s.title || s.id) + " — " + shortDir(s.directory)));
+    item.appendChild(el("span", "c", formatMoney(s.cost)));
+    top.appendChild(item);
+  }
+  const projects = reportProjects(sessions, 8);
+  if (!projects.length) proj.appendChild(el("span", "muted", "コストの記録がありません"));
+  for (const p of projects) {
+    const item = el("div", "item");
+    item.appendChild(el("span", "t", shortDir(p.dir)));
+    item.appendChild(el("span", "c", formatMoney(p.cost)));
+    proj.appendChild(item);
+  }
+}
+function renderAll() {
+  const stats = state.stats;
+  renderCards(stats);
+  renderMix(stats && stats.tokens);
+  renderActivity(stats);
+  renderModels(stats);
+  renderTools(stats);
+  renderLimits();
+}
+function updatedText() {
+  if (!state.at) return "";
+  const d = new Date(state.at * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return "更新 " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + (state.stale ? "（最新を取得中…）" : "");
+}
+async function load(retry) {
+  if (!retry) { setStatus("読み込み中…"); showError(""); }
+  const results = await Promise.allSettled([getJson("/stats"), getJson("/usage/limits")]);
+  const statsRes = results[0];
+  const limitsRes = results[1];
+  if (statsRes.status === "fulfilled") {
+    const view = statsRes.value || {};
+    state.stats = view.stats || null;
+    state.at = Number(view.at) || 0;
+    state.stale = !!view.stale;
+  } else if (!retry) {
+    showError("統計を取得できませんでした: " + (statsRes.reason && statsRes.reason.message ? statsRes.reason.message : statsRes.reason));
+  }
+  if (limitsRes.status === "fulfilled") {
+    state.limits = (limitsRes.value || {}).limits || null;
+  }
+  renderAll();
+  setStatus(state.at ? updatedText() : (statsRes.status === "fulfilled" ? "" : "取得に失敗しました"));
+  if (state.stale && !retry) setTimeout(() => load(true), 4000);
+}
+async function loadSessions() {
+  try {
+    const data = await getJson("/sessions?limit=50", 90000);
+    state.sessions = data.sessions || [];
+    renderSessions(state.sessions);
+  } catch (error) {
+    const top = $("rp-topsessions");
+    const proj = $("rp-projcost");
+    top.textContent = "";
+    proj.textContent = "";
+    top.appendChild(el("span", "muted", "セッション一覧を取得できませんでした"));
+    proj.appendChild(el("span", "muted", ""));
+  }
+}
+$("rp-reload").onclick = () => { load(); loadSessions(); };
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { load(); loadSessions(); }
+});
+load();
+loadSessions();
+</script>
+</body>
+</html>
+"""
+
+
 # ------------------------------------------------------------------ PWA
 # ホーム画面追加・全画面表示のための最小構成（manifest / icon / service worker）。
 # アイコンは標準ライブラリだけ（zlib + struct）で PNG を描く。依存は増やさない。
@@ -31446,6 +31984,21 @@ def app_pack(path):
     """'/app.js' か '/app.css' の配信分。分けていないときは None。"""
     text = app_js() if path == "/app.js" else app_css()
     return static_pack("app:" + path, text) if text is not None else None
+
+
+def report_html():
+    src = REPORT_HTML
+    if _REPORT_TEXT["src"] is not src or _REPORT_TEXT["ver"] != VERSION:
+        _REPORT_TEXT.update(src=src, ver=VERSION, text=src.replace("__BATON_VERSION__", VERSION))
+    return _REPORT_TEXT["text"]
+
+
+# レポートページの文字列（版が変わるまで作り直さない）。
+_REPORT_TEXT = {"src": None, "ver": None, "text": ""}
+
+
+def report_pack():
+    return static_pack("report", report_html())
 
 
 class Server(ThreadingHTTPServer):
@@ -33250,13 +33803,18 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/auth/login", "/auth/callback", "/auth/logout", "/auth/status"):
                 self.handle_auth_route(path, query)
                 return
-            if path == "/" and getattr(self.server, "oidc", None) and not self.authorized(parsed.query):
+            if path in ("/", "/report") and getattr(self.server, "oidc", None) and not self.authorized(parsed.query):
                 self.redirect_to_login(parsed)
                 return
             if path == "/":
                 # ETag 付きで配信し、リロード時は 304 で済ませる（毎回の gzip と
                 # 100KB 超の再取得を避ける）。中身は版を入れて作り直している。
                 self.send_static(index_pack(), "text/html; charset=utf-8", "no-cache")
+                return
+            if path == "/report":
+                # 利用統計の専用ページ。中身は空のシェルなので、/ と同じく
+                # token 方式では認証チェックを通さない（データは API が認証する）。
+                self.send_static(report_pack(), "text/html; charset=utf-8", "no-cache")
                 return
             if path == "/health":
                 self.send_payload(200, {
