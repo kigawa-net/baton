@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.568"
+VERSION = "0.10.569"
 HOME = Path.home()
 
 
@@ -12816,15 +12816,23 @@ def write_text_file(root, rel, text):
 
 
 def file_backend_name(value):
-    """ファイル API の接続先名。空・main・url 無しは None（この pod のローカル FS）。"""
+    """ファイル API の接続先名。空は None（この pod のローカル FS）。
+
+    設定済みの接続先は url の有無にかかわらず OpenCode のファイル API を通す。
+    main（url 無し）は read_service()（OPENCODE_URL か service.json）へ繋ぐので、
+    baton が pod で動いていてもホスト側のワークスペースを見られる（v0.10.569）。
+    """
     name = str(value or "").strip()
-    if not name or name == "main":
+    if not name:
         return None
     cfg = load_backends()
-    if not cfg or name not in (cfg.get("backends") or {}):
+    if not cfg:
+        # backends.json が無い単一接続モード。main は従来どおりローカル FS。
+        if name == "main":
+            return None
         raise RelayError(f"backend がありません: {name}", 404)
-    if not str(cfg["backends"][name].get("url") or "").strip():
-        return None
+    if name not in (cfg.get("backends") or {}):
+        raise RelayError(f"backend がありません: {name}", 404)
     return name
 
 
@@ -32118,7 +32126,7 @@ def _post_file(self, body):
 def _post_file_move(self, body):
     body = body or {}
     if file_backend_name(body.get("backend")):
-        raise RelayError("コンテナ内のファイルでは移動は未対応です（閲覧と保存はできます）。", 400)
+        raise RelayError("この接続先のファイルでは移動は未対応です（閲覧と保存はできます）。", 400)
     root = validate_directory(body.get("dir")) or self.server.directory
     result = move_path(root, body.get("from"), body.get("to"))
     result["root"] = root
@@ -32128,7 +32136,7 @@ def _post_file_move(self, body):
 def _post_file_mkdir(self, body):
     body = body or {}
     if file_backend_name(body.get("backend")):
-        raise RelayError("コンテナ内のファイルではディレクトリ作成は未対応です（閲覧と保存はできます）。", 400)
+        raise RelayError("この接続先のファイルではディレクトリ作成は未対応です（閲覧と保存はできます）。", 400)
     root = validate_directory(body.get("dir")) or self.server.directory
     result = make_dirs(root, body.get("path"))
     result["root"] = root
@@ -32260,7 +32268,7 @@ PATCH_ROUTES = {
 
 def _delete_file(self, query):
     if file_backend_name((query.get("backend") or [""])[0]):
-        raise RelayError("コンテナ内のファイルでは削除は未対応です（閲覧と保存はできます）。", 400)
+        raise RelayError("この接続先のファイルでは削除は未対応です（閲覧と保存はできます）。", 400)
     root = validate_directory((query.get("dir") or [""])[0]) or self.server.directory
     result = delete_path(root, (query.get("path") or [""])[0])
     result["root"] = root

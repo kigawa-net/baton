@@ -90,12 +90,26 @@ class PathHelpersTest(unittest.TestCase):
 class BackendNameTest(FakeConfigMixin, unittest.TestCase):
     def test_names(self):
         self.assertIsNone(baton.file_backend_name(""))
-        self.assertIsNone(baton.file_backend_name("main"))
-        self.assertIsNone(baton.file_backend_name("localonly"))
+        # url の無い main も OpenCode のファイル API を通す（baton が pod のとき
+        # ホストの main のファイルを見るため）。
+        self.assertEqual(baton.file_backend_name("main"), "main")
+        self.assertEqual(baton.file_backend_name("localonly"), "localonly")
         self.assertEqual(baton.file_backend_name("baton"), "baton")
         with self.assertRaises(baton.RelayError) as cm:
             baton.file_backend_name("missing")
         self.assertEqual(cm.exception.status, 404)
+
+    def test_single_connection_keeps_main_local(self):
+        orig = baton.load_backends
+        baton.load_backends = lambda: None
+        try:
+            self.assertIsNone(baton.file_backend_name(""))
+            self.assertIsNone(baton.file_backend_name("main"))
+            with self.assertRaises(baton.RelayError) as cm:
+                baton.file_backend_name("baton")
+            self.assertEqual(cm.exception.status, 404)
+        finally:
+            baton.load_backends = orig
 
 
 class BackendFsTest(FakeConfigMixin, unittest.TestCase):
@@ -264,12 +278,21 @@ class RouteTest(FakeConfigMixin, unittest.TestCase):
         self.assertEqual(seen, {"backend": "baton", "rel": "a.txt", "text": "hello"})
 
     def test_mutations_rejected_for_backend(self):
-        with self.assertRaises(baton.RelayError):
-            baton._post_file_move(self.handler, {
-                "from": "a", "to": "b", "dir": "/home/kigawa/dev/proj", "backend": "baton"})
-        with self.assertRaises(baton.RelayError):
-            baton._delete_file(self.handler, {
-                "path": "a", "dir": "/home/kigawa/dev/proj", "backend": "baton"})
+        for backend in ("baton", "main"):
+            with self.assertRaises(baton.RelayError, msg=backend):
+                baton._post_file_move(self.handler, {
+                    "from": "a", "to": "b", "dir": "/home/kigawa/dev/proj", "backend": backend})
+            with self.assertRaises(baton.RelayError, msg=backend):
+                baton._delete_file(self.handler, {
+                    "path": "a", "dir": "/home/kigawa/dev/proj", "backend": backend})
+
+    def test_main_files_use_opencode_api(self):
+        seen = {}
+        baton.backend_fs_list = lambda backend, root, rel: (
+            seen.update(backend=backend, root=root, rel=rel) or {"path": rel, "entries": []})
+        baton._get_files(self.handler, {
+            "path": ["."], "dir": ["/home/kigawa/dev/hal/lf"], "backend": ["main"]})
+        self.assertEqual(seen, {"backend": "main", "root": "/home/kigawa/dev/hal/lf", "rel": "."})
 
 
 class ClientWiringTest(unittest.TestCase):
