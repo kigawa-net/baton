@@ -101,7 +101,10 @@ class StaticResponseTest(unittest.TestCase):
         headers = headers_of(h)
         self.assertNotIn("Content-Encoding", headers)
         self.assertEqual(int(headers["Content-Length"]), len(h.body))
-        self.assertEqual(len(h.body), len(mod.index_html().encode("utf-8")))
+        # 配信するページは CSS と JS を外した外枠（v0.10.570）。index_html() は
+        # 埋め込んだままの全体で、素材（テストや分割の元）に使う。
+        self.assertEqual(len(h.body), len(mod.index_page_html().encode("utf-8")))
+        self.assertLess(len(h.body), len(mod.index_html().encode("utf-8")) // 4)
 
     def test_matching_if_none_match_returns_304(self):
         etag = mod.index_pack()["etag"]

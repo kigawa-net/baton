@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.569"
+VERSION = "0.10.570"
 HOME = Path.home()
 
 
@@ -31297,6 +31297,7 @@ SW_JS = r"""// baton service worker (__BATON_VERSION__). App shell だけをキ�
 const CACHE = "baton-__BATON_VERSION__";
 const CORE = [
   "/", "/manifest.webmanifest",
+  "/app.js?v=__APP_JS_V__", "/app.css?v=__APP_CSS_V__",
   "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png",
   "/vendor/xterm.js", "/vendor/xterm.css", "/vendor/fit.js",
 ];
@@ -31316,9 +31317,21 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== self.location.origin) return;
   const staticPath = url.pathname === "/" || url.pathname === "/manifest.webmanifest"
+    || url.pathname === "/app.js" || url.pathname === "/app.css"
     || url.pathname === "/apple-touch-icon.png"
     || url.pathname.startsWith("/vendor/") || url.pathname.startsWith("/icon-");
   if (!staticPath) return; // API・ファイルなどの動的取得はキャッシュしない
+  // 外枠の CSS と JS は URL に中身の印（?v=）が付いていて、同じ URL の中身は
+  // 変わらない。先にキャッシュを出して毎回の検証を省く（無ければ取って入れる）。
+  if (url.pathname === "/app.js" || url.pathname === "/app.css") {
+    event.respondWith(
+      caches.match(event.request).then((hit) => hit || fetch(event.request).then((response) => {
+        if (response.ok) caches.open(CACHE).then((cache) => cache.put(event.request, response.clone()));
+        return response;
+      }))
+    );
+    return;
+  }
   event.respondWith(
     fetch(event.request).then((response) => {
       const copy = response.clone();
@@ -31331,7 +31344,13 @@ self.addEventListener("fetch", (event) => {
 
 
 def sw_js():
-    return SW_JS.replace("__BATON_VERSION__", VERSION)
+    js = SW_JS.replace("__BATON_VERSION__", VERSION)
+    if app_asset_version("js") and app_asset_version("css"):
+        return (js.replace("__APP_JS_V__", app_asset_version("js"))
+            .replace("__APP_CSS_V__", app_asset_version("css")))
+    # 分けられなかった（CSS と JS を埋め込んだまま出している）ときは外部の
+    # CSS と JS は無い。CORE に残すと install の addAll が失敗するため外す。
+    return js.replace('  "/app.js?v=__APP_JS_V__", "/app.css?v=__APP_CSS_V__",\n', "")
 
 
 def index_html():
@@ -31343,6 +31362,59 @@ def index_html():
 
 # シェルの文字列（版が変わるまで作り直さない。毎回 replace しないため）。
 _INDEX_TEXT = {"src": None, "ver": None, "text": ""}
+
+# INDEX_HTML は編集しやすいよう1つの文字列（外枠・CSS・JS を埋め込んだ形）。
+# 配信では CSS と JS を外して別々の URL で出す。埋め込みのままだと毎回ページ
+# ごと送り直しになり、ブラウザのスクリプトのコンパイル済みキャッシュも効か
+# ないため。URL には版番号ではなく中身の印（ハッシュ）を付ける（版を上げ
+# 忘れた変更でも古いまま残らないように）。構造が想定どおりでないときは
+# 分けずに埋め込みのまま出す（配信を止めないため）。
+_INDEX_SPLIT = {"src": None, "ver": None, "page": "", "css": None, "js": None, "jsv": "", "cssv": ""}
+
+
+def _index_split():
+    src = INDEX_HTML
+    split = _INDEX_SPLIT
+    if split["src"] is src and split["ver"] == VERSION and split["page"]:
+        return split
+    page, css, js, jsv, cssv = index_html(), None, None, "", ""
+    # <style> と <script> が1つずつで、style が script より前にあるときだけ分ける。
+    if (src.count("<style>") == 1 and src.count("</style>") == 1
+            and src.count("<script>") == 1 and src.count("</script>") == 1):
+        a = src.index("<style>")
+        b = src.index("</style>") + len("</style>")
+        c = src.index("<script>")
+        d = src.index("</script>") + len("</script>")
+        if a < b <= c < d:
+            css = src[a + len("<style>"):b - len("</style>")]
+            js = src[c + len("<script>"):d - len("</script>")].replace("__BATON_VERSION__", VERSION)
+            jsv = hashlib.sha256(js.encode("utf-8")).hexdigest()[:16]
+            cssv = hashlib.sha256(css.encode("utf-8")).hexdigest()[:16]
+            page = (src[:a] + '<link rel="stylesheet" href="/app.css?v=' + cssv + '">'
+                    + src[b:c] + '<script src="/app.js?v=' + jsv + '"></script>' + src[d:])
+            page = page.replace("__BATON_VERSION__", VERSION)
+    split.update(src=src, ver=VERSION, page=page, css=css, js=js, jsv=jsv, cssv=cssv)
+    return split
+
+
+def index_page_html():
+    """配信するページ。CSS と JS は別 URL（分けられなかったときは埋め込みのまま）。"""
+    return _index_split()["page"]
+
+
+def app_js():
+    """外枠から分けた JS（版を入れてある）。分けていないときは None。"""
+    return _index_split()["js"]
+
+
+def app_css():
+    """外枠から分けた CSS。分けていないときは None。"""
+    return _index_split()["css"]
+
+
+def app_asset_version(kind):
+    """CSS・JS の URL に付ける中身の印（ハッシュ）。分けていないときは空。"""
+    return _index_split()[str(kind) + "v"]
 # 静的応答（アプリシェル・同梱ライブラリ）の配信用一式。
 # gzip を毎回し直さないためのキャッシュ。版が変わったら中身が変わるため、
 # src の同一性で判定して作り直す。
@@ -31367,7 +31439,13 @@ def static_pack(key, text):
 
 
 def index_pack():
-    return static_pack("index", index_html())
+    return static_pack("index", index_page_html())
+
+
+def app_pack(path):
+    """'/app.js' か '/app.css' の配信分。分けていないときは None。"""
+    text = app_js() if path == "/app.js" else app_css()
+    return static_pack("app:" + path, text) if text is not None else None
 
 
 class Server(ThreadingHTTPServer):
@@ -32776,6 +32854,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_static(static_pack("vendor:" + content_type, content),
                          content_type, "public, max-age=86400")
 
+    def send_app_asset(self, path, query):
+        """外枠から分けた CSS と JS の配信（認証なし。中身が同じ URL は長くキャッシュ）。
+
+        URL の ?v= が今の中身の印と一致するときだけ immutable で出す。一致しない
+        （付いていない・別の中身のときの名前）ときは毎回検証させる。
+        """
+        pack = app_pack(path)
+        if pack is None:
+            self.send_payload(404, {"error": "not found"})
+            return
+        kind = "js" if path == "/app.js" else "css"
+        current = (query.get("v") or [""])[0] == app_asset_version(kind)
+        content_type = ("application/javascript; charset=utf-8" if kind == "js"
+                        else "text/css; charset=utf-8")
+        self.send_static(pack, content_type,
+                         "public, max-age=31536000, immutable" if current else "no-cache")
+
     @staticmethod
     def not_modified_for(header_value, etag):
         """If-None-Match が一致すれば True（静的応答の 304 判定）。"""
@@ -33198,6 +33293,11 @@ class Handler(BaseHTTPRequestHandler):
             vendor = VENDOR_ROUTES.get(path)
             if vendor is not None:
                 self.send_vendor(*vendor)
+                return
+            # 外枠から分けた CSS と JS。ページの <link> と <script src> から読むため
+            # 認証ヘッダーを付けられない（vendor と同じく認証なしで出す）。
+            if path in ("/app.js", "/app.css"):
+                self.send_app_asset(path, query)
                 return
             # MCP クライアントが 401 のあとに読む認可メタデータ（認証不要。RFC 9728）。
             if path in ("/.well-known/oauth-protected-resource",
