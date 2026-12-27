@@ -14,6 +14,7 @@ class FakeCacheStore:
         self._sessions = {}    # backend -> {id: item}
         self._projects = {}    # backend -> {id: item}
         self._messages = {}    # session_id -> {"rows": {id: (id, created, payload)}, "at": int}
+        self._gone = {}        # session_id -> 印を付けた時刻
 
     # --- 索引 ---
     def session_backend_load(self):
@@ -21,8 +22,23 @@ class FakeCacheStore:
 
     def session_backend_note(self, session_id, backend):
         self.index[str(session_id)] = str(backend)
+        self._gone.pop(str(session_id), None)
         while len(self.index) > self.baton.COLDSTART_INDEX_MAX:
             self.index.pop(next(iter(self.index)))
+
+    def forget_session(self, session_id, keep_messages=False):
+        sid = str(session_id)
+        for name in list(self._sessions):
+            (self._sessions[name] or {}).pop(sid, None)
+        self.index.pop(sid, None)
+        if keep_messages:
+            self._gone[sid] = int(time.time())
+        else:
+            self._messages.pop(sid, None)
+            self._gone.pop(sid, None)
+
+    def is_gone(self, session_id):
+        return str(session_id) in self._gone
 
     # --- 一覧 ---
     def sessions(self, name, params=None):
@@ -85,6 +101,7 @@ class FakeCacheStore:
         kept = kept[:self.baton.MESSAGE_DISK_MAX]
         self._messages[key] = {"rows": {row[0]: row for row in kept},
                                "at": int(at or time.time())}
+        self._gone.pop(key, None)
         self.prune(time.time())
 
     def messages_get(self, session_id):
@@ -110,3 +127,6 @@ class FakeCacheStore:
                        key=lambda sid: (self._messages[sid].get("at") or 0), reverse=True)
         for sid in order[self.baton.MESSAGE_DISK_SESSIONS:]:
             self._messages.pop(sid, None)
+        for sid in list(self._gone):
+            if sid not in self._messages:
+                self._gone.pop(sid, None)

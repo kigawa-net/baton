@@ -34,7 +34,7 @@ class WakeFeedbackTest(unittest.TestCase):
         self.assertIn('"ui:session-auto-wake": "停止中のpodを自動で起こす",', SOURCE)
         fn = SOURCE[SOURCE.index("function maybeAutoWake(data)"):]
         fn = fn[:fn.index('$("offline-wake").onclick')]
-        self.assertIn("if (!data || !data.offline || data.waking || data.cachedAt) return;", fn)
+        self.assertIn("if (!data || !data.offline || data.waking || data.cachedAt || data.gone) return;", fn)
         self.assertIn("if (state.autoWakeTimer) { clearTimeout(state.autoWakeTimer); state.autoWakeTimer = null; }", fn)
         self.assertIn("state.current.id !== sid", fn)
 

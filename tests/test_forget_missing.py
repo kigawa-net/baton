@@ -20,7 +20,8 @@ class ForgetMissingTest(unittest.TestCase):
         err = baton.RelayError(f"OpenCode GET /api/session/{SID}/message が 404 を返しました: Session not found: {SID}", 404)
         with mock.patch.object(baton, "mariadb", return_value=db):
             self.assertTrue(baton.forget_missing_session(SID, err))
-        db.forget_session.assert_called_once_with(SID)
+        # 保存会話は残して gone に印を付ける（v0.10.562）。
+        db.forget_session.assert_called_once_with(SID, keep_messages=True)
 
     def test_other_errors_are_ignored(self):
         db = mock.Mock()

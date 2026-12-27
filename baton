@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.570"
+VERSION = "0.10.571"
 HOME = Path.home()
 
 
@@ -4641,6 +4641,9 @@ CREATE TABLE IF NOT EXISTS `messages` (
 CREATE TABLE IF NOT EXISTS `message_at` (
   `session_id` VARCHAR(128) NOT NULL PRIMARY KEY, `at` BIGINT NOT NULL DEFAULT 0)
   ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS `gone_sessions` (
+  `session_id` VARCHAR(128) NOT NULL PRIMARY KEY, `at` BIGINT NOT NULL DEFAULT 0)
+  ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 """
 
 def _cache_db_enabled():
@@ -4851,6 +4854,8 @@ class MariaDBCache:
             ("DELETE FROM `session_backend` WHERE `session_id` NOT IN "
              "(SELECT `session_id` FROM (SELECT `session_id` FROM `session_backend` "
              "ORDER BY `seen` DESC LIMIT %s) AS `keep`)", (COLDSTART_INDEX_MAX,)),
+            # 生きていると分かったセッションの「gone」の印は外す。
+            ("DELETE FROM `gone_sessions` WHERE `session_id` = %s", (session_id,)),
         ])
 
     # --- 一覧 ---
@@ -4885,14 +4890,35 @@ class MariaDBCache:
         ]
         return self._run(statements)
 
-    def forget_session(self, session_id):
-        """実体が無いと分かったセッションを、一覧・会話・振り分けのキャッシュから消す。"""
+    def forget_session(self, session_id, keep_messages=False):
+        """実体が無いと分かったセッションを、一覧・会話・振り分けのキャッシュから消す。
+
+        keep_messages=True は保存した会話だけ残して「gone」に印を付ける
+        （起動待ちのあと上流に無かった場合、読んでいた会話を「gone」として
+        見せ続けるため）。"""
         sid = str(session_id)
-        return self._run([
+        statements = [
             ("DELETE FROM `sessions` WHERE `id` = %s", (sid,)),
-            ("DELETE FROM `messages` WHERE `session_id` = %s", (sid,)),
             ("DELETE FROM `session_backend` WHERE `session_id` = %s", (sid,)),
-        ])
+        ]
+        if keep_messages:
+            statements.append(
+                ("INSERT INTO `gone_sessions` (`session_id`, `at`) VALUES (%s, %s) "
+                 "ON DUPLICATE KEY UPDATE `at` = VALUES(`at`)",
+                 (sid, int(time.time()))))
+        else:
+            statements[1:1] = [
+                ("DELETE FROM `messages` WHERE `session_id` = %s", (sid,)),
+                ("DELETE FROM `message_at` WHERE `session_id` = %s", (sid,)),
+            ]
+            statements.append(("DELETE FROM `gone_sessions` WHERE `session_id` = %s", (sid,)))
+        return self._run(statements)
+
+    def is_gone(self, session_id):
+        """上流に無いと分かって一覧から外したセッションか。"""
+        rows = self._run([("SELECT 1 FROM `gone_sessions` WHERE `session_id` = %s",
+                           (str(session_id),))], reads=True)
+        return bool(rows)
 
     def set_archived(self, name, session_id, archived):
         """キャッシュした一覧のアーカイブ旗を更新する（停止中 pod の表示用）。"""
@@ -4955,6 +4981,7 @@ class MariaDBCache:
             ("INSERT INTO `message_at` (`session_id`, `at`) VALUES (%s, %s) "
              "ON DUPLICATE KEY UPDATE `at` = VALUES(`at`)",
              (str(session_id), int(at or time.time()))),
+            ("DELETE FROM `gone_sessions` WHERE `session_id` = %s", (str(session_id),)),
         ]
         if not rows:
             return
@@ -4993,6 +5020,8 @@ class MariaDBCache:
              "(SELECT `session_id` FROM (SELECT `session_id` FROM `message_at` "
              "ORDER BY `at` DESC LIMIT %s) AS `keep`)", (MESSAGE_DISK_SESSIONS,)),
             ("DELETE FROM `message_at` WHERE `session_id` NOT IN "
+             "(SELECT `session_id` FROM `messages`)", None),
+            ("DELETE FROM `gone_sessions` WHERE `session_id` NOT IN "
              "(SELECT `session_id` FROM `messages`)", None),
         ])
 
@@ -5113,6 +5142,21 @@ def session_backend_load():
             mapping = (db.session_backend_load() or {}) if db is not None else {}
             _INDEX.update(key=key, loaded=True, map=mapping)
         return _INDEX["map"]
+
+
+def session_gone(session_id):
+    """上流に無いと分かって一覧から外したセッションか（保存会話だけ残している）。
+
+    起動して 404 Session not found になったセッションは振り分けを消して
+    ここに印だけ残す。次に開かれても上流へ問い合わせず、保存した会話を
+    「gone」として返す（宛先が分からず別の backend を叩かないため）。"""
+    if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
+        return False
+    try:
+        db = mariadb()
+        return bool(db is not None and db.is_gone(session_id))
+    except Exception:  # noqa: BLE001 - 判定できなくても会話は返す
+        return False
 
 
 def session_backend_note(session_id, backend):
@@ -20463,6 +20507,19 @@ function showOfflineBar(data) {
   // 届けるため、本文の「起動待ち」バー（生成中と同じ見た目）で案内する。
   const bar = $("offline-bar");
   if (!bar) return;
+  const wakeBtn = $("offline-wake");
+  if (wakeBtn) wakeBtn.style.display = "";
+  if (data && data.gone) {
+    // 起動後に上流へ無かった（削除・作り直しなど）セッション。保存した会話は
+    // 読めるが起動はできないので、起動ボタンは出さずに知らせる。
+    const gone = $("offline-text");
+    if (gone) {
+      gone.textContent = "⚠️ このセッションは OpenCode 側に見つかりません（削除された可能性があります）。保存した会話を表示しています";
+    }
+    if (wakeBtn) wakeBtn.style.display = "none";
+    bar.style.display = "";
+    return;
+  }
   if (!(data && data.offline) || data.waking || (Number(data.queued) || 0) > 0) {
     bar.style.display = "none";
     return;
@@ -28765,6 +28822,25 @@ $("sidebar-settings").onclick = () => openConfig();
 $("usage-badge").onclick = () => openConfig("usage");
 // 接続状態をクリック（または Enter/Space）したら再確認する。
 // エラー帯は読んだら閉じられる（次のエラーでまた出る）。
+// --- session gone (shared, testable) ---
+// 上流が「そんなセッションは無い」と 404 を返したか（起動後に削除されていた等）。
+// 保存した会話があればサーバーが gone 付きの保存分を返すので、ここへは来ない。
+function sessionGoneError(error) {
+  return !!(error && Number(error.status) === 404
+    && /Session not found/.test(String(error.message || "")));
+}
+// --- /session gone ---
+function showLogGone() {
+  clearLogBody();
+  const log = $("log");
+  if (!log) return;
+  const box = document.createElement("div");
+  box.className = "empty";
+  const text = document.createElement("div");
+  text.textContent = "このセッションは OpenCode 側に見つかりません（削除された可能性があります）";
+  box.appendChild(text);
+  log.appendChild(box);
+}
 function startWake() {
   if (!state.current) return Promise.resolve();
   const sid = state.current.id;
@@ -28773,24 +28849,43 @@ function startWake() {
   if (state.wakeFor === sid) return Promise.resolve();
   state.wakeFor = sid;
   // 起動は数十秒かかることがある（本番ログで50秒級の読み込みを確認）。
-  // 待っている間、何が起きているかをステータスに出す。
+  // 待っている間、何が起きているかをステータスと本文のバー（生成中と同じ
+  // 見た目）に出す。応答が来たら loadMessages がバーを消す。
   setStatus("pod を起動しています…（数十秒かかることがあります）");
   setOfflineWaking(true);
+  state.currentWaking = true;
+  if (state.messagesFor === sid) renderMessages(state.lastMessages || []);
   return loadMessages({wake: true, loading: true})
     .catch((error) => {
       // 自動起動が失敗したら次の選択でまた試せるようにする。
       if (state.autoWoke) delete state.autoWoke[sid];
-      fail(error);
+      if (state.current && state.current.id === sid) state.currentWaking = false;
+      if (sessionGoneError(error)) {
+        // 上流にセッションが無い。生の 404 を出さず、一覧から外れたことを伝える
+        // （保存した会話があればサーバーが gone 付きで返すのでここへは来ない）。
+        // もう起きても読めないので、このセッションのポーリングは止める。
+        if (state.poll) { clearInterval(state.poll); state.poll = null; }
+        setStatus("このセッションは OpenCode 側に見つかりません（削除された可能性があります）。一覧から外しました");
+        showLogGone();
+      } else {
+        fail(error);
+        if (state.current && state.current.id === sid && state.messagesFor === sid) {
+          renderMessages(state.lastMessages || []);
+        }
+      }
     })
     .finally(() => {
       if (state.wakeFor === sid) state.wakeFor = null;
-      if (state.current && state.current.id === sid) setOfflineWaking(false);
+      if (state.current && state.current.id === sid) {
+        state.currentWaking = false;
+        setOfflineWaking(false);
+      }
     });
 }
 // 保存が無い停止中セッション（cachedAt が無い）は、選んだ時点で自動で起こす。
 // すぐ別のセッションへ移ったときは起こさない（誤操作・連続クリック対策で少し待つ）。
 function maybeAutoWake(data) {
-  if (!data || !data.offline || data.waking || data.cachedAt) return;
+  if (!data || !data.offline || data.waking || data.cachedAt || data.gone) return;
   const cur = state.current;
   if (!cur) return;
   const sid = cur.id;
@@ -31582,21 +31677,34 @@ def _get_usage_limits(self, query):
                             "at": view["at"]})
 
 
-def forget_missing_session(session_id, error):
+def _is_session_not_found(error):
+    """上流が「そんなセッションは無い」と 404 を返したか。"""
+    return (getattr(error, "status", 0) == 404
+            and "Session not found" in str(error))
+
+
+def forget_missing_session(session_id, error, keep_messages=True):
     """生きている backend が Session not found(404)を返したら、キャッシュの残骸を消す。
 
     保存した一覧に残った古い行(テスト用や削除済み)が、開くたびに 404 になり続けるのを防ぐ。
-    停止中・接続不可は 503 なので対象外(404 は上流が応答した場合だけ)。"""
-    if getattr(error, "status", 0) != 404 or "Session not found" not in str(error):
+    停止中・接続不可は 503 なので対象外(404 は上流が応答した場合だけ)。
+    保存した会話は keep_messages で残し、上流に無い印（gone）を付ける
+    （読んでいた会話を 404 で消さず、次に開かれても「gone」として見せる）。"""
+    if not _is_session_not_found(error):
         return False
     session_id = str(session_id or "")
     if not SESSION_RE.match(session_id):
         return False
     SESSION_BACKEND.pop(session_id, None)
+    with _CACHE_LOCK:
+        _INDEX["map"].pop(session_id, None)
     try:
         db = mariadb()
         if db is not None:
-            db.forget_session(session_id)
+            if keep_messages:
+                db.forget_session(session_id, keep_messages=True)
+            else:
+                db.forget_session(session_id)
     except Exception as exc:  # noqa: BLE001 - 掃除の失敗で本来の 404 を隠さない
         print(f"baton: セッション {session_id} のキャッシュを消せません: {exc}", file=sys.stderr)
         return False
@@ -32374,10 +32482,11 @@ DELETE_ROUTES = {
 }
 
 
-def _fetch_conversation(session_id, limit, tail):
+def _fetch_conversation(session_id, limit, tail, flags=None):
     # 会話の取り直し。tail は回答待ち検知用の1ページ、それ以外は先頭ページだけ
     # 取り直して古い分はキャッシュから引く。上流が止まっている間は保存してある
     # 会話に落とす。戻り値は (messages, offline, waking_now, cached_at)。
+    # flags を渡すと、上流に無いと分かったセッションに flags["gone"]=True を立てる。
     offline = False
     waking_now = False
     cached_at = None
@@ -32385,6 +32494,14 @@ def _fetch_conversation(session_id, limit, tail):
     # （endpoint の無い Service への接続が timeout まで黙ることがあり、
     # 保存した会話を出せるのに数秒〜数十秒待たされていた）。wake=1 は除く。
     backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
+    if not backend and session_gone(session_id):
+        # 上流に無いと分かって一覧・振り分けから外したセッション。宛先が
+        # 分からないので問い合わせず、残した保存会話を「gone」で返す。
+        entry = message_cache_disk_get(session_id)
+        if entry is not None:
+            if flags is not None:
+                flags["gone"] = True
+            return list(entry["messages"]), True, False, entry.get("at") or 0
     if backend and not wake_wanted() and coldstart_asleep(backend):
         entry = message_cache_disk_get(session_id)
         if entry is not None:
@@ -32452,6 +32569,13 @@ def _fetch_conversation(session_id, limit, tail):
         # 起動待ち（waking）はそのまま返して、UI に再試行させる。
         backend = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id) or ""
         entry = message_cache_disk_get(session_id)
+        if _is_session_not_found(error) and entry is not None:
+            # 起動後に上流へ無かった（削除・作り直しなど）。一覧と振り分けからは
+            # 外すが、保存した会話は残して「gone」で見せ続ける。
+            forget_missing_session(session_id, error, keep_messages=True)
+            if flags is not None:
+                flags["gone"] = True
+            return list(entry["messages"]), True, False, entry.get("at") or 0
         waking = error.extra.get("waking")
         stopping = (getattr(error, "status", 0) == 503
                     and not waking
@@ -34351,8 +34475,9 @@ class Handler(BaseHTTPRequestHandler):
         limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
         fetch_started = time.time()
+        flags = {}
         messages, offline, waking_now, cached_at = _fetch_conversation(
-            session_id, limit, tail)
+            session_id, limit, tail, flags=flags)
         # 会話の取得が遅い＝上流が停滞の兆候。tail の場合、このあとに続く
         # active（最長10秒）・inbox（最長15秒）の直列待ちで 10-30 秒になる
         # （夕方帯の実測 45 件/時）ので、直近の値で代替する。
@@ -34420,6 +34545,9 @@ class Handler(BaseHTTPRequestHandler):
             # baton が預かっている送信待ち（send-queue）。UI はこの件数で
             # 「起動待ち＝生成中と同じ画面」を出す。上流へは聞かない。
             payload["queued"] = queued_count_for_session(session_id)
+            if flags.get("gone"):
+                # 上流に無いと分かったセッション。保存した会話だけを見せている。
+                payload["gone"] = True
             return payload, None
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         pack = {

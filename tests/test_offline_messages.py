@@ -332,7 +332,8 @@ class MariaDBWriteTest(OfflineBase):
     def test_single_row_and_reads_use_execute(self):
         store = self._store()
         store.session_backend_note("ses_a", "b")
-        self.assertEqual([kind for kind, _, _ in store.conn.log], ["one", "one"])
+        # 対応の upsert・上限の掃除・gone の印の解除（v0.10.562）の3本。
+        self.assertEqual([kind for kind, _, _ in store.conn.log], ["one", "one", "one"])
 
 
 class SqliteMigrationTest(OfflineBase):
