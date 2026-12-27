@@ -146,6 +146,12 @@ class AccountsTest(unittest.TestCase):
         self.orig_oc = baton.oc_request
         self.calls = []
         self.addCleanup(setattr, baton, "oc_request", self.orig_oc)
+        # アカウントの正本は実ファイル・実 DB を触らない。
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.orig_accounts = baton.ACCOUNTS_FILE
+        baton.ACCOUNTS_FILE = Path(self.tmp.name) / "accounts.json"
+        self.addCleanup(setattr, baton, "ACCOUNTS_FILE", self.orig_accounts)
 
     def patch(self, providers=None, integrations=None, credentials=None):
         providers = providers if providers is not None else self.PROVIDERS
@@ -215,11 +221,16 @@ class AccountsTest(unittest.TestCase):
         self.patch()
         out = baton.create_account({"integrationID": "p1", "label": "new",
                                     "key": "sk-fresh"})
-        self.assertEqual(out["credential"]["id"], "cred_new1")
+        self.assertTrue(out["credential"]["id"].startswith("cred_b"))
         post = [c for c in self.calls if c[1] == "/api/credential" and c[0] == "POST"][0]
         self.assertEqual(post[2]["value"], {"type": "key", "key": "sk-fresh"})
         self.assertTrue(post[2]["activate"])
         self.assertEqual(post[2]["label"], "new")
+        # 正本（baton 側）に保存され、一覧はそこから返る。
+        stored = baton._accounts_store_load()
+        self.assertEqual([(c["integrationID"], c["label"], c["active"]) for c in stored],
+                         [("p1", "main", False), ("p1", "old", False), ("p1", "new", True)])
+        self.assertNotIn("sk-fresh", json.dumps(out))
 
     def test_create_validation(self):
         self.patch()

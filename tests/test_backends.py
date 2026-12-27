@@ -69,8 +69,10 @@ class BackendsTest(unittest.TestCase):
                 return {"data": {"id": "ses_new_" + url[-1]}}
             return {"data": url}
 
+        self.accounts_file = pathlib.Path(self.d.name) / "accounts.json"
         self.patches = [
             mock.patch.object(baton, "BACKENDS_FILE", self.f),
+            mock.patch.object(baton, "ACCOUNTS_FILE", self.accounts_file),
             mock.patch.object(baton, "_oc_request_to", side_effect=fake),
             mock.patch.object(baton, "read_service", return_value=("http://main", "u", "p")),
             mock.patch.object(baton, "load_config", return_value={}),
@@ -146,6 +148,10 @@ class BackendsTest(unittest.TestCase):
         # b: Personal の 1 件、c: Personal と has の 2 件。OAuth(recl)は複製しない。
         self.assertEqual(n, 3)
         self.assertEqual(sorted(u for u, _ in posts), ["http://b:1", "http://c:1", "http://c:1"])
+        # default の API キーが baton 側の正本に取り込まれている
+        stored = baton._accounts_store_load()
+        self.assertEqual({(c["integrationID"], c["label"], c["active"]) for c in stored},
+                         {("opencode", "Personal", True), ("x", "has", False)})
         # 2 回目は、追加済みなので何もしない
         self.assertEqual(baton.sync_credentials(), 0)
 

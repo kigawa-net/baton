@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -18,6 +19,13 @@ CRED = {"integrationID": "alibaba-token-plan", "label": "x", "active": True,
 
 
 class SyncOnWakeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.orig_accounts = baton.ACCOUNTS_FILE
+        baton.ACCOUNTS_FILE = pathlib.Path(self.tmp.name) / "accounts.json"
+        self.addCleanup(setattr, baton, "ACCOUNTS_FILE", self.orig_accounts)
+
     def test_syncs_missing_credential_to_woken_backend(self):
         calls = []
 

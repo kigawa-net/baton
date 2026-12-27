@@ -45,6 +45,9 @@ class AccountReadSourceTest(unittest.TestCase):
         self.orig_file = baton.BACKENDS_FILE
         baton.BACKENDS_FILE = self.f
         self.addCleanup(setattr, baton, "BACKENDS_FILE", self.orig_file)
+        self.orig_accounts = baton.ACCOUNTS_FILE
+        baton.ACCOUNTS_FILE = pathlib.Path(self.d.name) / "accounts.json"
+        self.addCleanup(setattr, baton, "ACCOUNTS_FILE", self.orig_accounts)
         self.orig_up = dict(baton._BACKEND_UP)
         self.orig_bad = dict(baton._BACKEND_BAD)
         baton._BACKEND_UP.clear()

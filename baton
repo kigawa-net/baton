@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.567"
+VERSION = "0.10.568"
 HOME = Path.home()
 
 
@@ -152,6 +152,8 @@ ROUTING_FILE = STATE_DIR / "routing.json"
 ROUTING_PERSIST = True
 ORDER_FILE = CONFIG_DIR / "projects-order.json"
 MODELS_FILE = CONFIG_DIR / "models.json"
+# API キー形式のアカウント（プロバイダ接続）の正本。baton が持ち、各 backend へ反映する。
+ACCOUNTS_FILE = CONFIG_DIR / "accounts.json"
 
 DEFAULT_SHORTCUTS = {
     "review": {
@@ -1623,6 +1625,7 @@ _OWN_FILES = {
     "discord": "discord-bindings.json",
     "policy": "provider-policies.json",
     "token_usage": "token-usage.json",
+    "accounts": "accounts.json",
 }
 _LEADER = {"db": False, "since": 0.0}
 
@@ -1690,6 +1693,12 @@ def _own_write_locked(name, path, value):
             temporary = path.with_name(
                 f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
             temporary.write_text(raw, encoding="utf-8")
+            if name == "accounts":
+                # API キーを含むので、ファイルは本人だけ読める 0600 にする。
+                try:
+                    os.chmod(temporary, 0o600)
+                except OSError:
+                    pass
             os.replace(temporary, path)
         except OSError as error:
             if not db_enabled():
@@ -5973,25 +5982,20 @@ CREDENTIAL_SYNC_INTERVAL = 60  # 秒
 
 
 def sync_credentials():
-    """default のアカウントのうち、他のバックエンドに無いものを自動で追加する(まとめてログイン)。
+    """baton が管理する API キーのアカウントを、各バックエンドへそろえる。
 
-    対象は API キー形式(value.type == "key")だけ。OAuth はトークンの更新が食い違うため複製しない。
-    追加するだけで、既存の変更や削除はしない。戻り値は追加した件数。"""
+    初回は default の API キーを取り込んで正本（accounts.json）を作り、以後は
+    正本を全バックエンドへ反映する（追加・更新・有効化・削除）。OAuth は
+    トークンの更新が食い違うため対象外。停止中の pod は起こさない。
+    戻り値は作成した件数。"""
     cfg = load_backends()
-    if not cfg or len(cfg["order"]) < 2:
-        return 0
-    default = cfg["default"]
-    wanted = _credential_sources(cfg)
-    if wanted is None:
-        return 0
-    added = 0
-    for name in cfg["order"]:
-        if name == default:
-            continue
-        if coldstart_asleep(name):
-            continue  # 停止中の pod は起こさない（次に使うときに、この同期が追いつく）
-        added += _sync_credentials_one(cfg, name, wanted)
-    return added
+    items = _accounts_store_load()
+    if items is None:
+        try:
+            items = _accounts_store_ensure(cfg, wake=False, timeout=15)
+        except RelayError:
+            return 0
+    return _accounts_apply_all(cfg, items)
 
 
 def _credential_sources(cfg):
@@ -6006,12 +6010,21 @@ def _credential_sources(cfg):
 
 
 def sync_credentials_to(name):
-    """起動した backend 1 つへ、すぐ複製する（60 秒の周期を待たない）。追加した件数を返す。
+    """起動した backend 1 つへ、すぐ正本のアカウントを反映する（60 秒の周期を待たない）。
 
     起動直後に使われると、キーが未設定のまま Model unavailable になるため。
-    停止中の複製元しか無いときは何もしない。"""
+    正本が未作成のときは従来どおり default から複製する（default が停止中なら何もしない）。"""
     cfg = load_backends()
-    if not cfg or name == cfg["default"] or name not in cfg["backends"]:
+    if not cfg or name not in cfg["backends"]:
+        return 0
+    items = _accounts_store_load()
+    if items is not None:
+        try:
+            return _accounts_apply_backend(cfg, name, items, timeout=15)
+        except RelayError as error:
+            print(f"baton: credential sync to {name} failed: {error}", file=sys.stderr)
+            return 0
+    if name == cfg["default"]:
         return 0
     wanted = _credential_sources(cfg)
     if not wanted:
@@ -10133,23 +10146,258 @@ def _integration_methods(integration):
     return out
 
 
+def _account_store_item(integration_id, label, value, active, item_id=None):
+    ident = item_id if isinstance(item_id, str) and CREDENTIAL_ID_RE.match(item_id) \
+        else "cred_b" + secrets.token_hex(12)
+    return {"id": ident, "integrationID": integration_id, "label": label,
+            "active": bool(active),
+            "value": {"type": "key", "key": str(value.get("key") or "")}}
+
+
+def _accounts_store_load():
+    """baton が管理する API キーのアカウント。未作成（未移行）なら None。
+
+    中身には API キーを含むが、API の一覧には決して返さない
+    （_credential_preview の末尾ヒントだけ）。"""
+    raw = own_read("accounts", ACCOUNTS_FILE, lambda: None)
+    if not isinstance(raw, dict) or not isinstance(raw.get("credentials"), list):
+        return None
+    out = []
+    for item in raw["credentials"]:
+        if not isinstance(item, dict):
+            continue
+        integration_id = str(item.get("integrationID") or "").strip()
+        label = str(item.get("label") or "").strip()
+        value = item.get("value") if isinstance(item.get("value"), dict) else {}
+        key = str(value.get("key") or "")
+        if not integration_id or not label or value.get("type") != "key" or not key:
+            continue
+        out.append(_account_store_item(integration_id, label, value,
+                                       bool(item.get("active")), item.get("id")))
+    return out
+
+
+def _accounts_store_save(items):
+    own_write("accounts", ACCOUNTS_FILE, {
+        "version": 1,
+        "credentials": [
+            {"id": item["id"], "integrationID": item["integrationID"],
+             "label": item["label"], "active": bool(item.get("active")),
+             "value": {"type": "key", "key": item["value"]["key"]}}
+            for item in items
+        ],
+    })
+
+
+def _accounts_default_credentials(cfg, timeout=30, wake=True):
+    if not cfg:
+        data = oc_request("GET", "/api/credential", timeout=timeout)
+    else:
+        data = _credential_default_call(cfg, "GET", "/api/credential",
+                                        timeout=timeout, wake=wake)
+    data = data.get("data") if isinstance(data, dict) else data
+    return data if isinstance(data, list) else []
+
+
+def _accounts_import(credentials):
+    """default に既にある API キーを取り込む（初回の正本作成用）。"""
+    items = []
+    seen = set()
+    for cred in credentials:
+        if not isinstance(cred, dict):
+            continue
+        value = cred.get("value") if isinstance(cred.get("value"), dict) else {}
+        key = str(value.get("key") or "")
+        integration_id = str(cred.get("integrationID") or "").strip()
+        label = str(cred.get("label") or integration_id).strip()
+        if value.get("type") != "key" or not key or not integration_id or not label:
+            continue
+        if (integration_id, label) in seen:
+            continue
+        seen.add((integration_id, label))
+        items.append(_account_store_item(integration_id, label,
+                                         {"type": "key", "key": key},
+                                         bool(cred.get("active"))))
+    return items
+
+
+def _accounts_store_ensure(cfg, wake=True, timeout=30):
+    """正本を読む。まだ無ければ default の API キーを取り込んで作る。"""
+    items = _accounts_store_load()
+    if items is not None:
+        return items
+    with StoreLock("accounts"):
+        items = _accounts_store_load()
+        if items is not None:
+            return items
+        items = _accounts_import(_accounts_default_credentials(
+            cfg, timeout=timeout, wake=wake))
+        _accounts_store_save(items)
+        return items
+
+
+def _accounts_backend_call(cfg, name, method, path, body=None, timeout=15, wake=False):
+    if not cfg or name is None:
+        return oc_request(method, path, body, timeout)
+    conn = backend_conn(cfg["backends"][name])
+    if wake:
+        return coldstart_request(name, conn, method, path, body, timeout, wake=True)
+    return _oc_request_to(conn, method, path, body, timeout)
+
+
+def _accounts_apply_backend(cfg, name, items, timeout=15, force_activate=None):
+    """正本の内容を 1 backend の認証情報に反映する（不足の追加・変更・削除・有効化）。
+
+    対象は value.type == "key" の認証情報だけ。OAuth には触らない。
+    戻り値は新しく追加した件数。"""
+    force = set(force_activate or ())
+    data = _accounts_backend_call(cfg, name, "GET", "/api/credential", timeout=timeout) or {}
+    creds = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(creds, list):
+        creds = []
+    desired = {(item["integrationID"], item["label"]): item for item in items}
+    by_key = {}
+    for cred in creds:
+        if isinstance(cred, dict):
+            by_key.setdefault(_credential_key(cred), []).append(cred)
+
+    def cred_value(cred):
+        return cred.get("value") if isinstance(cred.get("value"), dict) else {}
+
+    def delete_cred(cred):
+        cid = cred.get("id")
+        if not cid:
+            return
+        _accounts_backend_call(cfg, name, "DELETE", "/api/credential/" + str(cid),
+                               timeout=timeout)
+
+    # 正本から消えた API キー（停止中に削除された分も、起動後にここで消える）。
+    for cred in creds:
+        if not isinstance(cred, dict) or cred_value(cred).get("type") != "key":
+            continue
+        if _credential_key(cred) not in desired:
+            delete_cred(cred)
+
+    added = 0
+    for key, item in desired.items():
+        matches = [c for c in by_key.get(key, [])
+                   if cred_value(c).get("type") != "oauth"]
+        # 値（キー）が違う古い同名アカウントは、新しいキーで置き換える。
+        good = [c for c in matches
+                if not (cred_value(c).get("type") == "key"
+                        and str(cred_value(c).get("key") or "")
+                        != str(item["value"].get("key") or ""))]
+        target = next((c for c in good if item["active"] and c.get("active")),
+                      good[0] if good else None)
+        if target is None:
+            _accounts_backend_call(cfg, name, "POST", "/api/credential", {
+                "integrationID": item["integrationID"],
+                "label": item["label"],
+                "value": {"type": "key", "key": item["value"]["key"]},
+                "activate": bool(item["active"]),
+            }, timeout=timeout)
+            added += 1
+            if name:
+                print(f"baton: credential synced to {name}: "
+                      f"{item['integrationID']}/{item['label']}", file=sys.stderr)
+            for old in matches:
+                delete_cred(old)
+            continue
+        if item["active"] and (not target.get("active") or item["id"] in force):
+            tid = target.get("id")
+            if tid:
+                _accounts_backend_call(
+                    cfg, name, "POST",
+                    "/api/credential/" + str(tid) + "/activate", None, timeout=timeout)
+        for old in matches:
+            if old is target or old.get("id") == target.get("id"):
+                continue
+            if cred_value(old).get("type") == "oauth":
+                continue
+            delete_cred(old)
+    return added
+
+
+def _accounts_apply_all(cfg, items, timeout=15, force_activate=None):
+    added = 0
+    if not cfg:
+        try:
+            added += _accounts_apply_backend(None, None, items, timeout=timeout,
+                                             force_activate=force_activate)
+        except RelayError as error:
+            print(f"baton: credential sync to default failed: {error}", file=sys.stderr)
+        return added
+    for name in cfg["order"]:
+        if coldstart_asleep(name):
+            continue  # 停止中の pod は起こさない（次に使うときに、この同期が追いつく）
+        try:
+            added += _accounts_apply_backend(cfg, name, items, timeout=timeout,
+                                             force_activate=force_activate)
+        except RelayError as error:
+            print(f"baton: credential sync to {name} failed: {error}", file=sys.stderr)
+    return added
+
+
+def _accounts_resolve_target(cfg, credential_id):
+    """操作対象のアカウントを正本から探す。未移行の backend の ID も受け付ける。"""
+    items = _accounts_store_load()
+    if items is not None:
+        item = next((it for it in items if it["id"] == credential_id), None)
+        if item is not None:
+            return "store", items, item
+    creds = _accounts_default_credentials(cfg, timeout=30, wake=True)
+    cred = next((c for c in creds if isinstance(c, dict)
+                 and c.get("id") == credential_id), None)
+    if cred is None:
+        raise RelayError("アカウントがありません: " + credential_id, 404)
+    value = cred.get("value") if isinstance(cred.get("value"), dict) else {}
+    if value.get("type") != "key":
+        return "legacy", items, cred  # OAuth など。backend ごとに扱う
+    if items is None:
+        items = _accounts_import(creds)
+        _accounts_store_save(items)
+    integration_id = str(cred.get("integrationID") or "").strip()
+    label = str(cred.get("label") or integration_id).strip()
+    item = next((it for it in items if it["integrationID"] == integration_id
+                 and it["label"] == label), None)
+    if item is None:
+        raise RelayError("アカウントがありません: " + credential_id, 404)
+    return "store", items, item
+
+
+def _legacy_account_request(cfg, method, path, body=None, timeout=30):
+    """正本で管理しないアカウント（OAuth など）は、従来どおり backend へ送る。"""
+    if cfg and len(cfg["order"]) > 1:
+        return _credential_fanout(cfg, method, path, body, timeout)
+    if cfg:
+        return _credential_default_call(cfg, method, path, body, timeout, wake=True)
+    return oc_request(method, path, body, timeout)
+
+
 def list_accounts():
     """プロバイダごとのアカウント（認証情報）一覧。シークレットは返さない。
 
-    一覧も書き込み（_credential_fanout）と同じく default の backend から読む。
-    oc_request の GET 任せだと、default が停止中・一時的に不調なときに別の
-    backend へ逃げ、そこの（同期前・OAuth 未設定の）アカウントが見えて
-    「設定が消えた」ように見えるため。"""
+    API キーは baton の正本（accounts.json）から返す。正本が未作成のときは、
+    従来どおり default の backend から読む。default が停止中でも正本があれば
+    一覧を出せる（「設定が消えた」ように見せない）。"""
     cfg = load_backends()
+    items = _accounts_store_load()
 
     def read(path):
         if not cfg:
             return oc_request("GET", path, timeout=30)
         return _credential_default_call(cfg, "GET", path, timeout=30)
 
-    providers = read("/api/provider")
-    integrations = read("/api/integration")
-    credentials = read("/api/credential")
+    fetched = True
+    try:
+        providers = read("/api/provider")
+        integrations = read("/api/integration")
+        credentials = read("/api/credential")
+    except RelayError:
+        if items is None:
+            raise
+        fetched = False
+        providers = integrations = credentials = {"data": []}
 
     def rows(data):
         if isinstance(data, dict):
@@ -10159,17 +10407,59 @@ def list_accounts():
     integration_by_id = {item.get("id"): item for item in rows(integrations)
                          if isinstance(item, dict)}
     cred_by_integration = {}
-    for cred in rows(credentials):
-        if not isinstance(cred, dict):
-            continue
-        value = cred.get("value") if isinstance(cred.get("value"), dict) else {}
-        cred_by_integration.setdefault(cred.get("integrationID"), []).append({
-            "id": cred.get("id"),
-            "label": cred.get("label") or "",
-            "active": bool(cred.get("active")),
-            "type": value.get("type") or "",
-            "preview": _credential_preview(value),
-        })
+    if items is None:
+        for cred in rows(credentials):
+            if not isinstance(cred, dict):
+                continue
+            value = cred.get("value") if isinstance(cred.get("value"), dict) else {}
+            cred_by_integration.setdefault(cred.get("integrationID"), []).append({
+                "id": cred.get("id"),
+                "label": cred.get("label") or "",
+                "active": bool(cred.get("active")),
+                "type": value.get("type") or "",
+                "preview": _credential_preview(value),
+            })
+    else:
+        active_store_integrations = {it["integrationID"] for it in items if it["active"]}
+        for item in items:
+            cred_by_integration.setdefault(item["integrationID"], []).append({
+                "id": item["id"],
+                "label": item["label"],
+                "active": bool(item["active"]),
+                "type": "key",
+                "preview": _credential_preview(item["value"]),
+            })
+        # API キーは正本が持つので、backend からは OAuth などだけを足す。
+        for cred in rows(credentials):
+            if not isinstance(cred, dict):
+                continue
+            value = cred.get("value") if isinstance(cred.get("value"), dict) else {}
+            if value.get("type") == "key":
+                continue
+            integration_id = cred.get("integrationID")
+            active = bool(cred.get("active"))
+            if active and integration_id in active_store_integrations:
+                active = False
+            cred_by_integration.setdefault(integration_id, []).append({
+                "id": cred.get("id"),
+                "label": cred.get("label") or "",
+                "active": active,
+                "type": value.get("type") or "",
+                "preview": _credential_preview(value),
+            })
+
+    if not fetched:
+        out = []
+        for integration_id, creds in sorted(cred_by_integration.items()):
+            if not isinstance(integration_id, str) or not integration_id:
+                continue
+            out.append({
+                "providerID": integration_id, "name": integration_id,
+                "integrationID": integration_id, "activation": "",
+                "methods": [{"type": "key", "label": "API key", "env": []}],
+                "credentials": creds,
+            })
+        return {"accounts": out, "addable": []}
 
     out = []
     seen = set()
@@ -10207,13 +10497,29 @@ def list_accounts():
         else:
             addable.append({"integrationID": integration_id, "name": name,
                             "methods": methods})
+    # 正本にあるのに接続先の定義が見つからないアカウントも、一覧から消さない。
+    if items is not None:
+        listed = {item["integrationID"] for item in out}
+        for integration_id, creds in cred_by_integration.items():
+            if (not isinstance(integration_id, str) or not integration_id
+                    or integration_id in integration_by_id or integration_id in listed):
+                continue
+            out.append({
+                "providerID": integration_id, "name": integration_id,
+                "integrationID": integration_id, "activation": "",
+                "methods": [{"type": "key", "label": "API key", "env": []}],
+                "credentials": creds,
+            })
     out.sort(key=lambda item: item["name"].lower())
     addable.sort(key=lambda item: item["name"].lower())
     return {"accounts": out, "addable": addable}
 
 
 def create_account(body):
-    """APIキーでアカウント（認証情報）を追加する。追加後は有効になる。"""
+    """APIキーでアカウント（認証情報）を追加する。追加後は有効になる。
+
+    正本（baton 側）に保存してから、各バックエンドへ反映する。バックエンドが
+    停止中でも正本には残り、起動時に反映される。"""
     if not isinstance(body, dict):
         raise RelayError("JSON オブジェクトで指定してください。", 400)
     integration_id = str(body.get("integrationID") or "").strip()
@@ -10227,19 +10533,24 @@ def create_account(body):
     label = str(body.get("label") or "").strip() or integration_id
     if len(label) > 120:
         raise RelayError("label が長すぎます（120文字まで）。", 400)
-    data = oc_request("POST", "/api/credential", {
-        "integrationID": integration_id,
-        "label": label,
-        "value": {"type": "key", "key": key},
-        "activate": True,
-    }, timeout=30)
-    created = (data or {}).get("data") if isinstance(data, dict) else None
-    if not isinstance(created, dict) or not created.get("id"):
-        raise RelayError("アカウントを追加できませんでした。", 502)
-    return {"credential": {"id": created.get("id"),
+    cfg = load_backends()
+    with StoreLock("accounts"):
+        items = _accounts_store_ensure(cfg, wake=True, timeout=30)
+        for item in items:
+            if item["integrationID"] == integration_id:
+                item["active"] = False
+        items = [item for item in items
+                 if not (item["integrationID"] == integration_id
+                         and item["label"] == label)]
+        new_item = _account_store_item(integration_id, label,
+                                       {"type": "key", "key": key}, True)
+        items.append(new_item)
+        _accounts_store_save(items)
+    _accounts_apply_all(cfg, items, timeout=30)
+    return {"credential": {"id": new_item["id"],
                            "integrationID": integration_id,
-                           "label": created.get("label") or label,
-                           "active": bool(created.get("active")),
+                           "label": label,
+                           "active": True,
                            "type": "key"}}
 
 
@@ -10249,16 +10560,38 @@ def _check_credential_id(credential_id):
 
 
 def activate_account(credential_id):
-    """そのアカウントを有効（使用中）にする。"""
+    """そのアカウントを有効（使用中）にする。正本を更新して全 backend へ反映する。"""
     _check_credential_id(credential_id)
-    oc_request("POST", f"/api/credential/{credential_id}/activate", timeout=30)
+    cfg = load_backends()
+    with StoreLock("accounts"):
+        kind, items, item = _accounts_resolve_target(cfg, credential_id)
+        if kind == "store":
+            for other in items:
+                if other["integrationID"] == item["integrationID"]:
+                    other["active"] = (other["id"] == item["id"])
+            _accounts_store_save(items)
+            target_id = item["id"]
+    if kind == "legacy":
+        _legacy_account_request(cfg, "POST",
+                                f"/api/credential/{credential_id}/activate")
+        return {"ok": True, "id": credential_id}
+    _accounts_apply_all(cfg, items, timeout=30, force_activate={target_id})
     return {"ok": True, "id": credential_id}
 
 
 def delete_account(credential_id):
-    """アカウント（認証情報）を削除する。"""
+    """アカウント（認証情報）を削除する。正本から消し、全 backend からも消す。"""
     _check_credential_id(credential_id)
-    oc_request("DELETE", f"/api/credential/{credential_id}", timeout=30)
+    cfg = load_backends()
+    with StoreLock("accounts"):
+        kind, items, item = _accounts_resolve_target(cfg, credential_id)
+        if kind == "store":
+            items = [it for it in items if it["id"] != item["id"]]
+            _accounts_store_save(items)
+    if kind == "legacy":
+        _legacy_account_request(cfg, "DELETE", f"/api/credential/{credential_id}")
+        return {"ok": True, "id": credential_id}
+    _accounts_apply_all(cfg, items, timeout=30)
     return {"ok": True, "id": credential_id}
 
 
