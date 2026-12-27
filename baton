@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.566"
+VERSION = "0.10.567"
 HOME = Path.home()
 
 
@@ -3786,9 +3786,16 @@ def _coldstart_scale_up_coder(name):
 
 
 def _credential_sync_after_wake(name):
-    """起動した backend へ、API キーのアカウントをすぐ複製する（失敗しても起動は成功扱い）。"""
+    """起動した backend へ、API キーのアカウントをすぐ複製する（失敗しても起動は成功扱い）。
+
+    default が起動したときは、停止中に取りこぼした更新を他の起動中 backend へ
+    まとめて追いつかせる（default を起こすまで複製できなかった分）。"""
     try:
-        sync_credentials_to(name)
+        cfg = load_backends()
+        if cfg and name == cfg["default"]:
+            sync_credentials()
+        else:
+            sync_credentials_to(name)
     except Exception as error:  # noqa: BLE001 - 複製の失敗で起動を失敗にしない
         print(f"baton coldstart: {name} への認証情報の複製に失敗: {error}", file=sys.stderr)
 
@@ -5881,6 +5888,18 @@ def _credential_key(item):
     return (item.get("integrationID"), item.get("label"))
 
 
+def _credential_default_call(cfg, method, path, body=None, timeout=30, wake=True):
+    """アカウント(認証情報)は default の DB が正本なので、そこへ直接送る。
+
+    通常の GET は default_pick で別の backend に逃げる（停止中・一時的に
+    繋がらないとき）。アカウントは backend ごとに DB が別なので、逃げた先の
+    一覧を出すとアカウントの設定が消えたように見える。ここでは逃がさず、
+    必要なら default の pod を起こす。"""
+    name = cfg["default"]
+    return coldstart_request(name, backend_conn(cfg["backends"][name]),
+                             method, path, body, timeout, wake=wake)
+
+
 def _credential_fanout(cfg, method, base, body, timeout):
     """アカウント(認証情報)の追加・有効化・削除を、全バックエンドに反映する（まとめてログイン）。
 
@@ -5889,35 +5908,42 @@ def _credential_fanout(cfg, method, base, body, timeout):
     default の結果を返す。他のバックエンドの失敗は、標準エラーに出すだけで止めない。"""
     default = cfg["default"]
     default_conn = backend_conn(cfg["backends"][default])
+
+    def default_call(method_, path_, body_=None):
+        return coldstart_request(default, default_conn, method_, path_, body_, timeout, wake=True)
+
     match = _CREDENTIAL_PATH_RE.match(base)
     cred_id, activate = (match.group(1), match.group(2)) if match else (None, None)
     target_key = None
     if cred_id:
-        listing = (_oc_request_to(default_conn, "GET", "/api/credential", None, timeout) or {}).get("data") or []
+        listing = (default_call("GET", "/api/credential") or {}).get("data") or []
         for item in listing:
             if isinstance(item, dict) and item.get("id") == cred_id:
                 target_key = _credential_key(item)
     add_key = (body.get("integrationID"), body.get("label")) if (not cred_id and isinstance(body, dict)) else None
 
-    def stale_ids(conn):
+    def stale_ids(send):
         """追加の前から有るアカウントのうち、同じ (integrationID, label) のもの。"""
-        listing = (_oc_request_to(conn, "GET", "/api/credential", None, timeout) or {}).get("data") or []
+        listing = (send("GET", "/api/credential", None) or {}).get("data") or []
         return [str(i["id"]) for i in listing if isinstance(i, dict) and _credential_key(i) == add_key]
 
-    def add_replacing(conn):
+    def add_replacing(send):
         # 追加が成功してから、古い同名のアカウントを消す(再追加で、重複させず、置き換える)。
-        old_ids = stale_ids(conn) if add_key else []
-        created = _oc_request_to(conn, method, base, body, timeout)
+        old_ids = stale_ids(send) if add_key else []
+        created = send(method, base, body)
         new_id = (((created or {}).get("data")) or {}).get("id")
         for old in old_ids:
             if old != new_id:
                 try:
-                    _oc_request_to(conn, "DELETE", "/api/credential/" + old, None, timeout)
+                    send("DELETE", "/api/credential/" + old, None)
                 except RelayError:
                     pass
         return created
 
-    result = add_replacing(default_conn) if not cred_id else _oc_request_to(default_conn, method, base, body, timeout)
+    if not cred_id:
+        result = add_replacing(default_call)
+    else:
+        result = default_call(method, base, body)
     for name in cfg["order"]:
         if name == default:
             continue
@@ -5925,16 +5951,19 @@ def _credential_fanout(cfg, method, base, body, timeout):
             continue  # 停止中の pod は起こさない（定期同期が後で追いつく）
         try:
             conn = backend_conn(cfg["backends"][name])
+
+            def send(method_, path_, body_, conn=conn):
+                return _oc_request_to(conn, method_, path_, body_, timeout)
+
             if not cred_id:  # 追加
-                add_replacing(conn)
+                add_replacing(send)
                 continue
             if target_key is None:
                 continue
-            listing = (_oc_request_to(conn, "GET", "/api/credential", None, timeout) or {}).get("data") or []
+            listing = (send("GET", "/api/credential", None) or {}).get("data") or []
             for item in listing:
                 if isinstance(item, dict) and _credential_key(item) == target_key:
-                    _oc_request_to(conn, method, "/api/credential/" + str(item["id"]) + (activate or ""),
-                                   body, timeout)
+                    send(method, "/api/credential/" + str(item["id"]) + (activate or ""), body)
         except RelayError as error:
             print(f"baton: credential sync to {name} failed: {error}", file=sys.stderr)
     return result
@@ -10105,10 +10134,22 @@ def _integration_methods(integration):
 
 
 def list_accounts():
-    """プロバイダごとのアカウント（認証情報）一覧。シークレットは返さない。"""
-    providers = oc_request("GET", "/api/provider", timeout=30)
-    integrations = oc_request("GET", "/api/integration", timeout=30)
-    credentials = oc_request("GET", "/api/credential", timeout=30)
+    """プロバイダごとのアカウント（認証情報）一覧。シークレットは返さない。
+
+    一覧も書き込み（_credential_fanout）と同じく default の backend から読む。
+    oc_request の GET 任せだと、default が停止中・一時的に不調なときに別の
+    backend へ逃げ、そこの（同期前・OAuth 未設定の）アカウントが見えて
+    「設定が消えた」ように見えるため。"""
+    cfg = load_backends()
+
+    def read(path):
+        if not cfg:
+            return oc_request("GET", path, timeout=30)
+        return _credential_default_call(cfg, "GET", path, timeout=30)
+
+    providers = read("/api/provider")
+    integrations = read("/api/integration")
+    credentials = read("/api/credential")
 
     def rows(data):
         if isinstance(data, dict):
@@ -26083,7 +26124,14 @@ async function loadAccountsPanel() {
     cfgAddable = data.addable || [];
     renderAccountsPanel();
   } catch (error) {
-    box.textContent = "読み込みに失敗: " + error.message;
+    if (!cfgAccounts) {
+      // 初回に読めなかったときは、次にアカウントタブを開いたら読み直す。
+      cfgLoaded.accounts = false;
+      box.textContent = "読み込みに失敗: " + error.message;
+    } else {
+      // 一度表示できた一覧は、再読込の一時的な失敗で消さない。
+      configStatus("アカウントの読み込みに失敗: " + error.message);
+    }
   }
 }
 
