@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.564"
+VERSION = "0.10.565"
 HOME = Path.home()
 
 
@@ -20343,6 +20343,17 @@ function isUnread(session, seenUpdated, isCurrent) {
   if (session.archived) return false;
   return (session.updated || 0) > (seenUpdated || 0);
 }
+// 一覧の署名に使う既読状態。時刻そのものではなく「未読かどうか」だけを出す。
+// 実行中は表示のたびに「いま見た時刻」で既読を書き直すため、時刻を署名に
+// 使うと毎回一覧（50行）を作り直すことになる。行の並び・●はこの値だけで決まる。
+function readFlagsOf(sessions, readState, currentId) {
+  const flags = {};
+  for (const s of sessions || []) {
+    if (!s || !s.id) continue;
+    flags[s.id] = isUnread(s, readState[s.id], !!currentId && s.id === currentId) ? 1 : 0;
+  }
+  return flags;
+}
 function loadReadState(storage) {
   try {
     const raw = storage.getItem("baton-read");
@@ -21134,7 +21145,10 @@ function renderSessions() {
   const runningOnly = isRunningOnly();
   const hideRunning = isHideRunning();
   const unreadOnly = isUnreadOnly();
-  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects, readState, !!state.messageRunning, state.pendingQVer, runningOnly, unreadOnly, hideRunning, state.snippets);
+  // 署名には既読の時刻ではなく未読かどうかだけを使う（readFlagsOf）。時刻の
+  // まま渡すと、実行中の 1.5 秒ごとの再描画のたびに一覧を作り直していた。
+  const sig = sessionsSig(currentId, flat, state.treeCollapsed, state.sessions, state.projects,
+    readFlagsOf(state.sessions, readState, currentId), !!state.messageRunning, state.pendingQVer, runningOnly, unreadOnly, hideRunning, state.snippets);
   if (sig === state.sessionsSig) {
     if (state.revealOnRender) {
       const only = state.revealOnRender;
@@ -23616,6 +23630,19 @@ function logBottomAway(scrollHeight, scrollTop, clientHeight) {
 }
 // --- /log bottom button ---
 
+// --- log order (shared, testable) ---
+// 発言の要素を log の並び（prev の直後・先頭なら最初）へ置く。既にその位置に
+// あるなら何もしない。並び順どおりに全部を appendChild で付け直すと、どの
+// 発言も一度外して入れ直すことになり、外れた要素のスタイル・レイアウトが
+// 作り直される。実行中は1.5秒おきに呼ばれるため、表示件数に比例して重い。
+function placeLogItem(log, el, item, prev) {
+  if (el.dataset.mk !== item.key) el.dataset.mk = item.key;
+  if (el.dataset.ms !== item.sig) el.dataset.ms = item.sig;
+  const place = prev ? prev.nextElementSibling : log.firstElementChild;
+  if (el !== place) log.insertBefore(el, place);
+}
+// --- /log order ---
+
 // --- startup wait (shared, testable) ---
 // 停止中 pod の会話（保存分を表示している間）で、起動を待っている状態か。
 // pod が上がればポーリングが続きを取り、実行中バーへそのまま入れ替わる。
@@ -23908,6 +23935,9 @@ function renderAttachments(box, message) {
     else unkeyed.push(el);
   }
   const seen = new Set();
+  // 位置合わせの基準（直前の発言の要素）。既に正しい位置にある要素は触らない
+  // （placeLogItem）。
+  let prev = null;
   for (const item of items) {
     seen.add(item.key);
     let el = old.get(item.key) || null;
@@ -23992,9 +24022,8 @@ function renderAttachments(box, message) {
         el = buildDiv(item.message, item.qgroup, item.resent);
       }
     }
-    el.dataset.mk = item.key;
-    el.dataset.ms = item.sig;
-    log.appendChild(el);
+    placeLogItem(log, el, item, prev);
+    prev = el;
   }
   for (const [key, el] of old) if (!seen.has(key)) el.remove();
   for (const el of unkeyed) el.remove();
