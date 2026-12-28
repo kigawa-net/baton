@@ -195,13 +195,13 @@ class OwnStoreDbModeTest(OwnStoreTestBase):
 
     def test_become_leader_follows_named_lock(self):
         conn = FakeConn({"GET_LOCK": 1})
-        with mock.patch.object(baton, "_db_leader_conn", return_value=conn):
+        with mock.patch.object(baton, "_db_conn", return_value=conn):
             self.assertTrue(baton.become_leader())
             self.assertTrue(baton.is_leader())
         # ロックが自分のものでない（=他の pod がリーダー）ときは担当しない。
         conn2 = FakeConn({"GET_LOCK": 0, "IS_USED_LOCK": False})
         baton._LEADER.update(db=False, since=0.0)
-        with mock.patch.object(baton, "_db_leader_conn", return_value=conn2):
+        with mock.patch.object(baton, "_db_conn", return_value=conn2):
             self.assertFalse(baton.become_leader())
             self.assertFalse(baton.is_leader())
 

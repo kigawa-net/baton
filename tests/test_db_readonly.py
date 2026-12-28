@@ -66,15 +66,13 @@ class DbReadOnlyTest(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        baton._db_close_thread_conn()
-        baton._db_close_leader_conn()
-        baton._DB["schema"] = False
-        self.addCleanup(baton._db_close_thread_conn)
-        self.addCleanup(baton._db_close_leader_conn)
+        baton._DB["conn"] = None
+        baton._DB["ro_at"] = 0.0
+        self.addCleanup(lambda: baton._DB.update(conn=None, ro_at=0.0))
 
     def test_writable_connection_is_reused(self):
         first = baton._db_conn()
-        baton._DB_TLS.state["ro_at"] = 0.0  # 間隔を過ぎた扱い
+        baton._DB["ro_at"] = 0.0           # 間隔を過ぎた扱い
         self.assertIs(baton._db_conn(), first)
         self.assertFalse(first.closed)
         self.assertEqual(len(FakeConn.created), 1)
@@ -83,7 +81,7 @@ class DbReadOnlyTest(unittest.TestCase):
         self.next_ro = False
         first = baton._db_conn()
         first.read_only = True             # 切り替えで降格した
-        baton._DB_TLS.state["ro_at"] = 0.0
+        baton._DB["ro_at"] = 0.0
         second = baton._db_conn()
         self.assertTrue(first.closed)
         self.assertIsNot(second, first)
@@ -92,7 +90,7 @@ class DbReadOnlyTest(unittest.TestCase):
     def test_not_checked_within_interval(self):
         first = baton._db_conn()
         first.read_only = True
-        baton._DB_TLS.state["ro_at"] = baton.time.monotonic()  # 直前に確認したばかり
+        baton._DB["ro_at"] = baton.time.monotonic()   # 直前に確認したばかり
         self.assertIs(baton._db_conn(), first)
         self.assertFalse(first.closed)
 
@@ -105,6 +103,9 @@ class DbReadOnlyTest(unittest.TestCase):
 
     def test_leader_is_retaken_after_reconnect(self):
         """張り直すと接続 ID が変わり、IS_USED_LOCK = CONNECTION_ID() が偽になる。"""
+        first = baton._db_conn()
+        first.read_only = True
+        baton._DB["ro_at"] = 0.0
         baton._LEADER.update(db=True, since=1.0)
         self.addCleanup(lambda: baton._LEADER.update(db=False, since=0.0))
         with mock.patch.object(baton, "_db_leader_alive", return_value=False), \
