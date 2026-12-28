@@ -173,7 +173,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `GET` | `/projects` | プロジェクトの一覧（`order` 付き） |
 | `POST` | `/projects/order` | プロジェクトの並び順を保存（`ids`） |
 | `GET` | `/sessions` | セッション一覧（`directory`, `project`, `limit`, `search`, `archived=false\|true\|all`） |
-| `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`） |
+| `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`, `backend`, `createDirectory`, `gitRepo`。`gitRepo` は clone してから作成。v0.10.575） |
 | `POST` | `/sessions/repair` | プロジェクト外セッションを修復（`dryRun`, `includeArchived`） |
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
 | `DELETE` | `/sessions/{id}` | セッション削除 |
@@ -631,6 +631,7 @@ OpenCode の設定（OAuth・PKCE。初回は TUI の `/mcps` でサインイン
 - ↑↓ で並び替え（サイドバーのドラッグ操作と同じ保存先。スマホでも操作できる）
 - 「並びをリセット」で順序の記憶を消して更新日時順に戻す
 - 新規プロジェクトはディレクトリを指定して作成（存在しなければホーム配下に作成し、最初のセッションも作る。OpenCode 側のプロジェクトはセッション作成で生える）
+- 新規プロジェクトで Git リポジトリの URL（`https://...` または `git@host:owner/repo.git`）を指定すると、clone してからプロジェクトを作る（v0.10.575）。ディレクトリを空にすると、既定ディレクトリ配下の `<owner>/<repo>` へ clone する。接続先の pod を選ぶと pod のワークスペース内へ clone する（停止中なら起こしてから）。既存の空でないディレクトリには clone しない。`POST /sessions` に `gitRepo`（と任意の `directory`）を渡すのと同じ
 - 一覧のプロジェクト見出しの⚙からそのプロジェクトの設定行へ飛ぶボタンは v0.10.525 で削除した（v0.10.211 で追加。10日間の利用統計で0回）
 
 ### プロジェクトのパスブラウズ（v0.10.202）
