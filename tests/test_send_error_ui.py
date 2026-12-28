@@ -69,6 +69,7 @@ function syncComposerModel() { modelSyncs += 1; }
 let promptResult = Promise.resolve({});
 let loadResult = Promise.resolve({});
 let promptBodies = [];
+let loadOpts = [];
 async function api(path, options) {
   if (path === "/prompt") {
     promptBodies.push(JSON.parse(options.body));
@@ -76,7 +77,7 @@ async function api(path, options) {
   }
   throw new Error("unexpected api " + path);
 }
-async function loadMessages() { return loadResult; }
+async function loadMessages(opts) { loadOpts.push(opts || null); return loadResult; }
 function check(name, actual, expected) {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     console.error(name + " failed: got " + JSON.stringify(actual) + " want " + JSON.stringify(expected));
@@ -90,6 +91,8 @@ function check(name, actual, expected) {
   check("success-pendingid", typeof promptBodies[0].pendingId, "string");
   check("success-polled", polled, 1);
   check("success-new-id", state.pendingId !== promptBodies[0].pendingId, true);
+  // 送信直後の表示更新は末尾のポーリング経路（全件取得を待たない）。
+  check("success-load-opts", loadOpts[0], {poll: true});
 
   // 2) タイムアウト: 「失敗」と出さず、送信済みの可能性と会話の確認を案内する。
   //    下書きは残し、pendingId も引き継ぐ（送り直しが同じ送信になる）。

@@ -97,6 +97,15 @@ class PollTailWiringTest(unittest.TestCase):
     def test_state_fields(self):
         self.assertIn("lastTailSig: null, lastTailMsgSig: null", SOURCE)
 
+    def test_select_resets_tail_sig(self):
+        # 別セッションの末尾シグネチャを引き継ぐと、送信直後の poll が
+        # 「変化なし」で早期 return して新しい会話を描画しないことがある。
+        idx = SOURCE.index("async function selectSession")
+        block = SOURCE[idx:SOURCE.index("// --- mobile view", idx)]
+        for name in ("state.lastTailSig = null;", "state.lastTailMsgSig = null;",
+                     "state.lastTailBarSig = null;", "state.splicedPolls = 0;"):
+            self.assertIn(name, block)
+
 
 if __name__ == "__main__":
     unittest.main()

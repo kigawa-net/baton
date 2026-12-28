@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.581"
+VERSION = "0.10.582"
 HOME = Path.home()
 
 
@@ -23093,6 +23093,12 @@ async function selectSession(id, opts) {
   if (state.loadTimer) { clearTimeout(state.loadTimer); state.loadTimer = null; }
   state.messagesSig = null;
   state.messagesContentSig = null;
+  // 前のセッションの末尾シグネチャを引き継ぐと、ポーリングが「変化なし」と
+  // 誤判定して新しいセッションの描画を飛ばすことがある（送信直後の poll 等）。
+  state.lastTailSig = null;
+  state.lastTailMsgSig = null;
+  state.lastTailBarSig = null;
+  state.splicedPolls = 0;
   // 前回開いたときの会話があれば、通信を待たずに即表示する（読み込み中バーは別途出す）。
   if (cached) renderMessages(cached.messages || []);
   else {
@@ -26203,7 +26209,7 @@ async function retryLastPrompt(errorMsg, button) {
     // （起動中は取得が待ちになる。更新はポーリングが担う）。
     if (!(data && data.queued)) {
       try {
-        await loadMessages();
+        await loadMessages({poll: true});
         syncComposerModel();
       } catch (error) {
         setStatus("再送しました（表示の更新に失敗: " + (error && error.message || error) + "）");
@@ -26305,7 +26311,9 @@ async function send(quickText) {
     // （失敗と出ると送り直して二重になる）。
     if (!queued) {
       try {
-        await loadMessages();
+        // 送信直後も全件（最大3000件）を取り直さず、末尾15件の差分で反映する。
+        // 会話キャッシュに継ぎ足せないときだけ従来の取得へ落ちる。
+        await loadMessages({poll: true});
         syncComposerModel();
       } catch (error) {
         setStatus("送信は完了しました（表示の更新に失敗: " + (error && error.message || error) + "）");
@@ -31892,7 +31900,7 @@ uiStatePatchStorage();
     uiStateFlush();
     if (document.hidden) return;
     loadSessions(true);
-    if (state.current) loadMessages();
+    if (state.current) loadMessages({poll: true});
     loadUsageBadge();
     refreshSecretRequestBadge();
   });
