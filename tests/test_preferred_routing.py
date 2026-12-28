@@ -15,6 +15,12 @@ baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
 baton.ROUTING_PERSIST = False
 
+# run-journal の実ファイル（~/.config/baton/run-journal.json）に書かない。
+import atexit as _atexit
+_TEST_CONFIG_DIR = tempfile.TemporaryDirectory(prefix="baton-test-config-")
+_atexit.register(_TEST_CONFIG_DIR.cleanup)
+baton.CONFIG_DIR = Path(_TEST_CONFIG_DIR.name)
+
 GLM = "zai-coding-plan/glm-5.3-flash"
 GLM_OTHER = "zai-coding-plan/glm-5.4"
 GO = "opencode-go/deepseek-v4.1-flash"

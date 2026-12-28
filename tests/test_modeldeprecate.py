@@ -12,6 +12,12 @@ spec = importlib.util.spec_from_loader("baton", loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
 baton.ROUTING_PERSIST = False  # テストは実ファイルに書かない
+
+# run-journal の実ファイル（~/.config/baton/run-journal.json）に書かない。
+import atexit as _atexit
+_TEST_CONFIG_DIR = tempfile.TemporaryDirectory(prefix="baton-test-config-")
+_atexit.register(_TEST_CONFIG_DIR.cleanup)
+baton.CONFIG_DIR = Path(_TEST_CONFIG_DIR.name)
 baton._limit_state = {"providers": {}, "models": {}}
 baton._avoid_until = {}
 baton._deprecated_models = {}

@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.572"
+VERSION = "0.10.573"
 HOME = Path.home()
 
 
@@ -7927,6 +7927,255 @@ def async_watch_loop():
             async_watch_tick()
         except Exception as error:  # noqa: BLE001 - 見張りの失敗で送信は止めない
             print(f"baton auto-resend watch: {error}", file=sys.stderr)
+
+
+# ------------------------------------------- run 中断（pod 再起動など）の自動再開
+# pod の再起動（コールドスタートの停止・クラッシュ・ロールアウト）で run を
+# 殺されると、OpenCode は完了も中断も書かれないまま /active から消える。
+# 送信を run-journal.json に覚えておき、実行中だと見ていた run が未完了の
+# まま消えたら、続きから送り直す。停止ボタン（aborted）・失敗・利用者の
+# 次の発言・質問の回答待ちで終わる run は再開しない（それぞれの担当に預ける）。
+RUN_JOURNAL_FILE = "run-journal.json"
+RUN_JOURNAL_LOCK = threading.Lock()
+RUN_WATCH_TTL_MS = 24 * 60 * 60 * 1000   # run が完了するまで見張る上限
+RUN_WATCH_SETTLE_MS = 10 * 1000  # 送信直後は run が /active に載るまで待つ
+RUN_WATCH_START_MS = 60 * 1000   # 載らないままの run を中断とみなすまでの猶予
+RUN_WATCH_SUSPECT_MAX = 2        # 中断と断定するまでの連続回数（揺れ防止）
+RUN_WATCH_MAX_ATTEMPTS = 2       # 自動再開の上限（暴走の抑制）
+RUN_WATCH_MAX = 64
+RUN_RESUME_TEXT = ("前回の実行が pod の再起動などで中断されました。"
+                   "続きから作業を再開してください。")
+
+
+def _load_run_journal():
+    # 呼び出し側が RUN_JOURNAL_LOCK を保持する。
+    try:
+        data = json.loads((CONFIG_DIR / RUN_JOURNAL_FILE).read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        return {"entries": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+        return {"entries": {}}
+    return data
+
+
+def _save_run_journal(state):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    path = CONFIG_DIR / RUN_JOURNAL_FILE
+    fd, name = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".run-journal-")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            os.fchmod(file.fileno(), 0o600)
+            json.dump(state, file, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def watch_run_resume(session_id, payload, directory, message_id=None):
+    """run の中断に備えて送信を run-journal に記録する。
+
+    エージェントを起動しない送信（resume: false）は対象外。自動再開からの
+    再送は metadata.autoResume.attempts を引き継ぎ、暴走を抑える。
+    message_id は今回送ったユーザー発言の ID（後から別の発言が来たかを
+    判定するため。取れない版では時刻で見る）。"""
+    if not session_id or not isinstance(payload, dict):
+        return
+    if payload.get("resume") is False:
+        return  # エージェントを起動しない送信は run が生まれない
+    if not (payload.get("text") or payload.get("files")):
+        return
+    meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    auto = meta.get("autoResume") if isinstance(meta.get("autoResume"), dict) else {}
+    now = int(time.time() * 1000)
+    entry = {
+        "sessionID": str(session_id),
+        "directory": str(directory or ""),
+        "sentAt": now,
+        "seenActive": False,
+        "suspect": 0,
+        "attempts": int(auto.get("attempts") or 0),
+        "messageID": str(message_id or ""),
+    }
+    try:
+        with RUN_JOURNAL_LOCK:
+            state = _load_run_journal()
+            state["entries"][str(session_id)] = entry
+            while len(state["entries"]) > RUN_WATCH_MAX:
+                state["entries"].pop(next(iter(state["entries"])), None)
+            _save_run_journal(state)
+    except OSError as error:
+        # 記録できなくても送信そのものは成功させたままにする。
+        print(f"baton run resume: 記録できません: {error}", file=sys.stderr)
+
+
+def _run_journal_update(session_id, expect_sent_at, changes):
+    """entry を更新する。sentAt が expect のときだけ書き換える。
+
+    tick の判定と送信（run を新しくする）が同時に起きても、古い判定で
+    新しい run を巻き戻さないため。"""
+    with RUN_JOURNAL_LOCK:
+        state = _load_run_journal()
+        entry = state["entries"].get(str(session_id))
+        if entry is None or int(entry.get("sentAt") or 0) != int(expect_sent_at):
+            return False
+        entry.update(changes)
+        _save_run_journal(state)
+        return True
+
+
+def _run_journal_drop(session_id):
+    with RUN_JOURNAL_LOCK:
+        state = _load_run_journal()
+        if str(session_id) in state["entries"]:
+            del state["entries"][str(session_id)]
+            _save_run_journal(state)
+
+
+def _message_waits_for_answer(message):
+    """保留中の質問（利用者の回答待ち）を含むメッセージか。"""
+    for part in (message.get("content") or []):
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") != "tool" or part.get("name") != "question":
+            continue
+        if part.get("executed"):
+            continue
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        if (state.get("status") or "") == "running":
+            return True
+    return False
+
+
+def run_resume_state(message, sent_at_ms, message_id=""):
+    """run の終わり方を分類する。戻り値は次のどれか。
+
+    "done"（完了）/ "stopped"（利用者が停止）/ "waiting"（質問の回答待ち）/
+    "takeover"（後から別の発言）/ "error"（失敗。自動再送の担当）/
+    "interrupted"（中断）/ "unknown"。"""
+    if not isinstance(message, dict):
+        return "unknown"
+    kind = message.get("type")
+    err = message.get("error") if isinstance(message.get("error"), dict) else None
+    if kind == "idle":
+        if not (err and err.get("message")):
+            return "done"
+        text = str(err.get("message") or "")
+        if (err.get("type") or "") == "aborted" or "interrupt" in text.lower():
+            return "stopped"
+        return "error"
+    if kind == "assistant":
+        if err and err.get("message"):
+            text = str(err.get("message") or "")
+            if (err.get("type") or "") == "aborted" or "interrupt" in text.lower():
+                return "stopped"
+            return "error"
+        if _message_waits_for_answer(message):
+            return "waiting"  # 質問を出して回答待ち（run は終わっている）
+        finish = message.get("finish") or ""
+        if finish in ("", "tool-calls"):
+            return "interrupted"  # 途中で終わった（完了も中断も書かれていない）
+        return "done"
+    if kind == "user":
+        mid = message.get("id")
+        if message_id and mid:
+            return "takeover" if str(mid) != str(message_id) else "interrupted"
+        created = message_time(message)
+        if created and created > sent_at_ms + 1000:
+            return "takeover"  # 利用者が次の発言を送った
+        return "interrupted"   # 送信した user のみ（応答が消えた）
+    return "unknown"
+
+
+def run_resume_tick(now_ms=None):
+    """中断した run を自動で再開する。再開した件数を返す。"""
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    with RUN_JOURNAL_LOCK:
+        state = _load_run_journal()
+        entries = {sid: dict(entry) for sid, entry in state["entries"].items()}
+    if not entries:
+        return 0
+    active = active_session_ids()
+    resumed = 0
+    for sid, entry in entries.items():
+        sent_at = int(entry.get("sentAt") or 0)
+        if now - sent_at > RUN_WATCH_TTL_MS:
+            _run_journal_drop(sid)
+            continue
+        if now - sent_at < RUN_WATCH_SETTLE_MS:
+            continue
+        if sid in active:
+            if not entry.get("seenActive") or entry.get("suspect"):
+                _run_journal_update(sid, sent_at,
+                                    {"seenActive": True, "suspect": 0})
+            continue
+        # 実行中でない。まだ run が /active に載っていない（起動前・queue）は、
+        # 載るか猶予が終わるまで待つ。
+        if not entry.get("seenActive") and now - sent_at < RUN_WATCH_START_MS:
+            continue
+        try:
+            params = urllib.parse.urlencode({"limit": "3", "order": "desc"})
+            data = oc_request(
+                "GET", f"/api/session/{sid}/message?" + params, timeout=15)
+        except RelayError:
+            continue  # pod の再起動中・停止中は次回に確かめる
+        msgs = [m for m in ((data or {}).get("data") or []) if isinstance(m, dict)]
+        if not msgs:
+            continue
+        created = message_time(msgs[0])
+        if created and created < sent_at - 5000:
+            continue  # 送信前のメッセージしかまだ無い
+        outcome = run_resume_state(msgs[0], sent_at, entry.get("messageID") or "")
+        if outcome != "interrupted":
+            _run_journal_drop(sid)  # 完了・停止・失敗・上書きは再開しない
+            continue
+        suspect = int(entry.get("suspect") or 0) + 1
+        if suspect < RUN_WATCH_SUSPECT_MAX:
+            # 一時的な揺れ（/active の取得失敗など）を確定にしないため、
+            # 中断と見えたことをもう一度確かめる。
+            _run_journal_update(sid, sent_at, {"suspect": suspect})
+            continue
+        attempts = int(entry.get("attempts") or 0)
+        if attempts >= RUN_WATCH_MAX_ATTEMPTS:
+            print(f"baton run resume: {sid} は再開上限に達したので諦めます",
+                  file=sys.stderr)
+            _run_journal_drop(sid)
+            continue
+        attempts += 1
+        # sentAt は送信が通ったとき（watch_run_resume）に更新される。ここで
+        # 進めると送信に失敗したとき古い発言しか無いまま永久に待つ。
+        if not _run_journal_update(sid, sent_at, {
+                "suspect": 0, "attempts": attempts}):
+            continue  # 送信直後で巻き戻された（新しい run を見張る）
+        body = {
+            "sessionID": sid,
+            "directory": entry.get("directory") or "",
+            "text": RUN_RESUME_TEXT,
+            "metadata": {"autoResume": {"at": now, "attempts": attempts}},
+        }
+        try:
+            execute_prompt(body, entry.get("directory") or "")
+        except Exception as error:  # noqa: BLE001 - 1件の失敗でループを止めない
+            print(f"baton run resume: {sid} の自動再開に失敗: {error}",
+                  file=sys.stderr)
+            continue
+        resumed += 1
+        print(f"baton run resume: {sid} の中断を検出して自動で再開しました"
+              f"（{attempts}回目）", file=sys.stderr)
+    return resumed
+
+
+def run_resume_loop():
+    # 自動再開はリーダーだけ（2 pod で二重送信しない）。
+    while True:
+        try:
+            if become_leader():
+                run_resume_tick()
+        except Exception as error:  # noqa: BLE001 - 見張りの失敗で送信は止めない
+            print(f"baton run resume: {error}", file=sys.stderr)
+        time.sleep(15)
 
 
 # --- 送信の二重防止（pendingId） ---
@@ -24277,6 +24526,15 @@ function renderMessages(messages, opts) {
         + (to || "別のモデル") + " で自動再送しました";
       div.appendChild(note);
     }
+    if (message.role === "user" && message.autoResume) {
+      // pod の再起動などで中断した run を続きから再開した発言。
+      const note = document.createElement("div");
+      note.className = "muted autoresume-note";
+      const attempts = Number(message.autoResume.attempts || 0);
+      note.textContent = "pod の再起動などで中断したため、自動で続きから再開しました"
+        + (attempts > 1 ? `（${attempts}回目）` : "");
+      div.appendChild(note);
+    }
     if (message.role === "question") appendQuestionUI(div, message);
     if (message.role === "error" && (message.hint || message.retryable)) {
       const retry = document.createElement("div");
@@ -33183,8 +33441,15 @@ def _render_conversation(messages):
             if not isinstance(meta, dict):
                 meta = payload.get("metadata")
             auto = None
-            if isinstance(meta, dict) and isinstance(meta.get("autoResend"), dict):
-                auto = meta["autoResend"]
+            auto_resume = None
+            if isinstance(meta, dict):
+                if isinstance(meta.get("autoResend"), dict):
+                    auto = meta["autoResend"]
+                if isinstance(meta.get("autoResume"), dict):
+                    # pod の再起動などで中断した run を続きから再開した発言。
+                    raw_resume = meta["autoResume"]
+                    auto_resume = {"at": raw_resume.get("at"),
+                                   "attempts": raw_resume.get("attempts")}
             entry = {
                 "role": "user",
                 "id": message.get("id"),
@@ -33193,6 +33458,7 @@ def _render_conversation(messages):
                 "files": len(files),
                 "attachments": [attachment_meta(f, i) for i, f in enumerate(files or [])],
                 "autoResend": auto,
+                "autoResume": auto_resume,
             }
             # 発言元（Discord 連携など）。橋渡し側はこれで「Discord から送った
             # 発言」を識別でき、Discord へ再投稿しない（同期の重複防止）。
@@ -35191,8 +35457,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             delivered = True
             self.note_model_ok(session_id)
-            watch_async_failure(session_id, payload)
             item = (data or {}).get("data") or {}
+            watch_async_failure(session_id, payload)
+            watch_run_resume(session_id, payload, directory,
+                             message_id=item.get("id"))
             result = {
                 "sessionID": session_id,
                 "how": how,
@@ -35554,6 +35822,8 @@ def main(argv):
     updater = threading.Thread(target=update_loop, daemon=True)
     updater.start()
     threading.Thread(target=async_watch_loop, daemon=True).start()
+    # pod の再起動などで run が中断したとき、続きから自動で再開する。
+    threading.Thread(target=run_resume_loop, daemon=True).start()
     # 統計は重いので起動時に先行取得しておく（設定画面の初回表示を速くする）。
     threading.Thread(target=opencode_stats, daemon=True).start()
     threading.Thread(target=credential_sync_loop, daemon=True).start()

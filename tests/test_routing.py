@@ -17,6 +17,12 @@ spec = importlib.util.spec_from_loader("baton", loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)
 baton.ROUTING_PERSIST = False  # テストは実ファイルに書かない
+
+# run-journal の実ファイル（~/.config/baton/run-journal.json）に書かない。
+import atexit as _atexit
+_TEST_CONFIG_DIR = tempfile.TemporaryDirectory(prefix="baton-test-config-")
+_atexit.register(_TEST_CONFIG_DIR.cleanup)
+baton.CONFIG_DIR = Path(_TEST_CONFIG_DIR.name)
 # import 時の load_routing_state() が、baton を動かしている環境の実記録
 # （廃止モデルなど。pod や dev では routing.json が実在する）を読むことが
 # ある。テストは空の状態から始める。
