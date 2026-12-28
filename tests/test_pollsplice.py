@@ -37,6 +37,12 @@ check("no-cached", spliceTailMessages([], seq(15), 15), null);
 // 会話全体が tailLimit 未満。縮み（巻き戻し）を見抜けないのでフル取得に任せる。
 check("short", spliceTailMessages(seq(10), seq(10), 15), null);
 
+// truncated の tail は表示発言が15件未満でも、古い生メッセージが残っているので
+// 末尾と照合して継ぎ足す（ツール実行が多い会話のポーリング用）。
+check("short-truncated-no-cached", spliceTailMessages([], seq(15), 15, true), null);
+check("short-truncated-edit", spliceTailMessages(seq(25), [msg("assistant", "m24", 24, "改")], 15, true),
+  seq(24).concat([msg("assistant", "m24", 24, "改")]));
+
 // 15件以上の嵐。tail の先頭が cached に無い。
 check("burst", spliceTailMessages(seq(25), seq(40).slice(-15), 15), null);
 
@@ -68,7 +74,7 @@ class PollSpliceWiringTest(unittest.TestCase):
         block = SOURCE[idx:idx + 4200]
         self.assertIn("let data = null;", block)
         self.assertIn("state.messagesFor === sid", block)
-        self.assertIn("spliceTailMessages(state.lastMessages, tail.messages, 15)", block)
+        self.assertIn("spliceTailMessages(state.lastMessages, tail.messages, 15, !!tail.truncated)", block)
         self.assertIn("inbox: state.inboxCount, spliced: true", block)
         # 継ぎ足しの連続に上限（inbox などの周辺情報を新しくするため）。
         self.assertIn("(state.splicedPolls || 0) < 8", block)

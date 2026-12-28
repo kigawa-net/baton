@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.580"
+VERSION = "0.10.581"
 HOME = Path.home()
 
 
@@ -9638,12 +9638,13 @@ def message_feed_loop():
             print(f"baton message feed: {error}", file=sys.stderr)
 
 
-def messages_sig(messages, running, inbox_count):
+def messages_sig(messages, running, inbox_count, truncated=False):
     """会話が変わったかを安いコストで確かめる（配信分の使い回し判定）。
 
     ID と時刻は全件取り込むので、途中での巻き戻し・削除にも気づく。本文の全量は
     取り込まない（それだと作り直しと同じだけ重い）。先頭と末尾の大きさだけ取り込む
-    ので、実行中の応答の伸びは拾える。
+    ので、実行中の応答の伸びは拾える。truncated（ページの打ち切り）も入れる。
+    同じ発言列でも要求した limit で打ち切り具合が変わるため。
     """
     ids = tuple(
         (str(m.get("id")), str(m.get("time") or "")) if isinstance(m, dict) else None
@@ -9654,7 +9655,7 @@ def messages_sig(messages, running, inbox_count):
     return (len(messages), hash(ids),
             len(str(head)) if isinstance(head, dict) else 0,
             len(str(tail)) if isinstance(tail, dict) else 0,
-            running, inbox_count)
+            running, inbox_count, bool(truncated))
 
 
 def message_cache_get(session_id):
@@ -23334,13 +23335,15 @@ function msgTailKey(m) {
   return (m ? m.role : "?") + ":" + (m && m.id != null ? m.id : "")
     + ":" + (m && m.index == null ? "" : m.index);
 }
-function spliceTailMessages(cached, tail, tailLimit) {
+function spliceTailMessages(cached, tail, tailLimit, allowShort) {
   const m = (cached || []).length;
   const n = (tail || []).length;
   if (!m || !n) return null;
   // 会話全体が tailLimit 以下のときは縮み（巻き戻し等）を見抜けないので
   // 安全面へ倒してフル取得に任せる。このサイズならフル取得も軽い。
-  if (n < (Number(tailLimit) || 15)) return null;
+  // ページが打ち切られた tail（allowShort）は表示発言が15件未満でも
+  // 古い生メッセージが残っているので、末尾と照合して継ぎ足してよい。
+  if (n < (Number(tailLimit) || 15) && !allowShort) return null;
   // tail の先頭が cached の後ろのどこにあるかを探し、そこから cached の
   // 末尾までが tail の先頭と全部一致するときだけ継ぎ足す。1件でも違えば
   // ずれ（巻き戻し・編集）なのでフル取得で直す。
@@ -23411,15 +23414,30 @@ async function loadMessagesInner(opts) {
         paintRunningDetail();
         return;
       }
+      // 最新の生メッセージがツール実行だけのときは、表示する発言が末尾に無い。
+      // ページが打ち切られていて（truncated）発言が空でも、実行状態と帯が
+      // 同じなら表示中の会話はそのまま。ツールの進捗だけ更新してフル取得しない。
+      if (state.messagesFor === sid && Array.isArray(tail.messages)
+        && tail.truncated && !tail.messages.length
+        && !!tail.running === state.messageRunning
+        && tailBarSigOf(tail) === state.lastTailBarSig) {
+        state.lastTailSig = sig;
+        state.run = tail.run || null;
+        state.steps = Array.isArray(tail.steps) ? tail.steps : [];
+        paintRunningDetail();
+        return;
+      }
       // 発言が変わった／実行状態が変わった。表示中の配列へ末尾を継ぎ足せる
       // ときは、数百件（数MB）のフル取得をせずに済ませる。継ぎ足せない
       // ときだけフル取得に落ちる。未読化・完了通知はどちらの経路も
       // 下の共通部で通し、シグネチャも共通部で更新する。
       // 継ぎ足しを続けると inbox などの周辺情報が古くなるので、連続8回で
       // 一回フル取得に戻す（1.5秒ポーリングなら約12秒に1回）。
+      // truncated の tail は生メッセージの1ページ分に含まれる表示発言だけを
+      // 返すので、15件未満でも表示中の配列の末尾と照合して継ぎ足す。
       if (state.messagesFor === sid && Array.isArray(tail.messages) && tail.messages.length
         && (state.splicedPolls || 0) < 8) {
-        const spliced = spliceTailMessages(state.lastMessages, tail.messages, 15);
+        const spliced = spliceTailMessages(state.lastMessages, tail.messages, 15, !!tail.truncated);
         if (spliced) {
           state.splicedPolls = (state.splicedPolls || 0) + 1;
           data = { sessionID: sid, messages: spliced, running: !!tail.running,
@@ -23472,10 +23490,12 @@ async function loadMessagesInner(opts) {
           return;
         }
         noteModelInfoReachable(sid, Date.now());
-        // 100件未満しか返らなかった＝全履歴がこの1ページに収まっている。
-        // 重い全件取得（limit=3000）を待たず確定する（作成直後の空セッションや
-        // 短い会話で、開くたびに余分な上流往復を待たされていた）。
-        if ((tail.messages || []).length < 100) {
+        // 100件未満しか返らず、生メッセージのページも打ち切られていない
+        // ＝全履歴がこの1ページに収まっている。重い全件取得（limit=3000）を
+        // 待たず確定する（作成直後の空セッションや短い会話で、開くたびに
+        // 余分な上流往復を待たされていた）。表示発言はツール実行を畳むため、
+        // render 後の件数だけでは足りない（truncated を必ず見る）。
+        if ((tail.messages || []).length < 100 && !tail.truncated) {
           if (typeof tail.inbox === "number") state.inboxCount = tail.inbox;
           const pendingNow = hasPendingQuestion(tail.messages);
           if (state.current && state.current.id === sid) {
@@ -33647,14 +33667,23 @@ DELETE_ROUTES = {
 }
 
 
+def _tail_page_truncated(messages, raw_limit):
+    """tail の生メッセージ列が要求ページに達した（古い分が残っている見込み）。"""
+    return len(messages or []) >= max(1, int(raw_limit or 0))
+
+
 def _fetch_conversation(session_id, limit, tail, flags=None):
     # 会話の取り直し。tail は回答待ち検知用の1ページ、それ以外は先頭ページだけ
     # 取り直して古い分はキャッシュから引く。上流が止まっている間は保存してある
     # 会話に落とす。戻り値は (messages, offline, waking_now, cached_at)。
     # flags を渡すと、上流に無いと分かったセッションに flags["gone"]=True を立てる。
+    # tail のページが limit に達して打ち切られた（古い生メッセージが残っている）
+    # ときは flags["truncated"]=True を立てる。表示用メッセージはツール実行を
+    # 畳むので、render 後の件数だけでは全履歴が入ったか判定できない。
     offline = False
     waking_now = False
     cached_at = None
+    raw_limit = max(1, int(limit or 0))
     # 停止中と分かっている pod は、表示用の GET で接続を試しに行かない
     # （endpoint の無い Service への接続が timeout まで黙ることがあり、
     # 保存した会話を出せるのに数秒〜数十秒待たされていた）。wake=1 は除く。
@@ -33695,6 +33724,8 @@ def _fetch_conversation(session_id, limit, tail, flags=None):
                         session_id, limit, MESSAGE_FEED_SERVE_MAX)
             if served is not None:
                 messages = served
+                if flags is not None:
+                    flags["truncated"] = _tail_page_truncated(messages, raw_limit)
                 return messages, offline, waking_now, cached_at
             cached = message_cache_disk_get(session_id)
             with messages_tail_gate(session_id) as leader:
@@ -33712,6 +33743,8 @@ def _fetch_conversation(session_id, limit, tail, flags=None):
                     # 別リクエストが取り直し中。保存済みで応答する（完了後の
                     # 次のポーリングが差分を取る）。
                     messages = list(cached["messages"])[:MESSAGE_ALL_MAX]
+            if flags is not None:
+                flags["truncated"] = _tail_page_truncated(messages, raw_limit)
         else:
             # 先頭ページだけ取り直し、古い分はキャッシュから引く（差分マージ）。
             # 同時に開かれた全件取得は 1 つにまとめる（9秒 × 4件の実測）。
@@ -35730,8 +35763,9 @@ class Handler(BaseHTTPRequestHandler):
                     inbox_count = len(inbox)
                 except Exception:  # noqa: BLE001 - 件数はおまけ。取れなくても会話は返す
                     inbox_count = None
+        truncated = bool(flags.get("truncated"))
         # 停止中は保存した会話を返しているので、中の変化は分からない。作り直す。
-        sig = messages_sig(messages, running, inbox_count) if not offline else None
+        sig = messages_sig(messages, running, inbox_count, truncated) if not offline else None
         if packed and sig is not None:
             cached = _MESSAGES_PACK.get(session_id)
             if cached is not None and cached["sig"] == sig:
@@ -35745,7 +35779,8 @@ class Handler(BaseHTTPRequestHandler):
         steps = recent_tool_steps(messages)
         result = _render_conversation(messages)
         payload = {"sessionID": session_id, "messages": result, "running": running,
-                   "run": run, "steps": steps, "inbox": inbox_count}
+                   "run": run, "steps": steps, "inbox": inbox_count,
+                   "truncated": truncated}
         if offline:
             # pod が止まっているので、保存してある内容を返している。
             payload.update({"offline": True, "cachedAt": cached_at})

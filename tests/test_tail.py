@@ -48,6 +48,37 @@ class TailMessagesTest(unittest.TestCase):
         message_calls = [p for p in calls if p.startswith("/api/session/ses_TEST/message?")]
         self.assertGreater(len(message_calls), 1)
 
+    def test_tail_truncated_flag_from_raw_page(self):
+        # ツール実行だけの assistant は display から消えるため、render 後の
+        # 発言が 0 件でも生ページが limit に達していれば古い履歴が残っている。
+        raw = [{"id": "a2", "type": "assistant",
+                "content": [{"type": "tool", "name": "bash",
+                             "state": {"status": "running"}}]},
+               {"id": "a1", "type": "assistant",
+                "content": [{"type": "tool", "name": "read",
+                             "state": {"status": "completed"}}]}]
+
+        def fake_oc(method, path, body=None, timeout=120.0):
+            if "/message" in path:
+                return {"data": raw, "cursor": {"next": "c1"}}
+            return {"data": {}}
+
+        original_oc = mod.oc_request
+        original_active = mod.active_session_ids
+        mod.active_session_ids = lambda: set()
+        mod.oc_request = fake_oc
+        try:
+            full = mod.Handler.list_messages(
+                None, {"sessionID": ["ses_TRUNC_FULL"], "limit": ["2"], "tail": ["1"]})
+            short = mod.Handler.list_messages(
+                None, {"sessionID": ["ses_TRUNC_SHORT"], "limit": ["5"], "tail": ["1"]})
+        finally:
+            mod.oc_request = original_oc
+            mod.active_session_ids = original_active
+        self.assertEqual(full["messages"], [])
+        self.assertTrue(full["truncated"])
+        self.assertFalse(short["truncated"])
+
 
 class TailPollWiringTest(unittest.TestCase):
     def test_pending_check_uses_tail(self):
