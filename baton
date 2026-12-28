@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.575"
+VERSION = "0.10.576"
 HOME = Path.home()
 
 
@@ -17645,6 +17645,26 @@ def queued_count_for_session(session_id):
         return 0
 
 
+def session_startup_wait(session):
+    """停止中・起動中のセッションが起動待ち（起動中）か。
+
+    起動中は実行中と同じ扱い（一覧の ▶・並び順・ヘッダーの「実行中」）にする。
+    起動の待ちは、このセッション宛の送信待ち（queued）があるか、backend が
+    起動中（waking・起動の窓の中）のどちらか。"""
+    if not isinstance(session, dict):
+        return False
+    sid = session.get("id")
+    if isinstance(sid, str) and queued_count_for_session(sid) > 0:
+        return True
+    if not session.get("offline"):
+        return False
+    backend = (session.get("backend")
+               or (SESSION_BACKEND.get(sid) if isinstance(sid, str) else None)
+               or (session_backend_load().get(sid) if isinstance(sid, str) else None)
+               or "")
+    return bool(backend and (coldstart_waking(backend) or coldstart_wake_window(backend)))
+
+
 def cancel_send_queue(queue_id):
     if not isinstance(queue_id, str) or not queue_id:
         raise RelayError("id を指定してください。", 400)
@@ -22559,7 +22579,9 @@ function sendBackgroundNotification(title, body) {
 function notifyCheck(data) {
   const sid = state.current && state.current.id;
   if (!sid || !data || data.sessionID !== sid) return;
-  const running = !!data.running;
+  // 起動中は実行中の判定を実行中にしているが、起動の待ちだけで
+  // 「実行が終わりました」を通知しない（実際の実行だけを見る）。
+  const running = !!data.running && !data.offline;
   const pending = hasPendingQuestion(data.messages || []);
   if (state.notifyInit !== sid) {
     state.notifyInit = sid;
@@ -24430,6 +24452,7 @@ function renderMessages(messages, opts) {
   // 回答待ちの質問がある間は実行中バナーを出さない（/active は質問待ちでも載るため）。
   const pendingNow = hasPendingQuestion(messages);
   const active = !!(state.current && isActiveNow(state.current) && !pendingNow);
+  const waking = !pendingNow && startupWaitNow();
   // 依頼は、それを依頼した接続先・プロジェクトの会話にだけ出す（無関係な会話には出さない）。
   const sreqs = visibleSecretRequests(secretRequestsAll, state.current);
   const sig = messagesSig(messages, active, state.messageLimit)
@@ -24440,9 +24463,10 @@ function renderMessages(messages, opts) {
     + "|dir:" + ((state.current && state.current.directory) || "")
     // 実行中・起動待ちのバーの入れ替わりは発言の変化が無くても描き直す。
     // 起動待ちの間は預かり件数（queued）も見る（0→1でバーを出す）。
-    + "|bar:" + (active ? "run"
-      : (startupWaitNow() ? "wake:" + (Number(state.currentQueued) || 0)
-        + ":" + (state.currentWaking ? "w" : "") : "none"));
+    // 起動中も実行中扱いだが、バーは起動中の文言のままにする。
+    + "|bar:" + (waking ? "wake:" + (Number(state.currentQueued) || 0)
+        + ":" + (state.currentWaking ? "w" : "")
+      : (active ? "run" : "none"));
   const contentSig = messagesContentSig(messages);
   const stateOnly = state.messagesContentSig === contentSig;
   state.messagesContentSig = contentSig;
@@ -24674,10 +24698,11 @@ function renderAttachments(box, message) {
   // 停止中 pod 宛に送った内容は baton が預かって起動後に届けるため、
   // 起動の待ちも生成中と同じバーで応える。
   if (state.current && !hasPendingQuestion(messages)) {
-    if (isActiveNow(state.current)) items.push({key: "__running", sig: "run", done: false});
-    else if (startupWaitNow()) {
+    // 起動中も実行中の判定（isActiveNow）だが、バーは起動中の案内を出す。
+    if (waking) {
       items.push({key: "__running", sig: "wake" + ((Number(state.currentQueued) || 0) > 0 ? ":q" : ""), done: false, wake: true});
     }
+    else if (isActiveNow(state.current)) items.push({key: "__running", sig: "run", done: false});
     else if (Array.isArray(state.steps) && state.steps.length) {
       items.push({key: "__running", sig: "last", done: true});
     }
@@ -34688,6 +34713,11 @@ class Handler(BaseHTTPRequestHandler):
         live_work_deadline = time.time() + SESSION_LIVE_WORK_BUDGET
         for session in sessions:
             running = session_is_running(session, active, now_ms)
+            starting = False
+            if not running and session_startup_wait(session):
+                # 起動中（送信待ちの預かり・pod の起動待ち）も実行中として扱う。
+                running = True
+                starting = True
             # OpenCode が完了を記録済みなら裏付け検査をしない
             # （置きっぱなしのプロセス等で終了済みが復活するのを防ぐ）。
             if not running and not session_has_finished(session) \
@@ -34711,10 +34741,12 @@ class Handler(BaseHTTPRequestHandler):
                         owners = session_live_owners(procs, oc_pid, directories)
                     if session.get("id") in owners:
                         running = True
-            out.append(self.simplify_session(session, running, sched_by_session.get(session.get("id"))))
+            out.append(self.simplify_session(session, running,
+                                             sched_by_session.get(session.get("id")),
+                                             starting=starting))
         return {"sessions": out}
 
-    def simplify_session(self, session, active, schedules=None):
+    def simplify_session(self, session, active, schedules=None, starting=False):
         location = session.get("location") or {}
         times = session.get("time") or {}
         if isinstance(active, bool):
@@ -34731,11 +34763,12 @@ class Handler(BaseHTTPRequestHandler):
             "updated": times.get("updated"),
             "viewed": times.get("viewed"),
             "archived": bool(times.get("archived")),
-            "busy": times.get("busy"),
+            # 起動中は前回の実行の busy を出さない（経過時間が古いまま伸びるため）。
+            "busy": None if starting else times.get("busy"),
             "active": running,
             # 実行中なのに進捗（メッセージ更新）が長時間無い。固まった run が
             # /active に残り続けることがあるため、表示で気づけるようにする。
-            "stalled": session_is_stalled(session, running),
+            "stalled": False if starting else session_is_stalled(session, running),
             # 停止中の pod のセッション（最後に取得した一覧から返している）。
             "offline": bool(session.get("offline")),
             # 応答しない backend の最後に取得した一覧（停止中ではないので offline ではない）。
@@ -35347,6 +35380,7 @@ class Handler(BaseHTTPRequestHandler):
         flags = {}
         messages, offline, waking_now, cached_at = _fetch_conversation(
             session_id, limit, tail, flags=flags)
+        queued_now = queued_count_for_session(session_id)
         # 会話の取得が遅い＝上流が停滞の兆候。tail の場合、このあとに続く
         # active（最長10秒）・inbox（最長15秒）の直列待ちで 10-30 秒になる
         # （夕方帯の実測 45 件/時）ので、直近の値で代替する。
@@ -35369,7 +35403,9 @@ class Handler(BaseHTTPRequestHandler):
         # 取得も上流へ行わない。会話の取得で失敗した直後に active/inbox が
         # 直列でタイムアウトを待つと tail が 32 秒になる（実測）。
         if offline:
-            running = False
+            # 起動中（pod の起動待ち・送信待ちの預かり）は実行中として扱う。
+            # 停止中で保存会話を読んでいるだけなら実行中にしない。
+            running = bool(waking_now or queued_now > 0)
             inbox_count = None
         else:
             # /active を正にしつつ、載らない実行は一覧と同じヒューリスティックで
@@ -35380,6 +35416,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 active = active_session_ids()
             running = session_running_from_messages(session_id, active, messages)
+            if not running and queued_now > 0:
+                # 預かった送信が届く直前（pod は上がったがまだ実行前）も実行中。
+                running = True
             if slow_tail:
                 inbox_data = session_inbox_nowait(session_id)
                 inbox_count = len(inbox_data.get("inbox") or []) \
@@ -35413,7 +35452,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload["waking"] = True
             # baton が預かっている送信待ち（send-queue）。UI はこの件数で
             # 「起動待ち＝生成中と同じ画面」を出す。上流へは聞かない。
-            payload["queued"] = queued_count_for_session(session_id)
+            payload["queued"] = queued_now
             if flags.get("gone"):
                 # 上流に無いと分かったセッション。保存した会話だけを見せている。
                 payload["gone"] = True
