@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.573"
+VERSION = "0.10.574"
 HOME = Path.home()
 
 
@@ -6525,6 +6525,9 @@ def opencode_usage_limits():
 #   - 失敗メッセージ（usage limit / quota）→ 失敗したモデルまたはプロバイダ
 LIMIT_STATE_TTL = 60  # 秒。usage/limits を取り直す間隔
 LIMIT_DEFAULT_MS = 6 * 3600 * 1000  # 解除時刻が読めないときの既定（6時間）
+# 解除時刻が読めない上限が繰り返し再発するときは避ける期間を延ばす
+# （6時間 → 12時間 → 24時間）。短い間隔で自動復帰→429 を繰り返さない。
+LIMIT_DEFAULT_LADDER_MS = (LIMIT_DEFAULT_MS, 12 * 3600 * 1000, 24 * 3600 * 1000)
 # 月次の上限は Extra Usage を有効にすれば解除されるが、実際は月の上限が
 # 続くことが多い。解除後すぐ再発するたびに推測を延ばし、「自動復帰→429→
 # 赤いエラー」を繰り返さないようにする（1時間 → 6時間 → 24時間）。
@@ -7161,7 +7164,8 @@ def limit_guess_ms(text, strikes=0):
     if any(marker in lowered for marker in LIMIT_MONTHLY_MARKERS):
         step = max(0, min(int(strikes or 0), len(LIMIT_MONTHLY_LADDER_MS) - 1))
         return LIMIT_MONTHLY_LADDER_MS[step]
-    return LIMIT_DEFAULT_MS
+    step = max(0, min(int(strikes or 0), len(LIMIT_DEFAULT_LADDER_MS) - 1))
+    return LIMIT_DEFAULT_LADDER_MS[step]
 
 
 def _limit_text_kind(text):
@@ -7346,7 +7350,7 @@ def note_unavailable_text(text, provider_id=None, model_id=None):
     return True
 
 
-def note_unavailable_error(message):
+def note_unavailable_error(message, provider_id=None, model_id=None):
     """失敗メッセージからモデル利用不可を記録する。該当すれば True。"""
     if not isinstance(message, dict):
         return False
@@ -7357,7 +7361,8 @@ def note_unavailable_error(message):
     if not looks_like_model_unavailable(text, str(err.get("type") or "")):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
-    return note_unavailable_text(text, model.get("providerID"), model.get("id"))
+    return note_unavailable_text(
+        text, model.get("providerID") or provider_id, model.get("id") or model_id)
 
 
 def looks_like_auth_error(text, etype=""):
@@ -7401,7 +7406,7 @@ def has_auth_avoid():
         return bool(_auth_avoid_until)
 
 
-def note_auth_error(message):
+def note_auth_error(message, provider_id=None):
     """失敗メッセージから認証エラーを記録する。認証系だと分かれば True。"""
     if not isinstance(message, dict):
         return False
@@ -7412,7 +7417,7 @@ def note_auth_error(message):
     if not looks_like_auth_error(text, str(err.get("type") or "")):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
-    note_auth_provider(model.get("providerID"))
+    note_auth_provider(model.get("providerID") or provider_id)
     return True
 
 
@@ -7473,7 +7478,7 @@ def note_deprecated_text(text, provider_id, model_id=None):
     return note_deprecated_model(provider_id, failed, successor)
 
 
-def note_deprecated_error(message):
+def note_deprecated_error(message, provider_id=None, model_id=None):
     """失敗メッセージからモデルの廃止を記録する。廃止系だと分かれば True。"""
     if not isinstance(message, dict):
         return False
@@ -7484,27 +7489,34 @@ def note_deprecated_error(message):
     if not looks_like_deprecated(text):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
-    return note_deprecated_text(text, model.get("providerID"), model.get("id"))
+    return note_deprecated_text(
+        text, model.get("providerID") or provider_id, model.get("id") or model_id)
 
 
-def note_limit_error(message):
-    """失敗メッセージから利用制限を記録する。廃止（410）は廃止の記録へ。"""
+def note_limit_error(message, provider_id=None, model_id=None):
+    """失敗メッセージから利用制限を記録する。廃止（410）は廃止の記録へ。
+
+    provider_id / model_id は、メッセージに model が無い（idle 行など）ときの
+    補完に使う。
+    """
     if not isinstance(message, dict):
         return False
     err = message.get("error")
     if not isinstance(err, dict):
         return False
-    if note_deprecated_error(message):
+    if note_deprecated_error(message, provider_id, model_id):
         return True
-    if note_auth_error(message):
+    if note_auth_error(message, provider_id):
         return True
-    if note_unavailable_error(message):
+    if note_unavailable_error(message, provider_id, model_id):
         return True
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
     observed = (message.get("time") or {}).get("created") \
         if isinstance(message.get("time"), dict) else None
-    return note_limit_text(err.get("message"), model.get("providerID"),
-                           model.get("id"), str(err.get("type") or ""),
+    return note_limit_text(err.get("message"),
+                           model.get("providerID") or provider_id,
+                           model.get("id") or model_id,
+                           str(err.get("type") or ""),
                            observed_ms=observed)
 
 
@@ -7579,6 +7591,36 @@ def drop_async_watch(session_id):
         ASYNC_WATCH.pop(session_id, None)
 
 
+def _with_previous_model(message, messages):
+    """model を持たない idle の失敗行に、直前の assistant 失敗行の model を借りる。
+
+    OpenCode は失敗時に assistant 行（model あり）と idle 行（model なし）を
+    書く。最新の idle 行だけを見ると、上限や認証エラーをプロバイダ単位で
+    記録できない。同じ失敗文面の直前の行から model を補う。
+    """
+    if not isinstance(message, dict):
+        return message
+    model = message.get("model")
+    if isinstance(model, dict) and model.get("id"):
+        return message
+    err = message.get("error") if isinstance(message.get("error"), dict) else {}
+    text = str(err.get("message") or "")
+    if not text:
+        return message
+    for other in messages or []:
+        if not isinstance(other, dict) or other is message:
+            continue
+        other_model = other.get("model")
+        if not (isinstance(other_model, dict) and other_model.get("id")):
+            continue
+        other_err = other.get("error") if isinstance(other.get("error"), dict) else {}
+        if str(other_err.get("message") or "") == text:
+            enriched = dict(message)
+            enriched["model"] = other_model
+            return enriched
+    return message
+
+
 def async_watch_tick(now_ms=None):
     """見張り中のセッションを1回確認する。自動再送した件数を返す。"""
     now = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -7600,7 +7642,7 @@ def async_watch_tick(now_ms=None):
         msgs = [m for m in ((data or {}).get("data") or []) if isinstance(m, dict)]
         if not msgs:
             continue
-        newest = msgs[0]
+        newest = _with_previous_model(msgs[0], msgs[1:])
         created = message_time(newest)
         if created and created < entry["at"] - 5000:
             continue  # 送信前のメッセージしかまだ無い
@@ -7680,8 +7722,6 @@ def resend_after_auth(session_id, entry, message):
         drop_async_watch(session_id)
         return False
     current_provider = current.get("providerID") or ""
-    if current_provider:
-        note_auth_provider(current_provider)
     current_key = f"{current_provider}/{current['id']}"
     err_model = message.get("model") if isinstance(message.get("model"), dict) else {}
     err_key = (f"{err_model.get('providerID')}/{err_model.get('id')}"
@@ -7690,6 +7730,7 @@ def resend_after_auth(session_id, entry, message):
         # 利用者が既にモデルを変えている。触らない。
         drop_async_watch(session_id)
         return False
+    note_auth_error(message, current_provider)
     alt = fallback_model(exclude=current_key,
                          exclude_provider=(current_provider or None),
                          session_id=session_id)
@@ -7792,6 +7833,7 @@ def resend_after_limit(session_id, entry, message):
         # 利用者が既にモデルを変えている。触らない。
         drop_async_watch(session_id)
         return False
+    note_limit_error(message, current.get("providerID"), current.get("id"))
     alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         drop_async_watch(session_id)
@@ -7886,6 +7928,7 @@ def resend_after_deprecated(session_id, entry, message):
         # 利用者が既にモデルを変えている。触らない。
         drop_async_watch(session_id)
         return False
+    note_deprecated_error(message, current.get("providerID"), current.get("id"))
     err = message.get("error") if isinstance(message.get("error"), dict) else {}
     alt = resolve_successor_model(deprecated_successor_id(err.get("message")),
                                   current["providerID"], exclude_key=current_key)
@@ -12028,15 +12071,39 @@ def switch_if_blocked(session_id):
         return None
     if (err.get("type") or "") == "aborted" or "interrupt" in str(err.get("message") or "").lower():
         return None  # 割り込みの残骸は失敗ではない
+    if newest.get("type") == "idle" and not (
+            isinstance(newest.get("model"), dict) and newest["model"].get("id")):
+        # idle の失敗行は model を持たない。直前に同じ失敗を書いた
+        # assistant 行から model を補う。
+        try:
+            more = oc_request(
+                "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
+                    {"limit": "3", "order": "desc"}), timeout=15)
+        except RelayError:
+            more = None
+        extra = (more or {}).get("data") if isinstance(more, dict) else None
+        if isinstance(extra, list):
+            newest = _with_previous_model(newest, extra)
     mdl = newest.get("model") if isinstance(newest.get("model"), dict) else {}
     err_key = (f"{mdl['providerID']}/{mdl['id']}" if mdl.get("id") else None)
-    if err_key != current_key:
+    if err_key and err_key != current_key:
         return None  # 別のモデルでの失敗。手動で変えたなら触らない。
-    if looks_like_limit(err["message"], for_routing=True):
+    text = str(err.get("message") or "")
+    etype = str(err.get("type") or "")
+    if looks_like_deprecated(text):
+        note_deprecated_error(newest, current.get("providerID"), current.get("id"))
+        return switch_if_deprecated(session_id)
+    if looks_like_auth_error(text, etype):
+        note_auth_error(newest, current.get("providerID"))
+        return switch_if_auth(session_id)
+    if looks_like_model_unavailable(text, etype):
+        note_unavailable_error(newest, current.get("providerID"), current.get("id"))
+        return switch_if_unavailable(session_id)
+    if looks_like_limit(text, for_routing=True):
         # 上限系は制限として記録し、通常の制限経路（解除期限・自動復帰付き）へ。
-        note_limit_error(newest)
+        note_limit_error(newest, current.get("providerID"), current.get("id"))
         return switch_if_limited(session_id)
-    if not looks_like_block(err.get("message"), err.get("type")):
+    if not looks_like_block(text, etype):
         return None
     note_avoid(current["providerID"], current["id"])
     alt = fallback_model(exclude=current_key,
