@@ -163,8 +163,7 @@ class WakeWaitUITest(unittest.TestCase):
         self.assertIn("(Number(data.queued) || 0) > 0) {", SOURCE)
 
     def test_server_side_pieces(self):
-        self.assertIn('payload["queued"] = queued_count_for_session(session_id)',
-                      SOURCE)
+        self.assertIn('payload["queued"] = queued_now', SOURCE)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
