@@ -156,6 +156,39 @@ class RemoteCloneTest(unittest.TestCase):
                 baton.clone_git_repo_remote("misc", target, "https://github.com/o/r.git")
         self.assertEqual(ctx.exception.status, 409)
 
+    def test_create_directory_in_pod_wakes_and_runs_mkdir(self):
+        target = str(self.home / "dev" / "org" / "newproj")
+        with mock.patch.object(baton, "coldstart_is_target", return_value=True), \
+             mock.patch.object(baton, "coldstart_wake") as wake, \
+             mock.patch.object(baton, "pod_shell_run") as run:
+            out = baton.create_directory_in_pod("misc", target)
+        self.assertEqual(out, target)
+        wake.assert_called_once_with("misc", wait=5)
+        self.assertEqual(run.call_args.args[0], "misc")
+        self.assertIn("mkdir -p", run.call_args.args[1])
+        self.assertEqual(run.call_args.args[2], [target])
+
+    def test_create_directory_in_pod_maps_file_error(self):
+        target = str(self.home / "dev" / "org" / "newproj")
+        with mock.patch.object(baton, "coldstart_is_target", return_value=False), \
+             mock.patch.object(baton, "pod_shell_run",
+                               side_effect=baton.RelayError(
+                                   "kubectl 失敗: ファイルがあります: x", 502)):
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton.create_directory_in_pod("misc", target)
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_backend_is_remote(self):
+        cfg = {"default": "misc", "order": ["misc", "main"],
+               "backends": {"misc": {"name": "misc", "url": "http://misc"},
+                            "main": {"name": "main"}}}
+        with mock.patch.object(baton, "load_backends", return_value=cfg):
+            self.assertTrue(baton.backend_is_remote("misc"))
+            self.assertFalse(baton.backend_is_remote("main"))
+            self.assertFalse(baton.backend_is_remote(None))
+        with mock.patch.object(baton, "load_backends", return_value=None):
+            self.assertFalse(baton.backend_is_remote("misc"))
+
     def test_clone_project_repo_uses_remote_only_for_url_backends(self):
         cfg = {"default": "misc", "order": ["misc", "main"],
                "backends": {"misc": {"name": "misc", "url": "http://misc"},
@@ -257,6 +290,41 @@ class CreateSessionRouteTest(unittest.TestCase):
         assign.assert_called_once_with(target, "misc")
         self.assertEqual(create.call_args.kwargs["backend"], "misc")
         self.assertEqual(result["session"]["directory"], target)
+
+    def test_create_directory_flag_creates_in_pod_for_pod_backend(self):
+        base = str(self.home / "dev")
+        os.makedirs(base, exist_ok=True)
+        target = base + "/org/newproj"
+        cfg = {"default": "misc", "order": ["misc"],
+               "backends": {"misc": {"name": "misc", "url": "http://misc"}}}
+        session = {"id": "ses_new3", "title": "t",
+                   "location": {"directory": target}}
+        with mock.patch.object(baton, "load_backends", return_value=cfg), \
+             mock.patch.object(baton, "create_directory_in_pod",
+                               return_value=target) as in_pod, \
+             mock.patch.object(baton, "create_directory") as local_dir, \
+             mock.patch.object(baton, "create_session", return_value=session):
+            result = self.handler(base).create_session_route(
+                {"directory": target, "createDirectory": True})
+        in_pod.assert_called_once_with("misc", target)
+        local_dir.assert_not_called()
+        self.assertFalse(Path(target).exists())
+        self.assertEqual(result["directory"], target)
+
+    def test_create_directory_flag_stays_local_without_backends(self):
+        base = str(self.home / "dev")
+        os.makedirs(base, exist_ok=True)
+        target = base + "/org/newproj"
+        session = {"id": "ses_new4", "title": "t",
+                   "location": {"directory": target}}
+        with mock.patch.object(baton, "load_backends", return_value=None), \
+             mock.patch.object(baton, "create_directory_in_pod") as in_pod, \
+             mock.patch.object(baton, "create_session", return_value=session):
+            result = self.handler(base).create_session_route(
+                {"directory": target, "createDirectory": True})
+        in_pod.assert_not_called()
+        self.assertTrue(Path(target).is_dir())
+        self.assertEqual(result["directory"], target)
 
     def test_git_repo_must_be_string(self):
         with self.assertRaises(baton.RelayError) as ctx:

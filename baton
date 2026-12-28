@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.578"
+VERSION = "0.10.579"
 HOME = Path.home()
 
 
@@ -9159,6 +9159,40 @@ def remote_clone_target(directory):
     return _validate_clone_target(directory, posixpath.normpath)
 
 
+CREATE_POD_DIR_SCRIPT = """set -eu
+dir="$1"
+if [ -e "$dir" ] && [ ! -d "$dir" ]; then echo "ファイルがあります: $dir" >&2; exit 12; fi
+mkdir -p "$dir"
+if [ ! -d "$dir" ]; then echo "ディレクトリを作成できません: $dir" >&2; exit 14; fi
+"""
+
+
+def backend_is_remote(backend, cfg=None):
+    """backend が url 付き（pod / Coder）か。url 無し（main）はホスト扱い。"""
+    if not backend:
+        return False
+    cfg = load_backends() if cfg is None else cfg
+    entry = ((cfg or {}).get("backends") or {}).get(str(backend))
+    return bool(isinstance(entry, dict) and str(entry.get("url") or "").strip())
+
+
+def create_directory_in_pod(backend, directory):
+    """pod のワークスペースにディレクトリを作る（新規プロジェクト用）。"""
+    target = remote_clone_target(directory)
+    if coldstart_is_target(backend):
+        # 停止中なら起こす。間に合わなければ 503(waking) で返し、UI が再試行する。
+        coldstart_wake(backend, wait=5)
+    try:
+        pod_shell_run(backend, CREATE_POD_DIR_SCRIPT, [target], timeout=60)
+    except RelayError as error:
+        text = str(error)
+        if "ファイルがあります" in text:
+            raise RelayError(f"ファイルがあります: {target}", 400)
+        raise RelayError(f"{backend} にディレクトリを作成できません: {text}",
+                         getattr(error, "status", 502) or 502)
+    return target
+
+
 def _clone_env():
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -9251,10 +9285,7 @@ def resolve_project_backend(directory, explicit=None):
 def clone_project_repo(directory, url, backend=None):
     """URL のリポジトリをプロジェクトのディレクトリへ clone してパスを返す。"""
     url = normalize_git_repo_url(url)
-    cfg = load_backends()
-    remote = bool(cfg and backend and backend in cfg["backends"]
-                  and str(cfg["backends"][backend].get("url") or "").strip())
-    if remote:
+    if backend_is_remote(backend):
         return clone_git_repo_remote(backend, directory, url)
     return clone_git_repo_local(directory, url)
 
@@ -35251,7 +35282,11 @@ class Handler(BaseHTTPRequestHandler):
                 # 新規プロジェクト用。存在しないディレクトリは作成してからセッションを作る。
                 if not body.get("createDirectory"):
                     raise
-                directory = create_directory(raw_directory)
+                resolved = resolve_project_backend(raw_directory, backend)
+                if backend_is_remote(resolved):
+                    directory = create_directory_in_pod(resolved, raw_directory)
+                else:
+                    directory = create_directory(raw_directory)
         title = body.get("title")
         if title is not None and not isinstance(title, str):
             raise RelayError("title は文字列で指定してください。", 400)
