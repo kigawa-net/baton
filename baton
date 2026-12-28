@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.573"
+VERSION = "0.10.577"
 HOME = Path.home()
 
 
@@ -6525,6 +6525,9 @@ def opencode_usage_limits():
 #   - 失敗メッセージ（usage limit / quota）→ 失敗したモデルまたはプロバイダ
 LIMIT_STATE_TTL = 60  # 秒。usage/limits を取り直す間隔
 LIMIT_DEFAULT_MS = 6 * 3600 * 1000  # 解除時刻が読めないときの既定（6時間）
+# 解除時刻が読めない上限が繰り返し再発するときは避ける期間を延ばす
+# （6時間 → 12時間 → 24時間）。短い間隔で自動復帰→429 を繰り返さない。
+LIMIT_DEFAULT_LADDER_MS = (LIMIT_DEFAULT_MS, 12 * 3600 * 1000, 24 * 3600 * 1000)
 # 月次の上限は Extra Usage を有効にすれば解除されるが、実際は月の上限が
 # 続くことが多い。解除後すぐ再発するたびに推測を延ばし、「自動復帰→429→
 # 赤いエラー」を繰り返さないようにする（1時間 → 6時間 → 24時間）。
@@ -7161,7 +7164,8 @@ def limit_guess_ms(text, strikes=0):
     if any(marker in lowered for marker in LIMIT_MONTHLY_MARKERS):
         step = max(0, min(int(strikes or 0), len(LIMIT_MONTHLY_LADDER_MS) - 1))
         return LIMIT_MONTHLY_LADDER_MS[step]
-    return LIMIT_DEFAULT_MS
+    step = max(0, min(int(strikes or 0), len(LIMIT_DEFAULT_LADDER_MS) - 1))
+    return LIMIT_DEFAULT_LADDER_MS[step]
 
 
 def _limit_text_kind(text):
@@ -7346,7 +7350,7 @@ def note_unavailable_text(text, provider_id=None, model_id=None):
     return True
 
 
-def note_unavailable_error(message):
+def note_unavailable_error(message, provider_id=None, model_id=None):
     """失敗メッセージからモデル利用不可を記録する。該当すれば True。"""
     if not isinstance(message, dict):
         return False
@@ -7357,7 +7361,8 @@ def note_unavailable_error(message):
     if not looks_like_model_unavailable(text, str(err.get("type") or "")):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
-    return note_unavailable_text(text, model.get("providerID"), model.get("id"))
+    return note_unavailable_text(
+        text, model.get("providerID") or provider_id, model.get("id") or model_id)
 
 
 def looks_like_auth_error(text, etype=""):
@@ -7401,7 +7406,7 @@ def has_auth_avoid():
         return bool(_auth_avoid_until)
 
 
-def note_auth_error(message):
+def note_auth_error(message, provider_id=None):
     """失敗メッセージから認証エラーを記録する。認証系だと分かれば True。"""
     if not isinstance(message, dict):
         return False
@@ -7412,7 +7417,7 @@ def note_auth_error(message):
     if not looks_like_auth_error(text, str(err.get("type") or "")):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
-    note_auth_provider(model.get("providerID"))
+    note_auth_provider(model.get("providerID") or provider_id)
     return True
 
 
@@ -7473,7 +7478,7 @@ def note_deprecated_text(text, provider_id, model_id=None):
     return note_deprecated_model(provider_id, failed, successor)
 
 
-def note_deprecated_error(message):
+def note_deprecated_error(message, provider_id=None, model_id=None):
     """失敗メッセージからモデルの廃止を記録する。廃止系だと分かれば True。"""
     if not isinstance(message, dict):
         return False
@@ -7484,27 +7489,34 @@ def note_deprecated_error(message):
     if not looks_like_deprecated(text):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
-    return note_deprecated_text(text, model.get("providerID"), model.get("id"))
+    return note_deprecated_text(
+        text, model.get("providerID") or provider_id, model.get("id") or model_id)
 
 
-def note_limit_error(message):
-    """失敗メッセージから利用制限を記録する。廃止（410）は廃止の記録へ。"""
+def note_limit_error(message, provider_id=None, model_id=None):
+    """失敗メッセージから利用制限を記録する。廃止（410）は廃止の記録へ。
+
+    provider_id / model_id は、メッセージに model が無い（idle 行など）ときの
+    補完に使う。
+    """
     if not isinstance(message, dict):
         return False
     err = message.get("error")
     if not isinstance(err, dict):
         return False
-    if note_deprecated_error(message):
+    if note_deprecated_error(message, provider_id, model_id):
         return True
-    if note_auth_error(message):
+    if note_auth_error(message, provider_id):
         return True
-    if note_unavailable_error(message):
+    if note_unavailable_error(message, provider_id, model_id):
         return True
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
     observed = (message.get("time") or {}).get("created") \
         if isinstance(message.get("time"), dict) else None
-    return note_limit_text(err.get("message"), model.get("providerID"),
-                           model.get("id"), str(err.get("type") or ""),
+    return note_limit_text(err.get("message"),
+                           model.get("providerID") or provider_id,
+                           model.get("id") or model_id,
+                           str(err.get("type") or ""),
                            observed_ms=observed)
 
 
@@ -7579,6 +7591,36 @@ def drop_async_watch(session_id):
         ASYNC_WATCH.pop(session_id, None)
 
 
+def _with_previous_model(message, messages):
+    """model を持たない idle の失敗行に、直前の assistant 失敗行の model を借りる。
+
+    OpenCode は失敗時に assistant 行（model あり）と idle 行（model なし）を
+    書く。最新の idle 行だけを見ると、上限や認証エラーをプロバイダ単位で
+    記録できない。同じ失敗文面の直前の行から model を補う。
+    """
+    if not isinstance(message, dict):
+        return message
+    model = message.get("model")
+    if isinstance(model, dict) and model.get("id"):
+        return message
+    err = message.get("error") if isinstance(message.get("error"), dict) else {}
+    text = str(err.get("message") or "")
+    if not text:
+        return message
+    for other in messages or []:
+        if not isinstance(other, dict) or other is message:
+            continue
+        other_model = other.get("model")
+        if not (isinstance(other_model, dict) and other_model.get("id")):
+            continue
+        other_err = other.get("error") if isinstance(other.get("error"), dict) else {}
+        if str(other_err.get("message") or "") == text:
+            enriched = dict(message)
+            enriched["model"] = other_model
+            return enriched
+    return message
+
+
 def async_watch_tick(now_ms=None):
     """見張り中のセッションを1回確認する。自動再送した件数を返す。"""
     now = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -7600,7 +7642,7 @@ def async_watch_tick(now_ms=None):
         msgs = [m for m in ((data or {}).get("data") or []) if isinstance(m, dict)]
         if not msgs:
             continue
-        newest = msgs[0]
+        newest = _with_previous_model(msgs[0], msgs[1:])
         created = message_time(newest)
         if created and created < entry["at"] - 5000:
             continue  # 送信前のメッセージしかまだ無い
@@ -7680,8 +7722,6 @@ def resend_after_auth(session_id, entry, message):
         drop_async_watch(session_id)
         return False
     current_provider = current.get("providerID") or ""
-    if current_provider:
-        note_auth_provider(current_provider)
     current_key = f"{current_provider}/{current['id']}"
     err_model = message.get("model") if isinstance(message.get("model"), dict) else {}
     err_key = (f"{err_model.get('providerID')}/{err_model.get('id')}"
@@ -7690,6 +7730,7 @@ def resend_after_auth(session_id, entry, message):
         # 利用者が既にモデルを変えている。触らない。
         drop_async_watch(session_id)
         return False
+    note_auth_error(message, current_provider)
     alt = fallback_model(exclude=current_key,
                          exclude_provider=(current_provider or None),
                          session_id=session_id)
@@ -7792,6 +7833,7 @@ def resend_after_limit(session_id, entry, message):
         # 利用者が既にモデルを変えている。触らない。
         drop_async_watch(session_id)
         return False
+    note_limit_error(message, current.get("providerID"), current.get("id"))
     alt = fallback_model(exclude=current_key, session_id=session_id)
     if not alt:
         drop_async_watch(session_id)
@@ -7886,6 +7928,7 @@ def resend_after_deprecated(session_id, entry, message):
         # 利用者が既にモデルを変えている。触らない。
         drop_async_watch(session_id)
         return False
+    note_deprecated_error(message, current.get("providerID"), current.get("id"))
     err = message.get("error") if isinstance(message.get("error"), dict) else {}
     alt = resolve_successor_model(deprecated_successor_id(err.get("message")),
                                   current["providerID"], exclude_key=current_key)
@@ -8837,6 +8880,229 @@ def create_directory(value):
     if not target.is_dir():
         raise RelayError(f"ディレクトリを作成できません: {target}", 400)
     return str(target)
+
+
+# ---- git リポジトリからのプロジェクト作成 ----
+GIT_CLONE_TIMEOUT = 300
+# pod 内で clone する。URL とパスは引数で渡し、シェルに埋め込まない。
+# 既存の空でないディレクトリは壊さない。失敗時は作りかけを消す。
+REMOTE_CLONE_SCRIPT = """set -eu
+url="$1"; dir="$2"
+export GIT_TERMINAL_PROMPT=0
+if [ -z "${GIT_SSH_COMMAND:-}" ]; then export GIT_SSH_COMMAND="ssh -o BatchMode=yes"; fi
+if [ -e "$dir" ]; then
+  if [ ! -d "$dir" ]; then echo "ファイルがあります: $dir" >&2; exit 12; fi
+  if [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+    echo "ディレクトリは空ではありません: $dir" >&2; exit 13
+  fi
+fi
+mkdir -p "$(dirname "$dir")" || exit 14
+if git clone --quiet -- "$url" "$dir"; then :; else
+  code=$?
+  rm -rf "$dir"
+  exit $code
+fi
+"""
+
+
+def normalize_git_repo_url(value):
+    """git clone に渡せるリポジトリ URL か検証して返す。
+
+    https:// と ssh（ssh://... / git@host:path）だけ許可する。認証情報入りの
+    URL・空白・制御文字・先頭の -（オプション注入）は拒否する。
+    """
+    url = str(value or "").strip()
+    if not url:
+        raise RelayError("git リポジトリを指定してください。", 400)
+    if url.startswith("-") or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise RelayError("git リポジトリの URL が不正です。", 400)
+    if re.fullmatch(r"https://[^\s/@]+(/[^\s]+)+", url):
+        return url
+    if re.fullmatch(r"ssh://(?:[^@\s/]+@)?[^\s/:]+(?::[0-9]+)?(/[^\s]+)+", url):
+        return url
+    if re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s]+", url):
+        return url
+    raise RelayError(
+        "git リポジトリは https://... または git@host:owner/repo.git の形式で"
+        "指定してください（認証情報入りの URL は不可）。", 400)
+
+
+def git_repo_name_parts(url):
+    """リポジトリ URL から (owner, repo) を取り出す（owner は無ければ空）。"""
+    if url.startswith("git@") and ":" in url:
+        repo_path = url.split(":", 1)[1]
+    else:
+        repo_path = urllib.parse.urlsplit(url).path
+    parts = [urllib.parse.unquote(p) for p in repo_path.strip("/").split("/") if p]
+    if not parts:
+        raise RelayError("git リポジトリの URL から名前を取れません。", 400)
+    name = parts[-1][:-4] if parts[-1].endswith(".git") else parts[-1]
+    if not name or name in (".", "..") or any(c in name for c in ("\0", "/", "\n", "\r")):
+        raise RelayError("git リポジトリの URL から名前を取れません。", 400)
+    owner = parts[-2] if len(parts) >= 2 else ""
+    if owner in (".", "..") or any(c in owner for c in ("\0", "/", "\n", "\r")):
+        owner = ""
+    return owner, name
+
+
+def git_repo_directory(url, base):
+    """リポジトリ URL から作成先を決める（既定ディレクトリ配下の owner/repo）。"""
+    owner, name = git_repo_name_parts(url)
+    root = Path(str(base or HOME)).expanduser()
+    if not root.is_absolute():
+        raise RelayError("既定ディレクトリが絶対パスではありません。", 400)
+    target = root / owner / name if owner else root / name
+    return str(target)
+
+
+def _validate_clone_target(directory, normalize):
+    raw = str(directory or "").strip()
+    if not raw:
+        raise RelayError("directory を指定してください。", 400)
+    if raw.startswith("~/"):
+        raw = str(HOME) + raw[1:]
+    if not raw.startswith("/"):
+        raise RelayError("directory は絶対パスで指定してください。", 400)
+    if any(ch in raw for ch in ("\0", "\n", "\r")):
+        raise RelayError("directory が不正です。", 400)
+    target = normalize(raw)
+    home = normalize(str(HOME))
+    if target == home or not target.startswith(home + "/"):
+        raise RelayError(f"作成できるのは {home} の配下だけです: {target}", 400)
+    return target
+
+
+def local_clone_target(directory):
+    """ホスト側で clone する先を検証する（ホーム配下・空または未作成）。"""
+    raw = str(directory or "").strip()
+    if not raw:
+        raise RelayError("directory を指定してください。", 400)
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise RelayError("directory は絶対パスで指定してください。", 400)
+    if any(ch in raw for ch in ("\0", "\n", "\r")):
+        raise RelayError("directory が不正です。", 400)
+    home = Path(HOME).resolve()
+    try:
+        target = path.resolve()
+    except OSError as error:
+        raise RelayError(f"directory を解決できません: {error}", 400)
+    if target == home or home not in target.parents:
+        raise RelayError(f"作成できるのは {home} の配下だけです: {target}", 400)
+    if target.exists():
+        if not target.is_dir():
+            raise RelayError(f"ファイルがあります: {target}", 400)
+        try:
+            if any(target.iterdir()):
+                raise RelayError(f"ディレクトリは空ではありません: {target}", 409)
+        except OSError as error:
+            raise RelayError(f"ディレクトリを確認できません: {error}", 400)
+    return target
+
+
+def remote_clone_target(directory):
+    """pod 側で clone する先を検証する（ホーム配下の正規化パス）。"""
+    return _validate_clone_target(directory, posixpath.normpath)
+
+
+def _clone_env():
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    return env
+
+
+def clone_git_repo_local(directory, url, timeout=GIT_CLONE_TIMEOUT):
+    """ホストのローカル FS に git clone する（空でないディレクトリは拒否）。"""
+    target = local_clone_target(directory)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise RelayError(f"ディレクトリを作成できません: {error}", 400)
+    try:
+        proc = subprocess.run(["git", "clone", "--quiet", "--", url, str(target)],
+                              capture_output=True, timeout=timeout, env=_clone_env())
+    except FileNotFoundError:
+        raise RelayError("git がありません。", 503)
+    except subprocess.SubprocessError as error:
+        shutil.rmtree(target, ignore_errors=True)
+        raise RelayError(f"git clone を実行できません: {error}", 502)
+    if proc.returncode != 0:
+        shutil.rmtree(target, ignore_errors=True)
+        raw = proc.stderr or proc.stdout or b""
+        message = raw.decode("utf-8", "replace").strip().splitlines()
+        detail = message[-1] if message else f"exit {proc.returncode}"
+        raise RelayError(f"git clone に失敗しました: {detail[:300]}", 400)
+    return str(target)
+
+
+def pod_shell_run(short, script, args=(), timeout=120):
+    """pod（k8s / Coder）の中で非対話に sh スクリプトを実行する。"""
+    params = [str(a) for a in args]
+    if pod_provider(short) == "coder":
+        s = coder_settings_for(coder_backend_block(short))
+        if not coder_configured(s):
+            raise RelayError("Coder の url / トークンがありません。", 503)
+        if not shutil.which(CODER_BIN):
+            raise RelayError(f"{CODER_BIN} がありません。", 503)
+        config_dir = coder_cli_config(settings=s)
+        argv = ["env", f"CODER_CONFIG_DIR={config_dir}", CODER_BIN, "ssh",
+                coder_workspace_name(short), "--", "/bin/sh", "-c", script, "sh"] + params
+        try:
+            proc = subprocess.run(argv, capture_output=True, timeout=timeout)
+        except FileNotFoundError:
+            raise RelayError(f"{CODER_BIN} がありません。", 503)
+        except subprocess.SubprocessError as error:
+            raise RelayError(f"coder ssh を実行できません: {error}", 503)
+        if proc.returncode != 0:
+            err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+            raise RelayError(f"coder ssh 失敗: {err[-300:]}", 502)
+        return (proc.stdout or b"").decode("utf-8", "replace")
+    return kubectl_run(["exec", "deploy/" + pod_full_of(short), "--",
+                        "sh", "-c", script, "sh"] + params, timeout=timeout)
+
+
+def clone_git_repo_remote(backend, directory, url, timeout=GIT_CLONE_TIMEOUT):
+    """pod backend のワークスペースに git clone する。"""
+    target = remote_clone_target(directory)
+    if coldstart_is_target(backend):
+        # 停止中なら起こす。間に合わなければ 503(waking) で返し、UI が再試行する。
+        coldstart_wake(backend, wait=5)
+    try:
+        pod_shell_run(backend, REMOTE_CLONE_SCRIPT, [url, target], timeout=timeout)
+    except RelayError as error:
+        text = str(error)
+        if "ディレクトリは空ではありません" in text:
+            raise RelayError(f"ディレクトリは空ではありません: {target}", 409)
+        if "ファイルがあります" in text:
+            raise RelayError(f"ファイルがあります: {target}", 400)
+        raise RelayError(f"{backend} に git clone できません: {text}",
+                         getattr(error, "status", 502) or 502)
+    return target
+
+
+def resolve_project_backend(directory, explicit=None):
+    """プロジェクト作成時の接続先。明示指定を検証し、無ければ新規セッションと同じ規則。"""
+    cfg = load_backends()
+    if not cfg:
+        return None
+    name = str(explicit or "").strip()
+    if name:
+        if name not in cfg["backends"]:
+            raise RelayError(f"backend がありません: {name}", 404)
+        return name
+    return backend_for_new(cfg, directory)
+
+
+def clone_project_repo(directory, url, backend=None):
+    """URL のリポジトリをプロジェクトのディレクトリへ clone してパスを返す。"""
+    url = normalize_git_repo_url(url)
+    cfg = load_backends()
+    remote = bool(cfg and backend and backend in cfg["backends"]
+                  and str(cfg["backends"][backend].get("url") or "").strip())
+    if remote:
+        return clone_git_repo_remote(backend, directory, url)
+    return clone_git_repo_local(directory, url)
 
 
 FILE_MAX_BYTES = 50 * 1024 * 1024
@@ -12277,15 +12543,39 @@ def switch_if_blocked(session_id):
         return None
     if (err.get("type") or "") == "aborted" or "interrupt" in str(err.get("message") or "").lower():
         return None  # 割り込みの残骸は失敗ではない
+    if newest.get("type") == "idle" and not (
+            isinstance(newest.get("model"), dict) and newest["model"].get("id")):
+        # idle の失敗行は model を持たない。直前に同じ失敗を書いた
+        # assistant 行から model を補う。
+        try:
+            more = oc_request(
+                "GET", f"/api/session/{session_id}/message?" + urllib.parse.urlencode(
+                    {"limit": "3", "order": "desc"}), timeout=15)
+        except RelayError:
+            more = None
+        extra = (more or {}).get("data") if isinstance(more, dict) else None
+        if isinstance(extra, list):
+            newest = _with_previous_model(newest, extra)
     mdl = newest.get("model") if isinstance(newest.get("model"), dict) else {}
     err_key = (f"{mdl['providerID']}/{mdl['id']}" if mdl.get("id") else None)
-    if err_key != current_key:
+    if err_key and err_key != current_key:
         return None  # 別のモデルでの失敗。手動で変えたなら触らない。
-    if looks_like_limit(err["message"], for_routing=True):
+    text = str(err.get("message") or "")
+    etype = str(err.get("type") or "")
+    if looks_like_deprecated(text):
+        note_deprecated_error(newest, current.get("providerID"), current.get("id"))
+        return switch_if_deprecated(session_id)
+    if looks_like_auth_error(text, etype):
+        note_auth_error(newest, current.get("providerID"))
+        return switch_if_auth(session_id)
+    if looks_like_model_unavailable(text, etype):
+        note_unavailable_error(newest, current.get("providerID"), current.get("id"))
+        return switch_if_unavailable(session_id)
+    if looks_like_limit(text, for_routing=True):
         # 上限系は制限として記録し、通常の制限経路（解除期限・自動復帰付き）へ。
-        note_limit_error(newest)
+        note_limit_error(newest, current.get("providerID"), current.get("id"))
         return switch_if_limited(session_id)
-    if not looks_like_block(err.get("message"), err.get("type")):
+    if not looks_like_block(text, etype):
         return None
     note_avoid(current["providerID"], current["id"])
     alt = fallback_model(exclude=current_key,
@@ -17604,6 +17894,26 @@ def queued_count_for_session(session_id):
         return 0
 
 
+def session_startup_wait(session):
+    """停止中・起動中のセッションが起動待ち（起動中）か。
+
+    起動中は実行中と同じ扱い（一覧の ▶・並び順・ヘッダーの「実行中」）にする。
+    起動の待ちは、このセッション宛の送信待ち（queued）があるか、backend が
+    起動中（waking・起動の窓の中）のどちらか。"""
+    if not isinstance(session, dict):
+        return False
+    sid = session.get("id")
+    if isinstance(sid, str) and queued_count_for_session(sid) > 0:
+        return True
+    if not session.get("offline"):
+        return False
+    backend = (session.get("backend")
+               or (SESSION_BACKEND.get(sid) if isinstance(sid, str) else None)
+               or (session_backend_load().get(sid) if isinstance(sid, str) else None)
+               or "")
+    return bool(backend and (coldstart_waking(backend) or coldstart_wake_window(backend)))
+
+
 def cancel_send_queue(queue_id):
     if not isinstance(queue_id, str) or not queue_id:
         raise RelayError("id を指定してください。", 400)
@@ -20208,7 +20518,9 @@ INDEX_HTML = r"""<!doctype html>
         <input id="cfg-projects-filter" class="cfgfilter" placeholder="絞り込み（名前・ディレクトリ）">
         <div id="cfg-projects" class="muted">読込中…</div>
         <h4>新規プロジェクト</h4>
-        <label>ディレクトリ（存在しなければホーム配下に作成）</label>
+        <label for="cfg-newproject-repo">Git リポジトリ（任意。指定すると clone してから作成）</label>
+        <input id="cfg-newproject-repo" placeholder="https://github.com/org/repo.git">
+        <label for="cfg-newproject-dir">ディレクトリ（空ならリポジトリ URL から既定ディレクトリ配下の org/repo に clone）</label>
         <input id="cfg-newproject-dir" placeholder="/home/kigawa/dev/newproj">
         <label for="cfg-newproject-backend">接続先（pod）</label>
         <select id="cfg-newproject-backend" title="新規プロジェクトの接続先"></select>
@@ -21127,7 +21439,8 @@ function hasPendingQuestion(messages) {
   return (messages || []).some((m) => m && m.role === "question" && !!m.pending);
 }
 const PENDINGQ_TTL_MS = 90 * 1000; // 更新があったセッションの最短再確認間隔
-const PENDINGQ_IDLE_TTL_MS = 10 * 60 * 1000; // 更新が無いセッションの再確認間隔
+const PENDINGQ_IDLE_TTL_MS = 10 * 60 * 1000; // 更新が無い回答待ちセッションの再確認間隔
+const PENDINGQ_QUIET_TTL_MS = 60 * 60 * 1000; // 更新が無く回答待ちでもないセッションの再確認間隔
 const PENDINGQ_MAX_AGE_MS = 15 * 60 * 1000; // 再確認できない状態が続いたらバッジを消す上限
 function isPendingQ(sessionId) {
   const entry = state.pendingQ[sessionId];
@@ -21148,9 +21461,12 @@ function setPendingQ(sessionId, pending, updated) {
 function pendingCheckDue(entry, sessionUpdated, now) {
   // session.updated が変わっていなければ、回答待ちの状態も変わらない。
   // 変化が無いセッションは長めに、変化があったセッションは短めに再確認する。
+  // 回答待ちと分かっているセッションはバッジの鮮度（MAX_AGE 15分）を保つため
+  // 10分ごとに再確認するが、回答待ちでもない古い未読は1時間に1回でよい。
   if (!entry) return true;
   const changed = sessionUpdated != null && entry.updated !== sessionUpdated;
-  const ttl = changed ? PENDINGQ_TTL_MS : PENDINGQ_IDLE_TTL_MS;
+  const ttl = changed ? PENDINGQ_TTL_MS
+    : (entry.pending ? PENDINGQ_IDLE_TTL_MS : PENDINGQ_QUIET_TTL_MS);
   return (now - (entry.at || 0)) >= ttl;
 }
 function pendingQStale(sessionId, sessionUpdated) {
@@ -22512,7 +22828,9 @@ function sendBackgroundNotification(title, body) {
 function notifyCheck(data) {
   const sid = state.current && state.current.id;
   if (!sid || !data || data.sessionID !== sid) return;
-  const running = !!data.running;
+  // 起動中は実行中の判定を実行中にしているが、起動の待ちだけで
+  // 「実行が終わりました」を通知しない（実際の実行だけを見る）。
+  const running = !!data.running && !data.offline;
   const pending = hasPendingQuestion(data.messages || []);
   if (state.notifyInit !== sid) {
     state.notifyInit = sid;
@@ -24383,6 +24701,7 @@ function renderMessages(messages, opts) {
   // 回答待ちの質問がある間は実行中バナーを出さない（/active は質問待ちでも載るため）。
   const pendingNow = hasPendingQuestion(messages);
   const active = !!(state.current && isActiveNow(state.current) && !pendingNow);
+  const waking = !pendingNow && startupWaitNow();
   // 依頼は、それを依頼した接続先・プロジェクトの会話にだけ出す（無関係な会話には出さない）。
   const sreqs = visibleSecretRequests(secretRequestsAll, state.current);
   const sig = messagesSig(messages, active, state.messageLimit)
@@ -24393,9 +24712,10 @@ function renderMessages(messages, opts) {
     + "|dir:" + ((state.current && state.current.directory) || "")
     // 実行中・起動待ちのバーの入れ替わりは発言の変化が無くても描き直す。
     // 起動待ちの間は預かり件数（queued）も見る（0→1でバーを出す）。
-    + "|bar:" + (active ? "run"
-      : (startupWaitNow() ? "wake:" + (Number(state.currentQueued) || 0)
-        + ":" + (state.currentWaking ? "w" : "") : "none"));
+    // 起動中も実行中扱いだが、バーは起動中の文言のままにする。
+    + "|bar:" + (waking ? "wake:" + (Number(state.currentQueued) || 0)
+        + ":" + (state.currentWaking ? "w" : "")
+      : (active ? "run" : "none"));
   const contentSig = messagesContentSig(messages);
   const stateOnly = state.messagesContentSig === contentSig;
   state.messagesContentSig = contentSig;
@@ -24636,10 +24956,11 @@ function renderAttachments(box, message) {
   // 停止中 pod 宛に送った内容は baton が預かって起動後に届けるため、
   // 起動の待ちも生成中と同じバーで応える。
   if (state.current && !hasPendingQuestion(messages)) {
-    if (isActiveNow(state.current)) items.push({key: "__running", sig: "run", done: false});
-    else if (startupWaitNow()) {
+    // 起動中も実行中の判定（isActiveNow）だが、バーは起動中の案内を出す。
+    if (waking) {
       items.push({key: "__running", sig: "wake" + ((Number(state.currentQueued) || 0) > 0 ? ":q" : ""), done: false, wake: true});
     }
+    else if (isActiveNow(state.current)) items.push({key: "__running", sig: "run", done: false});
     else if (Array.isArray(state.steps) && state.steps.length) {
       items.push({key: "__running", sig: "last", done: true});
     }
@@ -25359,21 +25680,29 @@ async function resetProjectsOrder() {
 }
 async function createProjectFromPanel() {
   const dir = $("cfg-newproject-dir").value.trim();
-  if (!dir) {
-    projectPanelStatus("ディレクトリを入力してください");
+  const repo = (($("cfg-newproject-repo") || {}).value || "").trim();
+  if (!dir && !repo) {
+    projectPanelStatus("ディレクトリか Git リポジトリを入力してください");
     return;
   }
   const backend = ($("cfg-newproject-backend") || {}).value || "";
   const unlock = lockButton($("cfg-newproject-create"), "作成中…");
   if (!unlock) return;
   try {
-    projectPanelStatus("作成中…");
-    const body = {directory: dir, createDirectory: true};
+    projectPanelStatus(repo ? "clone して作成中…" : "作成中…");
+    const body = {createDirectory: true};
+    if (dir) body.directory = dir;
+    if (repo) body.gitRepo = repo;
     if (backend) body.backend = backend;
-    await api("/sessions", {method: "POST", body: JSON.stringify(body)});
+    const data = await api("/sessions", {method: "POST", body: JSON.stringify(body)},
+      repo ? 300000 : undefined);
+    const madeDir = (data && data.session && data.session.directory)
+      || (data && data.directory) || dir;
     $("cfg-newproject-dir").value = "";
-    try { localStorage.setItem("baton-dir", dir); } catch (error) {}
-    projectPanelStatus("作成しました" + (backend ? " (" + backend + ")" : ""));
+    if ($("cfg-newproject-repo")) $("cfg-newproject-repo").value = "";
+    if (madeDir) try { localStorage.setItem("baton-dir", madeDir); } catch (error) {}
+    projectPanelStatus("作成しました" + (backend ? " (" + backend + ")" : "")
+      + (madeDir ? ": " + madeDir : ""));
     await loadProjects();
     await loadSessions(true);
     await refreshBackends();
@@ -34650,6 +34979,11 @@ class Handler(BaseHTTPRequestHandler):
         live_work_deadline = time.time() + SESSION_LIVE_WORK_BUDGET
         for session in sessions:
             running = session_is_running(session, active, now_ms)
+            starting = False
+            if not running and session_startup_wait(session):
+                # 起動中（送信待ちの預かり・pod の起動待ち）も実行中として扱う。
+                running = True
+                starting = True
             # OpenCode が完了を記録済みなら裏付け検査をしない
             # （置きっぱなしのプロセス等で終了済みが復活するのを防ぐ）。
             if not running and not session_has_finished(session) \
@@ -34673,10 +35007,12 @@ class Handler(BaseHTTPRequestHandler):
                         owners = session_live_owners(procs, oc_pid, directories)
                     if session.get("id") in owners:
                         running = True
-            out.append(self.simplify_session(session, running, sched_by_session.get(session.get("id"))))
+            out.append(self.simplify_session(session, running,
+                                             sched_by_session.get(session.get("id")),
+                                             starting=starting))
         return {"sessions": out}
 
-    def simplify_session(self, session, active, schedules=None):
+    def simplify_session(self, session, active, schedules=None, starting=False):
         location = session.get("location") or {}
         times = session.get("time") or {}
         if isinstance(active, bool):
@@ -34693,11 +35029,12 @@ class Handler(BaseHTTPRequestHandler):
             "updated": times.get("updated"),
             "viewed": times.get("viewed"),
             "archived": bool(times.get("archived")),
-            "busy": times.get("busy"),
+            # 起動中は前回の実行の busy を出さない（経過時間が古いまま伸びるため）。
+            "busy": None if starting else times.get("busy"),
             "active": running,
             # 実行中なのに進捗（メッセージ更新）が長時間無い。固まった run が
             # /active に残り続けることがあるため、表示で気づけるようにする。
-            "stalled": session_is_stalled(session, running),
+            "stalled": False if starting else session_is_stalled(session, running),
             # 停止中の pod のセッション（最後に取得した一覧から返している）。
             "offline": bool(session.get("offline")),
             # 応答しない backend の最後に取得した一覧（停止中ではないので offline ではない）。
@@ -34730,21 +35067,33 @@ class Handler(BaseHTTPRequestHandler):
         invalidate_sessions_cache()
         body = body or {}
         raw_directory = body.get("directory") or self.server.directory
-        try:
-            directory = validate_directory(raw_directory)
-        except RelayError:
-            # 新規プロジェクト用。存在しないディレクトリは作成してからセッションを作る。
-            if not body.get("createDirectory"):
-                raise
-            directory = create_directory(raw_directory)
-        title = body.get("title")
-        if title is not None and not isinstance(title, str):
-            raise RelayError("title は文字列で指定してください。", 400)
+        git_repo = body.get("gitRepo")
+        if git_repo is not None and not isinstance(git_repo, str):
+            raise RelayError("gitRepo は文字列で指定してください。", 400)
+        git_repo = str(git_repo or "").strip()
         backend = str(body.get("backend") or "").strip() or None
         if backend:
             cfg = load_backends()
             if not cfg or backend not in cfg["backends"]:
                 raise RelayError(f"backend がありません: {backend}", 404)
+        if git_repo:
+            git_repo = normalize_git_repo_url(git_repo)
+            if not str(body.get("directory") or "").strip():
+                raw_directory = git_repo_directory(git_repo, self.server.directory)
+            resolved = resolve_project_backend(raw_directory, backend)
+            directory = clone_project_repo(raw_directory, git_repo, resolved)
+        else:
+            try:
+                directory = validate_directory(raw_directory)
+            except RelayError:
+                # 新規プロジェクト用。存在しないディレクトリは作成してからセッションを作る。
+                if not body.get("createDirectory"):
+                    raise
+                directory = create_directory(raw_directory)
+        title = body.get("title")
+        if title is not None and not isinstance(title, str):
+            raise RelayError("title は文字列で指定してください。", 400)
+        if backend:
             # 明示指定はプロジェクトの割り当てとして保存する（次回から自動で同じ pod）。
             try:
                 assign_directory_backend(directory, backend)
@@ -34758,7 +35107,8 @@ class Handler(BaseHTTPRequestHandler):
             model=body.get("model"),
             backend=backend,
         )
-        return {"session": self.simplify_session(session, set())}
+        return {"session": self.simplify_session(session, set()),
+                "directory": directory}
 
     def update_session(self, session_id, body):
         invalidate_sessions_cache()
@@ -35296,6 +35646,7 @@ class Handler(BaseHTTPRequestHandler):
         flags = {}
         messages, offline, waking_now, cached_at = _fetch_conversation(
             session_id, limit, tail, flags=flags)
+        queued_now = queued_count_for_session(session_id)
         # 会話の取得が遅い＝上流が停滞の兆候。tail の場合、このあとに続く
         # active（最長10秒）・inbox（最長15秒）の直列待ちで 10-30 秒になる
         # （夕方帯の実測 45 件/時）ので、直近の値で代替する。
@@ -35318,7 +35669,9 @@ class Handler(BaseHTTPRequestHandler):
         # 取得も上流へ行わない。会話の取得で失敗した直後に active/inbox が
         # 直列でタイムアウトを待つと tail が 32 秒になる（実測）。
         if offline:
-            running = False
+            # 起動中（pod の起動待ち・送信待ちの預かり）は実行中として扱う。
+            # 停止中で保存会話を読んでいるだけなら実行中にしない。
+            running = bool(waking_now or queued_now > 0)
             inbox_count = None
         else:
             # /active を正にしつつ、載らない実行は一覧と同じヒューリスティックで
@@ -35329,6 +35682,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 active = active_session_ids()
             running = session_running_from_messages(session_id, active, messages)
+            if not running and queued_now > 0:
+                # 預かった送信が届く直前（pod は上がったがまだ実行前）も実行中。
+                running = True
             if slow_tail:
                 inbox_data = session_inbox_nowait(session_id)
                 inbox_count = len(inbox_data.get("inbox") or []) \
@@ -35362,7 +35718,7 @@ class Handler(BaseHTTPRequestHandler):
                 payload["waking"] = True
             # baton が預かっている送信待ち（send-queue）。UI はこの件数で
             # 「起動待ち＝生成中と同じ画面」を出す。上流へは聞かない。
-            payload["queued"] = queued_count_for_session(session_id)
+            payload["queued"] = queued_now
             if flags.get("gone"):
                 # 上流に無いと分かったセッション。保存した会話だけを見せている。
                 payload["gone"] = True

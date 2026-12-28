@@ -117,11 +117,13 @@ check("noquestion", hasPendingQuestion([{role: "user"}, {role: "assistant"}]), f
 check("empty", hasPendingQuestion([]), false);
 check("null", hasPendingQuestion(null), false);
 check("due-new", pendingCheckDue(undefined, 100, 0), true);
-check("due-idle", pendingCheckDue({at: 0, updated: 100}, 100, 5 * 60 * 1000), false);
-check("due-idle-late", pendingCheckDue({at: 0, updated: 100}, 100, 10 * 60 * 1000), true);
-check("due-changed-early", pendingCheckDue({at: 0, updated: 100}, 200, 30 * 1000), false);
-check("due-changed", pendingCheckDue({at: 0, updated: 100}, 200, 90 * 1000), true);
-check("due-null-updated", pendingCheckDue({at: 0, updated: 100}, null, 5 * 60 * 1000), false);
+check("due-quiet", pendingCheckDue({at: 0, updated: 100, pending: false}, 100, 59 * 60 * 1000), false);
+check("due-quiet-late", pendingCheckDue({at: 0, updated: 100, pending: false}, 100, 60 * 60 * 1000), true);
+check("due-pending-idle", pendingCheckDue({at: 0, updated: 100, pending: true}, 100, 5 * 60 * 1000), false);
+check("due-pending-idle-late", pendingCheckDue({at: 0, updated: 100, pending: true}, 100, 10 * 60 * 1000), true);
+check("due-changed-early", pendingCheckDue({at: 0, updated: 100, pending: false}, 200, 30 * 1000), false);
+check("due-changed", pendingCheckDue({at: 0, updated: 100, pending: false}, 200, 90 * 1000), true);
+check("due-null-updated", pendingCheckDue({at: 0, updated: 100, pending: false}, null, 5 * 60 * 1000), false);
 console.log("unread OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
@@ -136,6 +138,8 @@ class PendingCacheWiringTest(unittest.TestCase):
         self.assertIn("if (!pendingQStale(s.id, s.updated)) continue;", SOURCE)
         self.assertIn("setPendingQ(s.id, hasPendingQuestion(data.messages), s.updated)", SOURCE)
         self.assertIn("const PENDINGQ_IDLE_TTL_MS = 10 * 60 * 1000;", SOURCE)
+        self.assertIn("const PENDINGQ_QUIET_TTL_MS = 60 * 60 * 1000;", SOURCE)
+        self.assertIn("entry.pending ? PENDINGQ_IDLE_TTL_MS : PENDINGQ_QUIET_TTL_MS", SOURCE)
 
 
 if __name__ == "__main__":
