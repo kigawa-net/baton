@@ -64,6 +64,8 @@ class DbReadOnlyTest(unittest.TestCase):
         baton._DB["pool"] = baton._ConnPool(2)
         baton._db_close_leader_conn()
         baton._DB["schema"] = False
+        baton._DB["fail_until"] = 0.0
+        baton._DB["fail_error"] = ""
         patches = [
             mock.patch.dict(sys.modules, {"pymysql": self.fake_mod}),
             mock.patch.object(baton, "db_settings", return_value={"host": "x"}),
@@ -80,6 +82,8 @@ class DbReadOnlyTest(unittest.TestCase):
         for conn in list(baton._DB["pool"]._idle):
             conn.close()
         baton._DB["pool"] = self.old_pool
+        baton._DB["fail_until"] = 0.0
+        baton._DB["fail_error"] = ""
         baton._db_close_leader_conn()
 
     def _lease(self):

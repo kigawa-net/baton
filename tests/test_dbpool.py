@@ -152,6 +152,8 @@ class AssetPoolTest(unittest.TestCase):
         for conn in list(baton._DB["pool"]._idle):
             conn.close()
         baton._DB["pool"] = self.old_pool
+        baton._DB["fail_until"] = 0.0
+        baton._DB["fail_error"] = ""
         baton._db_close_leader_conn()
 
     def test_pool_limits_are_small_enough_for_max_user_connections(self):
@@ -220,6 +222,36 @@ class AssetPoolTest(unittest.TestCase):
         sqls = [sql for sql, _ in conn.queries]
         self.assertTrue(any("GET_LOCK" in sql for sql in sqls))
         self.assertTrue(any("RELEASE_LOCK" in sql for sql in sqls))
+
+    def test_connect_failure_backs_off_and_recovers(self):
+        calls = {"n": 0}
+        fail = {"on": True}
+
+        def connect(**kw):
+            calls["n"] += 1
+            if fail["on"]:
+                raise OSError("refused")
+            return BlockingConn()
+
+        self.fake_pymysql.connect = connect
+        with self.assertRaises(baton.RelayError) as ctx:
+            baton._db_begin()
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("refused", str(ctx.exception))
+        self.assertGreaterEqual(baton._DB["fail_until"],
+                                baton.time.monotonic())
+        # バックオフ中は接続を試さず、すぐ RelayError を返す。
+        with self.assertRaises(baton.RelayError):
+            baton._db_begin()
+        self.assertEqual(calls["n"], 1)
+        # 時間が経って回復していれば再試行して使える。
+        baton._DB["fail_until"] = 0.0
+        fail["on"] = False
+        conn = baton._db_begin()
+        baton._db_end()
+        self.assertIsNotNone(conn)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(baton._DB["fail_until"], 0.0)
 
     def test_leader_connection_is_dedicated_and_shared_across_threads(self):
         def connect(**kw):

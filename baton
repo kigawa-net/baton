@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.588"
+VERSION = "0.10.589"
 HOME = Path.home()
 
 
@@ -1336,7 +1336,8 @@ ASSET_MAX_FILE = 15 * 1024 * 1024  # MariaDB MEDIUMBLOB(16MB) の安全側
 # max_user_connections=50 に対し余裕を残す。2026-12-28 に 50 超過で 503 を出した反省）。
 _DB = {"schema": False, "schema_lock": threading.Lock(),
        "pool": _ConnPool(2),
-       "leader_conn": None, "leader_lock": threading.Lock()}
+       "leader_conn": None, "leader_lock": threading.Lock(),
+       "fail_until": 0.0, "fail_error": ""}
 _DB_TLS = threading.local()
 
 
@@ -1366,6 +1367,9 @@ def db_enabled():
 
 
 DB_READONLY_CHECK_S = 5.0  # 接続先が読み取り専用になっていないかを確かめる間隔（秒）
+# 接続に失敗したあと、次の接続を試すまでの間隔（秒）。DB 停止中に全リクエストが
+# 接続待ち（connect_timeout=5秒）でプールを埋め、さらに待たされるのを防ぐ。
+DB_FAIL_BACKOFF_S = 2.0
 
 
 def _db_is_read_only(conn):
@@ -1437,9 +1441,18 @@ def _db_begin():
     if lease is not None:
         lease["depth"] += 1
         return lease["conn"]
+    now = time.monotonic()
+    if now < _DB.get("fail_until", 0.0):
+        # ついさっき接続に失敗した。回復を試すのは少し待つ（503 をすぐ返す）。
+        raise RelayError(_DB.get("fail_error") or "MariaDB に接続できません。", 503)
     pool = _DB["pool"]
     for _ in range(2):
-        conn = pool.acquire(_db_connect_raw, timeout=15.0)
+        try:
+            conn = pool.acquire(_db_connect_raw, timeout=15.0)
+        except RelayError as error:
+            _DB["fail_until"] = time.monotonic() + DB_FAIL_BACKOFF_S
+            _DB["fail_error"] = str(error)
+            raise
         if conn is None:
             raise RelayError("MariaDB の接続が混み合っています。", 503)
         try:
@@ -1447,8 +1460,12 @@ def _db_begin():
         except Exception:  # noqa: BLE001 - 切れた・降格した接続は捨てて張り直す
             pool.discard(conn)
             continue
+        _DB["fail_until"] = 0.0
+        _DB["fail_error"] = ""
         _DB_TLS.lease = {"conn": conn, "depth": 1, "ok": True}
         return conn
+    _DB["fail_until"] = time.monotonic() + DB_FAIL_BACKOFF_S
+    _DB["fail_error"] = "MariaDB に接続できません。"
     raise RelayError("MariaDB に接続できません。", 503)
 
 
@@ -1503,7 +1520,17 @@ def _db_leader_conn():
                 return _db_check_alive(conn)
             except Exception:  # noqa: BLE001 - 切れたら張り直す
                 _db_close_leader_conn()
-        conn = _db_connect_raw()
+        now = time.monotonic()
+        if now < _DB.get("fail_until", 0.0):
+            raise RelayError(_DB.get("fail_error") or "MariaDB に接続できません。", 503)
+        try:
+            conn = _db_connect_raw()
+        except RelayError as error:
+            _DB["fail_until"] = time.monotonic() + DB_FAIL_BACKOFF_S
+            _DB["fail_error"] = str(error)
+            raise
+        _DB["fail_until"] = 0.0
+        _DB["fail_error"] = ""
         _DB["leader_conn"] = conn
         return conn
 
