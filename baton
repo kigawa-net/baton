@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import datetime
 import email.utils
 import fcntl
@@ -54,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.585"
+VERSION = "0.10.586"
 HOME = Path.home()
 
 
@@ -85,6 +86,81 @@ MAX_BODY_BYTES = 2 * 1024 * 1024
 SESSION_RE = re.compile(r"^ses[0-9A-Za-z_-]+$")
 SCHEDULES_FILE = CONFIG_DIR / "schedules.json"
 SCHED_ID_RE = re.compile(r"^sch[0-9A-Za-z_-]+$")
+
+class _ConnPool:
+    """DB 接続を借りて返す境界付きのプール。
+
+    1本を全スレッドで共有すると、1クエリの詰まり（DB の一時停止・切り替え）で
+    全ハンドラが止まる（2026-12-19 00:41-00:48 に7分間の完全凍結）。
+    スレッドごとに常時保持すると max_user_connections（50）に当たる
+    （v0.10.578 で 503 が多発）。同時に開く数を max_size に抑え、
+    使う間だけ貸し出す（待っているスレッドは接続を持たない）。
+    """
+
+    def __init__(self, max_size):
+        self.max_size = max_size
+        self._cond = threading.Condition()
+        self._idle = []
+        self._in_use = 0
+        self._created = 0
+
+    def acquire(self, create, timeout=15.0):
+        """接続を借りる。満杯なら timeout まで待ち、借りられなければ None。"""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._cond:
+                if self._idle:
+                    conn = self._idle.pop()
+                    self._in_use += 1
+                    return conn
+                if self._created < self.max_size:
+                    self._created += 1
+                    self._in_use += 1
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(remaining)
+        try:
+            conn = create()
+        except Exception:
+            self._create_failed()
+            raise
+        if conn is None:
+            self._create_failed()
+        return conn
+
+    def _create_failed(self):
+        with self._cond:
+            self._created = max(0, self._created - 1)
+            self._in_use = max(0, self._in_use - 1)
+            self._cond.notify()
+
+    def release(self, conn):
+        """使い終わった接続を返す。"""
+        with self._cond:
+            self._in_use = max(0, self._in_use - 1)
+            if conn is not None:
+                self._idle.append(conn)
+            self._cond.notify()
+
+    def discard(self, conn):
+        """壊れた接続を捨てて枠を空ける。"""
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        with self._cond:
+            self._in_use = max(0, self._in_use - 1)
+            self._created = max(0, self._created - 1)
+            self._cond.notify()
+
+    def stats(self):
+        with self._cond:
+            return {"created": self._created, "in_use": self._in_use,
+                    "idle": len(self._idle)}
+
 
 class StoreLock:
     """1つの共有文書のロック。
@@ -118,6 +194,8 @@ class StoreLock:
                     _db_release_lock("baton:" + self.name)
                 except Exception:  # noqa: BLE001 - 解放失敗で処理を落とさない
                     pass
+                finally:
+                    _db_end()
         finally:
             self._depth -= 1
             self._lock.release()
@@ -125,21 +203,30 @@ class StoreLock:
 
 
 def _db_get_lock(name, timeout):
-    conn = _db_conn()
-    with _DB["lock"]:
+    """名前付きロックを取る。成功時は接続を借りたまま（StoreLock が _db_end で返す）。"""
+    conn = _db_begin()
+    try:
         with conn.cursor() as cur:
             cur.execute("SELECT GET_LOCK(%s, %s)", (name, int(timeout)))
             row = cur.fetchone()
+    except Exception:
+        _db_end(False)
+        raise
     if not row or row[0] != 1:
+        _db_end()
         raise RelayError(f"共有ストアのロックを取れませんでした（{name}）。", 503)
     return True
 
 
 def _db_release_lock(name):
-    conn = _db_conn()
-    with _DB["lock"]:
+    if getattr(_DB_TLS, "lease", None) is None:
+        return
+    conn = _db_begin()
+    try:
         with conn.cursor() as cur:
             cur.execute("SELECT RELEASE_LOCK(%s)", (name,))
+    finally:
+        _db_end()
 
 
 
@@ -1220,7 +1307,12 @@ ASSET_CONFIG_SKIP = {"node_modules", "backups", ".git", "opt"}
 # step（step-ca クライアントの CA 設定）は forgejo の SSH 証明書更新に必要なので渡す。
 ASSET_STATE_SKIP = {"pty", "tui", "locks"}
 ASSET_MAX_FILE = 15 * 1024 * 1024  # MariaDB MEDIUMBLOB(16MB) の安全側
-_DB = {"conn": None, "schema": False, "lock": threading.RLock()}
+# 資産用の接続プール。pod あたり最大 2 本（キャッシュ用 3 本と合わせても
+# max_user_connections=50 に対し余裕を残す。2026-12-28 に 50 超過で 503 を出した反省）。
+_DB = {"schema": False, "schema_lock": threading.Lock(),
+       "pool": _ConnPool(2),
+       "leader_conn": None, "leader_lock": threading.Lock()}
+_DB_TLS = threading.local()
 
 
 def db_settings():
@@ -1262,82 +1354,157 @@ def _db_is_read_only(conn):
     return bool(row and row[0])
 
 
-def _db_conn():
-    """使い回す1本の接続。切れていれば張り直す。
+def _db_connect_raw():
+    """新しい接続を1本作る（資産テーブルの確認込み）。"""
+    settings = db_settings()
+    if settings is None:
+        raise RelayError("MariaDB の設定がありません。", 503)
+    try:
+        import pymysql
+    except ImportError:
+        # install.sh / 自動更新が実行ディレクトリへ置くまでの間は、
+        # 自動更新が pull するリポジトリの中の同梱分を使う（mariadb() と同じ）。
+        # UPDATE_STATE は定義が後（自動アップデート節）。import 直前に
+        # _db_conn() が走ると NameError になるので globals から緩く取る。
+        repo = str((globals().get("UPDATE_STATE") or {}).get("repo")
+                   or (HOME / "dev/kigawa-net/baton"))
+        if repo not in sys.path:
+            sys.path.insert(0, repo)
+        try:
+            import pymysql
+        except ImportError:
+            raise RelayError("PyMySQL がありません（DB モードに必要です）。", 503)
+    try:
+        conn = pymysql.connect(**settings)
+        _db_schema(conn)
+    except RelayError:
+        raise
+    except Exception as error:  # noqa: BLE001
+        raise RelayError(f"MariaDB に接続できません: {error}", 503)
+    return conn
+
+
+def _db_check_alive(conn):
+    """使い回す前に切れていないか・降格した旧 primary でないかを確かめる。
 
     レプリケーション構成（baton-cache-repl）では、primary の切り替え（operator の
     switchover）で、張りっぱなしの接続が降格した旧 primary に残る。旧 primary は
     読み取り専用なので、書き込みが 1290 で失敗し、リーダーのロックもそこに残る。
-    使い回す前に、一定間隔で @@read_only を確かめ、読み取り専用なら捨てて、
-    primary の Service へ張り直す（リーダーは接続 ID の不一致で取り直される）。
+    一定間隔で @@read_only を確かめ、読み取り専用なら捨てて張り直させる。
     """
-    with _DB["lock"]:
-        conn = _DB["conn"]
+    conn.ping(reconnect=True)
+    now = time.monotonic()
+    if now - getattr(conn, "_baton_ro_at", 0.0) >= DB_READONLY_CHECK_S:
+        try:
+            conn._baton_ro_at = now
+        except Exception:  # noqa: BLE001
+            pass
+        if _db_is_read_only(conn):
+            print("baton: DB の接続先が読み取り専用です。張り直します",
+                  file=sys.stderr)
+            raise ConnectionError("read-only")
+    return conn
+
+
+def _db_begin():
+    """このスレッドで接続を借りる（入れ子は同じ接続を使い回す）。"""
+    lease = getattr(_DB_TLS, "lease", None)
+    if lease is not None:
+        lease["depth"] += 1
+        return lease["conn"]
+    pool = _DB["pool"]
+    for _ in range(2):
+        conn = pool.acquire(_db_connect_raw, timeout=15.0)
+        if conn is None:
+            raise RelayError("MariaDB の接続が混み合っています。", 503)
+        try:
+            _db_check_alive(conn)
+        except Exception:  # noqa: BLE001 - 切れた・降格した接続は捨てて張り直す
+            pool.discard(conn)
+            continue
+        _DB_TLS.lease = {"conn": conn, "depth": 1, "ok": True}
+        return conn
+    raise RelayError("MariaDB に接続できません。", 503)
+
+
+def _db_end(ok=True):
+    """借りた接続を返す（使い切り・例外時は捨てる）。"""
+    lease = getattr(_DB_TLS, "lease", None)
+    if lease is None:
+        return
+    lease["ok"] = lease["ok"] and ok
+    lease["depth"] -= 1
+    if lease["depth"] > 0:
+        return
+    _DB_TLS.lease = None
+    if lease["ok"]:
+        _DB["pool"].release(lease["conn"])
+    else:
+        _DB["pool"].discard(lease["conn"])
+
+
+@contextlib.contextmanager
+def _db_lease():
+    """DB 操作の間だけ接続を借りる（成功して返ればプールへ戻す）。"""
+    conn = _db_begin()
+    ok = False
+    try:
+        yield conn
+        ok = True
+    finally:
+        _db_end(ok)
+
+
+def _db_close_leader_conn():
+    conn = _DB.get("leader_conn")
+    _DB["leader_conn"] = None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _db_leader_conn():
+    """リーダーの名前付きロックを持つ専用の接続（プールとは別に1本だけ保つ）。
+
+    GET_LOCK は接続に紐づくので、呼ぶスレッドが変わっても同じ接続で
+    IS_USED_LOCK = CONNECTION_ID() を見る。
+    """
+    with _DB["leader_lock"]:
+        conn = _DB.get("leader_conn")
         if conn is not None:
             try:
-                conn.ping(reconnect=True)
-                now = time.monotonic()
-                if now - _DB.get("ro_at", 0.0) >= DB_READONLY_CHECK_S:
-                    _DB["ro_at"] = now
-                    if _db_is_read_only(conn):
-                        print("baton: DB の接続先が読み取り専用です。張り直します",
-                              file=sys.stderr)
-                        raise ConnectionError("read-only")
-                return conn
+                return _db_check_alive(conn)
             except Exception:  # noqa: BLE001 - 切れたら張り直す
-                try:
-                    conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                _DB["conn"] = None
-        settings = db_settings()
-        if settings is None:
-            raise RelayError("MariaDB の設定がありません。", 503)
-        try:
-            import pymysql
-        except ImportError:
-            # install.sh / 自動更新が実行ディレクトリへ置くまでの間は、
-            # 自動更新が pull するリポジトリの中の同梱分を使う（mariadb() と同じ）。
-            # UPDATE_STATE は定義が後（自動アップデート節）。import 直前に
-            # _db_conn() が走ると NameError になるので globals から緩く取る。
-            repo = str((globals().get("UPDATE_STATE") or {}).get("repo")
-                       or (HOME / "dev/kigawa-net/baton"))
-            if repo not in sys.path:
-                sys.path.insert(0, repo)
-            try:
-                import pymysql
-            except ImportError:
-                raise RelayError("PyMySQL がありません（DB モードに必要です）。", 503)
-        try:
-            conn = pymysql.connect(**settings)
-            _db_schema(conn)
-        except RelayError:
-            raise
-        except Exception as error:  # noqa: BLE001
-            raise RelayError(f"MariaDB に接続できません: {error}", 503)
-        _DB["conn"] = conn
+                _db_close_leader_conn()
+        conn = _db_connect_raw()
+        _DB["leader_conn"] = conn
         return conn
 
 
 def _db_schema(conn):
     if _DB["schema"]:
         return
-    with conn.cursor() as cur:
-        cur.execute(
-            "CREATE TABLE IF NOT EXISTS " + ASSET_TABLE + " ("
-            "path VARCHAR(512) NOT NULL PRIMARY KEY,"
-            "data MEDIUMBLOB NOT NULL,"
-            "updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"
-            " ON UPDATE CURRENT_TIMESTAMP(3)"
-            ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
-        )
-        try:
-            # 実行ビット保存用（v0.10.341）。既にある環境では失敗するだけで構わない。
-            cur.execute("ALTER TABLE " + ASSET_TABLE
-                        + " ADD COLUMN mode SMALLINT NOT NULL DEFAULT 0")
-        except Exception:  # noqa: BLE001 - 重複カラムなどは無視
-            pass
-    _DB["schema"] = True
+    with _DB["schema_lock"]:
+        if _DB["schema"]:
+            return
+        with conn.cursor() as cur:
+            cur.execute(
+                "CREATE TABLE IF NOT EXISTS " + ASSET_TABLE + " ("
+                "path VARCHAR(512) NOT NULL PRIMARY KEY,"
+                "data MEDIUMBLOB NOT NULL,"
+                "updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)"
+                " ON UPDATE CURRENT_TIMESTAMP(3)"
+                ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            )
+            try:
+                # 実行ビット保存用（v0.10.341）。既にある環境では失敗するだけで構わない。
+                cur.execute("ALTER TABLE " + ASSET_TABLE
+                            + " ADD COLUMN mode SMALLINT NOT NULL DEFAULT 0")
+            except Exception:  # noqa: BLE001 - 重複カラムなどは無視
+                pass
+        _DB["schema"] = True
 
 
 def asset_put(path, data, mode=0):
@@ -1348,8 +1515,7 @@ def asset_put(path, data, mode=0):
     # 超過）で片方を落とす。どちらも再試行すれば通るので、短く待って数回やり直す。
     for attempt in range(4):
         try:
-            conn = _db_conn()
-            with _DB["lock"]:
+            with _db_lease() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         "INSERT INTO " + ASSET_TABLE + " (path, data, mode)"
@@ -1377,8 +1543,7 @@ def asset_put_many(pairs):
                       int(item[2]) if len(item) > 2 else 0))
     if not items:
         return 0
-    conn = _db_conn()
-    with _DB["lock"]:
+    with _db_lease() as conn:
         with conn.cursor() as cur:
             cur.executemany(
                 "INSERT INTO " + ASSET_TABLE + " (path, data, mode)"
@@ -1391,8 +1556,7 @@ def asset_put_many(pairs):
 
 def asset_get(path):
     """1ファイルを DB から読む。無ければ None。"""
-    conn = _db_conn()
-    with _DB["lock"]:
+    with _db_lease() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT data FROM " + ASSET_TABLE + " WHERE path=%s",
                         (str(path),))
@@ -1406,8 +1570,7 @@ def asset_get(path):
 
 def asset_delete(path):
     """assets から1件消す。無くても問題ない（消せたかを返す）。"""
-    conn = _db_conn()
-    with _DB["lock"]:
+    with _db_lease() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM " + ASSET_TABLE + " WHERE path=%s",
                         (str(path),))
@@ -1417,13 +1580,12 @@ def asset_delete(path):
 
 def asset_list(prefix, limit=0):
     """prefix で始まる path の一覧。"""
-    conn = _db_conn()
     sql = "SELECT path FROM " + ASSET_TABLE + " WHERE path LIKE %s ORDER BY path"
     params = [str(prefix) + "%"]
     if limit:
         sql += " LIMIT %s"
         params.append(int(limit))
-    with _DB["lock"]:
+    with _db_lease() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -1432,14 +1594,13 @@ def asset_list(prefix, limit=0):
 
 def asset_get_many(prefix, limit=0):
     """prefix 配下の (path, data, mode) 一覧。"""
-    conn = _db_conn()
     sql = ("SELECT path, data, mode FROM " + ASSET_TABLE
            + " WHERE path LIKE %s ORDER BY path")
     params = [str(prefix) + "%"]
     if limit:
         sql += " LIMIT %s"
         params.append(int(limit))
-    with _DB["lock"]:
+    with _db_lease() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -1761,12 +1922,11 @@ def _db_become_leader():
             pass
         _LEADER.update(db=False, since=0.0)
     try:
-        conn = _db_conn()
-        with _DB["lock"]:
-            with conn.cursor() as cur:
-                cur.execute("SELECT GET_LOCK('baton-leader', 0)")
-                row = cur.fetchone()
-    except RelayError as error:
+        conn = _db_leader_conn()
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK('baton-leader', 0)")
+            row = cur.fetchone()
+    except Exception as error:  # noqa: BLE001 - 取れなければ担当しない
         print(f"baton: leader (db): {error}", file=sys.stderr)
         _LEADER.update(db=False)
         return False
@@ -1778,11 +1938,13 @@ def _db_become_leader():
 
 
 def _db_leader_alive():
-    conn = _db_conn()
-    with _DB["lock"]:
+    try:
+        conn = _db_leader_conn()
         with conn.cursor() as cur:
             cur.execute("SELECT IS_USED_LOCK('baton-leader') = CONNECTION_ID()")
             row = cur.fetchone()
+    except Exception:  # noqa: BLE001 - 確かめられなければ担当中とみなさない
+        return False
     return bool(row and row[0] == 1)
 
 
@@ -4762,11 +4924,15 @@ class MariaDBCache:
         self.conn = None
         self.failed_until = 0.0
         self.schema_done = False
-        # pymysql の接続はスレッドセーフではない。共有の1本を複数スレッドで
-        # 並列に使うと応答が混線して接続が壊れる（Packet sequence wrong / TLS
-        # 破損 / 両側 abort が30秒おきに再発していた）。接続の張り直しと
-        # 実行をまとめて直列化する（読み書きは DB への往復なので待ちは短い）。
+        # pymysql の接続はスレッドセーフではない。1本を全スレッドで共有すると
+        # 詰まったときに全体が止まり（2026-12-19 の7分凍結）、スレッドごとに
+        # 常時持つと max_user_connections（50）に当たる（v0.10.578）。
+        # 本番は境界付きプール（最大3本）から借りて返す。self.conn はテストが
+        # 接続を差し込むときだけ使う（そのときは lock で直列化）。
         self.lock = threading.RLock()
+        self.schema_lock = threading.Lock()
+        self.pool = _ConnPool(3)
+        self._local = threading.local()
 
     def _connect(self):
         with self.lock:
@@ -4805,6 +4971,67 @@ class MariaDBCache:
                 self.failed_until = now + 30
                 _cache_db_log(f"MariaDB に接続できません: {error}")
                 return None
+    def _new_conn(self):
+        """プール用に新しい接続を作る（スキーマ・旧 SQLite の移行込み）。"""
+        now = time.time()
+        if now < self.failed_until:
+            return None
+        try:
+            import pymysql  # 同梱のクライアント
+        except ImportError:
+            self.failed_until = now + 3600
+            return None
+        conn = None
+        try:
+            conn = pymysql.connect(
+                host=self.dsn["host"], port=int(self.dsn["port"]),
+                user=self.dsn["user"], password=self.dsn["password"],
+                database=self.dsn["database"], charset="utf8mb4",
+                connect_timeout=5, read_timeout=30, write_timeout=30,
+                autocommit=False,
+                # baton が複数レプリカで同じ行を書く。MariaDB 11 の既定（スナップショット
+                # 分離）だと 1020「Record has changed since last read」で書き込みが落ちる。
+                init_command="SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            self._local.conn = conn
+            try:
+                with self.schema_lock:
+                    if not self.schema_done:
+                        with conn.cursor() as cursor:
+                            for statement in _MARIADB_SCHEMA.split(";"):
+                                if statement.strip():
+                                    cursor.execute(statement)
+                        conn.commit()
+                        self.schema_done = True
+                        _sqlite_to_mariadb(self)
+            finally:
+                self._local.conn = None
+            return conn
+        except Exception as error:  # noqa: BLE001 - 接続不能は無視して次に任せる
+            self._local.conn = None
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.failed_until = now + 30
+            _cache_db_log(f"MariaDB に接続できません: {error}")
+            return None
+
+    def _exec_on(self, conn, statements, reads):
+        with conn.cursor() as cursor:
+            result = None
+            for sql, params in statements:
+                if isinstance(params, list):
+                    if params:
+                        cursor.executemany(sql, params)
+                else:
+                    cursor.execute(sql, params or ())
+                if reads:
+                    result = cursor.fetchall()
+            if not reads:
+                conn.commit()
+        return result if reads else True
+
     def _run(self, statements, reads=False):
         """statement を1トランザクションで実行する。statements は (sql, params) のリスト。
 
@@ -4812,33 +5039,51 @@ class MariaDBCache:
         複数行を渡すとプレースホルダの数が合うときだけ動いて、それ以外は例外に
         なる。実際、一覧・会話の保存が全部失敗していた）。
         """
-        with self.lock:
-            conn = self._connect()
-            if conn is None:
-                return None
+        if self.conn is not None:
+            # テストが差し込んだ接続。単一接続なので直列化する。
+            with self.lock:
+                conn = self._connect()
+                if conn is None:
+                    return None
+                try:
+                    return self._exec_on(conn, statements, reads)
+                except Exception as error:  # noqa: BLE001
+                    try:
+                        conn.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    _cache_db_log(f"MariaDB: {error}")
+                    self.failed_until = time.time() + 30
+                    self.conn = None
+                    return None
+        # スキーマ作成・旧 SQLite の移行中は、その接続で直接実行する。
+        tls_conn = getattr(self._local, "conn", None)
+        if tls_conn is not None:
             try:
-                with conn.cursor() as cursor:
-                    result = None
-                    for sql, params in statements:
-                        if isinstance(params, list):
-                            if params:
-                                cursor.executemany(sql, params)
-                        else:
-                            cursor.execute(sql, params or ())
-                        if reads:
-                            result = cursor.fetchall()
-                    if not reads:
-                        conn.commit()
-                return result if reads else True
+                return self._exec_on(tls_conn, statements, reads)
             except Exception as error:  # noqa: BLE001
                 try:
-                    conn.rollback()
+                    tls_conn.rollback()
                 except Exception:  # noqa: BLE001
                     pass
                 _cache_db_log(f"MariaDB: {error}")
-                self.failed_until = time.time() + 30
-                self.conn = None
                 return None
+        conn = self.pool.acquire(self._new_conn, timeout=10.0)
+        if conn is None:
+            return None
+        try:
+            result = self._exec_on(conn, statements, reads)
+        except Exception as error:  # noqa: BLE001
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            _cache_db_log(f"MariaDB: {error}")
+            self.failed_until = time.time() + 30
+            self.pool.discard(conn)
+            return None
+        self.pool.release(conn)
+        return result
     # --- セッション ID -> backend ---
     def session_backend_load(self):
         rows = self._run([("SELECT `session_id`, `backend` FROM `session_backend`", None)], reads=True)

@@ -58,6 +58,10 @@ class DbReadOnlyTest(unittest.TestCase):
         FakeConn.created = []
         self.fake_mod = types.SimpleNamespace(connect=lambda **kw: FakeConn(read_only=self.next_ro))
         self.next_ro = False
+        self.old_pool = baton._DB["pool"]
+        baton._DB["pool"] = baton._ConnPool(2)
+        baton._db_close_leader_conn()
+        baton._DB["schema"] = False
         patches = [
             mock.patch.dict(sys.modules, {"pymysql": self.fake_mod}),
             mock.patch.object(baton, "db_settings", return_value={"host": "x"}),
@@ -66,46 +70,63 @@ class DbReadOnlyTest(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        baton._DB["conn"] = None
-        baton._DB["ro_at"] = 0.0
-        self.addCleanup(lambda: baton._DB.update(conn=None, ro_at=0.0))
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        if getattr(baton._DB_TLS, "lease", None) is not None:
+            baton._db_end(False)
+        for conn in list(baton._DB["pool"]._idle):
+            conn.close()
+        baton._DB["pool"] = self.old_pool
+        baton._db_close_leader_conn()
+
+    def _lease(self):
+        return baton._db_begin()
 
     def test_writable_connection_is_reused(self):
-        first = baton._db_conn()
-        baton._DB["ro_at"] = 0.0           # 間隔を過ぎた扱い
-        self.assertIs(baton._db_conn(), first)
+        first = self._lease()
+        baton._db_end()
+        second = self._lease()
+        baton._db_end()
+        self.assertIs(second, first)
         self.assertFalse(first.closed)
         self.assertEqual(len(FakeConn.created), 1)
+        stats = baton._DB["pool"].stats()
+        self.assertEqual((stats["created"], stats["in_use"], stats["idle"]), (1, 0, 1))
 
     def test_read_only_connection_is_dropped_and_reconnected(self):
-        self.next_ro = False
-        first = baton._db_conn()
+        first = self._lease()
+        baton._db_end()
         first.read_only = True             # 切り替えで降格した
-        baton._DB["ro_at"] = 0.0
-        second = baton._db_conn()
+        first._baton_ro_at = 0.0           # 間隔を過ぎた扱い
+        second = self._lease()
+        baton._db_end()
         self.assertTrue(first.closed)
         self.assertIsNot(second, first)
         self.assertFalse(second.read_only)
+        self.assertEqual(len(FakeConn.created), 2)
 
     def test_not_checked_within_interval(self):
-        first = baton._db_conn()
+        first = self._lease()
+        baton._db_end()
         first.read_only = True
-        baton._DB["ro_at"] = baton.time.monotonic()   # 直前に確認したばかり
-        self.assertIs(baton._db_conn(), first)
+        first._baton_ro_at = baton.time.monotonic()  # 直前に確認したばかり
+        second = self._lease()
+        baton._db_end()
+        self.assertIs(second, first)
         self.assertFalse(first.closed)
 
     def test_dead_connection_still_reconnects(self):
-        first = baton._db_conn()
+        first = self._lease()
+        baton._db_end()
         first.ping_fails = True
-        second = baton._db_conn()
+        second = self._lease()
+        baton._db_end()
         self.assertTrue(first.closed)
         self.assertIsNot(second, first)
 
     def test_leader_is_retaken_after_reconnect(self):
         """張り直すと接続 ID が変わり、IS_USED_LOCK = CONNECTION_ID() が偽になる。"""
-        first = baton._db_conn()
-        first.read_only = True
-        baton._DB["ro_at"] = 0.0
         baton._LEADER.update(db=True, since=1.0)
         self.addCleanup(lambda: baton._LEADER.update(db=False, since=0.0))
         with mock.patch.object(baton, "_db_leader_alive", return_value=False), \

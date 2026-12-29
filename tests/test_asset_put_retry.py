@@ -41,7 +41,7 @@ class FakeConn:
 class AssetPutRetryTest(unittest.TestCase):
     def run_put(self, fail_times, code):
         cur = FakeCursor(fail_times, code)
-        with mock.patch.object(baton, "_db_conn", return_value=FakeConn(cur)), \
+        with mock.patch.object(baton, "_db_begin", return_value=FakeConn(cur)), \
              mock.patch.object(baton.time, "sleep"):
             baton.asset_put("x", b"y")
         return cur.calls

@@ -527,11 +527,12 @@ class AssetDbTest(unittest.TestCase):
 
     def setUp(self):
         self.conn = self.FakeConn()
-        self.patch = mock.patch.object(baton, "_DB",
-                                       {"conn": self.conn, "schema": False,
-                                        "lock": __import__("threading").RLock()})
+        self.patch = mock.patch.object(baton, "_db_begin", return_value=self.conn)
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        self.schema_patch = mock.patch.dict(baton._DB, {"schema": False})
+        self.schema_patch.start()
+        self.addCleanup(self.schema_patch.stop)
 
     def test_put_get_roundtrip(self):
         baton.asset_put("config/a.json", b"{}")
@@ -587,12 +588,9 @@ class AssetDbTest(unittest.TestCase):
         self.assertIn("mode", alters[0])
 
     def test_no_settings_is_503(self):
-        with mock.patch.object(baton, "_DB",
-                               {"conn": None, "schema": False,
-                                "lock": __import__("threading").RLock()}), \
-                mock.patch.object(baton, "db_settings", return_value=None):
+        with mock.patch.object(baton, "db_settings", return_value=None):
             with self.assertRaises(baton.RelayError) as ctx:
-                baton._db_conn()
+                baton._db_connect_raw()
         self.assertEqual(ctx.exception.status, 503)
 
 
