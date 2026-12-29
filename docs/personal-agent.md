@@ -1,0 +1,234 @@
+# Personal Agent（MVP 設計・実装メモ）
+
+Baton 独自の常駐パーソナルエージェント。OpenCode の開発セッション、モデル
+ルーティング、run/scheduler、既存の Agent Relay（Meta Muse/Dot 用・未デプロイ）とは
+完全に独立している。**既存 OpenCode の作成・送信・停止・プロジェクト pod・OIDC・
+ルーティングの挙動は変更しない**。
+
+## 1. 目的と非目標
+
+### 目的（MVP）
+
+- Baton UI の「Personal」ビュー（開発チャットとは別画面・モバイル対応）から、
+  本人専用の会話、タスク・期限リマインダー、確認済み記憶、停止/再開、
+  承認待ち・通知・イベント状態を扱える
+- 状態は本人の安定した主体ごとに永続化し、再起動・複数 pod でも引き継ぐ
+- 常駐は「イベントを受け取れるサービス」。無制限にモデルを連続起動しない。
+  期限付きイベントキュー + bounded worker（同時実行1・1 tick 最大1件）
+- メッセージ送信・期限到来のイベントは重複排除し、停止（pause）後の実行を防ぐ
+- provider は副作用のない adapter 境界とし、MVP は `fake` のみ。実モデルの
+  認証情報コピー・変更・課金は行わない
+
+### 非目標（MVP では権限を付与しない）
+
+- 外部メール送信、購入、インフラ変更、パスワード/シークレット操作
+- 他の人との通信、外部 Agent/Relay への接続
+- 任意シェル実行、OpenCode のセッション/ファイル/pod 操作
+- モデル出力や将来の外部メッセージによる自動実行。これらは権限を持たず、
+  許可アクションでも**ユーザー承認待ち**に記録されるだけ
+
+## 2. 設定と安全な初期状態
+
+`baton.json` の `personal`（設定画面「基本」→ Personal Agent からも保存可能）。
+未設定・空・`null` は **無効**。外部連携は常に off。
+
+```json
+{
+  "personal": {
+    "enabled": true,
+    "provider": "fake",
+    "model": "fake/personal-echo",
+    "singleUser": "kigawa",
+    "maxQueuedEvents": 50,
+    "maxRunsPerHour": 20,
+    "maxRunsPerDay": 100,
+    "maxMessageChars": 4000,
+    "leaseSeconds": 60,
+    "maxAttempts": 3
+  }
+}
+```
+
+| フィールド | 内容 |
+| --- | --- |
+| `enabled` | 既定 `false`。false のあいだは `/personal/status` が `enabled:false` を返し、他の API は 403 `personal_disabled` |
+| `provider` | MVP は `fake` のみ。それ以外は 400（実モデル adapter は未登録・未接続） |
+| `model` | 既定 `fake/personal-echo`。`opencode/` は既存ルーティング方針で除外するため 400。`provider=fake` のときは `fake/...` のみ |
+| `singleUser` | OIDC を使わない経路（静的トークン・ローカル）の明示的な単一ユーザーID。空なら主体を特定できない経路の個人機能は 403。OIDC ログイン時は使われず `sub` 単位で隔離する |
+| `maxQueuedEvents` | 1主体の queued+running 上限（既定 50） |
+| `maxRunsPerHour` / `maxRunsPerDay` | provider 呼び出し回数の上限（既定 20 / 100）。超えたイベントは失敗として記録し実行しない |
+| `maxMessageChars` | 入力・応答の最大文字数（既定 4000） |
+| `leaseSeconds` | running イベントの lease。期限切れは再試行または失敗へ復旧 |
+| `maxAttempts` | イベント最大試行回数（既定 3）。provider 失敗時は指数バックオフで再試行 |
+
+## 3. 主体・認証・データ隔離
+
+既存の `authorized()`（OIDC セッション/ Bearer / require_email / token / ローカル）は
+そのまま通したうえで、`Handler.personal_principal()` が主体を決める。
+
+| 経路 | 主体ID | 備考 |
+| --- | --- | --- |
+| OIDC ログイン（`baton_session`） | `oidc:<sub>`（sub が無ければ `email:<email>`） | 既存の署名済みクッキーを利用。`sub` が安定主体 |
+| OIDC Bearer アクセストークン | `oidc:<sub>` / `email:<email>` | 既存 `oidc_bearer_claims()` で検証 |
+| oauth2-proxy の `require_email` | `email:<email>` | 既存のヘッダー検査と同じ |
+| 静的トークン・認証なし | `single:<singleUser>` | **`personal.singleUser` が明示されているときだけ**許可。未設定は 403 `personal_principal_required` |
+
+- ストアは `personal-agent.json`（DB モードでは `baton/personal-agent.json`）に
+  主体のハッシュキーごとに分けて保存し、すべての API は現在の主体の名前空間だけを
+  読み書きする。他会話・他タスク・他記憶は 404/空一覧になり触れない
+- ファイル書き出しは 0600。秘密情報は保存しない
+- 開発セッション・OpenCode のメッセージ/ログ/Git/モデル送信には個人データを混ぜない。
+  Personal の worker は `oc_request` を一切呼ばず、UI も個人の会話IDを通常の
+  `ui-state` に同期しない
+
+## 4. データ構造
+
+`personal-agent.json` は `{version, principals: {<hash>: PrincipalState}}`。
+
+```text
+PrincipalState
+  principal, paused, pausedAt, createdAt
+  conversations: {pcn_...: {id, title, createdAt, updatedAt,
+                             messages: [{id, role(user|assistant), kind, text,
+                                         eventId?, clientMessageId?, status, createdAt}]}}
+  tasks:        {ptk_...: {id, title, dueAt(ISO UTC|null), status(open|done),
+                           createdAt, updatedAt, completedAt}}
+  memories:     {pmem_...: {id, text, status(proposed|confirmed), createdAt, confirmedAt}}
+  events:       {pev_...: {id, type(message|task_due), status, conversationId?, taskId?,
+                           text, dedupeKey?, attempts, maxAttempts, availableAt,
+                           createdAt, updatedAt, leaseId?, leaseUntil?,
+                           error?, result?}}
+  notifications: [{id(pnt_...), eventId, taskId?, kind, text, read, createdAt}]
+  approvals:    {pap_...: {id, eventId, conversationId?, action:{type, ...}, status,
+                           reason?, createdAt, decidedAt?, createdTaskId?}}
+  runs:         [epoch秒, ...]  # 直近24時間の provider 実行回数（上限判定用）
+```
+
+- 会話メッセージ上限 200 件、通知 200 件、イベント一覧は新しい順 100 件を返す
+- 予定/リマインダーは MVP では「期限付きタスク」として表現する。期限イベントは
+  `task_due:<taskId>:<dueAt>` を `dedupeKey` にし、同じ期限で二重に作らない
+- 記憶は `proposed` の間は provider へ渡さず、`POST /personal/memories/{id}/confirm`
+  で `confirmed` にしたものだけを会話コンテキストへ含める
+
+## 5. イベント状態遷移とワーカー
+
+```text
+queued ──(claim / lease付与, attempts+1)──> running
+  ▲                                             │
+  │ (provider 失敗かつ attempts < maxAttempts)   ├─(成功: 結果反映・通知作成)─> done
+  └──────────────── バックオフ後 ───────────────┘
+                                                  ├─(失敗上限)──────────────> failed
+                                                  ├─(pause で取り消し)───────> cancelled
+running ──(lease 期限切れ・attempts < max)──> queued（復旧・再試行）
+running ──(lease 期限切れ・attempts >= max)──> failed
+```
+
+- `personal_worker_loop` は 3 秒ごとに起動し、DB モードでは `become_leader()` の
+  1 pod だけが `personal_worker_tick()` を回す（複数 pod の二重実行防止）
+- `personal_worker_tick(now)` はテスト用に時刻を注入可能。1 tick の流れ:
+  1. 全主体の running で lease 期限切れを復旧（queued/failed）
+  2. 停止中でない主体の期限付き open タスクから due イベントを**重複排除**して生成
+  3. `availableAt <= now` の queued を期限順に走査し、**1件だけ** running に claim
+     （attempts+1、leaseId/leaseUntil 付与、runs に時刻記録、時間/日上限チェック）
+  4. ストアのロックを外して provider.respond(request) を呼ぶ（入力は本人の
+     会話末尾20件・確認済み記憶・対象タスク・イベントだけ）
+  5. 再ロックし、leaseId と running のままか（停止・別ワーカーで変わっていないか）を
+     確認してから結果を反映。メッセージなら assistant を1件追記、task_due なら
+     通知を1件作成、actions は承認待ち/拒否として記録
+- メッセージ重複排除: `clientMessageId` から `msg:<conversation>:<client>` を作り、
+  同じキーの既存イベントがあれば新規作成せずその結果を `duplicate:true` で返す。
+  既存イベントが done でも同じ
+- 期限イベント重複排除: `task_due:<taskId>:<dueAt>` が既存なら作らない。
+  ワーカーが落ちて再起動しても lease 復旧と dedupeKey で二重通知しない
+- 通知は `eventId` で一意（同じイベントの結果反映をやり直しても通知は1件）
+- provider 失敗は `error` を保存し、`attempts < maxAttempts` なら
+  `availableAt = now + min(300, 5 * 2^(attempts-1))` 秒で再キュー、上限で failed
+- 停止（`POST /personal/pause`）は `paused=true` にし、queued/running をすべて
+  cancelled（running は lease を外し、完了後の結果も破棄）。停止中は期限イベントも
+  生成しない。再開（resume）してもキャンセル済みイベントは再実行しない
+- 利用上限超過はイベントを failed にして error に残し、provider を呼ばない
+
+## 6. 権限・承認・モデル境界
+
+- provider adapter は `PersonalProvider.respond(request) -> {text, actions}`。
+  現在のレジストリは `fake` のみ（`FakePersonalProvider` は決定的に echo と
+  期限リマインダーを返すだけ）。実モデル接続用の adapter はこの PR では未実装・
+  未設定で、認証情報の読み込みや外部 HTTP 呼び出しは一切しない
+- 将来 adapter を追加するときはレジストリに登録し、既存のモデル許可リスト
+  （`models.json` の allow/disabled）と `opencode/` 除外を検証する。個人データは
+  その adapter の明示的な呼び出しにだけ渡す（開発セッションへは渡さない）
+- モデル出力の `actions` は無権限:
+  - `propose_task` は `approvals` に `pending` で記録するだけ。本人が
+    `POST /personal/approvals/{id}/decision {approve:true}` して初めてタスクを作る
+  - それ以外の action（例: `send_email`）は `denied` として記録し、承認不可
+  - 将来の外部メッセージ（Agent Relay / Muse / Dot）も同じキューにしか入れられない。
+    `PersonalEventSource` はその取り込み境界の骨格で、MVP では未接続・別認証のまま
+
+## 7. API（すべて既存認証の後。主体単位で隔離）
+
+| メソッド | パス | 内容 |
+| --- | --- | --- |
+| GET | `/personal/status` | 有効/停止状態、主体、provider/model、上限、件数。無効時は `{"enabled":false}` |
+| GET/POST | `/personal/conversations` | 会話一覧 / 新規会話作成 |
+| GET | `/personal/conversations/{id}` | 会話詳細（メッセージ一覧） |
+| POST | `/personal/conversations/{id}/messages` | `text`, `clientMessageId?` を送信し message イベントを積む（同一IDは重複排除） |
+| GET/POST | `/personal/tasks` | タスク一覧 / 作成（`title`, `dueAt?` ISO 8601） |
+| PATCH | `/personal/tasks/{id}` | `status` (`done`/`open`), `title`, `dueAt` |
+| GET/POST | `/personal/memories` | 記憶一覧 / 提案（未確認で作成） |
+| POST | `/personal/memories/{id}/confirm` | 記憶を確認（以後 provider の参照対象） |
+| GET | `/personal/events` | イベントキュー状態（attempts/error/result 含む） |
+| GET | `/personal/notifications` | 内部通知一覧 |
+| PATCH | `/personal/notifications/{id}` | `read: true/false` |
+| GET | `/personal/approvals` | 承認待ち・拒否済み一覧 |
+| POST | `/personal/approvals/{id}/decision` | `approve: true/false`（許可アクションのみ適用） |
+| POST | `/personal/pause` / `/personal/resume` | 停止（待機中をキャンセル） / 再開 |
+
+## 8. UI 計画と実装
+
+- サイドバーの「Personal」ボタン（スマホの一覧画面にも表示）と、チャットの
+  `︙` メニューから開く**独立した全画面ビュー**（`#personal-view`）。開発チャットや
+  セッション一覧と同じ画面には混ぜない
+- 左列: 新規個人チャット、会話一覧、タスク作成（タイトル・期限）と完了、
+  記憶の提案と確認
+- 右列: 会話メッセージと送信欄（Enter送信・Shift+Enter改行）、停止/再開、
+  通知（既読）、承認待ち（承認/却下）、イベント状態
+- 3秒ごとに `/personal/*` を更新（画面を閉じている間・非表示タブでは止める）。
+  モバイル幅では1列に積み、入力欄は16px・ボタンはタップ領域確保
+- 無効時は設定への案内だけを表示し、データ操作ボタンを出さない
+
+## 9. 将来の連携
+
+- 外部アダプターは `PersonalEventSource.ingest(principal, conversation_id, text,
+  client_message_id)` の形で message イベントだけを積む。認証・主体解決は adapter 側で
+  行い、Baton の既存 OIDC と混同しない
+- Agent Relay（Meta Muse/Dot 用）は別タスク・別認証で未デプロイのため、この PR では
+  接続・設定・ネットワーク許可を追加していない
+- 実モデル provider は adapter を追加し、許可リスト・課金上限・鍵の扱いを別途
+  決めてから有効にする（現在は `fake` と未接続状態のみ）
+
+## 10. テスト
+
+`tests/test_personal_agent.py`:
+
+- 設定の既定 disabled / `opencode/` 拒否 / 未知 provider 拒否 / 上限検証
+- 無効時 403、主体未特定 403、静的トークンは `singleUser` 明示時のみ許可
+- OIDC `sub` ごとのデータ隔離（他会話・他タスクは見えない/404）
+- API 経由の会話・メッセージ・`clientMessageId` 重複排除・fake provider 応答
+- 期限タスク + fake clock: 期限前は通知なし、期限後1回だけ通知、再照合で重複なし、
+  完了済みタスクは通知なし
+- 停止で queued/running がキャンセルされ worker が実行しない・再開後も旧イベントは
+  実行しない・新規メッセージは実行する・provider 実行中の停止で結果を破棄
+- 永続化（サーバー再起動相当）と stale lease 復旧 / 再試行上限
+- 確認済み記憶だけが provider 入力に入ること、承認前はタスクを作らないこと、
+  未許可 action が拒否されること
+- 1時間あたり実行上限で provider を呼ばないこと
+- personal 有効時も既存 `/health`・`/schedules`・OpenCode `/prompt` 経路が動くこと
+- UI 要素・モバイル CSS・`app.js` の構文チェック
+
+## 11. 未検証・今後の確認
+
+- 実ブラウザでのモバイル操作の目視確認（自動テストは API 統合と DOM/JS 配線の静的確認）
+- 実モデル provider（認証/利用権限/課金上限の確定後に別 PR）
+- Agent Relay（Muse/Dot）との接続（別タスク・別認証）
+- MariaDB モードでの 2 pod リーダー選出は既存 `become_leader()` を利用しているが、
+  本番 DB での personal worker 実測は未実施
