@@ -72,12 +72,14 @@ class OidcConfigTest(unittest.TestCase):
             "allowed_emails": "A@Example.com, b@example.com",
             "allowed_domains": "@example.org",
             "session_hours": "12",
+            "mcp_audience": " https://baton.kigawa.net/mcp ",
         })
         self.assertEqual(oidc["issuer"], ISSUER)
         self.assertEqual(oidc["scopes"], "openid email profile")
         self.assertEqual(oidc["allowed_emails"], ["a@example.com", "b@example.com"])
         self.assertEqual(oidc["allowed_domains"], ["example.org"])
         self.assertEqual(oidc["session_hours"], 12)
+        self.assertEqual(oidc["mcp_audience"], "https://baton.kigawa.net/mcp")
 
     def test_disabled(self):
         self.assertIsNone(baton.normalize_oidc_config(None))
@@ -94,6 +96,8 @@ class OidcConfigTest(unittest.TestCase):
             {"issuer": ISSUER, "client_id": "baton", "client_secret": "x", "session_hours": 0},
             {"issuer": ISSUER, "client_id": "baton", "client_secret": "x", "token_auth_method": "x"},
             {"issuer": ISSUER, "client_id": "baton", "client_secret": "x", "secure_cookie": "yes"},
+            {"issuer": ISSUER, "client_id": "baton", "client_secret": "x",
+             "mcp_audience": "https://baton.kigawa.net/mcp extra"},
         ]
         for raw in cases:
             with self.assertRaises(baton.RelayError, msg=str(raw)):

@@ -593,6 +593,9 @@ OpenCode の `mcp.servers` に remote で登録すれば、baton と同じホス
     トークンを発行してよいクライアントは `oidc.mcp_client_id`（例: `baton-mcp`）に絞れる。
     省略時は realm 内のクライアントのトークンを通す（Claude などが動的クライアント登録 DCR で
     作るクライアントを事前に知れないため。issuer 検証と email 許可リストは常に有効）（v0.10.435）。
+    MCP 2025-11-25 の MUST として、access token の `aud` に MCP の URL（`oidc.mcp_audience`、
+    省略時は `oidc.redirect_url` の origin + `/mcp`。例 `https://baton.kigawa.net/mcp`）が
+    含まれることも要求する（Keycloak の `resource-indicators` が resource URL を aud に入れる）。
     401 には `WWW-Authenticate: Bearer resource_metadata=…` を付け、
     `/.well-known/oauth-protected-resource`（`/mcp` 付きも）に RFC 9728 のメタデータを返す
 - 通知だけの要求は 202 を返す。SSE（サーバー発の通知。`GET /mcp`）は未対応で 405

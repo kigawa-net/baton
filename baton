@@ -19307,6 +19307,12 @@ def normalize_oidc_config(raw):
     mcp_client_id = str(raw.get("mcp_client_id") or "").strip()
     if mcp_client_id and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", mcp_client_id):
         raise RelayError("oidc.mcp_client_id はクライアントIDの形で指定してください。", 400)
+    # リモートMCPの Bearer トークンに必須の audience（RFC 8707 の resource URL）。
+    # 省略時は redirect_url の origin + /mcp を使う（例: https://baton.kigawa.net/auth/callback
+    # → https://baton.kigawa.net/mcp）。
+    mcp_audience = str(raw.get("mcp_audience") or "").strip()
+    if mcp_audience and (len(mcp_audience) > 512 or any(ch.isspace() for ch in mcp_audience)):
+        raise RelayError("oidc.mcp_audience は空白を含まない文字列で指定してください。", 400)
     secure_cookie = raw.get("secure_cookie")
     if secure_cookie is not None and not isinstance(secure_cookie, bool):
         raise RelayError("oidc.secure_cookie は true / false で指定してください。", 400)
@@ -19323,6 +19329,7 @@ def normalize_oidc_config(raw):
         "token_auth_method": token_auth_method,
         "secure_cookie": secure_cookie,
         "mcp_client_id": mcp_client_id,
+        "mcp_audience": mcp_audience,
     }
 
 
@@ -19596,24 +19603,42 @@ def oidc_verify_id_token(oidc, token, nonce, metadata):
     return claims
 
 
+def oidc_mcp_audience(oidc):
+    """リモートMCPの Bearer トークンに要求する audience（設定または redirect_url から導出）。"""
+    explicit = str(oidc.get("mcp_audience") or "").strip()
+    if explicit:
+        return explicit
+    redirect = str(oidc.get("redirect_url") or "").strip()
+    parsed = urllib.parse.urlparse(redirect)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return f"{parsed.scheme}://{parsed.netloc}/mcp"
+    return ""
+
+
 def oidc_verify_access_token(oidc, token, metadata):
     """リモートMCPなどが送る Authorization: Bearer のアクセストークン（JWT）を検証する。
 
-    Keycloak のアクセストークンは aud に自分の client を含まないことが多いため、
-    発行クライアント（azp）も許可に使う。
+    MCP 2025-11-25 の MUST（トークンの audience 検証）として、Keycloak の
+    resource-indicators（RFC 8707）が付ける resource URL（例:
+    https://baton.kigawa.net/mcp）を aud に要求する。要求値は oidc.mcp_audience、
+    未設定なら oidc.redirect_url の origin + /mcp を使う。
     - oidc.mcp_client_id があれば、そのクライアントと oidc.client_id だけを通す。
     - 省略時は realm 内のクライアントのトークンを通す（Claude など MCP クライアントが
       動的クライアント登録 DCR で作るクライアントは baton が事前に知れないため）。
-      issuer の署名検証と email 許可リストは常に有効なので、realm でログインできた
-      本人のトークンだけが届く。
+      audience の一致と issuer の署名検証・email 許可リストは常に有効。
     """
     claims = _oidc_jwt_claims(oidc, token, metadata)
     audience = claims.get("aud")
     audiences = [str(a) for a in audience] if isinstance(audience, list) else [str(audience or "")]
+    expected_audience = oidc_mcp_audience(oidc)
+    if expected_audience and expected_audience not in audiences:
+        raise RelayError("token の audience が MCP 用と一致しません。", 401)
     azp = str(claims.get("azp") or "")
     mcp_client = str(oidc.get("mcp_client_id") or "").strip()
     if mcp_client:
         allowed = {oidc["client_id"], mcp_client}
+        if expected_audience:
+            allowed.add(expected_audience)
         ok = any(a in allowed for a in audiences) or azp in allowed
     else:
         ok = oidc["client_id"] in audiences or bool(azp)

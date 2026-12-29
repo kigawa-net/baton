@@ -77,6 +77,38 @@ class AccessTokenTest(unittest.TestCase):
             with self.assertRaises(baton.RelayError):
                 baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
 
+    def test_mcp_audience_derived_from_redirect_url(self):
+        # redirect_url の origin + /mcp を aud に要求する（RFC 8707 の resource URL バインド）
+        oidc = make_oidc(redirect_url="https://baton.kigawa.net/auth/callback")
+        with mock.patch.object(baton, "_oidc_jwt_claims",
+                               return_value=claims(azp="9d1f-mcp-uuid", aud=["account"])):
+            with self.assertRaises(baton.RelayError):
+                baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+        with mock.patch.object(baton, "_oidc_jwt_claims",
+                               return_value=claims(azp="9d1f-mcp-uuid", aud="https://baton.kigawa.net/mcp")):
+            got = baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+        self.assertEqual(got["azp"], "9d1f-mcp-uuid")
+        # CIMD の URL 形 azp でも aud が一致すれば通す
+        with mock.patch.object(baton, "_oidc_jwt_claims",
+                               return_value=claims(azp="https://claude.ai/oauth/mcp-oauth-client-metadata",
+                                                   aud=["other", "https://baton.kigawa.net/mcp"])):
+            got = baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+        self.assertEqual(got["email"], "user@example.com")
+
+    def test_explicit_mcp_audience_overrides_redirect_url(self):
+        oidc = make_oidc(
+            redirect_url="https://baton.kigawa.net/auth/callback",
+            mcp_audience="https://mcp.example/mcp",
+        )
+        with mock.patch.object(baton, "_oidc_jwt_claims",
+                               return_value=claims(azp="client", aud="https://baton.kigawa.net/mcp")):
+            with self.assertRaises(baton.RelayError):
+                baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+        with mock.patch.object(baton, "_oidc_jwt_claims",
+                               return_value=claims(azp="client", aud="https://mcp.example/mcp")):
+            got = baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+        self.assertEqual(got["azp"], "client")
+
     def test_azp_of_other_client_strict_when_mcp_client_id_set(self):
         oidc = make_oidc(mcp_client_id="baton-mcp")
         with mock.patch.object(baton, "_oidc_jwt_claims", return_value=claims(azp="other-app", aud=["account"])):
