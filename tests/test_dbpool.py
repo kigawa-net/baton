@@ -281,6 +281,35 @@ class AssetPoolTest(unittest.TestCase):
         # プールとは別枠（借りている扱いにならない）。
         self.assertEqual(baton._DB["pool"].stats()["in_use"], 0)
 
+    def test_leader_lock_retries_once_on_connection_loss(self):
+        # 起動直後に GET_LOCK 中に接続が切れても（2013）、張り直して取り直す。
+        def connect(**kw):
+            conn = BlockingConn()
+            conn.results = {"GET_LOCK": (1,), "IS_USED_LOCK": (1,)}
+            if not self.created:
+                conn.error_queue = [
+                    Exception(2013, "Lost connection to MySQL server during query")]
+            with self.lock:
+                self.created.append(conn)
+            return conn
+
+        self.fake_pymysql.connect = connect
+        with mock.patch.object(baton, "_LEADER", {"db": False, "since": 0.0}):
+            self.assertTrue(baton._db_become_leader())
+        self.assertEqual(len(self.created), 2)
+        self.assertTrue(self.created[0].closed)
+        self.assertFalse(self.created[1].closed)
+
+    def test_leader_alive_reconnects_once_on_connection_loss(self):
+        bad = BlockingConn()
+        bad.error_queue = [ValueError("read of closed file")]
+        good = BlockingConn()
+        good.results = {"IS_USED_LOCK": (1,)}
+        with mock.patch.object(baton, "_db_leader_conn",
+                               side_effect=[bad, good]), \
+                mock.patch.object(baton, "_db_close_leader_conn"):
+            self.assertTrue(baton._db_leader_alive())
+
 
 DSN = {"host": "h", "port": 1, "user": "u", "password": "p", "database": "d"}
 
@@ -427,6 +456,44 @@ class CachePoolTest(unittest.TestCase):
         self.assertTrue(self.created[0].closed)
         self.assertEqual(store.pool.stats(),
                          {"created": 0, "in_use": 0, "idle": 0})
+        self.assertGreater(store.failed_until, time.time())
+
+    def test_stale_connection_is_replaced_and_retried(self):
+        # プールで待機中にサーバーが切った接続（2006/2013）は捨てて新しく張り直し、
+        # その場でやり直す。キャッシュを30秒止めない（2026-12-30 05:57 の実測）。
+        store = self._new_store()
+
+        def factory():
+            conn = BlockingConn()
+            if not self.created:
+                conn.error_queue = [Exception(2006, "MySQL server has gone away")]
+            with self.lock:
+                self.created.append(conn)
+            return conn
+
+        self.factory = factory
+        self.assertTrue(store._run([("INSERT A", ())]))
+        self.assertEqual(len(self.created), 2)
+        self.assertTrue(self.created[0].closed)
+        self.assertFalse(self.created[1].closed)
+        self.assertEqual(store.pool.stats(),
+                         {"created": 1, "in_use": 0, "idle": 1})
+        self.assertEqual(store.failed_until, 0.0)
+
+    def test_persistent_connection_loss_gives_up(self):
+        store = self._new_store()
+
+        def factory():
+            conn = BlockingConn()
+            conn.error_queue = [Exception(2013, "Lost connection to MySQL server")]
+            with self.lock:
+                self.created.append(conn)
+            return conn
+
+        self.factory = factory
+        self.assertIsNone(store._run([("INSERT A", ())]))
+        self.assertEqual(len(self.created), 2)
+        self.assertTrue(all(c.closed for c in self.created))
         self.assertGreater(store.failed_until, time.time())
 
     def test_pool_is_bounded(self):
