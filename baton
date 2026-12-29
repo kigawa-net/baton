@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.594"
+VERSION = "0.10.595"
 HOME = Path.home()
 
 
@@ -23235,13 +23235,18 @@ function isPendingQ(sessionId) {
 }
 function setPendingQ(sessionId, pending, updated) {
   const entry = state.pendingQ[sessionId];
-  const same = !!(entry && entry.pending === !!pending);
+  // いま画面に出ている「回答待ち」状態（期限切れは表示していない）と比べる。
+  const before = !!(entry && entry.pending
+    && Date.now() - (entry.at || 0) < PENDINGQ_MAX_AGE_MS);
   state.pendingQ[sessionId] = {
     pending: !!pending,
     at: Date.now(),
     updated: updated == null ? (entry ? entry.updated : null) : updated,
   };
-  if (same) return false;
+  // 行の❓や見出しの件数が変わるときだけ再描画する。初回確認で
+  // pending=false のエントリが増えるだけでは見た目が変わらないため、
+  // 大量の未読セッションを確認するたびに一覧全体を作り直さない。
+  if (before === !!pending) return false;
   state.pendingQVer += 1;
   return true;
 }
@@ -23612,7 +23617,15 @@ async function showPeek(session, anchor) {
     if (!response.ok) return;
     const data = await response.json();
     if (seq !== peekSeq) return;
-    if (data && data.text === "" && hint) return;
+    if (data && data.text === "" && hint) {
+      // 本文が空の応答でも要点をキャッシュし、一覧の再描画でカーソル下の行が
+      // 作り直されるたびに /peek を叩き直さない（2時間で335回の実測）。
+      peekCache[session.id] = {
+        data: {text: hint, role: "", at: null, hint: true},
+        at: Date.now(),
+      };
+      return;
+    }
     peekCache[session.id] = { data, at: Date.now() };
     paintPeek(el, session, data, anchor);
   } catch (error) {}

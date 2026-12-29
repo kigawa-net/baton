@@ -124,6 +124,15 @@ check("due-pending-idle-late", pendingCheckDue({at: 0, updated: 100, pending: tr
 check("due-changed-early", pendingCheckDue({at: 0, updated: 100, pending: false}, 200, 30 * 1000), false);
 check("due-changed", pendingCheckDue({at: 0, updated: 100, pending: false}, 200, 90 * 1000), true);
 check("due-null-updated", pendingCheckDue({at: 0, updated: 100, pending: false}, null, 5 * 60 * 1000), false);
+// 初回確認で pending=false が増えるだけでは再描画しない（❓表示は変わらない）。
+const state = {pendingQ: {}, pendingQVer: 0};
+check("pendingq-new-false-no-render", setPendingQ("s1", false, 100), false);
+check("pendingq-new-false-ver", state.pendingQVer, 0);
+check("pendingq-new-true-render", setPendingQ("s2", true, 100), true);
+check("pendingq-new-true-ver", state.pendingQVer, 1);
+check("pendingq-same-true-no-render", setPendingQ("s2", true, 101), false);
+check("pendingq-true-to-false-render", setPendingQ("s2", false, 102), true);
+check("pendingq-false-to-true-render", setPendingQ("s1", true, 103), true);
 console.log("unread OK");
 '''
         result = subprocess.run(["node", "-e", script], capture_output=True, text=True)

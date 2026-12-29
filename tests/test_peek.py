@@ -55,7 +55,9 @@ class PeekWiringTest(unittest.TestCase):
         # 応答を待つ間に要点を先出しし、空の応答では要点を消さない（v0.10.535）。
         self.assertIn("lastMessageSnippet(state.msgCache, session.id, 120)", SOURCE)
         self.assertIn('{text: hint, role: "", at: null, hint: true}', SOURCE)
-        self.assertIn('if (data && data.text === "" && hint) return;', SOURCE)
+        # 空の応答でも要点をキャッシュし、再描画のたびに /peek を叩き直さない（v0.10.595）。
+        self.assertIn('if (data && data.text === "" && hint) {', SOURCE)
+        self.assertIn("peekCache[session.id] = {", SOURCE)
         self.assertIn("if (role) metaParts.push(role);", SOURCE)
 
 
