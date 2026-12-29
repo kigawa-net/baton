@@ -429,6 +429,44 @@ class CachePoolTest(unittest.TestCase):
                          {"created": 0, "in_use": 0, "idle": 0})
         self.assertGreater(store.failed_until, time.time())
 
+    def test_stale_connection_is_replaced_and_retried(self):
+        # プールで待機中にサーバーが切った接続（2006/2013）は捨てて新しく張り直し、
+        # その場でやり直す。キャッシュを30秒止めない（2026-12-30 05:57 の実測）。
+        store = self._new_store()
+
+        def factory():
+            conn = BlockingConn()
+            if not self.created:
+                conn.error_queue = [Exception(2006, "MySQL server has gone away")]
+            with self.lock:
+                self.created.append(conn)
+            return conn
+
+        self.factory = factory
+        self.assertTrue(store._run([("INSERT A", ())]))
+        self.assertEqual(len(self.created), 2)
+        self.assertTrue(self.created[0].closed)
+        self.assertFalse(self.created[1].closed)
+        self.assertEqual(store.pool.stats(),
+                         {"created": 1, "in_use": 0, "idle": 1})
+        self.assertEqual(store.failed_until, 0.0)
+
+    def test_persistent_connection_loss_gives_up(self):
+        store = self._new_store()
+
+        def factory():
+            conn = BlockingConn()
+            conn.error_queue = [Exception(2013, "Lost connection to MySQL server")]
+            with self.lock:
+                self.created.append(conn)
+            return conn
+
+        self.factory = factory
+        self.assertIsNone(store._run([("INSERT A", ())]))
+        self.assertEqual(len(self.created), 2)
+        self.assertTrue(all(c.closed for c in self.created))
+        self.assertGreater(store.failed_until, time.time())
+
     def test_pool_is_bounded(self):
         store = self._new_store()
 

@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.591"
+VERSION = "0.10.592"
 HOME = Path.home()
 
 
@@ -5156,17 +5156,26 @@ class MariaDBCache:
                 return value
             _cache_db_log(f"MariaDB: {value}")
             return None
-        conn = self.pool.acquire(self._new_conn, timeout=10.0)
-        if conn is None:
-            return None
-        ok, value = self._exec_retry(conn, statements, reads)
-        if not ok:
+        for conn_attempt in range(2):
+            conn = self.pool.acquire(self._new_conn, timeout=10.0)
+            if conn is None:
+                return None
+            ok, value = self._exec_retry(conn, statements, reads)
+            if ok:
+                self.pool.release(conn)
+                return value
+            code = value.args[0] if getattr(value, "args", None) else None
+            if code in (2006, 2013) and conn_attempt == 0:
+                # プールで待機している間にサーバー側が切った接続（wait_timeout・
+                # フェイルオーバー）。壊れた1本を捨て、新しい接続で1回だけやり直す。
+                # ここでキャッシュを30秒止めると、一覧・会話が遅くなる（2026-12-30 05:57）。
+                self.pool.discard(conn)
+                continue
             _cache_db_log(f"MariaDB: {value}")
             self.failed_until = time.time() + 30
             self.pool.discard(conn)
             return None
-        self.pool.release(conn)
-        return value
+        return None
     # --- セッション ID -> backend ---
     def session_backend_load(self):
         rows = self._run([("SELECT `session_id`, `backend` FROM `session_backend`", None)], reads=True)
