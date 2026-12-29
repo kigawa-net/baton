@@ -90,6 +90,16 @@ class ErrorLogWiringTest(unittest.TestCase):
         self.assertIn("if (log_reason and status >= 400 and status != 401", SOURCE)
         self.assertIn("self.send_payload(status, payload, log_reason=not expected)", SOURCE)
 
+    def test_send_error_json_does_not_reply_to_client_disconnect(self):
+        # 応答を書いている途中でクライアントが切れた（BrokenPipe）とき、
+        # 改めて 500 を送ろうとすると access log に誤った 500 が残る。
+        handler = baton.Handler.__new__(baton.Handler)
+        handler.path = "/health"
+        handler.command = "GET"
+        with mock.patch.object(baton.Handler, "send_payload") as send:
+            handler.send_error_json(BrokenPipeError(32, "pipe"))
+        send.assert_not_called()
+
     def test_catch_sites(self):
         self.assertIn("http.client.HTTPException", SOURCE)
         self.assertIn("一つの backend の想外の失敗で合成を壊さない", SOURCE)

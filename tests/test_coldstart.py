@@ -710,6 +710,31 @@ class HealthTest(ColdBase):
         self.assertEqual(health["error"], "down")
         self.assertIsNone(req.call_args.kwargs.get("cfg"))
 
+    def test_health_cached_only_propagates_to_coldstart_without_db(self):
+        # oc_request -> coldstart_request -> coldstart_is_target まで cached_only を
+        # 伝えないと、途中で load_backends/load_config が DB を読み /health が 20 秒
+        # 待たされる（2026-12-30 02:23 実測）。
+        cfg = {"default": "main", "backends": {"main": {}}, "order": ["main"]}
+        conf = {"enabled": True, "idleMinutes": 30, "exclude": []}
+        baton.coldstart_note("main", 1)
+        with mock.patch.object(baton, "db_enabled", return_value=True), \
+                mock.patch.object(baton, "_BACKENDS_DB_CACHE",
+                                  {"at": 0.0, "value": cfg, "retry_at": 0.0}), \
+                mock.patch.object(baton, "_COLDSTART_CONF",
+                                  {"at": time.time(), "value": conf}), \
+                mock.patch.object(baton, "load_backends",
+                                  side_effect=AssertionError("load_backends を呼んだ")), \
+                mock.patch.object(baton, "load_config",
+                                  side_effect=AssertionError("load_config を呼んだ")), \
+                mock.patch.object(baton, "read_service",
+                                  return_value=("http://oc:1", "opencode", "pw")), \
+                mock.patch.object(baton, "_oc_request_to",
+                                  return_value={"version": "9.9"}) as req:
+            health = baton.opencode_health(cached_only=True)
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["version"], "9.9")
+        self.assertEqual(req.call_args[0][1], "GET")
+
     def test_health_route_uses_cached_only(self):
         source = (ROOT / "baton").read_text(encoding="utf-8")
         self.assertIn('"opencode": opencode_health(cached_only=True)', source)

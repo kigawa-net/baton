@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.590"
+VERSION = "0.10.591"
 HOME = Path.home()
 
 
@@ -4324,21 +4324,33 @@ def ensure_pod_directory(name, directory):
     return True
 
 
-def coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True):
+def _coldstart_target_for(name, cfg, cached_only):
+    """coldstart_is_target を呼ぶ。通常経路は従来の1引数（差し替えやすい）。"""
+    if cfg is _CFG_UNSET and not cached_only:
+        return coldstart_is_target(name)
+    return coldstart_is_target(name, cfg=cfg, cached_only=cached_only)
+
+
+def coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True,
+                      cfg=_CFG_UNSET, cached_only=False):
     """送信し、作業ディレクトリが pod に無い 404 なら clone して1回だけ再送する。
 
     結果を死活の記憶に反映する（成功か、接続できない 503 か。v0.10.433）。
+    cached_only=True は /health 用で、coldStart 判定に DB を読まない。
     """
     try:
-        data = _coldstart_request(name, conn, method, path, body, timeout, wake)
+        data = _coldstart_request(name, conn, method, path, body, timeout, wake,
+                                  cfg=cfg, cached_only=cached_only)
     except RelayError as error:
         if getattr(error, "status", 0) == 503:
             backend_mark_bad(name)
         directory = missing_location(error)
-        if (directory is None or method == "GET" or not coldstart_is_target(name)
+        if (directory is None or method == "GET"
+                or not _coldstart_target_for(name, cfg, cached_only)
                 or not ensure_pod_directory(name, directory)):
             raise
-        data = _coldstart_request(name, conn, method, path, body, timeout, wake)
+        data = _coldstart_request(name, conn, method, path, body, timeout, wake,
+                                  cfg=cfg, cached_only=cached_only)
     if coldstart_asleep(name):
         # 停止中と覚えていたが実際には応答した（別 pod が起こした等）。
         # 休止の記憶を更新して、以降も保存分だけを返し続けるのを防ぐ。
@@ -4347,14 +4359,15 @@ def coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=T
     return data
 
 
-def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True):
+def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=True,
+                       cfg=_CFG_UNSET, cached_only=False):
     """送信し、pod が止まっていれば起こして1回だけ再送する。
 
     正常時は余計な通信をしない（起動の確認は失敗したときだけ）。停止中の pod は
     即座に 503（接続できない）になるので、そこで起こして再試行する。
     """
     user = method != "GET" or wake_wanted()
-    if coldstart_is_target(name) and (
+    if _coldstart_target_for(name, cfg, cached_only) and (
             coldstart_waking(name) or coldstart_wake_window(name)):
         # 起動が進行中（指示から pod 確認まで）。接続しに行くと TCP が飲まれて
         # 表示取得が数十秒・作成が2分固まる（2026-12-17/18 の実測）。
@@ -4377,7 +4390,8 @@ def _coldstart_request(name, conn, method, path, body=None, timeout=120.0, wake=
         try:
             return _oc_request_to(conn, method, path, body, timeout)
         except RelayError as error:
-            if not wake or getattr(error, "status", 0) != 503 or not coldstart_is_target(name):
+            if (not wake or getattr(error, "status", 0) != 503
+                    or not _coldstart_target_for(name, cfg, cached_only)):
                 raise
             # 同じリクエストの中で何度も指示を出さない（GET の後に送信が続く場合など）。
             if wake_tried(name):
@@ -6529,10 +6543,11 @@ def backend_warm_loop():
 
 
 def oc_request(method: str, path: str, body=None, timeout: float = 120.0,
-               cfg=_CFG_UNSET):
+               cfg=_CFG_UNSET, cached_only=False):
     """OpenCode の HTTP API を呼ぶ。バックエンドが複数あれば振り分ける。
 
     cfg を渡すと接続先定義を読み直さない（/health が DB を待たないため）。
+    cached_only=True なら coldStart の判定も DB を読まず記憶値だけで行う。
     """
     if cfg is _CFG_UNSET:
         cfg = load_backends()
@@ -6558,7 +6573,8 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0,
         if isinstance(send_body, dict):
             send_body.pop("backend", None)
         data = coldstart_request(name, backend_conn(cfg["backends"][name]),
-                                  method, path, send_body, timeout)
+                                  method, path, send_body, timeout,
+                                  cfg=cfg, cached_only=cached_only)
         sid = (((data or {}).get("data")) or {}).get("id")
         if sid:
             session_backend_note(sid, name)
@@ -6570,7 +6586,8 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0,
     wake = method != "GET" or wake_wanted()
     try:
         return coldstart_request(name, backend_conn(cfg["backends"][name]), method, path,
-                                 body, timeout, wake=wake)
+                                 body, timeout, wake=wake,
+                                 cfg=cfg, cached_only=cached_only)
     except RelayError as error:
         # 既定の pod に繋がらないときは他の pod で代用する（単一の pod に依存しない。
         # v0.10.433）。セッションの操作は持ち主が決まっているので代用しない。
@@ -6584,7 +6601,8 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0,
         if not alt:
             raise
         return coldstart_request(alt, backend_conn(cfg["backends"][alt]), method, path,
-                                 body, timeout, wake=wake)
+                                 body, timeout, wake=wake,
+                                 cfg=cfg, cached_only=cached_only)
 
 
 def _urlopen_total(request, timeout):
@@ -6691,10 +6709,8 @@ def opencode_health(cached_only=False):
                 "note": "pod はコールドスタートで停止中（アクセスで起動します）"}
     try:
         # 応答しない pod への待ちを短くする（/health は監視側の 5 秒に収める）。
-        if cached_only:
-            data = oc_request("GET", "/api/info", timeout=2, cfg=cfg)
-        else:
-            data = oc_request("GET", "/api/info", timeout=2)
+        data = oc_request("GET", "/api/info", timeout=2, cfg=cfg,
+                          cached_only=cached_only)
         return {"ok": True, "version": (data or {}).get("version")}
     except RelayError as error:
         if coldstart_is_target(default, cfg=cfg, cached_only=cached_only):
@@ -34488,6 +34504,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
 
     def send_error_json(self, error):
+        if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+            # クライアントが先に切った。送る先も無いので何も返さず終わる
+            # （500 を送ろうとして access log に誤った 500 を残していた）。
+            return
         status = error.status if isinstance(error, RelayError) else 500
         if status == 404 and isinstance(error, RelayError):
             # 生きている backend が Session not found を返したら、キャッシュの残骸を消す。
