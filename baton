@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.589"
+VERSION = "0.10.590"
 HOME = Path.home()
 
 
@@ -5093,6 +5093,27 @@ class MariaDBCache:
                 conn.commit()
         return result if reads else True
 
+    def _exec_retry(self, conn, statements, reads):
+        """実行し、(成功したか, 結果または例外) を返す。
+
+        2 pod が同じ行を同時に書くと MariaDB が 1213（デッドロック）/ 1205
+        （ロック待ち超過）で片方を落とす。再試行すれば通るので、接続は捨てずに
+        短く待って数回やり直す（キャッシュ全体を止めない）。
+        """
+        for attempt in range(3):
+            try:
+                return True, self._exec_on(conn, statements, reads)
+            except Exception as error:  # noqa: BLE001
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+                code = error.args[0] if getattr(error, "args", None) else None
+                if code in (1213, 1205) and attempt < 2:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                return False, error
+
     def _run(self, statements, reads=False):
         """statement を1トランザクションで実行する。statements は (sql, params) のリスト。
 
@@ -5106,45 +5127,32 @@ class MariaDBCache:
                 conn = self._connect()
                 if conn is None:
                     return None
-                try:
-                    return self._exec_on(conn, statements, reads)
-                except Exception as error:  # noqa: BLE001
-                    try:
-                        conn.rollback()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    _cache_db_log(f"MariaDB: {error}")
-                    self.failed_until = time.time() + 30
-                    self.conn = None
-                    return None
+                ok, value = self._exec_retry(conn, statements, reads)
+                if ok:
+                    return value
+                _cache_db_log(f"MariaDB: {value}")
+                self.failed_until = time.time() + 30
+                self.conn = None
+                return None
         # スキーマ作成・旧 SQLite の移行中は、その接続で直接実行する。
         tls_conn = getattr(self._local, "conn", None)
         if tls_conn is not None:
-            try:
-                return self._exec_on(tls_conn, statements, reads)
-            except Exception as error:  # noqa: BLE001
-                try:
-                    tls_conn.rollback()
-                except Exception:  # noqa: BLE001
-                    pass
-                _cache_db_log(f"MariaDB: {error}")
-                return None
+            ok, value = self._exec_retry(tls_conn, statements, reads)
+            if ok:
+                return value
+            _cache_db_log(f"MariaDB: {value}")
+            return None
         conn = self.pool.acquire(self._new_conn, timeout=10.0)
         if conn is None:
             return None
-        try:
-            result = self._exec_on(conn, statements, reads)
-        except Exception as error:  # noqa: BLE001
-            try:
-                conn.rollback()
-            except Exception:  # noqa: BLE001
-                pass
-            _cache_db_log(f"MariaDB: {error}")
+        ok, value = self._exec_retry(conn, statements, reads)
+        if not ok:
+            _cache_db_log(f"MariaDB: {value}")
             self.failed_until = time.time() + 30
             self.pool.discard(conn)
             return None
         self.pool.release(conn)
-        return result
+        return value
     # --- セッション ID -> backend ---
     def session_backend_load(self):
         rows = self._run([("SELECT `session_id`, `backend` FROM `session_backend`", None)], reads=True)

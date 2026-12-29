@@ -33,6 +33,8 @@ class BlockingCursor:
 
     def execute(self, sql, params=None):
         self.conn.queries.append((sql, params))
+        if self.conn.error_queue:
+            raise self.conn.error_queue.pop(0)
         if self.conn.error is not None:
             raise self.conn.error
         if self.conn.gate is not None and self.conn.gate_sql in sql:
@@ -58,6 +60,8 @@ class BlockingConn:
         self.rows = []
         self.results = {}
         self.error = None
+        self.error_queue = []
+        self.rollback_count = 0
         self.gate = None
         self.gate_sql = "BLOCK"
         self.release = threading.Event()
@@ -71,7 +75,7 @@ class BlockingConn:
         pass
 
     def rollback(self):
-        pass
+        self.rollback_count += 1
 
     def ping(self, reconnect=True):
         pass
@@ -384,6 +388,46 @@ class CachePoolTest(unittest.TestCase):
         store.failed_until = 0.0
         self.assertTrue(store._run([("INSERT C", ())]))
         self.assertEqual(len(self.created), 2)  # 正常だった接続を再利用
+
+    def test_deadlock_is_retried_on_same_connection(self):
+        # 2 pod の同時書き込みで出る 1213/1205 は再試行で通る。接続は捨てず、
+        # キャッシュ全体を 30 秒止めない（2026-12-30 02:01 に 1 回のデッドロックで
+        # 接続が破棄され、一覧・会話が 5〜7 秒遅くなった）。
+        store = self._new_store()
+
+        def factory():
+            conn = BlockingConn()
+            conn.error_queue = [Exception(1213, "Deadlock"), Exception(1205, "Lock wait")]
+            with self.lock:
+                self.created.append(conn)
+            return conn
+
+        self.factory = factory
+        self.assertTrue(store._run([("INSERT A", ())]))
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(self.created[0].rollback_count, 2)
+        self.assertEqual(len(self.created[0].queries), 3)
+        self.assertEqual(store.pool.stats(),
+                         {"created": 1, "in_use": 0, "idle": 1})
+        self.assertEqual(store.failed_until, 0.0)
+
+    def test_persistent_deadlock_gives_up_and_discards(self):
+        store = self._new_store()
+
+        def factory():
+            conn = BlockingConn()
+            conn.error_queue = [Exception(1213, "Deadlock") for _ in range(3)]
+            with self.lock:
+                self.created.append(conn)
+            return conn
+
+        self.factory = factory
+        self.assertIsNone(store._run([("INSERT A", ())]))
+        self.assertEqual(len(self.created), 1)
+        self.assertTrue(self.created[0].closed)
+        self.assertEqual(store.pool.stats(),
+                         {"created": 0, "in_use": 0, "idle": 0})
+        self.assertGreater(store.failed_until, time.time())
 
     def test_pool_is_bounded(self):
         store = self._new_store()

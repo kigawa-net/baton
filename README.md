@@ -1387,6 +1387,7 @@ backend と全く同じ経路を通ります。
 - キャッシュ用 DB の読み書きは `_CACHE_LOCK` の外で行う（v0.10.583。これまではロックを持ったまま DB を待っていたため、1回の遅いクエリで会話の保存など他のキャッシュ操作まで止まっていた。`session_backend_load`/`session_backend_note` と会話のディスク保存（`message_cache_disk_put`/`flush`）で DB 待ちをロックから切り離した）
 - 接続先定義（backends）は DB 障害中、最後に読めた値を使い続ける（v0.10.588。MariaDB の停止・切り替え中に `load_backends` が失敗し、`/secret-requests` やセッションのモデル変更などが 503 になっていた。復旧を15秒間隔で試し直し、回復したら新しい値に切り替える）
 - 資産用の DB 接続に失敗したあと2秒間は接続を試さず 503 をすぐ返す（v0.10.589。MariaDB 停止中に `connect_timeout` 5秒の接続待ちがプール（2本）を埋め、安否確認やバックグラウンド処理が「接続が混み合っています」で滞留していたため。2秒後に再試行して回復したら自動で戻る）
+- キャッシュ用 DB のデッドロック（1213）・ロック待ち超過（1205）は接続を捨てずに同じ接続で再試行する（v0.10.590。1回のデッドロックで接続を捨ててキャッシュを30秒止めていたため、一覧・会話の読み込みが一時的に5〜7秒遅くなっていた）
 - 停止は `kubectl --context prod scale` で行います。ArgoCD 管理の2つの pod（`opencode-backend-baton` / `opencode-backend-infra`。main pod は 2026-12-20 に廃止）は、同期時に git の `replicas: 1` が適用されると一度起きます（放置すればまた止まります）
 - スクリプトから API を直接叩く場合、停止中の pod 宛ては `503` と `{"waking": true}` が返ります。`POST /pods/{name}/start` で起こすか、少し待って再試行してください（UI は自動で再試行します）
 - API: `GET /backends` の各項目に `coldStart`（対象か）/ `asleep`（停止中か）/ `waking`（起動中か）/ `deprecated`（ホスト直結・廃止予定）が付き、全体設定として `newSessionsToPods`（新規セッションの pod 寄せが有効か）を返します
