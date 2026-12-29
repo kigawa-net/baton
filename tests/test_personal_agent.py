@@ -1,0 +1,545 @@
+"""Personal Agent（MVP）の設定・API・ワーカー・隔離・停止・永続性を検証する。"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+loader = importlib.machinery.SourceFileLoader("baton_personal", str(ROOT / "baton"))
+spec = importlib.util.spec_from_loader("baton_personal", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+baton.ROUTING_PERSIST = False
+baton._limit_state = {"providers": {}, "models": {}}
+baton._avoid_until = {}
+baton.AUTO_RETURN.clear()
+baton._limit_cache = {"at": 0.0, "limits": None}
+SOURCE = (ROOT / "baton").read_text(encoding="utf-8")
+
+
+def make_server(directory, token="", oidc=None):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), baton.Handler)
+    server.directory = directory
+    server.token = token
+    server.require_email = ""
+    server.oidc = oidc
+    server.cors = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+
+    def stop():
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+    return base, stop
+
+
+def call(base, method, path, body=None, headers=None):
+    data = None
+    hdrs = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as res:
+            raw = res.read().decode("utf-8")
+            return res.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as error:
+        raw = error.read().decode("utf-8")
+        try:
+            return error.code, json.loads(raw)
+        except ValueError:
+            return error.code, {"error": raw}
+
+
+class PersonalConfigTest(unittest.TestCase):
+    def test_default_is_disabled_fake(self):
+        cfg = baton.normalize_personal_config(None)
+        self.assertFalse(cfg["enabled"])
+        self.assertEqual(cfg["provider"], "fake")
+        self.assertEqual(cfg["model"], "fake/personal-echo")
+        self.assertEqual(cfg["singleUser"], "")
+        self.assertEqual(cfg["maxQueuedEvents"], 50)
+
+    def test_rejects_unsafe_or_invalid(self):
+        cases = [
+            "not-a-dict",
+            {"enabled": "yes"},
+            {"provider": "openai"},
+            {"provider": "fake", "model": "opencode/claude-sonnet"},
+            {"provider": "fake", "model": "other/model"},
+            {"singleUser": "bad user"},
+            {"maxRunsPerHour": 0},
+            {"maxAttempts": "x"},
+            {"unknown": 1},
+        ]
+        for raw in cases:
+            with self.assertRaises(baton.RelayError, msg=str(raw)):
+                baton.normalize_personal_config(raw)
+
+    def test_config_update_and_sanitize(self):
+        data = baton.validate_config_update({"personal": {
+            "enabled": True, "singleUser": "kigawa",
+            "maxRunsPerHour": 5,
+        }})
+        self.assertTrue(data["personal"]["enabled"])
+        self.assertEqual(data["personal"]["singleUser"], "kigawa")
+        self.assertEqual(data["personal"]["maxRunsPerHour"], 5)
+        shown = baton.sanitize_config({"personal": {"enabled": True}})
+        self.assertTrue(shown["personal"]["enabled"])
+        self.assertEqual(shown["personal"]["provider"], "fake")
+        with self.assertRaises(baton.RelayError):
+            baton.validate_config_update({"personal": {"provider": "real"}})
+
+
+class PersonalApiTestBase(unittest.TestCase):
+    def setUp(self):
+        os.environ.pop("BATON_DB_HOST", None)
+        self.tmp = tempfile.TemporaryDirectory(prefix="baton-personal-")
+        self.addCleanup(self.tmp.cleanup)
+        self.workdir = str(Path(self.tmp.name) / "work")
+        Path(self.workdir).mkdir()
+        self.orig_file = baton.PERSONAL_FILE
+        baton.PERSONAL_FILE = Path(self.tmp.name) / "personal-agent.json"
+        self.addCleanup(setattr, baton, "PERSONAL_FILE", self.orig_file)
+        self.personal_cfg = baton.normalize_personal_config({
+            "enabled": True, "singleUser": "owner",
+        })
+        self.patch_config = mock.patch.object(
+            baton, "load_config", side_effect=lambda: {"personal": dict(self.personal_cfg)})
+        self.patch_config.start()
+        self.addCleanup(self.patch_config.stop)
+        self.base, self.stop = make_server(self.workdir)
+        self.addCleanup(self.stop)
+        self.orig_providers = dict(baton.PERSONAL_PROVIDER_CLASSES)
+        self.addCleanup(lambda: baton.PERSONAL_PROVIDER_CLASSES.update(self.orig_providers))
+
+    def new_conversation(self, headers=None):
+        status, payload = call(self.base, "POST", "/personal/conversations", {}, headers)
+        self.assertEqual(200, status, payload)
+        return payload["conversation"]["id"]
+
+    def wait_tick(self, now=None):
+        return baton.personal_worker_tick(now=now if now is not None else time.time() + 2)
+
+
+class PersonalFlowTest(PersonalApiTestBase):
+    def test_disabled_and_missing_principal_are_safe(self):
+        self.personal_cfg["enabled"] = False
+        status, payload = call(self.base, "GET", "/personal/status")
+        self.assertEqual(200, status, payload)
+        self.assertFalse(payload["enabled"])
+        status, payload = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(403, status, payload)
+        self.assertEqual("personal_disabled", payload.get("code"))
+
+        self.personal_cfg["enabled"] = True
+        self.personal_cfg["singleUser"] = ""
+        status, payload = call(self.base, "GET", "/personal/status")
+        self.assertEqual(403, status, payload)
+        self.assertEqual("personal_principal_required", payload.get("code"))
+
+    def test_static_token_requires_explicit_single_user(self):
+        self.personal_cfg["singleUser"] = "owner"
+        self.stop()
+        self.base, self.stop = make_server(self.workdir, token="secret")
+        self.addCleanup(self.stop)
+        status, _ = call(self.base, "GET", "/personal/status")
+        self.assertEqual(401, status)
+        status, payload = call(self.base, "GET", "/personal/status",
+                               headers={"X-Prompt-Token": "secret"})
+        self.assertEqual(200, status, payload)
+        self.assertEqual("single:owner", payload["principal"])
+
+    def test_message_dedupe_synthetic_flow_and_no_opencode_calls(self):
+        with mock.patch.object(baton, "oc_request", side_effect=AssertionError("OpenCode called")):
+            status, payload = call(self.base, "GET", "/personal/status")
+            self.assertEqual(200, status, payload)
+            self.assertTrue(payload["enabled"])
+            self.assertFalse(payload["externalConnected"])
+            self.assertEqual("fake", payload["providerMode"])
+            cid = self.new_conversation()
+            status, first = call(self.base, "POST",
+                                 "/personal/conversations/" + cid + "/messages",
+                                 {"text": "hello synthetic", "clientMessageId": "c1"})
+            self.assertEqual(200, status, first)
+            self.assertFalse(first["duplicate"])
+            event_id = first["event"]["id"]
+            status, again = call(self.base, "POST",
+                                 "/personal/conversations/" + cid + "/messages",
+                                 {"text": "hello synthetic", "clientMessageId": "c1"})
+            self.assertEqual(200, status, again)
+            self.assertTrue(again["duplicate"])
+            self.assertEqual(event_id, again["event"]["id"])
+            status, events = call(self.base, "GET", "/personal/events")
+            self.assertEqual(1, len(events["events"]))
+            outcome = self.wait_tick()
+            self.assertEqual(1, outcome["processed"], outcome)
+            self.assertEqual("done", outcome["outcome"]["status"])
+            status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+            self.assertEqual(2, len(detail["messages"]))
+            self.assertEqual(["user", "assistant"], [m["role"] for m in detail["messages"]])
+            self.assertIn("hello synthetic", detail["messages"][1]["text"])
+            status, dup_after = call(self.base, "POST",
+                                     "/personal/conversations/" + cid + "/messages",
+                                     {"text": "hello synthetic", "clientMessageId": "c1"})
+            self.assertTrue(dup_after["duplicate"])
+            status, detail2 = call(self.base, "GET", "/personal/conversations/" + cid)
+            self.assertEqual(2, len(detail2["messages"]))
+
+    def test_persistence_across_server_restart(self):
+        cid = self.new_conversation()
+        status, _ = call(self.base, "POST", "/personal/tasks",
+                         {"title": "persist me", "dueAt": "2030-01-01T00:00:00Z"})
+        self.assertEqual(200, status)
+        status, _ = call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+                         {"text": "remember", "clientMessageId": "p1"})
+        self.assertEqual(200, status)
+        self.wait_tick()
+        self.stop()
+        self.base, self.stop = make_server(self.workdir)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(["persist me"], [t["title"] for t in tasks["tasks"]])
+        status, convs = call(self.base, "GET", "/personal/conversations")
+        self.assertEqual([cid], [c["id"] for c in convs["conversations"]])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(2, len(detail["messages"]))
+        saved = json.loads(baton.PERSONAL_FILE.read_text(encoding="utf-8"))
+        self.assertIn("principals", saved)
+
+    def test_oidc_subject_isolation(self):
+        self.personal_cfg["singleUser"] = ""
+        oidc = baton.normalize_oidc_config({
+            "issuer": "https://idp.example/realms/test",
+            "client_id": "baton", "client_secret": "s3cret",
+        })
+        self.stop()
+        self.base, self.stop = make_server(self.workdir, oidc=oidc)
+        self.addCleanup(self.stop)
+        alice_cookie = "baton_session=" + baton.make_oidc_session(
+            oidc, {"sub": "alice", "email": "alice@example.com"})
+        bob_cookie = "baton_session=" + baton.make_oidc_session(
+            oidc, {"sub": "bob", "email": "bob@example.com"})
+        alice = {"Cookie": alice_cookie}
+        bob = {"Cookie": bob_cookie}
+        status, payload = call(self.base, "GET", "/personal/status", headers=alice)
+        self.assertEqual(200, status, payload)
+        self.assertEqual("oidc:alice", payload["principal"])
+        cid = self.new_conversation(headers=alice)
+        call(self.base, "POST", "/personal/tasks", {"title": "alice task"}, headers=alice)
+        status, convs = call(self.base, "GET", "/personal/conversations", headers=bob)
+        self.assertEqual(200, status)
+        self.assertEqual([], convs["conversations"])
+        status, tasks = call(self.base, "GET", "/personal/tasks", headers=bob)
+        self.assertEqual([], tasks["tasks"])
+        status, denied = call(self.base, "GET", "/personal/conversations/" + cid, headers=bob)
+        self.assertEqual(404, status, denied)
+        status, denied = call(self.base, "POST",
+                              "/personal/conversations/" + cid + "/messages",
+                              {"text": "intrude"}, headers=bob)
+        self.assertEqual(404, status, denied)
+        status, convs = call(self.base, "GET", "/personal/conversations", headers=alice)
+        self.assertEqual([cid], [c["id"] for c in convs["conversations"]])
+
+    def test_task_due_fake_clock_and_notifications(self):
+        due = "2030-01-01T00:00:00Z"
+        due_ts = baton._personal_time_epoch(due)
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "deadline task", "dueAt": due})
+        self.assertEqual(200, status, payload)
+        task_id = payload["task"]["id"]
+        before = baton.personal_worker_tick(now=due_ts - 10)
+        self.assertEqual(0, before["dueCreated"])
+        self.assertEqual(0, before["processed"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual([], notes["notifications"])
+        fired = baton.personal_worker_tick(now=due_ts + 1)
+        self.assertEqual(1, fired["dueCreated"], fired)
+        self.assertEqual(1, fired["processed"], fired)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        self.assertIn("deadline task", notes["notifications"][0]["text"])
+        self.assertFalse(notes["notifications"][0]["read"])
+        # 同じ時刻を何度照合しても期限イベント・通知は重複しない
+        again = baton.personal_worker_tick(now=due_ts + 2)
+        self.assertEqual(0, again["dueCreated"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        note_id = notes["notifications"][0]["id"]
+        status, marked = call(self.base, "PATCH", "/personal/notifications/" + note_id,
+                              {"read": True})
+        self.assertEqual(200, status, marked)
+        self.assertTrue(marked["notification"]["read"])
+        # 完了済みタスクは期限が来ても通知しない
+        status, done = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                            {"status": "done"})
+        self.assertEqual("done", done["task"]["status"])
+        call(self.base, "POST", "/personal/tasks",
+             {"title": "already done", "dueAt": "2029-01-01T00:00:00Z"})
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        for task in tasks["tasks"]:
+            if task["title"] == "already done":
+                call(self.base, "PATCH", "/personal/tasks/" + task["id"],
+                     {"status": "done"})
+        fired2 = baton.personal_worker_tick(now=due_ts + 100)
+        self.assertEqual(0, fired2["processed"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+
+    def test_pause_cancels_and_prevents_execution_until_new_message(self):
+        cid = self.new_conversation()
+        status, sent = call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+                            {"text": "should not run", "clientMessageId": "stop1"})
+        self.assertEqual(200, status, sent)
+        status, paused = call(self.base, "POST", "/personal/pause", {})
+        self.assertEqual(200, status, paused)
+        self.assertTrue(paused["paused"])
+        self.assertEqual(1, paused["cancelledEvents"])
+        outcome = self.wait_tick()
+        self.assertEqual(0, outcome["processed"], outcome)
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(1, len(detail["messages"]))
+        self.assertEqual("cancelled", detail["messages"][0]["status"])
+        status, events = call(self.base, "GET", "/personal/events")
+        self.assertEqual("cancelled", events["events"][0]["status"])
+        status, resumed = call(self.base, "POST", "/personal/resume", {})
+        self.assertFalse(resumed["paused"])
+        outcome = self.wait_tick()
+        self.assertEqual(0, outcome["processed"])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(1, len(detail["messages"]))
+        # 再開後の新しいメッセージは処理される
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "after resume", "clientMessageId": "resume1"})
+        outcome = self.wait_tick()
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(3, len(detail["messages"]))
+        self.assertIn("after resume", detail["messages"][-1]["text"])
+
+    def test_pause_during_provider_call_discards_result(self):
+        class PausingProvider(baton.PersonalProvider):
+            def respond(self, request):
+                baton.personal_pause(request["principal"])
+                return {"text": "late result", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = PausingProvider
+        cid = self.new_conversation()
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "race", "clientMessageId": "race1"})
+        outcome = self.wait_tick()
+        self.assertIn(outcome["outcome"]["status"], ("stale", "cancelled"), outcome)
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(1, len(detail["messages"]))
+        status, events = call(self.base, "GET", "/personal/events")
+        self.assertEqual("cancelled", events["events"][0]["status"])
+
+    def test_stale_lease_recovery_and_attempt_limit(self):
+        cid = self.new_conversation()
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "recover me", "clientMessageId": "r1"})
+        saved = json.loads(baton.PERSONAL_FILE.read_text(encoding="utf-8"))
+        record = next(iter(saved["principals"].values()))
+        event = next(iter(record["events"].values()))
+        event.update({"status": "running", "attempts": 1, "leaseId": "dead",
+                      "leaseUntil": "2000-01-01T00:00:00Z"})
+        baton.PERSONAL_FILE.write_text(json.dumps(saved), encoding="utf-8")
+        outcome = self.wait_tick()
+        self.assertEqual(1, outcome["processed"], outcome)
+        self.assertGreaterEqual(outcome["recovered"], 1)
+        self.assertEqual("done", outcome["outcome"]["status"])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(2, len(detail["messages"]))
+        status, events = call(self.base, "GET", "/personal/events")
+        self.assertEqual(2, events["events"][0]["attempts"])
+        self.assertEqual("done", events["events"][0]["status"])
+
+        # 再試行上限に達した running は失敗へ戻し、provider を呼ばない
+        calls = []
+
+        class RecordingProvider(baton.PersonalProvider):
+            def respond(self, request):
+                calls.append(request)
+                return {"text": "should not call", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = RecordingProvider
+        status, sent = call(self.base, "POST",
+                            "/personal/conversations/" + cid + "/messages",
+                            {"text": "never", "clientMessageId": "r2"})
+        saved = json.loads(baton.PERSONAL_FILE.read_text(encoding="utf-8"))
+        record = next(iter(saved["principals"].values()))
+        target = record["events"][sent["event"]["id"]]
+        target.update({"status": "running", "attempts": 3, "maxAttempts": 3,
+                       "leaseId": "dead", "leaseUntil": "2000-01-01T00:00:00Z"})
+        baton.PERSONAL_FILE.write_text(json.dumps(saved), encoding="utf-8")
+        outcome = self.wait_tick()
+        self.assertEqual(0, outcome["processed"], outcome)
+        self.assertEqual([], calls)
+        status, events = call(self.base, "GET", "/personal/events")
+        by_id = {e["id"]: e for e in events["events"]}
+        self.assertEqual("failed", by_id[sent["event"]["id"]]["status"])
+
+    def test_confirmed_memory_context_and_approval_boundary(self):
+        recorded = []
+
+        class RecordingProvider(baton.PersonalProvider):
+            def respond(self, request):
+                recorded.append(request)
+                return {"text": "了解", "actions": [
+                    {"type": "propose_task", "title": "AI提案タスク",
+                     "dueAt": "2030-02-01T00:00:00Z"},
+                    {"type": "send_email", "to": "someone@example.com"},
+                ]}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = RecordingProvider
+        status, mem = call(self.base, "POST", "/personal/memories",
+                           {"text": "朝はコーヒー"})
+        self.assertEqual("proposed", mem["memory"]["status"])
+        cid = self.new_conversation()
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "m1", "clientMessageId": "m1"})
+        outcome = self.wait_tick()
+        self.assertEqual(1, outcome["processed"], outcome)
+        self.assertEqual([], recorded[-1]["memories"])  # 未確認の記憶は渡さない
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        by_type = {a["action"]["type"]: a for a in approvals["approvals"]}
+        self.assertEqual("pending", by_type["propose_task"]["status"])
+        self.assertEqual("denied", by_type["send_email"]["status"])
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual([], tasks["tasks"])  # 承認前はタスクを作らない
+        status, refused = call(self.base, "POST",
+                               "/personal/approvals/" + by_type["send_email"]["id"] + "/decision",
+                               {"approve": True})
+        self.assertIn(status, (403, 409))
+        status, accepted = call(self.base, "POST",
+                                "/personal/approvals/" + by_type["propose_task"]["id"] + "/decision",
+                                {"approve": True})
+        self.assertEqual(200, status, accepted)
+        self.assertEqual("approved", accepted["approval"]["status"])
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(["AI提案タスク"], [t["title"] for t in tasks["tasks"]])
+        # 確認した記憶だけがモデルへの入力に含まれる
+        call(self.base, "POST", "/personal/memories/" + mem["memory"]["id"] + "/confirm", {})
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "m2", "clientMessageId": "m2"})
+        outcome = self.wait_tick()
+        self.assertEqual(1, outcome["processed"], outcome)
+        self.assertEqual(["朝はコーヒー"], [m["text"] for m in recorded[-1]["memories"]])
+
+    def test_rate_limit_stops_extra_model_runs(self):
+        self.personal_cfg["maxRunsPerHour"] = 1
+        class CountingProvider(baton.PersonalProvider):
+            calls = 0
+            def respond(self, request):
+                CountingProvider.calls += 1
+                return {"text": "ok", "actions": []}
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = CountingProvider
+        cid = self.new_conversation()
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "one", "clientMessageId": "l1"})
+        first = self.wait_tick()
+        self.assertEqual(1, first["processed"])
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "two", "clientMessageId": "l2"})
+        second = self.wait_tick(now=time.time() + 10)
+        self.assertEqual(0, second["processed"])
+        self.assertEqual(1, CountingProvider.calls)
+        status, events = call(self.base, "GET", "/personal/events")
+        failed = [e for e in events["events"] if e["status"] == "failed"]
+        self.assertEqual(1, len(failed))
+        self.assertIn("上限", failed[0]["error"])
+
+    def test_existing_routes_still_work_with_personal_enabled(self):
+        # personal は OpenCode の接続を必要としない。既存ルートもそのまま動く。
+        with mock.patch.object(baton, "oc_request", side_effect=AssertionError("OpenCode called")), \
+                mock.patch.object(baton, "opencode_health", return_value={"ok": True}):
+            status, health = call(self.base, "GET", "/health")
+            self.assertEqual(200, status, health)
+            self.assertTrue(health["ok"])
+            status, schedules = call(self.base, "GET", "/schedules")
+            self.assertEqual(200, status, schedules)
+            cid = self.new_conversation()
+            status, _ = call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+                             {"text": "still personal"})
+            self.assertEqual(200, status)
+            self.wait_tick()
+            status, payload = call(self.base, "GET", "/personal/conversations/" + cid)
+            self.assertEqual(200, status, payload)
+            self.assertEqual(2, len(payload["messages"]))
+
+    def test_existing_prompt_route_still_works(self):
+        # OpenCode 開発セッションの送信経路（POST /prompt）が personal 有効でも壊れない。
+        calls = []
+
+        def fake_oc(method, path, body=None, timeout=120.0):
+            calls.append((method, path))
+            if path.startswith("/api/session/active"):
+                return {"data": {}}
+            if path.startswith("/api/session?"):
+                return {"data": [{
+                    "id": "ses_regress1", "title": "dev",
+                    "time": {"updated": 1},
+                    "location": {"directory": self.workdir},
+                }]}
+            if path == "/api/session/ses_regress1/prompt":
+                return {"data": {"id": "msg_regress1"}}
+            if path.startswith("/api/session/ses_regress1/message"):
+                return {"data": []}
+            if path == "/api/session/ses_regress1":
+                return {"data": {"model": {"providerID": "p1", "id": "m1"}}}
+            raise AssertionError(f"unexpected OpenCode request: {method} {path}")
+
+        with mock.patch.object(baton, "oc_request", side_effect=fake_oc), \
+                mock.patch.object(baton, "wake_context", lambda *a, **k: None):
+            status, payload = call(self.base, "POST", "/prompt", {
+                "text": "開発セッションへの送信", "directory": self.workdir,
+            })
+        self.assertEqual(200, status, payload)
+        self.assertEqual("ses_regress1", payload["sessionID"])
+        self.assertTrue(any(p == "/api/session/ses_regress1/prompt" for _m, p in calls))
+
+    def test_ui_wiring_is_independent_and_mobile_ready(self):
+        self.assertIn('id="personal-view"', SOURCE)
+        self.assertIn('id="open-personal"', SOURCE)
+        self.assertIn('id="personal-menu"', SOURCE)
+        self.assertIn('id="personal-new-chat"', SOURCE)
+        self.assertIn('id="personal-task-title"', SOURCE)
+        self.assertIn('id="personal-pause"', SOURCE)
+        self.assertIn('id="personal-approvals"', SOURCE)
+        self.assertIn('id="cfg-personal-on"', SOURCE)
+        self.assertIn('id="cfg-personal-single"', SOURCE)
+        self.assertIn("/personal/conversations", SOURCE)
+        self.assertIn("Personal Agent（開発セッションとは別の全画面ビュー）", SOURCE)
+        self.assertIn("grid-template-columns:minmax(0,1fr); padding:10px", SOURCE)
+
+    @unittest.skipUnless(shutil.which("node"), "node is required")
+    def test_app_js_syntax(self):
+        js = baton.app_js()
+        self.assertTrue(js)
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False,
+                                         encoding="utf-8") as handle:
+            handle.write(js)
+            name = handle.name
+        try:
+            proc = subprocess.run(["node", "--check", name], capture_output=True, text=True)
+        finally:
+            os.unlink(name)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

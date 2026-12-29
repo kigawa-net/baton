@@ -1173,6 +1173,27 @@ baton は Gateway の `/usage` を30秒おきに取り込み、**トークン利
 - 「リセット」は操作利用率とトークン利用量の両方を消します
 - 取得失敗は `lastError` に残り（同じ失敗の書き直しはしません）、次回成功で消えます
 
+## Personal Agent（MVP）
+
+Baton 独自の常駐パーソナルエージェント（OpenCode の開発セッションとは独立）。
+既定は無効・外部連携なし・provider は `fake` のみです。設定画面「基本」の
+Personal Agent で有効にします（OIDC 利用時は `sub` ごとにデータを隔離し、
+OIDC を使わない経路は `personal.singleUser` を明示したときだけ許可します）。
+
+- UI: サイドバーの「Personal」から独立した全画面ビューを開く（モバイル対応）。
+  新規個人チャット、タスク・期限リマインダー、確認済み記憶、通知、承認待ち、
+  イベント状態、停止・再開を扱えます
+- API: `/personal/status`, `/personal/conversations`, `/personal/tasks`,
+  `/personal/memories`, `/personal/events`, `/personal/notifications`,
+  `/personal/approvals`, `/personal/pause`, `/personal/resume`
+- 状態は `personal-agent.json`（DB モードでは `baton/personal-agent.json`）へ
+  主体ごとに永続化。イベントは bounded worker が1件ずつ処理し、lease 復旧と
+  `clientMessageId`/期限キーで重複を防ぎます
+- モデル出力・外部メッセージは権限を持たず、許可アクションも承認待ちに記録する
+  だけです（外部メール・購入・インフラ変更・シェル実行の権限はありません）
+- 詳細な設計（データ構造・状態遷移・権限・コスト上限・テスト）は
+  [docs/personal-agent.md](docs/personal-agent.md)
+
 ## 開発
 
 ```bash

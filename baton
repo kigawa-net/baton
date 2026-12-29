@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.591"
+VERSION = "0.10.592"
 HOME = Path.home()
 
 
@@ -1839,6 +1839,7 @@ _OWN_FILES = {
     "policy": "provider-policies.json",
     "token_usage": "token-usage.json",
     "accounts": "accounts.json",
+    "personal": "personal-agent.json",
 }
 _LEADER = {"db": False, "since": 0.0}
 
@@ -1906,8 +1907,8 @@ def _own_write_locked(name, path, value):
             temporary = path.with_name(
                 f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
             temporary.write_text(raw, encoding="utf-8")
-            if name == "accounts":
-                # API キーを含むので、ファイルは本人だけ読める 0600 にする。
+            if name in ("accounts", "personal"):
+                # API キーや個人データを含むので、ファイルは本人だけ読める 0600 にする。
                 try:
                     os.chmod(temporary, 0o600)
                 except OSError:
@@ -2031,6 +2032,7 @@ DB_EXPORT_FILES = {
     "history": "history.json",
     "usage": "usage.json",
     "routing": "routing.json",
+    "personal": "personal-agent.json",
 }
 
 
@@ -18556,6 +18558,1252 @@ def scheduler_tick(default_directory, now=None):
     return fired
 
 
+# ------------------------------------------------------------------ Personal Agent（MVP）
+# Baton 独自の常駐パーソナルエージェント。OpenCode のセッション・
+# モデルルーティング・実行（run）とは完全に独立している。
+#
+# - 個人ごとの会話・タスク・リマインダー・確認済み記憶・イベント・通知を持つ
+# - 状態は own_read/own_write（DB モードでは MariaDB の assets）に永続化する
+# - 常駐ワーカーは期限付きイベントを1件ずつ取り出して処理する（無制限に
+#   モデルを連続起動しない）。停止（pause）中は処理も新規期限イベント生成もしない
+# - 利用できる provider は fake のみ（実モデルへの接続・課金はこの MVP では行わない）
+# - モデル出力・将来の外部アダプターは権限を持たない。actions は承認待ちに
+#   記録し、許可したものだけを明示的な承認で適用する
+# - opencode/ は既存方針で対象外（設定・モデル検証で拒否する）
+
+PERSONAL_FILE = CONFIG_DIR / "personal-agent.json"
+PERSONAL_LOCK = StoreLock("personal")
+PERSONAL_VERSION = 1
+PERSONAL_DEFAULT_MODEL = "fake/personal-echo"
+PERSONAL_PROVIDERS = ("fake",)
+PERSONAL_DEFAULT_LIMITS = {
+    "maxQueuedEvents": 50,
+    "maxRunsPerHour": 20,
+    "maxRunsPerDay": 100,
+    "maxMessageChars": 4000,
+    "leaseSeconds": 60,
+    "maxAttempts": 3,
+}
+PERSONAL_CONFIG_KEYS = {
+    "enabled", "provider", "model", "singleUser",
+    "maxQueuedEvents", "maxRunsPerHour", "maxRunsPerDay",
+    "maxMessageChars", "leaseSeconds", "maxAttempts",
+}
+PERSONAL_SINGLE_USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
+PERSONAL_ID_RE = re.compile(r"^p(?:cn|msg|tk|ev|nt|mem|ap)_[A-Za-z0-9_-]{1,64}$")
+PERSONAL_WORKER_INTERVAL = 3.0
+PERSONAL_CONVERSATION_MESSAGES_MAX = 200
+PERSONAL_NOTIFICATIONS_MAX = 200
+PERSONAL_APPROVAL_ACTIONS = ("propose_task",)
+
+
+def normalize_personal_config(raw):
+    """baton.json の personal 設定を検証して既定値込みで返す。
+
+    未設定・null・空は「無効」の安全な既定。provider はこの MVP では fake のみ。
+    """
+    if raw is None or raw is False or raw == {}:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise RelayError("personal はオブジェクトか null で指定してください。", 400)
+    unknown = [key for key in raw if key not in PERSONAL_CONFIG_KEYS]
+    if unknown:
+        raise RelayError(
+            "personal の不明なキーです: " + ", ".join(sorted(map(str, unknown))), 400)
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise RelayError("personal.enabled は true / false で指定してください。", 400)
+    provider = str(raw.get("provider") or "fake").strip().lower()
+    if provider not in PERSONAL_PROVIDERS:
+        raise RelayError(
+            "personal.provider はこのMVPでは fake のみです（実モデル接続は許可していません）。", 400)
+    model = str(raw.get("model") or PERSONAL_DEFAULT_MODEL).strip()
+    if not model or len(model) > 200:
+        raise RelayError("personal.model は 1〜200 文字で指定してください。", 400)
+    parsed_model = parse_model(model)
+    provider_part = str(parsed_model.get("providerID") or "").strip()
+    model_part = str(parsed_model.get("id") or "").strip()
+    if not provider_part or not model_part:
+        raise RelayError('personal.model は "provider/model" の形式で指定してください。', 400)
+    if provider_part.lower() == "opencode" or model.lower().startswith("opencode/"):
+        raise RelayError(
+            "personal.model に opencode/ は使えません（既存のルーティング方針で除外）。", 400)
+    if provider == "fake" and provider_part != "fake":
+        raise RelayError(
+            "personal.provider が fake のとき personal.model は fake/... にしてください。", 400)
+    single_user = str(raw.get("singleUser") or "").strip()
+    if single_user and not PERSONAL_SINGLE_USER_RE.match(single_user):
+        raise RelayError(
+            "personal.singleUser は英数・._@-（128文字まで）で指定してください。", 400)
+    cfg = {
+        "enabled": enabled,
+        "provider": provider,
+        "model": model,
+        "singleUser": single_user,
+    }
+    ranges = {
+        "maxQueuedEvents": (1, 1000),
+        "maxRunsPerHour": (1, 10000),
+        "maxRunsPerDay": (1, 100000),
+        "maxMessageChars": (100, 20000),
+        "leaseSeconds": (5, 3600),
+        "maxAttempts": (1, 10),
+    }
+    for key, (low, high) in ranges.items():
+        value = raw.get(key, PERSONAL_DEFAULT_LIMITS[key])
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            raise RelayError(f"personal.{key} は {low}〜{high} の整数で指定してください。", 400)
+        if not low <= number <= high:
+            raise RelayError(f"personal.{key} は {low}〜{high} の整数で指定してください。", 400)
+        cfg[key] = number
+    return cfg
+
+
+def personal_config():
+    config = load_config()
+    raw = config.get("personal") if isinstance(config, dict) else None
+    return normalize_personal_config(raw)
+
+
+def _personal_iso(ts=None):
+    moment = datetime.datetime.fromtimestamp(
+        time.time() if ts is None else float(ts), tz=datetime.timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _personal_epoch(now=None):
+    if now is None:
+        return time.time()
+    if isinstance(now, datetime.datetime):
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=datetime.timezone.utc)
+        return now.timestamp()
+    return float(now)
+
+
+def _personal_parse_time(value, what="dueAt"):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise RelayError(f"{what} は ISO 8601 の日時文字列で指定してください。", 400)
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z") or raw.endswith("z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        moment = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        raise RelayError(f"{what} は ISO 8601 の日時文字列で指定してください。", 400)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _personal_time_epoch(value):
+    if not value:
+        return 0.0
+    raw = str(value).strip()
+    if raw.endswith("Z") or raw.endswith("z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        moment = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return 0.0
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.timestamp()
+
+
+def _personal_new_id(prefix):
+    return prefix + secrets.token_hex(8)
+
+
+def personal_blank_store():
+    return {"version": PERSONAL_VERSION, "principals": {}}
+
+
+def personal_store_load():
+    data = own_read("personal", PERSONAL_FILE, personal_blank_store)
+    if not isinstance(data, dict) or not isinstance(data.get("principals"), dict):
+        return personal_blank_store()
+    if not isinstance(data.get("version"), int):
+        data["version"] = PERSONAL_VERSION
+    return data
+
+
+def personal_store_save(store):
+    own_write("personal", PERSONAL_FILE, store)
+
+
+def _personal_principal_key(principal):
+    return hashlib.sha256(str(principal).encode("utf-8")).hexdigest()[:32]
+
+
+def _personal_blank_principal(principal, ts):
+    return {
+        "principal": principal,
+        "paused": False,
+        "pausedAt": None,
+        "createdAt": _personal_iso(ts),
+        "conversations": {},
+        "tasks": {},
+        "memories": {},
+        "events": {},
+        "notifications": [],
+        "approvals": {},
+        "runs": [],
+    }
+
+
+def _personal_get_state(store, principal, create=True, now=None):
+    key = _personal_principal_key(principal)
+    record = store["principals"].get(key)
+    if not isinstance(record, dict):
+        if not create:
+            return None
+        record = _personal_blank_principal(principal, _personal_epoch(now))
+        store["principals"][key] = record
+        return record
+    # 古い・壊れた状態でも不足キーを補って読めるようにする。
+    if not isinstance(record.get("conversations"), dict):
+        record["conversations"] = {}
+    if not isinstance(record.get("tasks"), dict):
+        record["tasks"] = {}
+    if not isinstance(record.get("memories"), dict):
+        record["memories"] = {}
+    if not isinstance(record.get("events"), dict):
+        record["events"] = {}
+    if not isinstance(record.get("notifications"), list):
+        record["notifications"] = []
+    if not isinstance(record.get("approvals"), dict):
+        record["approvals"] = {}
+    if not isinstance(record.get("runs"), list):
+        record["runs"] = []
+    record["paused"] = bool(record.get("paused"))
+    record.setdefault("principal", principal)
+    record.setdefault("createdAt", _personal_iso(now))
+    return record
+
+
+def _personal_conversation_view(conv):
+    messages = conv.get("messages") if isinstance(conv.get("messages"), list) else []
+    return {
+        "id": conv.get("id"),
+        "title": conv.get("title") or "",
+        "createdAt": conv.get("createdAt"),
+        "updatedAt": conv.get("updatedAt"),
+        "messageCount": len(messages),
+        "lastMessage": str(messages[-1].get("text") or "")[:120] if messages else "",
+    }
+
+
+def _personal_message_view(message):
+    return {
+        "id": message.get("id"),
+        "role": message.get("role"),
+        "kind": message.get("kind") or "message",
+        "text": message.get("text") or "",
+        "eventId": message.get("eventId"),
+        "clientMessageId": message.get("clientMessageId"),
+        "status": message.get("status") or "done",
+        "createdAt": message.get("createdAt"),
+    }
+
+
+def _personal_task_view(task):
+    return {
+        "id": task.get("id"),
+        "title": task.get("title") or "",
+        "dueAt": task.get("dueAt"),
+        "status": task.get("status") or "open",
+        "createdAt": task.get("createdAt"),
+        "updatedAt": task.get("updatedAt"),
+        "completedAt": task.get("completedAt"),
+    }
+
+
+def _personal_memory_view(memory):
+    return {
+        "id": memory.get("id"),
+        "text": memory.get("text") or "",
+        "status": memory.get("status") or "proposed",
+        "createdAt": memory.get("createdAt"),
+        "confirmedAt": memory.get("confirmedAt"),
+    }
+
+
+def _personal_event_view(event):
+    result = event.get("result") if isinstance(event.get("result"), dict) else None
+    return {
+        "id": event.get("id"),
+        "type": event.get("type"),
+        "status": event.get("status"),
+        "conversationId": event.get("conversationId"),
+        "taskId": event.get("taskId"),
+        "text": event.get("text") or "",
+        "dedupeKey": event.get("dedupeKey"),
+        "attempts": event.get("attempts") or 0,
+        "maxAttempts": event.get("maxAttempts") or 0,
+        "availableAt": event.get("availableAt"),
+        "createdAt": event.get("createdAt"),
+        "updatedAt": event.get("updatedAt"),
+        "leaseUntil": event.get("leaseUntil"),
+        "error": event.get("error"),
+        "result": result,
+    }
+
+
+def _personal_notification_view(item):
+    return {
+        "id": item.get("id"),
+        "eventId": item.get("eventId"),
+        "taskId": item.get("taskId"),
+        "kind": item.get("kind") or "due",
+        "text": item.get("text") or "",
+        "read": bool(item.get("read")),
+        "createdAt": item.get("createdAt"),
+    }
+
+
+def _personal_approval_view(item):
+    return {
+        "id": item.get("id"),
+        "eventId": item.get("eventId"),
+        "conversationId": item.get("conversationId"),
+        "action": item.get("action") if isinstance(item.get("action"), dict) else {},
+        "status": item.get("status") or "pending",
+        "reason": item.get("reason"),
+        "createdAt": item.get("createdAt"),
+        "decidedAt": item.get("decidedAt"),
+    }
+
+
+class PersonalProvider:
+    """パーソナルエージェントのモデル呼び出し境界（副作用なし）。
+
+    respond(request) は {"text": str, "actions": list[dict]} だけを返す。
+    会話・タスク・記憶・通知への反映はワーカーが同じストアで行う。
+    モデルはここから Baton の API・シェル・他ユーザーのデータを触れない。
+    """
+
+    name = "base"
+
+    def respond(self, request):
+        raise RelayError("Personal Agent の provider が設定されていません。", 503)
+
+
+class FakePersonalProvider(PersonalProvider):
+    """実モデルに接続しない決定的な fake。テストと初期状態の確認用。"""
+
+    name = "fake"
+
+    def respond(self, request):
+        event = request.get("event") or {}
+        limit = int(request.get("maxMessageChars") or 4000)
+        if event.get("type") == "task_due":
+            task = request.get("task") or {}
+            title = str(task.get("title") or event.get("text") or "")
+            due = str(task.get("dueAt") or "")
+            text = "リマインダー: " + title + (("（期限 " + due + "）") if due else "")
+            return {"text": text[:limit], "actions": []}
+        user_text = ""
+        for message in reversed(request.get("messages") or []):
+            if isinstance(message, dict) and message.get("role") == "user":
+                user_text = str(message.get("text") or "")
+                break
+        memories = request.get("memories") or []
+        note = f"（確認済み記憶 {len(memories)} 件を参照）" if memories else ""
+        return {"text": ("受信しました: " + user_text + note)[:limit], "actions": []}
+
+
+PERSONAL_PROVIDER_CLASSES = {
+    "fake": FakePersonalProvider,
+}
+
+
+def personal_get_provider(cfg):
+    cls = PERSONAL_PROVIDER_CLASSES.get(cfg.get("provider"))
+    if cls is None:
+        raise RelayError(
+            "Personal Agent の provider は利用できません（このMVPでは fake のみ）。", 503)
+    return cls()
+
+
+class PersonalEventSource:
+    """将来の Agent Relay / Muse / Dot などからイベントを取り込む境界の骨格。
+
+    MVP では接続しない。実装する側は認証・主体解決を済ませてから
+    ingest() を呼ぶ。モデルや外部メッセージは権限を持たず、投入できるのは
+    本人の会話メッセージと同じイベントキューだけ。
+    """
+
+    name = "abstract"
+
+    def ingest(self, principal, conversation_id, text, client_message_id=None, now=None):
+        return personal_enqueue_message(
+            principal, conversation_id, text,
+            client_message_id=client_message_id, now=now)
+
+
+def _personal_queue_count(record):
+    return sum(1 for event in record["events"].values()
+               if isinstance(event, dict) and event.get("status") in ("queued", "running"))
+
+
+def _personal_find_dedupe(record, dedupe_key):
+    if not dedupe_key:
+        return None
+    for event in record["events"].values():
+        if isinstance(event, dict) and event.get("dedupeKey") == dedupe_key:
+            return event
+    return None
+
+
+def personal_enqueue_message(principal, conversation_id, text, client_message_id=None,
+                             now=None, cfg=None):
+    """会話へユーザーメッセージを追加し、message イベントを1件だけ積む。
+
+    clientMessageId が同じ再送は既存イベントを返す（重複排除）。
+    """
+    cfg = cfg or personal_config()
+    if not cfg.get("enabled"):
+        raise RelayError("Personal Agent は無効です。", 403,
+                         {"code": "personal_disabled"})
+    ts = _personal_epoch(now)
+    if not isinstance(conversation_id, str) or not PERSONAL_ID_RE.match(conversation_id):
+        raise RelayError("conversationId の形式が不正です。", 400)
+    if not isinstance(text, str):
+        raise RelayError("text は文字列で指定してください。", 400)
+    text = text.strip()
+    if not text:
+        raise RelayError("text を指定してください。", 400)
+    if len(text) > cfg["maxMessageChars"]:
+        raise RelayError(
+            f"text が長すぎます（{cfg['maxMessageChars']}文字まで）。", 400)
+    client = None
+    if client_message_id is not None:
+        if not isinstance(client_message_id, str) or not client_message_id.strip():
+            raise RelayError("clientMessageId は文字列で指定してください。", 400)
+        client = client_message_id.strip()[:128]
+    dedupe_key = f"msg:{conversation_id}:{client}" if client else None
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=True, now=ts)
+        conversation = record["conversations"].get(conversation_id)
+        if not isinstance(conversation, dict):
+            raise RelayError("会話が見つかりません。", 404)
+        existing = _personal_find_dedupe(record, dedupe_key)
+        if existing is not None:
+            message = next(
+                (m for m in conversation.get("messages") or []
+                 if isinstance(m, dict) and m.get("eventId") == existing.get("id")),
+                None)
+            return {
+                "duplicate": True,
+                "event": _personal_event_view(existing),
+                "message": _personal_message_view(message) if message else None,
+                "conversation": _personal_conversation_view(conversation),
+            }
+        if _personal_queue_count(record) >= cfg["maxQueuedEvents"]:
+            raise RelayError(
+                f"イベントキューが上限（{cfg['maxQueuedEvents']}件）です。少し待ってから送ってください。",
+                429)
+        stamp = _personal_iso(ts)
+        event_id = _personal_new_id("pev_")
+        event = {
+            "id": event_id,
+            "type": "message",
+            "status": "queued",
+            "conversationId": conversation_id,
+            "text": text,
+            "dedupeKey": dedupe_key,
+            "attempts": 0,
+            "maxAttempts": cfg["maxAttempts"],
+            "availableAt": stamp,
+            "createdAt": stamp,
+            "updatedAt": stamp,
+            "leaseId": None,
+            "leaseUntil": None,
+            "error": None,
+            "result": None,
+        }
+        message = {
+            "id": _personal_new_id("pmsg_"),
+            "role": "user",
+            "kind": "message",
+            "text": text,
+            "eventId": event_id,
+            "clientMessageId": client,
+            "status": "queued",
+            "createdAt": stamp,
+        }
+        messages = conversation.get("messages")
+        if not isinstance(messages, list):
+            messages = []
+        messages.append(message)
+        conversation["messages"] = messages[-PERSONAL_CONVERSATION_MESSAGES_MAX:]
+        if not conversation.get("title"):
+            conversation["title"] = text.splitlines()[0][:60]
+        conversation["updatedAt"] = stamp
+        record["events"][event_id] = event
+        personal_store_save(store)
+        return {
+            "duplicate": False,
+            "event": _personal_event_view(event),
+            "message": _personal_message_view(message),
+            "conversation": _personal_conversation_view(conversation),
+        }
+
+
+def personal_status(principal, cfg=None):
+    cfg = cfg or personal_config()
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False) or _personal_blank_principal(
+            principal, time.time())
+    events = record.get("events") or {}
+    tasks = record.get("tasks") or {}
+    conversations = record.get("conversations") or {}
+    approvals = record.get("approvals") or {}
+    notifications = record.get("notifications") or []
+    return {
+        "enabled": True,
+        "principal": principal,
+        "paused": bool(record.get("paused")),
+        "pausedAt": record.get("pausedAt"),
+        "provider": cfg["provider"],
+        "providerMode": "fake",
+        "externalConnected": False,
+        "model": cfg["model"],
+        "limits": {key: cfg[key] for key in PERSONAL_DEFAULT_LIMITS},
+        "counts": {
+            "conversations": len(conversations),
+            "tasksOpen": sum(1 for t in tasks.values() if t.get("status") != "done"),
+            "queuedEvents": sum(1 for e in events.values() if e.get("status") == "queued"),
+            "runningEvents": sum(1 for e in events.values() if e.get("status") == "running"),
+            "pendingApprovals": sum(1 for a in approvals.values() if a.get("status") == "pending"),
+            "unreadNotifications": sum(1 for n in notifications if not n.get("read")),
+        },
+    }
+
+
+def personal_create_conversation(principal, body, now=None):
+    body = body if isinstance(body, dict) else {}
+    title = str(body.get("title") or "").strip()[:120]
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    conversation = {
+        "id": _personal_new_id("pcn_"),
+        "title": title,
+        "createdAt": stamp,
+        "updatedAt": stamp,
+        "messages": [],
+    }
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=True, now=ts)
+        record["conversations"][conversation["id"]] = conversation
+        personal_store_save(store)
+    return {"conversation": _personal_conversation_view(conversation)}
+
+
+def personal_list_conversations(principal):
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        items = list((record or {}).get("conversations", {}).values())
+    items.sort(key=lambda c: (str(c.get("updatedAt") or ""), str(c.get("id") or "")), reverse=True)
+    return {"conversations": [_personal_conversation_view(c) for c in items if isinstance(c, dict)]}
+
+
+def personal_get_conversation(principal, conversation_id):
+    if not isinstance(conversation_id, str) or not PERSONAL_ID_RE.match(conversation_id):
+        raise RelayError("conversation id の形式が不正です。", 400)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        conversation = ((record or {}).get("conversations") or {}).get(conversation_id)
+        if not isinstance(conversation, dict):
+            raise RelayError("会話が見つかりません。", 404)
+        messages = conversation.get("messages") if isinstance(conversation.get("messages"), list) else []
+        return {
+            "conversation": _personal_conversation_view(conversation),
+            "messages": [_personal_message_view(m) for m in messages if isinstance(m, dict)],
+        }
+
+
+def personal_create_task(principal, body, now=None):
+    body = body if isinstance(body, dict) else {}
+    title = str(body.get("title") or "").strip()
+    if not title:
+        raise RelayError("title を指定してください。", 400)
+    if len(title) > 200:
+        raise RelayError("title が長すぎます（200文字まで）。", 400)
+    due_at = _personal_parse_time(body.get("dueAt"), "dueAt")
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    task = {
+        "id": _personal_new_id("ptk_"),
+        "title": title,
+        "dueAt": due_at,
+        "status": "open",
+        "createdAt": stamp,
+        "updatedAt": stamp,
+        "completedAt": None,
+    }
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=True, now=ts)
+        record["tasks"][task["id"]] = task
+        personal_store_save(store)
+    return {"task": _personal_task_view(task)}
+
+
+def personal_list_tasks(principal):
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        items = list((record or {}).get("tasks", {}).values())
+    # 未完了を先に、期限の早い順、期限なしは後ろ。
+    def key(task):
+        done = 1 if task.get("status") == "done" else 0
+        due = _personal_time_epoch(task.get("dueAt"))
+        return (done, 0 if task.get("dueAt") else 1, due, str(task.get("createdAt") or ""))
+    items.sort(key=key)
+    return {"tasks": [_personal_task_view(t) for t in items if isinstance(t, dict)]}
+
+
+def personal_update_task(principal, task_id, body, now=None):
+    if not isinstance(task_id, str) or not PERSONAL_ID_RE.match(task_id):
+        raise RelayError("task id の形式が不正です。", 400)
+    body = body if isinstance(body, dict) else {}
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        task = ((record or {}).get("tasks") or {}).get(task_id)
+        if not isinstance(task, dict):
+            raise RelayError("タスクが見つかりません。", 404)
+        if "title" in body:
+            title = str(body.get("title") or "").strip()
+            if not title or len(title) > 200:
+                raise RelayError("title は 1〜200 文字で指定してください。", 400)
+            task["title"] = title
+        if "dueAt" in body:
+            task["dueAt"] = _personal_parse_time(body.get("dueAt"), "dueAt")
+        if "status" in body:
+            status = str(body.get("status") or "").strip()
+            if status not in ("open", "done"):
+                raise RelayError('status は "open" か "done" にしてください。', 400)
+            task["status"] = status
+            task["completedAt"] = stamp if status == "done" else None
+        task["updatedAt"] = stamp
+        personal_store_save(store)
+        return {"task": _personal_task_view(task)}
+
+
+def personal_create_memory(principal, body, now=None):
+    body = body if isinstance(body, dict) else {}
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise RelayError("text を指定してください。", 400)
+    if len(text) > 1000:
+        raise RelayError("text が長すぎます（1000文字まで）。", 400)
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    memory = {
+        "id": _personal_new_id("pmem_"),
+        "text": text,
+        "status": "proposed",
+        "createdAt": stamp,
+        "confirmedAt": None,
+    }
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=True, now=ts)
+        record["memories"][memory["id"]] = memory
+        personal_store_save(store)
+    return {"memory": _personal_memory_view(memory)}
+
+
+def personal_list_memories(principal):
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        items = list((record or {}).get("memories", {}).values())
+    items.sort(key=lambda m: str(m.get("createdAt") or ""))
+    return {"memories": [_personal_memory_view(m) for m in items if isinstance(m, dict)]}
+
+
+def personal_confirm_memory(principal, memory_id, now=None):
+    if not isinstance(memory_id, str) or not PERSONAL_ID_RE.match(memory_id):
+        raise RelayError("memory id の形式が不正です。", 400)
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        memory = ((record or {}).get("memories") or {}).get(memory_id)
+        if not isinstance(memory, dict):
+            raise RelayError("記憶が見つかりません。", 404)
+        memory["status"] = "confirmed"
+        memory["confirmedAt"] = memory.get("confirmedAt") or stamp
+        personal_store_save(store)
+        return {"memory": _personal_memory_view(memory)}
+
+
+def personal_list_events(principal):
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        items = list((record or {}).get("events", {}).values())
+    items.sort(key=lambda e: (str(e.get("createdAt") or ""), str(e.get("id") or "")), reverse=True)
+    return {"events": [_personal_event_view(e) for e in items[:100] if isinstance(e, dict)]}
+
+
+def personal_list_notifications(principal):
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        items = list((record or {}).get("notifications", []))
+    items.sort(key=lambda n: (str(n.get("createdAt") or ""), str(n.get("id") or "")), reverse=True)
+    return {"notifications": [_personal_notification_view(n) for n in items if isinstance(n, dict)]}
+
+
+def personal_mark_notification(principal, notification_id, body, now=None):
+    if not isinstance(notification_id, str) or not PERSONAL_ID_RE.match(notification_id):
+        raise RelayError("notification id の形式が不正です。", 400)
+    body = body if isinstance(body, dict) else {}
+    read = body.get("read", True)
+    if not isinstance(read, bool):
+        raise RelayError("read は true / false で指定してください。", 400)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        target = None
+        for item in (record or {}).get("notifications", []):
+            if isinstance(item, dict) and item.get("id") == notification_id:
+                target = item
+                break
+        if target is None:
+            raise RelayError("通知が見つかりません。", 404)
+        target["read"] = read
+        personal_store_save(store)
+        return {"notification": _personal_notification_view(target)}
+
+
+def personal_list_approvals(principal):
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        items = list((record or {}).get("approvals", {}).values())
+    items.sort(key=lambda a: (str(a.get("createdAt") or ""), str(a.get("id") or "")), reverse=True)
+    return {"approvals": [_personal_approval_view(a) for a in items if isinstance(a, dict)]}
+
+
+def personal_decide_approval(principal, approval_id, body, now=None):
+    if not isinstance(approval_id, str) or not PERSONAL_ID_RE.match(approval_id):
+        raise RelayError("approval id の形式が不正です。", 400)
+    body = body if isinstance(body, dict) else {}
+    approve = body.get("approve")
+    if not isinstance(approve, bool):
+        raise RelayError("approve は true / false で指定してください。", 400)
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        approval = ((record or {}).get("approvals") or {}).get(approval_id)
+        if not isinstance(approval, dict):
+            raise RelayError("承認待ちが見つかりません。", 404)
+        if approval.get("status") != "pending":
+            raise RelayError("この承認待ちはすでに処理済みです。", 409)
+        action = approval.get("action") if isinstance(approval.get("action"), dict) else {}
+        kind = action.get("type")
+        if kind not in PERSONAL_APPROVAL_ACTIONS:
+            approval["status"] = "denied"
+            approval["reason"] = "未許可のアクション"
+            approval["decidedAt"] = stamp
+            personal_store_save(store)
+            raise RelayError("このアクションは許可されていません。", 403)
+        if not approve:
+            approval["status"] = "rejected"
+            approval["decidedAt"] = stamp
+            personal_store_save(store)
+            return {"approval": _personal_approval_view(approval)}
+        if kind == "propose_task":
+            title = str(action.get("title") or "").strip()[:200]
+            if not title:
+                raise RelayError("承認するタスクの title がありません。", 400)
+            task = {
+                "id": _personal_new_id("ptk_"),
+                "title": title,
+                "dueAt": action.get("dueAt") or None,
+                "status": "open",
+                "createdAt": stamp,
+                "updatedAt": stamp,
+                "completedAt": None,
+            }
+            record["tasks"][task["id"]] = task
+            approval["status"] = "approved"
+            approval["decidedAt"] = stamp
+            approval["createdTaskId"] = task["id"]
+            personal_store_save(store)
+            return {"approval": _personal_approval_view(approval),
+                    "task": _personal_task_view(task)}
+        raise RelayError("このアクションは未対応です。", 403)
+
+
+def personal_pause(principal, now=None):
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=True, now=ts)
+        record["paused"] = True
+        record["pausedAt"] = stamp
+        cancelled = 0
+        for event in record["events"].values():
+            if not isinstance(event, dict):
+                continue
+            if event.get("status") in ("queued", "running"):
+                event["status"] = "cancelled"
+                event["error"] = "停止されたためキャンセル"
+                event["leaseId"] = None
+                event["leaseUntil"] = None
+                event["updatedAt"] = stamp
+                cancelled += 1
+        for conversation in record["conversations"].values():
+            if not isinstance(conversation, dict):
+                continue
+            for message in conversation.get("messages") or []:
+                if isinstance(message, dict) and message.get("status") == "queued":
+                    message["status"] = "cancelled"
+        personal_store_save(store)
+    return {"ok": True, "paused": True, "pausedAt": stamp, "cancelledEvents": cancelled}
+
+
+def personal_resume(principal, now=None):
+    ts = _personal_epoch(now)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=True, now=ts)
+        record["paused"] = False
+        record["pausedAt"] = None
+        personal_store_save(store)
+    return {"ok": True, "paused": False}
+
+
+def _personal_generate_due_events(record, cfg, ts, principal):
+    if record.get("paused"):
+        return 0
+    events = record["events"]
+    existing = {event.get("dedupeKey") for event in events.values()
+                if isinstance(event, dict) and event.get("dedupeKey")}
+    queued = _personal_queue_count(record)
+    created = 0
+    stamp = _personal_iso(ts)
+    tasks = sorted(
+        (task for task in record["tasks"].values() if isinstance(task, dict)),
+        key=lambda t: (str(t.get("dueAt") or ""), str(t.get("id") or "")))
+    for task in tasks:
+        if task.get("status") != "open" or not task.get("dueAt"):
+            continue
+        due_ts = _personal_time_epoch(task.get("dueAt"))
+        if not due_ts or due_ts > ts:
+            continue
+        dedupe_key = f"task_due:{task.get('id')}:{task.get('dueAt')}"
+        if dedupe_key in existing:
+            continue
+        if queued >= cfg["maxQueuedEvents"]:
+            break
+        event_id = _personal_new_id("pev_")
+        events[event_id] = {
+            "id": event_id,
+            "type": "task_due",
+            "status": "queued",
+            "taskId": task.get("id"),
+            "text": str(task.get("title") or ""),
+            "dedupeKey": dedupe_key,
+            "attempts": 0,
+            "maxAttempts": cfg["maxAttempts"],
+            "availableAt": stamp,
+            "createdAt": stamp,
+            "updatedAt": stamp,
+            "leaseId": None,
+            "leaseUntil": None,
+            "error": None,
+            "result": None,
+        }
+        existing.add(dedupe_key)
+        queued += 1
+        created += 1
+    return created
+
+
+def _personal_recover_stale(record, cfg, ts):
+    """落ちたワーカーの running イベントを再試行または失敗へ戻す。"""
+    recovered = 0
+    stamp = _personal_iso(ts)
+    for event in record["events"].values():
+        if not isinstance(event, dict) or event.get("status") != "running":
+            continue
+        lease_until = _personal_time_epoch(event.get("leaseUntil"))
+        if lease_until and lease_until > ts:
+            continue
+        attempts = int(event.get("attempts") or 0)
+        max_attempts = int(event.get("maxAttempts") or cfg["maxAttempts"])
+        event["leaseId"] = None
+        event["leaseUntil"] = None
+        event["updatedAt"] = stamp
+        if attempts < max_attempts:
+            event["status"] = "queued"
+            event["availableAt"] = stamp
+            event["error"] = "中断から復旧して再試行"
+        else:
+            event["status"] = "failed"
+            event["error"] = "中断後の再試行上限に達しました"
+            if event.get("type") == "message" and event.get("conversationId"):
+                conversation = record["conversations"].get(event["conversationId"])
+                if isinstance(conversation, dict):
+                    for message in conversation.get("messages") or []:
+                        if isinstance(message, dict) and message.get("eventId") == event.get("id"):
+                            message["status"] = "failed"
+        recovered += 1
+    return recovered
+
+
+def _personal_limit_error(record, cfg, ts):
+    runs = []
+    for value in record.get("runs") or []:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number > ts - 86400:
+            runs.append(number)
+    record["runs"] = runs
+    hour = sum(1 for number in runs if number > ts - 3600)
+    if hour >= cfg["maxRunsPerHour"]:
+        return f"1時間の実行上限（{cfg['maxRunsPerHour']}回）に達しました"
+    if len(runs) >= cfg["maxRunsPerDay"]:
+        return f"1日の実行上限（{cfg['maxRunsPerDay']}回）に達しました"
+    return ""
+
+
+def _personal_build_request(record, event, cfg):
+    conversation = None
+    messages = []
+    if event.get("conversationId"):
+        conversation = record["conversations"].get(event["conversationId"])
+        if isinstance(conversation, dict):
+            for message in (conversation.get("messages") or [])[-20:]:
+                if isinstance(message, dict):
+                    messages.append(_personal_message_view(message))
+    task = record["tasks"].get(event.get("taskId")) if event.get("taskId") else None
+    memories = [
+        _personal_memory_view(memory)
+        for memory in record["memories"].values()
+        if isinstance(memory, dict) and memory.get("status") == "confirmed"
+    ]
+    memories.sort(key=lambda m: str(m.get("confirmedAt") or m.get("createdAt") or ""))
+    return {
+        "principal": record.get("principal"),
+        "event": _personal_event_view(event),
+        "conversation": _personal_conversation_view(conversation) if conversation else None,
+        "messages": messages[:20],
+        "task": _personal_task_view(task) if isinstance(task, dict) else None,
+        "memories": memories,
+        "maxMessageChars": cfg["maxMessageChars"],
+    }
+
+
+def _personal_apply_actions(record, event, result, stamp):
+    actions = result.get("actions") if isinstance(result, dict) else None
+    if not isinstance(actions, list):
+        return []
+    created = []
+    existing_signatures = {
+        (a.get("eventId"), str((a.get("action") or {}).get("type") or ""),
+         str((a.get("action") or {}).get("title") or ""))
+        for a in record["approvals"].values() if isinstance(a, dict)
+    }
+    for action in actions[:5]:
+        if not isinstance(action, dict):
+            continue
+        kind = str(action.get("type") or "")
+        if kind in PERSONAL_APPROVAL_ACTIONS:
+            title = str(action.get("title") or "").strip()[:200]
+            if not title:
+                continue
+            signature = (event.get("id"), "propose_task", title)
+            if signature in existing_signatures:
+                continue
+            due_at = None
+            try:
+                due_at = _personal_parse_time(action.get("dueAt"), "dueAt") if action.get("dueAt") else None
+            except RelayError:
+                due_at = None
+            approval = {
+                "id": _personal_new_id("pap_"),
+                "eventId": event.get("id"),
+                "conversationId": event.get("conversationId"),
+                "action": {"type": "propose_task", "title": title, "dueAt": due_at},
+                "status": "pending",
+                "createdAt": stamp,
+                "decidedAt": None,
+            }
+        else:
+            kind = kind or "unknown"
+            signature = (event.get("id"), kind, "")
+            if signature in existing_signatures:
+                continue
+            approval = {
+                "id": _personal_new_id("pap_"),
+                "eventId": event.get("id"),
+                "conversationId": event.get("conversationId"),
+                "action": {"type": kind},
+                "status": "denied",
+                "reason": "未許可のアクション",
+                "createdAt": stamp,
+                "decidedAt": stamp,
+            }
+        record["approvals"][approval["id"]] = approval
+        existing_signatures.add(signature)
+        created.append(approval)
+    return created
+
+
+def _personal_claim_next(cfg, ts, principal=None):
+    """期限が来たイベントを1件だけ running にし、provider 用の入力を返す。"""
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        records = []
+        if principal is not None:
+            record = _personal_get_state(store, principal, create=False)
+            if record is not None:
+                records.append(record)
+        else:
+            records = [record for record in store["principals"].values()
+                       if isinstance(record, dict)]
+        changed = False
+        due_created = 0
+        recovered = 0
+        chosen = None
+        chosen_principal = None
+        # まず復旧と期限イベント生成を全主体へ。停止中の主体は生成しない。
+        for record in records:
+            before = recovered
+            recovered += _personal_recover_stale(record, cfg, ts)
+            if recovered != before:
+                changed = True
+            before_due = due_created
+            due_created += _personal_generate_due_events(record, cfg, ts, record.get("principal"))
+            if due_created != before_due:
+                changed = True
+        # 期限順に1件だけ claim する（bounded worker: 同時実行1）。
+        candidates = []
+        for record in records:
+            if record.get("paused"):
+                continue
+            for event in record["events"].values():
+                if not isinstance(event, dict) or event.get("status") != "queued":
+                    continue
+                if _personal_time_epoch(event.get("availableAt")) > ts:
+                    continue
+                attempts = int(event.get("attempts") or 0)
+                max_attempts = int(event.get("maxAttempts") or cfg["maxAttempts"])
+                if attempts >= max_attempts:
+                    event["status"] = "failed"
+                    event["error"] = "再試行上限に達しました"
+                    event["updatedAt"] = _personal_iso(ts)
+                    changed = True
+                    continue
+                candidates.append((_personal_time_epoch(event.get("availableAt")),
+                                   str(event.get("createdAt") or ""), str(event.get("id") or ""),
+                                   record, event))
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        for _at, _created, _id, record, event in candidates:
+            limit_error = _personal_limit_error(record, cfg, ts)
+            if limit_error:
+                event["status"] = "failed"
+                event["error"] = limit_error
+                event["updatedAt"] = _personal_iso(ts)
+                if event.get("type") == "message" and event.get("conversationId"):
+                    conversation = record["conversations"].get(event["conversationId"])
+                    if isinstance(conversation, dict):
+                        for message in conversation.get("messages") or []:
+                            if isinstance(message, dict) and message.get("eventId") == event.get("id"):
+                                message["status"] = "failed"
+                changed = True
+                continue
+            event["status"] = "running"
+            event["attempts"] = int(event.get("attempts") or 0) + 1
+            event["leaseId"] = secrets.token_hex(8)
+            event["leaseUntil"] = _personal_iso(ts + cfg["leaseSeconds"])
+            event["updatedAt"] = _personal_iso(ts)
+            event["error"] = None
+            record["runs"].append(ts)
+            chosen = event
+            chosen_principal = record.get("principal")
+            request = _personal_build_request(record, event, cfg)
+            changed = True
+            break
+        if changed:
+            personal_store_save(store)
+        if chosen is None:
+            return None, due_created, recovered
+        return {
+            "principal": chosen_principal,
+            "eventId": chosen.get("id"),
+            "leaseId": chosen.get("leaseId"),
+            "request": request,
+        }, due_created, recovered
+
+
+def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
+    ts = _personal_epoch(ts)
+    stamp = _personal_iso(ts)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, claim["principal"], create=False)
+        if record is None:
+            return {"status": "missing"}
+        event = record["events"].get(claim["eventId"])
+        if not isinstance(event, dict):
+            return {"status": "missing"}
+        if event.get("status") != "running" or event.get("leaseId") != claim["leaseId"]:
+            # 停止や別ワーカーで状態が変わっている。古い lease の結果は捨てる。
+            return {"status": "stale"}
+        if record.get("paused"):
+            event["status"] = "cancelled"
+            event["error"] = "停止されたため結果を破棄"
+            event["leaseId"] = None
+            event["leaseUntil"] = None
+            event["updatedAt"] = stamp
+            personal_store_save(store)
+            return {"status": "cancelled"}
+        max_attempts = int(event.get("maxAttempts") or cfg["maxAttempts"])
+        attempts = int(event.get("attempts") or 0)
+        if error is not None:
+            event["leaseId"] = None
+            event["leaseUntil"] = None
+            event["updatedAt"] = stamp
+            event["error"] = str(error)[:300]
+            if attempts < max_attempts:
+                delay = min(300, 5 * (2 ** max(0, attempts - 1)))
+                event["status"] = "queued"
+                event["availableAt"] = _personal_iso(ts + delay)
+            else:
+                event["status"] = "failed"
+                if event.get("type") == "message" and event.get("conversationId"):
+                    conversation = record["conversations"].get(event["conversationId"])
+                    if isinstance(conversation, dict):
+                        for message in conversation.get("messages") or []:
+                            if isinstance(message, dict) and message.get("eventId") == event.get("id"):
+                                message["status"] = "failed"
+            personal_store_save(store)
+            return {"status": event["status"], "error": event["error"]}
+        if not isinstance(result, dict):
+            result = {"text": str(result or ""), "actions": []}
+        text = str(result.get("text") or "").strip()
+        if len(text) > cfg["maxMessageChars"]:
+            text = text[:cfg["maxMessageChars"]]
+        notification_id = None
+        event["leaseId"] = None
+        event["leaseUntil"] = None
+        event["updatedAt"] = stamp
+        event["error"] = None
+        if event.get("type") == "message":
+            conversation_id = event.get("conversationId")
+            conversation = record["conversations"].get(conversation_id)
+            if isinstance(conversation, dict):
+                for message in conversation.get("messages") or []:
+                    if isinstance(message, dict) and message.get("eventId") == event.get("id"):
+                        message["status"] = "done"
+                if text:
+                    conversation.setdefault("messages", []).append({
+                        "id": _personal_new_id("pmsg_"),
+                        "role": "assistant",
+                        "kind": "message",
+                        "text": text,
+                        "eventId": event.get("id"),
+                        "status": "done",
+                        "createdAt": stamp,
+                    })
+                    conversation["messages"] = conversation["messages"][-PERSONAL_CONVERSATION_MESSAGES_MAX:]
+                conversation["updatedAt"] = stamp
+            event["result"] = {"text": text}
+        elif event.get("type") == "task_due":
+            task = record["tasks"].get(event.get("taskId"))
+            if isinstance(task, dict) and task.get("status") == "open":
+                already = any(isinstance(n, dict) and n.get("eventId") == event.get("id")
+                              for n in record["notifications"])
+                if not already:
+                    notification = {
+                        "id": _personal_new_id("pnt_"),
+                        "eventId": event.get("id"),
+                        "taskId": task.get("id"),
+                        "kind": "due",
+                        "text": text or ("期限: " + str(task.get("title") or "")),
+                        "read": False,
+                        "createdAt": stamp,
+                    }
+                    record["notifications"].append(notification)
+                    record["notifications"] = record["notifications"][-PERSONAL_NOTIFICATIONS_MAX:]
+                    notification_id = notification["id"]
+                event["result"] = {"text": text, "notificationId": notification_id}
+            else:
+                event["result"] = {"text": text, "skipped": "タスクは完了済み"}
+        else:
+            event["result"] = {"text": text}
+        _personal_apply_actions(record, event, result, stamp)
+        event["status"] = "done"
+        personal_store_save(store)
+        return {"status": "done", "notificationId": notification_id}
+
+
+def personal_worker_tick(now=None, config=None, principal=None, recover_only=False):
+    """個人イベントを最大1件処理する。テスト用に now を注入できる。"""
+    cfg = config or personal_config()
+    if not cfg.get("enabled"):
+        return {"disabled": True, "processed": 0}
+    ts = _personal_epoch(now)
+    claim, due_created, recovered = _personal_claim_next(cfg, ts, principal=principal)
+    if recover_only or claim is None:
+        return {"processed": 0, "dueCreated": due_created, "recovered": recovered}
+    try:
+        provider = personal_get_provider(cfg)
+        result = provider.respond(claim["request"])
+        outcome = _personal_finish_event(claim, cfg, result=result, ts=ts)
+    except Exception as error:  # noqa: BLE001 - provider の失敗はイベントに残す
+        outcome = _personal_finish_event(claim, cfg, error=error, ts=ts)
+    return {
+        "processed": 1,
+        "dueCreated": due_created,
+        "recovered": recovered,
+        "eventId": claim["eventId"],
+        "principal": claim["principal"],
+        "outcome": outcome,
+    }
+
+
+def personal_worker_loop():
+    """常駐ワーカー。1 pod（DB モードではリーダー）だけが回す。"""
+    while True:
+        try:
+            cfg = personal_config()
+            if cfg.get("enabled") and become_leader():
+                personal_worker_tick(config=cfg)
+        except Exception as error:  # noqa: BLE001
+            print(f"baton personal worker: {error}", file=sys.stderr)
+        time.sleep(PERSONAL_WORKER_INTERVAL)
+
+
 # ------------------------------------------------------------------ 自動アップデート
 
 UPDATE_STATE = {
@@ -18986,7 +20234,7 @@ CONFIG_WRITABLE_KEYS = (
     "host", "port", "directory", "token", "require_email", "cors",
     "auto_update", "update_interval_minutes", "repo", "default_model", "oidc",
     "git_name", "git_email", "anthropic_gateway_url", "anthropic_gateway_token",
-    "discord_client_id",
+    "discord_client_id", "personal",
 )
 
 
@@ -19006,6 +20254,11 @@ def sanitize_config(data):
             if isinstance(oidc, dict):
                 out["oidc"] = sanitize_oidc_config(oidc)
                 out["oidcSet"] = True
+        elif key == "personal":
+            try:
+                out["personal"] = normalize_personal_config(data.get(key))
+            except RelayError:
+                out["personal"] = normalize_personal_config(None)
         else:
             out[key] = data.get(key)
     return out
@@ -19123,6 +20376,8 @@ def validate_config_update(body):
         data["discord_client_id"] = client_id
     if "oidc" in body:
         data["oidc"] = normalize_oidc_config(body.get("oidc"))
+    if "personal" in body:
+        data["personal"] = normalize_personal_config(body.get("personal"))
     if not data:
         raise RelayError("更新内容を指定してください。", 400)
     return data
@@ -20595,6 +21850,41 @@ INDEX_HTML = r"""<!doctype html>
   #offline-bar button { flex:none; font-size:11px; padding:2px 8px; }
   .muted { color:var(--muted); }
   #backlist { display:none; }
+  /* Personal Agent（開発セッションとは別の全画面ビュー） */
+  .personal-view[hidden] { display:none !important; }
+  .personal-view { position:fixed; inset:0; z-index:85; background:var(--bg); color:var(--fg);
+    display:flex; flex-direction:column; min-height:0; overflow:auto; }
+  .personal-head { display:flex; gap:8px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel); position:sticky; top:0; z-index:2; }
+  .personal-head .titles { flex:1; min-width:0; }
+  #personal-title { font-weight:700; color:var(--accent); }
+  .personal-head .actions { display:flex; gap:6px; flex:none; }
+  #personal-status { padding:8px 14px; font-size:12px; border-bottom:1px solid var(--line); }
+  #personal-status.danger { color:var(--danger); }
+  .personal-body { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.25fr); gap:14px;
+    width:100%; max-width:1100px; margin:0 auto; padding:12px 14px 28px; }
+  .personal-col { display:grid; gap:8px; align-content:start; min-width:0; }
+  .personal-col h4 { margin:6px 0 0; font-size:13px; }
+  .personal-list { display:grid; gap:6px; }
+  .personal-card { border:1px solid var(--line); border-radius:6px; background:var(--panel); padding:7px 9px; display:grid; gap:4px; min-width:0; }
+  .personal-card.selected { outline:1px solid var(--accent); }
+  .personal-card .meta { font-size:11px; color:var(--muted); overflow-wrap:anywhere; }
+  .personal-card .text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
+  .personal-card button { width:auto; padding:3px 8px; font-size:12px; min-height:0; }
+  .personal-row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .personal-row > input { flex:1 1 120px; min-width:0; }
+  .personal-messages { border:1px solid var(--line); border-radius:6px; background:var(--panel); padding:8px; min-height:180px; max-height:45vh; overflow:auto; display:grid; gap:6px; align-content:start; }
+  .personal-msg { padding:6px 8px; border-radius:6px; white-space:pre-wrap; overflow-wrap:anywhere; max-width:100%; }
+  .personal-msg.user { background:var(--input); }
+  .personal-msg.assistant { background:#2f3828; }
+  .personal-msg .role { display:block; font-size:10px; color:var(--muted); margin-bottom:2px; }
+  #personal-input { width:100%; min-height:60px; }
+  .personal-chatcol .personal-row > button { flex:none; }
+  @media (max-width:760px) {
+    .personal-body { grid-template-columns:minmax(0,1fr); padding:10px calc(10px + env(safe-area-inset-right)) 24px calc(10px + env(safe-area-inset-left)); }
+    .personal-head { padding:calc(8px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 8px calc(10px + env(safe-area-inset-left)); }
+    .personal-head .actions button { padding:6px 9px; font-size:13px; }
+    .personal-messages { max-height:38vh; }
+  }
   @media (max-width:760px) {
     /* minmax(0,1fr) にしないと、一覧の最小幅（長いタイトル等）で画面が押し広げられ、
        スマホで右端がはみ出す（横スクロールになる）。v0.10.168 */
@@ -20718,6 +22008,7 @@ INDEX_HTML = r"""<!doctype html>
 
     <div class="newbox">
       <button id="open-create" class="primary">＋ セッションを作成</button>
+      <button id="open-personal" class="secondary" type="button" title="Baton 独自の個人用エージェント（開発セッションとは別）">Personal</button>
     </div>
 
     <div class="filter">
@@ -20775,6 +22066,7 @@ INDEX_HTML = r"""<!doctype html>
             <!-- 狭幅ではヘッダーを1行に保つため、モデル・ターミナルはここから開く。 -->
             <button id="model-menu" class="secondary mobile-menu-item" disabled title="使うモデルを変更">モデル</button>
             <button id="terminal-menu" class="secondary mobile-menu-item" title="サーバー上でシェルを開く">ターミナル</button>
+            <button id="personal-menu" class="secondary" title="Baton 独自の個人用エージェント">Personal</button>
             <button id="settings" class="secondary" title="設定">⚙ 設定</button>
             <button id="report" class="secondary" title="OpenCode の利用統計レポートを開く">📊 統計</button>
             <button id="filebtn" class="secondary" title="このセッションのディレクトリのファイルを編集（未選択時は既定ディレクトリ）">ファイル</button>
@@ -20886,6 +22178,11 @@ INDEX_HTML = r"""<!doctype html>
           <span id="cfg-oidc-status" class="muted"></span>
           <button id="cfg-oidc-logout" class="secondary" type="button" hidden>ログアウト</button>
         </div>
+        <h4>Personal Agent（Baton 独自の個人用エージェント。既定は無効）</h4>
+        <label class="check"><input id="cfg-personal-on" type="checkbox"> Personal Agent を有効にする</label>
+        <label>単一ユーザーID（OIDC を使わない経路のみ。空なら主体を特定できない経路を拒否）</label>
+        <input id="cfg-personal-single" placeholder="例: kigawa">
+        <div class="muted">MVP の provider は fake のみ（外部モデルへ接続・課金しません）。opencode/ は personal.model に指定できません。外部連携は無効です。</div>
         <label>CORS オリジン（カンマ区切り）</label>
         <input id="cfg-cors" placeholder="https://example.com">
         <h4>セッション</h4>
@@ -21134,6 +22431,54 @@ INDEX_HTML = r"""<!doctype html>
     <div id="dropzone" style="display:none"><span>📎 ここにドロップして添付</span></div>
   </main>
 </div>
+<section id="personal-view" class="personal-view" hidden aria-label="Personal Agent">
+  <header class="personal-head">
+    <div class="titles">
+      <div id="personal-title">Personal Agent</div>
+      <div id="personal-meta" class="muted">開発セッションとは独立した個人用エージェント</div>
+    </div>
+    <div class="actions">
+      <button id="personal-pause" class="secondary" type="button">停止</button>
+      <button id="personal-refresh" class="secondary" type="button">更新</button>
+      <button id="personal-close" class="secondary" type="button">閉じる</button>
+    </div>
+  </header>
+  <div id="personal-status" class="muted" role="status" aria-live="polite"></div>
+  <div id="personal-body" class="personal-body">
+    <div class="personal-col">
+      <h4>会話</h4>
+      <div class="personal-row"><button id="personal-new-chat" class="secondary" type="button">＋ 新規チャット</button></div>
+      <div id="personal-convs" class="personal-list"></div>
+      <h4>タスク・リマインダー</h4>
+      <div class="personal-row">
+        <input id="personal-task-title" placeholder="タスク">
+        <input id="personal-task-due" type="datetime-local" title="期限（任意）">
+      </div>
+      <div class="personal-row"><button id="personal-task-add" class="secondary" type="button">タスクを追加</button></div>
+      <div id="personal-tasks" class="personal-list"></div>
+      <h4>記憶（確認後に参照）</h4>
+      <div class="personal-row">
+        <input id="personal-memory-text" placeholder="記憶として残す内容">
+        <button id="personal-memory-add" class="secondary" type="button">提案</button>
+      </div>
+      <div id="personal-memories" class="personal-list"></div>
+    </div>
+    <div class="personal-col personal-chatcol">
+      <h4><span id="personal-conv-title">会話を選んでください</span></h4>
+      <div id="personal-messages" class="personal-messages" aria-live="polite"></div>
+      <div class="personal-row">
+        <textarea id="personal-input" placeholder="Personal Agent へメッセージ（Enter で送信、Shift+Enter で改行）"></textarea>
+      </div>
+      <div class="personal-row"><button id="personal-send" class="primary" type="button">送信</button></div>
+      <h4>通知</h4>
+      <div id="personal-notifications" class="personal-list"></div>
+      <h4>承認待ち</h4>
+      <div id="personal-approvals" class="personal-list"></div>
+      <h4>イベント</h4>
+      <div id="personal-events" class="personal-list"></div>
+    </div>
+  </div>
+</section>
 <dialog id="create-dialog">
   <h3>新しいセッション</h3>
   <input id="new-title" placeholder="名前（任意）" title="Enter で作成">
@@ -27310,6 +28655,7 @@ function savedConfigTab() {
   return "basic";
 }
 let cfgOidcWasSet = false;
+let cfgPersonalLoaded = null;
 let cfgGitLoaded = {name: "", email: ""};
 async function loadConfigBasic() {
   try {
@@ -27344,6 +28690,9 @@ async function loadConfigBasic() {
     $("cfg-git-name").value = config.git_name || "";
     $("cfg-git-email").value = config.git_email || "";
     $("cfg-discord-client-id").value = config.discord_client_id || "";
+    cfgPersonalLoaded = Object.assign({}, config.personal || {});
+    $("cfg-personal-on").checked = !!cfgPersonalLoaded.enabled;
+    $("cfg-personal-single").value = cfgPersonalLoaded.singleUser || "";
     cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
     $("cfg-auto").checked = !!config.auto_update;
     $("cfg-interval").value = config.update_interval_minutes || "";
@@ -28655,6 +30004,12 @@ function collectConfig(restart) {
   if ($("cfg-gateway-token").value) body.anthropic_gateway_token = $("cfg-gateway-token").value;
   // Discord のアプリ ID は空でも送る（空＝解除、token からの導出に戻す）
   body["discord_client_id"] = $("cfg-discord-client-id").value.trim();
+  if (cfgPersonalLoaded) {
+    body.personal = Object.assign({}, cfgPersonalLoaded, {
+      enabled: $("cfg-personal-on").checked,
+      singleUser: $("cfg-personal-single").value.trim(),
+    });
+  }
   // Git の識別情報は変わったときだけ送る（保存のたびに pod へ書きに行かない）。
   const gitName = $("cfg-git-name").value.trim();
   const gitEmail = $("cfg-git-email").value.trim();
@@ -29832,6 +31187,387 @@ function closeFiles(opts) {
   // セッション切替の途中など、フォーカスを動かしたくない場合は focus:false。
   if (!opts || opts.focus !== false) focusComposer();
 }
+// --- Personal Agent（開発セッションとは独立した全画面ビュー） ---
+const personalUI = {
+  open: false, timer: null, status: null, conversationId: "", draftId: "",
+  busy: false, messages: [],
+};
+function personalSetStatus(text, danger) {
+  const el = $("personal-status");
+  if (!el) return;
+  el.textContent = text || "";
+  el.classList.toggle("danger", !!danger && !!text);
+}
+function personalFmt(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString("ja-JP");
+}
+function personalEl(tag, cls, text) {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  return el;
+}
+function personalClear(el) {
+  if (!el) return;
+  while (el.firstChild) el.removeChild(el.firstChild);
+}
+function personalButton(label, onclick, cls) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = cls || "secondary";
+  btn.textContent = label;
+  btn.onclick = onclick;
+  return btn;
+}
+function personalCard(text, meta, selected) {
+  const card = personalEl("div", "personal-card" + (selected ? " selected" : ""));
+  if (text) card.appendChild(personalEl("div", "text", text));
+  if (meta) card.appendChild(personalEl("div", "meta", meta));
+  return card;
+}
+function personalRenderConversations(items) {
+  const box = $("personal-convs");
+  personalClear(box);
+  if (!items.length) {
+    box.appendChild(personalEl("div", "muted", "会話はありません"));
+    return;
+  }
+  for (const c of items) {
+    const card = personalCard(c.title || "（無題）",
+      (c.messageCount || 0) + "件 · " + personalFmt(c.updatedAt), c.id === personalUI.conversationId);
+    card.style.cursor = "pointer";
+    card.onclick = () => {
+      personalUI.conversationId = c.id;
+      personalRefresh();
+    };
+    box.appendChild(card);
+  }
+}
+function personalRenderTasks(items) {
+  const box = $("personal-tasks");
+  personalClear(box);
+  if (!items.length) {
+    box.appendChild(personalEl("div", "muted", "タスクはありません"));
+    return;
+  }
+  for (const t of items) {
+    const meta = (t.status === "done" ? "完了" : "未完了")
+      + (t.dueAt ? " · 期限: " + personalFmt(t.dueAt) : " · 期限なし");
+    const card = personalCard(t.title || "", meta);
+    if (t.status !== "done") {
+      const row = personalEl("div", "personal-row");
+      row.appendChild(personalButton("完了", () => personalTaskComplete(t.id)));
+      card.appendChild(row);
+    }
+    box.appendChild(card);
+  }
+}
+function personalRenderMemories(items) {
+  const box = $("personal-memories");
+  personalClear(box);
+  if (!items.length) {
+    box.appendChild(personalEl("div", "muted", "記憶はありません"));
+    return;
+  }
+  for (const m of items) {
+    const confirmed = m.status === "confirmed";
+    const card = personalCard(m.text || "", confirmed
+      ? "確認済み · " + personalFmt(m.confirmedAt || m.createdAt)
+      : "未確認（モデルの参照対象外）");
+    if (!confirmed) {
+      const row = personalEl("div", "personal-row");
+      row.appendChild(personalButton("確認する", () => personalMemoryConfirm(m.id)));
+      card.appendChild(row);
+    }
+    box.appendChild(card);
+  }
+}
+function personalRenderMessages(items) {
+  const box = $("personal-messages");
+  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  personalClear(box);
+  if (!items.length) {
+    box.appendChild(personalEl("div", "muted", "メッセージはありません"));
+    return;
+  }
+  for (const m of items) {
+    const role = m.role === "user" ? "あなた" : "Personal Agent";
+    const bubble = personalEl("div", "personal-msg " + (m.role === "user" ? "user" : "assistant"));
+    bubble.appendChild(personalEl("span", "role", role + (m.status && m.status !== "done" ? " · " + m.status : "")));
+    bubble.appendChild(document.createTextNode(m.text || ""));
+    box.appendChild(bubble);
+  }
+  if (nearBottom) box.scrollTop = box.scrollHeight;
+}
+function personalRenderNotifications(items) {
+  const box = $("personal-notifications");
+  personalClear(box);
+  if (!items.length) {
+    box.appendChild(personalEl("div", "muted", "通知はありません"));
+    return;
+  }
+  for (const n of items) {
+    const card = personalCard(n.text || "", (n.read ? "既読" : "未読") + " · " + personalFmt(n.createdAt));
+    if (!n.read) {
+      const row = personalEl("div", "personal-row");
+      row.appendChild(personalButton("既読にする", () => personalNotificationRead(n.id)));
+      card.appendChild(row);
+    }
+    box.appendChild(card);
+  }
+}
+function personalRenderApprovals(items) {
+  const box = $("personal-approvals");
+  personalClear(box);
+  if (!items.length) {
+    box.appendChild(personalEl("div", "muted", "承認待ちはありません"));
+    return;
+  }
+  for (const a of items) {
+    const action = a.action || {};
+    const summary = (action.type || "unknown")
+      + (action.title ? ": " + action.title : "")
+      + (action.dueAt ? "（期限 " + personalFmt(action.dueAt) + "）" : "");
+    const card = personalCard(summary, a.status + (a.reason ? " · " + a.reason : ""));
+    if (a.status === "pending") {
+      const row = personalEl("div", "personal-row");
+      row.appendChild(personalButton("承認", () => personalApprovalDecide(a.id, true), "primary"));
+      row.appendChild(personalButton("却下", () => personalApprovalDecide(a.id, false)));
+      card.appendChild(row);
+    }
+    box.appendChild(card);
+  }
+}
+function personalRenderEvents(items) {
+  const box = $("personal-events");
+  personalClear(box);
+  if (!items.length) {
+    box.appendChild(personalEl("div", "muted", "イベントはありません"));
+    return;
+  }
+  for (const e of items.slice(0, 20)) {
+    const meta = e.type + " · " + e.status + " · " + (e.attempts || 0) + "/" + (e.maxAttempts || 0)
+      + (e.error ? " · " + e.error : "");
+    box.appendChild(personalCard(e.text || e.id, meta));
+  }
+}
+async function personalRefresh() {
+  try {
+    const status = await api("/personal/status", {noWakeRetry: true});
+    personalUI.status = status;
+    if (!status.enabled) {
+      $("personal-meta").textContent = "Personal Agent は無効です";
+      personalSetStatus("設定 → 基本 → Personal Agent を有効にすると使えます（既定は無効・外部連携なし）。");
+      $("personal-body").style.display = "none";
+      $("personal-pause").disabled = true;
+      return;
+    }
+    $("personal-body").style.display = "";
+    $("personal-pause").disabled = false;
+    $("personal-pause").textContent = status.paused ? "再開" : "停止";
+    $("personal-meta").textContent = "主体: " + status.principal + " · " + status.providerMode
+      + " / " + status.model + (status.paused ? " · 停止中" : " · 稼働中（イベント待ち）");
+    const query = [api("/personal/conversations", {noWakeRetry: true}),
+      api("/personal/tasks", {noWakeRetry: true}),
+      api("/personal/memories", {noWakeRetry: true}),
+      api("/personal/notifications", {noWakeRetry: true}),
+      api("/personal/approvals", {noWakeRetry: true}),
+      api("/personal/events", {noWakeRetry: true})];
+    if (personalUI.conversationId) {
+      query.push(api("/personal/conversations/" + encodeURIComponent(personalUI.conversationId),
+        {noWakeRetry: true}).catch((error) => ({error})));
+    }
+    const results = await Promise.all(query);
+    personalRenderConversations(results[0].conversations || []);
+    personalRenderTasks(results[1].tasks || []);
+    personalRenderMemories(results[2].memories || []);
+    personalRenderNotifications(results[3].notifications || []);
+    personalRenderApprovals(results[4].approvals || []);
+    personalRenderEvents(results[5].events || []);
+    const detail = results[6];
+    if (!personalUI.conversationId) {
+      $("personal-conv-title").textContent = "会話を選んでください";
+      personalRenderMessages([]);
+    } else if (!detail || detail.error) {
+      personalUI.conversationId = "";
+      $("personal-conv-title").textContent = "会話を選んでください";
+      personalRenderMessages([]);
+    } else {
+      $("personal-conv-title").textContent = (detail.conversation || {}).title || "会話";
+      personalRenderMessages(detail.messages || []);
+    }
+    const unread = (status.counts || {}).unreadNotifications || 0;
+    const pending = (status.counts || {}).pendingApprovals || 0;
+    personalSetStatus("未読通知 " + unread + " 件 · 承認待ち " + pending + " 件 · キュー "
+      + ((status.counts || {}).queuedEvents || 0) + " 件" + (status.paused ? " · 停止中" : ""));
+  } catch (error) {
+    personalSetStatus("失敗: " + (error && error.message ? error.message : error), true);
+  }
+}
+async function personalAction(fn) {
+  if (personalUI.busy) return;
+  personalUI.busy = true;
+  try {
+    await fn();
+    await personalRefresh();
+  } catch (error) {
+    personalSetStatus("失敗: " + (error && error.message ? error.message : error), true);
+  } finally {
+    personalUI.busy = false;
+  }
+}
+async function personalNewConversation() {
+  const data = await api("/personal/conversations", {method: "POST", body: "{}"});
+  personalUI.conversationId = (data.conversation || {}).id || "";
+  personalUI.draftId = "";
+}
+function personalNewChat() {
+  return personalAction(async () => {
+    await personalNewConversation();
+    personalSetStatus("新しい個人チャットを作成しました");
+  });
+}
+function personalSend() {
+  return personalAction(async () => {
+    const input = $("personal-input");
+    const text = (input.value || "").trim();
+    if (!text) return;
+    if (!personalUI.conversationId) await personalNewConversation();
+    if (!personalUI.draftId) {
+      personalUI.draftId = "ui-" + Date.now().toString(36) + "-"
+        + Math.random().toString(36).slice(2, 10);
+    }
+    const data = await api("/personal/conversations/"
+      + encodeURIComponent(personalUI.conversationId) + "/messages", {
+      method: "POST",
+      body: JSON.stringify({text, clientMessageId: personalUI.draftId}),
+    });
+    input.value = "";
+    personalUI.draftId = "";
+    personalSetStatus(data.duplicate ? "同じ送信はすでに受理済みです" : "送信しました（ワーカーが処理します）");
+  });
+}
+async function personalAddTask() {
+  const title = ($("personal-task-title").value || "").trim();
+  if (!title) {
+    personalSetStatus("タスク名を入力してください", true);
+    return;
+  }
+  const dueRaw = ($("personal-task-due").value || "").trim();
+  let dueAt = "";
+  if (dueRaw) {
+    const parsed = new Date(dueRaw);
+    if (isNaN(parsed.getTime())) {
+      personalSetStatus("期限の日時が不正です", true);
+      return;
+    }
+    dueAt = parsed.toISOString();
+  }
+  await personalAction(async () => {
+    await api("/personal/tasks", {method: "POST", body: JSON.stringify({title, dueAt})});
+    $("personal-task-title").value = "";
+    $("personal-task-due").value = "";
+    personalSetStatus("タスクを追加しました");
+  });
+}
+function personalTaskComplete(id) {
+  return personalAction(async () => {
+    await api("/personal/tasks/" + encodeURIComponent(id),
+      {method: "PATCH", body: JSON.stringify({status: "done"})});
+    personalSetStatus("タスクを完了にしました");
+  });
+}
+async function personalAddMemory() {
+  const text = ($("personal-memory-text").value || "").trim();
+  if (!text) {
+    personalSetStatus("記憶の内容を入力してください", true);
+    return;
+  }
+  await personalAction(async () => {
+    await api("/personal/memories", {method: "POST", body: JSON.stringify({text})});
+    $("personal-memory-text").value = "";
+    personalSetStatus("記憶を提案しました（確認すると参照対象になります）");
+  });
+}
+function personalMemoryConfirm(id) {
+  return personalAction(async () => {
+    await api("/personal/memories/" + encodeURIComponent(id) + "/confirm",
+      {method: "POST", body: "{}"});
+    personalSetStatus("記憶を確認しました");
+  });
+}
+function personalNotificationRead(id) {
+  return personalAction(async () => {
+    await api("/personal/notifications/" + encodeURIComponent(id),
+      {method: "PATCH", body: JSON.stringify({read: true})});
+  });
+}
+function personalApprovalDecide(id, approve) {
+  return personalAction(async () => {
+    await api("/personal/approvals/" + encodeURIComponent(id) + "/decision",
+      {method: "POST", body: JSON.stringify({approve})});
+    personalSetStatus(approve ? "承認しました" : "却下しました");
+  });
+}
+function personalTogglePause() {
+  const paused = !!(personalUI.status && personalUI.status.paused);
+  return personalAction(async () => {
+    await api(paused ? "/personal/resume" : "/personal/pause", {method: "POST", body: "{}"});
+    personalSetStatus(paused ? "再開しました" : "停止しました（待機中のイベントをキャンセルしました）");
+  });
+}
+function personalOpen() {
+  $("personal-view").hidden = false;
+  personalUI.open = true;
+  personalRefresh();
+  if (personalUI.timer) clearInterval(personalUI.timer);
+  personalUI.timer = setInterval(() => {
+    if (!document.hidden && personalUI.open) personalRefresh();
+  }, 3000);
+}
+function personalClose() {
+  $("personal-view").hidden = true;
+  personalUI.open = false;
+  if (personalUI.timer) { clearInterval(personalUI.timer); personalUI.timer = null; }
+}
+const personalOpenBtn = $("open-personal");
+if (personalOpenBtn && personalOpenBtn.addEventListener) personalOpenBtn.onclick = personalOpen;
+const personalMenuBtn = $("personal-menu");
+if (personalMenuBtn && personalMenuBtn.addEventListener) {
+  personalMenuBtn.onclick = () => {
+    const menu = document.getElementById("moremenu");
+    if (menu) menu.open = false;
+    personalOpen();
+  };
+}
+const personalCloseBtn = $("personal-close");
+if (personalCloseBtn && personalCloseBtn.addEventListener) personalCloseBtn.onclick = personalClose;
+const personalRefreshBtn = $("personal-refresh");
+if (personalRefreshBtn && personalRefreshBtn.addEventListener) personalRefreshBtn.onclick = () => personalRefresh();
+const personalPauseBtn = $("personal-pause");
+if (personalPauseBtn && personalPauseBtn.addEventListener) personalPauseBtn.onclick = personalTogglePause;
+const personalNewBtn = $("personal-new-chat");
+if (personalNewBtn && personalNewBtn.addEventListener) personalNewBtn.onclick = personalNewChat;
+const personalSendBtn = $("personal-send");
+if (personalSendBtn && personalSendBtn.addEventListener) personalSendBtn.onclick = personalSend;
+const personalTaskAddBtn = $("personal-task-add");
+if (personalTaskAddBtn && personalTaskAddBtn.addEventListener) personalTaskAddBtn.onclick = personalAddTask;
+const personalMemoryAddBtn = $("personal-memory-add");
+if (personalMemoryAddBtn && personalMemoryAddBtn.addEventListener) personalMemoryAddBtn.onclick = personalAddMemory;
+const personalInputEl = $("personal-input");
+if (personalInputEl && personalInputEl.addEventListener) {
+  personalInputEl.addEventListener("input", () => { personalUI.draftId = ""; });
+  personalInputEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      personalSend();
+    }
+  });
+}
+// --- /Personal Agent ---
 $("settings").onclick = openConfig;
 // 統計レポートは別ページ（/report）。
 $("report").onclick = () => {
@@ -33831,6 +35567,19 @@ GET_ROUTES = {
     "/secrets": _get_secrets,
     "/secret-requests": _get_secret_requests,
     "/ui-state": _get_ui_state,
+    "/personal/status": lambda self, q: self.send_payload(200, self.personal_status_route()),
+    "/personal/conversations": lambda self, q: self.send_payload(
+        200, personal_list_conversations(self.personal_require_principal())),
+    "/personal/tasks": lambda self, q: self.send_payload(
+        200, personal_list_tasks(self.personal_require_principal())),
+    "/personal/memories": lambda self, q: self.send_payload(
+        200, personal_list_memories(self.personal_require_principal())),
+    "/personal/events": lambda self, q: self.send_payload(
+        200, personal_list_events(self.personal_require_principal())),
+    "/personal/notifications": lambda self, q: self.send_payload(
+        200, personal_list_notifications(self.personal_require_principal())),
+    "/personal/approvals": lambda self, q: self.send_payload(
+        200, personal_list_approvals(self.personal_require_principal())),
 }
 
 # GET の /vendor/*。中身は定数で、送り方だけ共通なので表で持つ。
@@ -33999,6 +35748,16 @@ POST_ROUTES = {
     "/limits/clear": _post_limits_clear,
     "/update/check": _post_update_check,
     "/restart": _post_restart,
+    "/personal/conversations": lambda self, body: self.send_payload(
+        200, personal_create_conversation(self.personal_require_principal(), body)),
+    "/personal/tasks": lambda self, body: self.send_payload(
+        200, personal_create_task(self.personal_require_principal(), body)),
+    "/personal/memories": lambda self, body: self.send_payload(
+        200, personal_create_memory(self.personal_require_principal(), body)),
+    "/personal/pause": lambda self, body: self.send_payload(
+        200, personal_pause(self.personal_require_principal())),
+    "/personal/resume": lambda self, body: self.send_payload(
+        200, personal_resume(self.personal_require_principal())),
 }
 
 
@@ -34857,15 +36616,11 @@ class Handler(BaseHTTPRequestHandler):
         ])
 
 
-    def oidc_bearer_ok(self, bearer):
-        """Authorization: Bearer の OIDC アクセストークンを検証する（リモートMCP用）。
-
-        Keycloak 発行の JWT を署名ごと検証し、email の許可リストも
-        ブラウザログインと同じ基準で通す。失敗は False（401 にするだけ）。
-        """
+    def oidc_bearer_claims(self, bearer):
+        """Bearer の OIDC アクセストークンを検証し claims を返す。失敗は None。"""
         oidc = getattr(self.server, "oidc", None)
         if not oidc or not bearer:
-            return False
+            return None
         try:
             metadata = oidc_metadata(oidc)
             claims = oidc_verify_access_token(oidc, bearer, metadata)
@@ -34876,17 +36631,83 @@ class Handler(BaseHTTPRequestHandler):
                 info = oidc_userinfo(metadata, bearer)
                 email = oidc_claims_email(info)
             if self.server.require_email and email != self.server.require_email:
-                return False
+                return None
             checks = dict(claims)
             if email:
                 checks["email"] = email
             if not oidc_allowed(oidc, checks):
-                return False
+                return None
+            if email and not claims.get("email"):
+                claims = dict(claims)
+                claims["email"] = email
         except RelayError:
-            return False
+            return None
         except Exception:  # noqa: BLE001 - 認証の失敗は 401 に落とすだけ
-            return False
-        return True
+            return None
+        return claims
+
+    def oidc_bearer_ok(self, bearer):
+        """Authorization: Bearer の OIDC アクセストークンを検証する（リモートMCP用）。
+
+        Keycloak 発行の JWT を署名ごと検証し、email の許可リストも
+        ブラウザログインと同じ基準で通す。失敗は False（401 にするだけ）。
+        """
+        return self.oidc_bearer_claims(bearer) is not None
+
+    def personal_principal(self, cfg=None):
+        """個人機能の安定した主体ID。OIDC は sub 優先、次に email。
+
+        主体を特定できない経路（静的トークン・認証なし）は、明示的な
+        personal.singleUser があるときだけ単一ユーザーとして扱う。
+        それ以外は 403 で拒否する。
+        """
+        cfg = cfg or personal_config()
+        oidc = getattr(self.server, "oidc", None)
+        session = self.oidc_session() if oidc else None
+        if isinstance(session, dict):
+            sub = str(session.get("sub") or "").strip()
+            if sub:
+                return "oidc:" + sub
+            email = str(session.get("email") or "").strip().lower()
+            if email:
+                return "email:" + email
+            raise RelayError("ログイン主体を特定できません。", 403,
+                             {"code": "personal_principal_required"})
+        authorization = self.headers.get("Authorization") or ""
+        if oidc and authorization.lower().startswith("bearer "):
+            claims = self.oidc_bearer_claims(authorization[7:])
+            if isinstance(claims, dict):
+                sub = str(claims.get("sub") or "").strip()
+                if sub:
+                    return "oidc:" + sub
+                email = oidc_claims_email(claims)
+                if email:
+                    return "email:" + email
+        email_cfg = str(getattr(self.server, "require_email", "") or "").strip().lower()
+        if email_cfg and request_email(self.headers) == email_cfg:
+            return "email:" + email_cfg
+        single = str(cfg.get("singleUser") or "").strip()
+        if single:
+            return "single:" + single
+        raise RelayError(
+            "個人機能を使うには認証済みの主体が必要です（OIDC ログイン、または"
+            " personal.singleUser による明示的な単一ユーザー設定）。",
+            403, {"code": "personal_principal_required"})
+
+    def personal_require_principal(self):
+        cfg = personal_config()
+        if not cfg.get("enabled"):
+            raise RelayError("Personal Agent は無効です。", 403,
+                             {"code": "personal_disabled"})
+        return self.personal_principal(cfg)
+
+    def personal_status_route(self):
+        cfg = personal_config()
+        if not cfg.get("enabled"):
+            return {"enabled": False, "providerMode": "disabled",
+                    "externalConnected": False}
+        principal = self.personal_principal(cfg)
+        return personal_status(principal, cfg)
 
     def authorized(self, query):
         token = self.server.token
@@ -35200,6 +37021,11 @@ class Handler(BaseHTTPRequestHandler):
     def get_param_route(self, path, query):
         # GET の /a/<id> 形式。処理したら True。
         parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "personal" \
+                and parts[1] == "conversations":
+            self.send_payload(200, personal_get_conversation(
+                self.personal_require_principal(), parts[2]))
+            return True
         if len(parts) == 2 and parts[0] == "secrets":
             self.send_payload(200, get_secret(
                 (query.get("backend") or [""])[0] or None, parts[1]))
@@ -35226,6 +37052,22 @@ class Handler(BaseHTTPRequestHandler):
     def post_param_route(self, path, body):
         # POST の /a/<id>/<操作> 形式。処理したら True。
         parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[0] == "personal" \
+                and parts[1] == "conversations" and parts[3] == "messages":
+            self.send_payload(200, personal_enqueue_message(
+                self.personal_require_principal(), parts[2], (body or {}).get("text"),
+                client_message_id=(body or {}).get("clientMessageId")))
+            return True
+        if len(parts) == 4 and parts[0] == "personal" \
+                and parts[1] == "memories" and parts[3] == "confirm":
+            self.send_payload(200, personal_confirm_memory(
+                self.personal_require_principal(), parts[2]))
+            return True
+        if len(parts) == 4 and parts[0] == "personal" \
+                and parts[1] == "approvals" and parts[3] == "decision":
+            self.send_payload(200, personal_decide_approval(
+                self.personal_require_principal(), parts[2], body or {}))
+            return True
         if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":
             self.send_payload(200, self.run_schedule(parts[1]))
             return True
@@ -35290,6 +37132,15 @@ class Handler(BaseHTTPRequestHandler):
     def patch_param_route(self, path):
         # PATCH の /a/<id> 形式。処理したら True。
         parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "personal" and parts[1] == "tasks":
+            self.send_payload(200, personal_update_task(
+                self.personal_require_principal(), parts[2], self.read_body() or {}))
+            return True
+        if len(parts) == 3 and parts[0] == "personal" \
+                and parts[1] == "notifications":
+            self.send_payload(200, personal_mark_notification(
+                self.personal_require_principal(), parts[2], self.read_body() or {}))
+            return True
         if len(parts) == 3 and parts[0] == "sessions" \
                 and parts[2] == "provider-policy":
             if self._session_id_of(parts, path) is None:
@@ -36632,6 +38483,7 @@ def main(argv):
     scheduler = threading.Thread(target=scheduler_loop, args=(directory,), daemon=True)
     scheduler.start()
     threading.Thread(target=send_queue_loop, args=(directory,), daemon=True).start()
+    threading.Thread(target=personal_worker_loop, daemon=True).start()
     updater = threading.Thread(target=update_loop, daemon=True)
     updater.start()
     threading.Thread(target=async_watch_loop, daemon=True).start()
