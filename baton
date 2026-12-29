@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.584"
+VERSION = "0.10.585"
 HOME = Path.home()
 
 
@@ -19637,8 +19637,6 @@ def oidc_verify_access_token(oidc, token, metadata):
     mcp_client = str(oidc.get("mcp_client_id") or "").strip()
     if mcp_client:
         allowed = {oidc["client_id"], mcp_client}
-        if expected_audience:
-            allowed.add(expected_audience)
         ok = any(a in allowed for a in audiences) or azp in allowed
     else:
         ok = oidc["client_id"] in audiences or bool(azp)

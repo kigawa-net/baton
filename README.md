@@ -615,7 +615,7 @@ OpenCode の設定（OAuth・PKCE。初回は TUI の `/mcps` でサインイン
           "scope": "openid email profile",
           "callback_port": 19516,
           "redirect_uri": "http://127.0.0.1:19516/callback",
-          "auth_server_metadata_url": "https://user.kigawa.net/realms/kigawa-net/.well-known/openid-configuration"
+          "auth_server_metadata_url": "https://user.kigawa.net/realms/develop/.well-known/openid-configuration"
         }
       }
     }
@@ -624,7 +624,8 @@ OpenCode の設定（OAuth・PKCE。初回は TUI の `/mcps` でサインイン
 ```
 
 - Keycloak 側には `baton-mcp`（public・PKCE・ループバックのコールバック）があり、
-  アクセストークンの `aud` に `baton` を含めるマッパーを付けてある（infra リポジトリで管理）
+  クライアントスコープ `baton:audience` が `aud` に `https://baton.kigawa.net/mcp` を付ける。
+  baton は Bearer トークンの `aud` にこの URL があることを要求する（infra リポジトリで管理）
 - 静的トークン方式（`headers` で `X-Prompt-Token`）も併用できる
 
 - 確認: `python3 -m unittest tests.test_mcp_http -v`

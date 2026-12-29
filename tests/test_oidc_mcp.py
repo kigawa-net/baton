@@ -95,6 +95,21 @@ class AccessTokenTest(unittest.TestCase):
             got = baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
         self.assertEqual(got["email"], "user@example.com")
 
+    def test_mcp_client_id_still_restricts_clients_with_audience(self):
+        # audience が一致しても mcp_client_id のクライアント制限は維持する
+        oidc = make_oidc(
+            redirect_url="https://baton.kigawa.net/auth/callback",
+            mcp_client_id="baton-mcp",
+        )
+        with mock.patch.object(baton, "_oidc_jwt_claims",
+                               return_value=claims(azp="other-app", aud="https://baton.kigawa.net/mcp")):
+            with self.assertRaises(baton.RelayError):
+                baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+        with mock.patch.object(baton, "_oidc_jwt_claims",
+                               return_value=claims(azp="baton-mcp", aud="https://baton.kigawa.net/mcp")):
+            got = baton.oidc_verify_access_token(oidc, "x.y.z", METADATA)
+        self.assertEqual(got["azp"], "baton-mcp")
+
     def test_explicit_mcp_audience_overrides_redirect_url(self):
         oidc = make_oidc(
             redirect_url="https://baton.kigawa.net/auth/callback",
