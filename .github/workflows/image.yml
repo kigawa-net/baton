@@ -32,7 +32,7 @@ jobs:
     with:
       name: baton
       harborProject: private
-      harborUser: 'robot$kigawa-net'
+      harborUser: 'robot$forgejo-ci'
       # release.yml 側の manifest 更新は使わない（上記の理由）。
       manifestFile: ''
       repository: kigawa-net/kigawa-net-k8s
