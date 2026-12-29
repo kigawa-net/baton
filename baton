@@ -54,7 +54,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.582"
+VERSION = "0.10.583"
 HOME = Path.home()
 
 
@@ -5134,13 +5134,21 @@ def _cache_store_reset():
 
 
 def session_backend_load():
-    """セッション ID -> backend の対応を返す（保存先からは初回だけ読む）。"""
+    """セッション ID -> backend の対応を返す（保存先からは初回だけ読む）。
+
+    DB 読み出しは _CACHE_LOCK の外で行う。ロックを持ったまま DB を待つと、
+    1回の遅い読み出しで他のキャッシュ操作（会話の保存など）まで止まるため。
+    """
+    key = str(BACKENDS_FILE)
     with _CACHE_LOCK:
-        key = str(BACKENDS_FILE)
-        if _INDEX["key"] != key or not _INDEX["loaded"]:
-            db = mariadb()
-            mapping = (db.session_backend_load() or {}) if db is not None else {}
-            _INDEX.update(key=key, loaded=True, map=mapping)
+        if _INDEX["key"] == key and _INDEX["loaded"]:
+            return _INDEX["map"]
+    db = mariadb()
+    mapping = (db.session_backend_load() or {}) if db is not None else {}
+    with _CACHE_LOCK:
+        if _INDEX["key"] == key and _INDEX["loaded"]:
+            return _INDEX["map"]
+        _INDEX.update(key=key, loaded=True, map=mapping)
         return _INDEX["map"]
 
 
@@ -5164,16 +5172,16 @@ def session_backend_note(session_id, backend):
     if not session_id or not backend:
         return
     SESSION_BACKEND[session_id] = backend
+    mapping = session_backend_load()
     with _CACHE_LOCK:
-        mapping = session_backend_load()
         if mapping.get(session_id) == backend:
             return
         mapping[session_id] = backend
-        db = mariadb()
-        if db is not None:
-            db.session_backend_note(session_id, backend)
         while len(mapping) > COLDSTART_INDEX_MAX:
             mapping.pop(next(iter(mapping)))
+    db = mariadb()
+    if db is not None:
+        db.session_backend_note(session_id, backend)
 
 
 def _cache_filter_sessions(items, params):
@@ -9806,10 +9814,8 @@ def _message_signature(messages):
             _message_size_hint(newest))
 
 
-def _message_disk_write(session_id, messages, signature, now):
-    """DB へ書き、書いたことを覚える（_CACHE_LOCK の中から呼ぶ）。"""
-    _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature}
-    _MSG_DISK["pending"].pop(session_id, None)
+def _message_disk_store(session_id, messages, now):
+    """DB へ書く（_CACHE_LOCK の外で呼ぶ）。DB が遅くても他のキャッシュ操作を止めない。"""
     db = mariadb()
     if db is None:
         return
@@ -9843,7 +9849,9 @@ def message_cache_disk_put(session_id, messages, force=False):
                 while len(pending) > MESSAGE_DISK_PENDING_MAX:
                     pending.pop(next(iter(pending)))
                 return
-        _message_disk_write(session_id, messages, signature, now)
+        _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature}
+        _MSG_DISK["pending"].pop(session_id, None)
+    _message_disk_store(session_id, messages, now)
 
 
 def message_cache_disk_flush():
@@ -9864,7 +9872,9 @@ def message_cache_disk_flush():
                 # その間に普通の書き込みで保存済み。
                 _MSG_DISK["pending"].pop(session_id, None)
                 continue
-            _message_disk_write(session_id, messages, signature, now)
+            _MSG_DISK["seen"][session_id] = {"at": now, "sig": signature}
+            _MSG_DISK["pending"].pop(session_id, None)
+        _message_disk_store(session_id, messages, now)
 
 
 def message_cache_disk_get(session_id):
