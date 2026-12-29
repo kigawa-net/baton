@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.592"
+VERSION = "0.10.593"
 HOME = Path.home()
 
 
@@ -1413,6 +1413,20 @@ def _db_connect_raw():
     return conn
 
 
+def _db_conn_lost(error):
+    """接続が切れただけのエラーか（張り直せば回復し得る）。
+
+    pymysql の 2006（server has gone away）・2013（Lost connection）と、
+    切断後の読み取りで出る "read of closed file" を対象にする。
+    """
+    code = error.args[0] if getattr(error, "args", None) else None
+    if code in (2006, 2013):
+        return True
+    text = str(error).lower()
+    return ("gone away" in text or "lost connection" in text
+            or "read of closed file" in text)
+
+
 def _db_check_alive(conn):
     """使い回す前に切れていないか・降格した旧 primary でないかを確かめる。
 
@@ -1973,15 +1987,23 @@ def _db_become_leader():
         except RelayError:
             pass
         _LEADER.update(db=False, since=0.0)
-    try:
-        conn = _db_leader_conn()
-        with conn.cursor() as cur:
-            cur.execute("SELECT GET_LOCK('baton-leader', 0)")
-            row = cur.fetchone()
-    except Exception as error:  # noqa: BLE001 - 取れなければ担当しない
-        print(f"baton: leader (db): {error}", file=sys.stderr)
-        _LEADER.update(db=False)
-        return False
+    row = None
+    for attempt in range(2):
+        try:
+            conn = _db_leader_conn()
+            with conn.cursor() as cur:
+                cur.execute("SELECT GET_LOCK('baton-leader', 0)")
+                row = cur.fetchone()
+            break
+        except Exception as error:  # noqa: BLE001 - 取れなければ担当しない
+            if _db_conn_lost(error) and attempt == 0:
+                # 接続が切れただけ。張り直してもう1回だけ試す
+                # （新規 pod の起動直後などに 2013 でリーダーを逃していた）。
+                _db_close_leader_conn()
+                continue
+            print(f"baton: leader (db): {error}", file=sys.stderr)
+            _LEADER.update(db=False)
+            return False
     if not row or row[0] != 1:
         return False
     _LEADER.update(db=True, since=time.time())
@@ -1990,14 +2012,19 @@ def _db_become_leader():
 
 
 def _db_leader_alive():
-    try:
-        conn = _db_leader_conn()
-        with conn.cursor() as cur:
-            cur.execute("SELECT IS_USED_LOCK('baton-leader') = CONNECTION_ID()")
-            row = cur.fetchone()
-    except Exception:  # noqa: BLE001 - 確かめられなければ担当中とみなさない
-        return False
-    return bool(row and row[0] == 1)
+    for attempt in range(2):
+        try:
+            conn = _db_leader_conn()
+            with conn.cursor() as cur:
+                cur.execute("SELECT IS_USED_LOCK('baton-leader') = CONNECTION_ID()")
+                row = cur.fetchone()
+        except Exception as error:  # noqa: BLE001 - 確かめられなければ担当中とみなさない
+            if _db_conn_lost(error) and attempt == 0:
+                _db_close_leader_conn()
+                continue
+            return False
+        return bool(row and row[0] == 1)
+    return False
 
 
 def become_leader():
@@ -5164,8 +5191,7 @@ class MariaDBCache:
             if ok:
                 self.pool.release(conn)
                 return value
-            code = value.args[0] if getattr(value, "args", None) else None
-            if code in (2006, 2013) and conn_attempt == 0:
+            if _db_conn_lost(value) and conn_attempt == 0:
                 # プールで待機している間にサーバー側が切った接続（wait_timeout・
                 # フェイルオーバー）。壊れた1本を捨て、新しい接続で1回だけやり直す。
                 # ここでキャッシュを30秒止めると、一覧・会話が遅くなる（2026-12-30 05:57）。
