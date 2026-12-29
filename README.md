@@ -1385,6 +1385,7 @@ backend と全く同じ経路を通ります。
 - DB の内容は `session_backend` / `sessions` / `projects` / `messages` テーブル。会話の書き込みは 60 秒間隔で間引き（最新のやり取りは保留に置き、60 秒ごと・停止直前に確定）、会話は 1 セッション 80 件/約500KB・最近見た 500 セッションまで（v0.10.552。100 件では稼働中の閲覧で停止中 pod の保存分が押し出されていた）。停止前の保存は直近 50 セッションまで（手動停止・Coder 停止でも実行、上限 15 秒）。停止時に取り逃す pod 向けに、稼働中の pod の最近の会話も裏で少しずつ保存します。baton の再起動後も、起こす相手と一覧・会話を引き継ぎます。旧 SQLite（`cache.db`）は初回の接続で MariaDB へ一度だけ移し、`.migrated` に退避します（旧 JSON キャッシュの移行は廃止）
 - DB 接続は境界付きプールから使う間だけ借りて返す（v0.10.586。pod あたり最大6本＝資産用2本・キャッシュ用3本・リーダー用1本。1本を全スレッドで共有していたため1クエリの詰まりで全ハンドラが止まり、2026-12-19 に7分間の完全凍結を実測していた。スレッドごとに常時保持すると `max_user_connections`（50）に当たるため同時接続数に上限を置き、待っているスレッドは接続を持たない。壊れた接続は捨てて張り直す）
 - キャッシュ用 DB の読み書きは `_CACHE_LOCK` の外で行う（v0.10.583。これまではロックを持ったまま DB を待っていたため、1回の遅いクエリで会話の保存など他のキャッシュ操作まで止まっていた。`session_backend_load`/`session_backend_note` と会話のディスク保存（`message_cache_disk_put`/`flush`）で DB 待ちをロックから切り離した）
+- 接続先定義（backends）は DB 障害中、最後に読めた値を使い続ける（v0.10.588。MariaDB の停止・切り替え中に `load_backends` が失敗し、`/secret-requests` やセッションのモデル変更などが 503 になっていた。復旧を15秒間隔で試し直し、回復したら新しい値に切り替える）
 - 停止は `kubectl --context prod scale` で行います。ArgoCD 管理の2つの pod（`opencode-backend-baton` / `opencode-backend-infra`。main pod は 2026-12-20 に廃止）は、同期時に git の `replicas: 1` が適用されると一度起きます（放置すればまた止まります）
 - スクリプトから API を直接叩く場合、停止中の pod 宛ては `503` と `{"waking": true}` が返ります。`POST /pods/{name}/start` で起こすか、少し待って再試行してください（UI は自動で再試行します）
 - API: `GET /backends` の各項目に `coldStart`（対象か）/ `asleep`（停止中か）/ `waking`（起動中か）/ `deprecated`（ホスト直結・廃止予定）が付き、全体設定として `newSessionsToPods`（新規セッションの pod 寄せが有効か）を返します

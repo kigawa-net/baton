@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.587"
+VERSION = "0.10.588"
 HOME = Path.home()
 
 
@@ -388,19 +388,33 @@ def _backends_value_of(raw):
 
 
 _BACKENDS_DB_TTL_S = 5.0
-_BACKENDS_DB_CACHE = {"at": 0.0, "value": None}
+_BACKENDS_DB_RETRY_S = 15.0  # DB から読めなかったとき、次に試すまでの間隔
+_BACKENDS_DB_CACHE = {"at": 0.0, "value": None, "retry_at": 0.0}
 
 
 def load_backends():
-    """設定ファイルからバックエンド定義を返す。無ければ None（従来の単一接続）。"""
+    """設定ファイルからバックエンド定義を返す。無ければ None（従来の単一接続）。
+
+    DB 障害中（MariaDB の停止・切り替え）は最後に読めた定義を返し続ける。
+    読めないあいだ試行を間引き（15秒）、リクエストが DB 待ちで止まるのを防ぐ。
+    """
     if db_enabled():
         # DB には mtime が無い。要求ごとに DB を叩くと重いので短い TTL で間引く。
         now = time.time()
+        cached = _BACKENDS_DB_CACHE["value"]
+        if cached is not None and now < _BACKENDS_DB_CACHE.get("retry_at", 0.0):
+            return cached
         if now - _BACKENDS_DB_CACHE["at"] < _BACKENDS_DB_TTL_S:
-            return _BACKENDS_DB_CACHE["value"]
-        raw = read_backends_raw()
+            return cached
+        try:
+            raw = read_backends_raw()
+        except Exception:  # noqa: BLE001 - DB 障害中は最後に読めた定義を使う
+            if cached is None:
+                raise
+            _BACKENDS_DB_CACHE["retry_at"] = now + _BACKENDS_DB_RETRY_S
+            return cached
         value = _backends_value_of(raw) if isinstance(raw, dict) else None
-        _BACKENDS_DB_CACHE.update(at=now, value=value)
+        _BACKENDS_DB_CACHE.update(at=now, value=value, retry_at=0.0)
         return value
     try:
         st = BACKENDS_FILE.stat()
@@ -624,7 +638,7 @@ def write_backends_file(data):
                 BACKENDS_FILE.unlink()
             except FileNotFoundError:
                 pass
-        _BACKENDS_DB_CACHE.update(at=0.0, value=None)
+        _BACKENDS_DB_CACHE.update(at=0.0, value=None, retry_at=0.0)
         _BACKENDS_CACHE.update(key=None, value=None)
         return None
     default = str(data.get("default") or names[0])
@@ -636,7 +650,7 @@ def write_backends_file(data):
         own_write("backends", BACKENDS_FILE, payload)
     except RelayError as error:
         raise RelayError(f"backends.json を保存できません: {error}", 500)
-    _BACKENDS_DB_CACHE.update(at=0.0, value=_backends_value_of(payload))
+    _BACKENDS_DB_CACHE.update(at=0.0, value=_backends_value_of(payload), retry_at=0.0)
     _BACKENDS_CACHE.update(key=None, value=None)
     return payload
 
