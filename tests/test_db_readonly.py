@@ -40,9 +40,11 @@ class FakeConn:
         self.queries = []
         self.closed = False
         self.ping_fails = False
+        self.ping_args = []
         FakeConn.created.append(self)
 
-    def ping(self, reconnect=True):
+    def ping(self, reconnect=False):
+        self.ping_args.append(reconnect)
         if self.ping_fails:
             raise OSError("gone")
 
@@ -82,6 +84,13 @@ class DbReadOnlyTest(unittest.TestCase):
 
     def _lease(self):
         return baton._db_begin()
+
+    def test_ping_does_not_request_deprecated_reconnect(self):
+        # 経死した接続はプールが捨てて張り直すので、pymysql の非推奨な
+        # reconnect=True は使わない（毎回 DeprecationWarning がログを埋める）。
+        first = self._lease()
+        baton._db_end()
+        self.assertEqual(first.ping_args, [False])
 
     def test_writable_connection_is_reused(self):
         first = self._lease()

@@ -678,6 +678,42 @@ class HealthTest(ColdBase):
             health = baton.opencode_health()
         self.assertFalse(health["ok"])
 
+    def test_health_cached_only_skips_db_backend_load(self):
+        # DB 障害中でも /health が DB を待たない（readiness を落とさない）。
+        cached = {"default": "main",
+                  "backends": {"main": {"url": "http://oc:1", "password": "p"}},
+                  "order": ["main"]}
+        baton.coldstart_note("main", 1)
+        with mock.patch.object(baton, "db_enabled", return_value=True), \
+                mock.patch.object(baton, "_BACKENDS_DB_CACHE",
+                                  {"at": 0.0, "value": cached}), \
+                mock.patch.object(baton, "load_backends",
+                                  side_effect=AssertionError("DB を読んだ")), \
+                mock.patch.object(baton, "oc_request",
+                                  return_value={"version": "9.9"}) as req:
+            health = baton.opencode_health(cached_only=True)
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["version"], "9.9")
+        self.assertEqual(req.call_args.kwargs.get("cfg"), cached)
+
+    def test_health_cached_only_without_cache_does_not_read_db(self):
+        baton.coldstart_note("main", 1)
+        with mock.patch.object(baton, "db_enabled", return_value=True), \
+                mock.patch.object(baton, "_BACKENDS_DB_CACHE",
+                                  {"at": 0.0, "value": None}), \
+                mock.patch.object(baton, "load_backends",
+                                  side_effect=AssertionError("DB を読んだ")), \
+                mock.patch.object(baton, "oc_request",
+                                  side_effect=baton.RelayError("down", 503)) as req:
+            health = baton.opencode_health(cached_only=True)
+        self.assertFalse(health["ok"])
+        self.assertEqual(health["error"], "down")
+        self.assertIsNone(req.call_args.kwargs.get("cfg"))
+
+    def test_health_route_uses_cached_only(self):
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+        self.assertIn('"opencode": opencode_health(cached_only=True)', source)
+
     def test_unreachable_pod_backend_is_sleeping(self):
         # pod backend（コールドスタート対象）は止まっている・上がりかけの間も
         # 休止として正常扱い（アクセスで起動する。起動状態を出さない）。

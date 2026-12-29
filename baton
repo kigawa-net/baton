@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.586"
+VERSION = "0.10.587"
 HOME = Path.home()
 
 
@@ -416,6 +416,17 @@ def load_backends():
     value = _backends_value_of(raw)
     _BACKENDS_CACHE.update(key=key, value=value)
     return value
+
+
+def load_backends_cached():
+    """最後に読めた接続先定義を DB を待たずに返す（まだ読めていなければ None）。
+
+    /health のように DB 障害中でも応答すべき経路で使う。DB モードでは
+    最後に load_backends() が成功した値が残っている。
+    """
+    if db_enabled():
+        return _BACKENDS_DB_CACHE["value"]
+    return _BACKENDS_CACHE["value"]
 
 
 def _password_file_from_db(pfile):
@@ -1392,7 +1403,7 @@ def _db_check_alive(conn):
     読み取り専用なので、書き込みが 1290 で失敗し、リーダーのロックもそこに残る。
     一定間隔で @@read_only を確かめ、読み取り専用なら捨てて張り直させる。
     """
-    conn.ping(reconnect=True)
+    conn.ping(reconnect=False)
     now = time.monotonic()
     if now - getattr(conn, "_baton_ro_at", 0.0) >= DB_READONLY_CHECK_S:
         try:
@@ -3552,20 +3563,28 @@ _COLDSTART_CONF = {"at": 0.0, "value": None}
 _WAKE_LOCAL = threading.local()
 
 
-def coldstart_config():
+_CFG_UNSET = object()
+
+
+def coldstart_config(cached_only=False):
     """baton.json の coldStart と環境変数から設定を読む（5秒だけ覚える）。
 
     既定は有効。`{"coldStart": {"enabled": false}}` で止められる。
     idleMinutes（既定 30）と exclude（対象外の backend 名）を指定できる。
+    cached_only=True では期限切れでも覚えている値を使い、DB を読み直さない
+    （/health が DB 障害中でも待たないため）。
     """
     now = time.time()
-    if _COLDSTART_CONF["value"] is not None and now - _COLDSTART_CONF["at"] < 5:
+    if _COLDSTART_CONF["value"] is not None and (
+            cached_only or now - _COLDSTART_CONF["at"] < 5):
         return _COLDSTART_CONF["value"]
     conf = {"enabled": True, "idleMinutes": 30, "exclude": []}
-    try:
-        raw = load_config()
-    except Exception:  # noqa: BLE001 - 設定が壊れていても既定で動かす
-        raw = None
+    raw = None
+    if not cached_only:
+        try:
+            raw = load_config()
+        except Exception:  # noqa: BLE001 - 設定が壊れていても既定で動かす
+            raw = None
     section = raw.get("coldStart") if isinstance(raw, dict) else None
     if isinstance(section, dict):
         if "enabled" in section:
@@ -3590,12 +3609,13 @@ def coldstart_config():
     return conf
 
 
-def coldstart_targets():
+def coldstart_targets(cfg=_CFG_UNSET, cached_only=False):
     """コールドスタートの対象になる backend 名 -> Deployment 名。"""
-    cfg = load_backends()
+    if cfg is _CFG_UNSET:
+        cfg = load_backends_cached() if cached_only else load_backends()
     if not cfg:
         return {}
-    conf = coldstart_config()
+    conf = coldstart_config(cached_only=cached_only)
     if not conf["enabled"]:
         return {}
     out = {}
@@ -3608,9 +3628,9 @@ def coldstart_targets():
     return out
 
 
-def coldstart_is_target(name):
+def coldstart_is_target(name, cfg=_CFG_UNSET, cached_only=False):
     try:
-        return str(name or "") in coldstart_targets()
+        return str(name or "") in coldstart_targets(cfg=cfg, cached_only=cached_only)
     except RelayError:
         return False
 
@@ -6459,9 +6479,14 @@ def backend_warm_loop():
         time.sleep(WARM_INTERVAL)
 
 
-def oc_request(method: str, path: str, body=None, timeout: float = 120.0):
-    """OpenCode の HTTP API を呼ぶ。バックエンドが複数あれば振り分ける。"""
-    cfg = load_backends()
+def oc_request(method: str, path: str, body=None, timeout: float = 120.0,
+               cfg=_CFG_UNSET):
+    """OpenCode の HTTP API を呼ぶ。バックエンドが複数あれば振り分ける。
+
+    cfg を渡すと接続先定義を読み直さない（/health が DB を待たないため）。
+    """
+    if cfg is _CFG_UNSET:
+        cfg = load_backends()
     if not cfg:
         return _oc_request_to(None, method, path, body, timeout)
     base = path.split("?", 1)[0]
@@ -6593,15 +6618,19 @@ def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120
         raise RelayError("OpenCode の応答が JSON ではありません。", 502)
 
 
-def opencode_health():
+def opencode_health(cached_only=False):
     """既定の接続先の状態。pod backend が止まっている間は「休止中」として正常扱い。
 
     pod はアクセスで自動で起動し、起動の間も UI は保存した会話を返し、送信は
     送信待ちに入る。起動の過程（止まっている・上がりかけ）を異常として出さない。
     baton の再起動で「止めていたこと」を忘れても、pod backend なら同じ扱いにする。
+
+    cached_only=True は /health 用。接続先定義を DB から読み直さない
+    （MariaDB 停止・切り替え中に readiness が落ちないようにする。2026-12-30 実測:
+    DB 障害中に /health が 20.5 秒かかり 500 になった）。
     """
     try:
-        cfg = load_backends()
+        cfg = load_backends_cached() if cached_only else load_backends()
     except RelayError:
         cfg = None
     default = cfg["default"] if cfg else "main"
@@ -6613,10 +6642,13 @@ def opencode_health():
                 "note": "pod はコールドスタートで停止中（アクセスで起動します）"}
     try:
         # 応答しない pod への待ちを短くする（/health は監視側の 5 秒に収める）。
-        data = oc_request("GET", "/api/info", timeout=2)
+        if cached_only:
+            data = oc_request("GET", "/api/info", timeout=2, cfg=cfg)
+        else:
+            data = oc_request("GET", "/api/info", timeout=2)
         return {"ok": True, "version": (data or {}).get("version")}
     except RelayError as error:
-        if coldstart_is_target(default):
+        if coldstart_is_target(default, cfg=cfg, cached_only=cached_only):
             # 意図して止めている pod。health の --strict を失敗させない。
             return {"ok": True, "sleeping": True,
                     "note": "pod はコールドスタートで停止中（アクセスで起動します）"}
@@ -34884,7 +34916,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "version": VERSION,
                     "directory": self.server.directory,
-                    "opencode": opencode_health(),
+                    "opencode": opencode_health(cached_only=True),
                     "update": update_status(),
                     # 2 pod のうち定期送信を担当するのはこの pod（1つだけ true）。
                     "leader": is_leader(),
