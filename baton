@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.597"
+VERSION = "0.10.598"
 HOME = Path.home()
 
 
@@ -23519,6 +23519,16 @@ async function refreshPendingQ() {
   }
 }
 // --- /unread ---
+// --- toggle guard (shared, testable) ---
+// プロジェクト見出しの開閉は連打されやすい（実測 2026-12-30: project-toggle 333回の
+// うち94組が1秒以内の再クリック。フラット切替は356回で1組だけ）。2回目のクリックは
+// 1回目の開閉をすぐ元に戻すだけで、見た目が「反応しなかった」と同じになる。
+// 短い間隔の同じプロジェクトの再クリックは無視して、最初の開閉を確定させる。
+const PROJECT_TOGGLE_MIN_MS = 500;
+function toggleBlocked(lastAt, now) {
+  return now - (lastAt || 0) < PROJECT_TOGGLE_MIN_MS;
+}
+// --- /toggle guard ---
 
 // --- background notify (shared, testable) ---
 function shouldNotifyDone(wasRunning, isRunning, hasPending) {
@@ -24202,6 +24212,22 @@ function projectHeaderLabel(name, count, unread, running, drafts, pending) {
 }
 // --- /session list UX ---
 
+// --- project toggle (shared, testable wiring) ---
+// 見出しと ▶/▼ キャレットの両方から開閉する。連打（1秒以内の再クリックが全体の28%）
+// で開閉がすぐ元に戻されるのを防ぐため、短い間隔の同じプロジェクトの再クリックは無視する。
+const projectToggleAt = {};
+function applyProjectToggle(groupId) {
+  state.treeCollapsed[groupId] = !state.treeCollapsed[groupId];
+  try { localStorage.setItem("baton-tree", JSON.stringify(state.treeCollapsed)); } catch (error) {}
+  renderSessions();
+}
+// 実際に開閉したときだけ true（利用統計の二重計上と見た目の打ち消しを防ぐ）。
+function toggleProject(groupId) {
+  if (toggleBlocked(projectToggleAt[groupId], Date.now())) return false;
+  projectToggleAt[groupId] = Date.now();
+  applyProjectToggle(groupId);
+  return true;
+}
 function renderSessions() {
   const readState = loadReadState(localStorage);
   const currentId = state.current ? state.current.id : null;
@@ -24363,11 +24389,9 @@ function renderSessions() {
       });
     }
     header.onclick = () => {
-      state.treeCollapsed[group.id] = !state.treeCollapsed[group.id];
-      try { localStorage.setItem("baton-tree", JSON.stringify(state.treeCollapsed)); } catch (error) {}
+      if (!toggleProject(group.id)) return;
       usageRecord(localStorage, "ui:project-toggle");
       usageRecordServer("ui:project-toggle");
-      renderSessions();
     };
     header.addEventListener("keydown", (event) => {
       if (event.target !== header) return;
@@ -24387,9 +24411,7 @@ function renderSessions() {
     caret.textContent = collapsed ? "▶" : "▼";
     caret.onclick = (event) => {
       event.stopPropagation();
-      state.treeCollapsed[group.id] = !state.treeCollapsed[group.id];
-      try { localStorage.setItem("baton-tree", JSON.stringify(state.treeCollapsed)); } catch (error) {}
-      renderSessions();
+      toggleProject(group.id);
     };
     const label = document.createElement("span");
     label.className = "t";

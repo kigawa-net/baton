@@ -9,6 +9,8 @@ TREE_START = "// --- session tree (shared, testable) ---"
 TREE_END = "// --- /session tree ---"
 UNREAD_START = "// --- unread (shared, testable) ---"
 UNREAD_END = "// --- /unread ---"
+TOGGLE_START = "// --- toggle guard (shared, testable) ---"
+TOGGLE_END = "// --- /toggle guard ---"
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
@@ -149,6 +151,41 @@ class PendingCacheWiringTest(unittest.TestCase):
         self.assertIn("const PENDINGQ_IDLE_TTL_MS = 10 * 60 * 1000;", SOURCE)
         self.assertIn("const PENDINGQ_QUIET_TTL_MS = 60 * 60 * 1000;", SOURCE)
         self.assertIn("entry.pending ? PENDINGQ_IDLE_TTL_MS : PENDINGQ_QUIET_TTL_MS", SOURCE)
+
+
+@unittest.skipUnless(shutil.which("node"), "node is required")
+class ToggleGuardTest(unittest.TestCase):
+    def test_toggle_blocked(self):
+        block = SOURCE[SOURCE.index(TOGGLE_START) + len(TOGGLE_START):SOURCE.index(TOGGLE_END)]
+        script = block + r'''
+function check(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) { console.error(name + " failed: got " + a + " want " + e); process.exit(1); }
+}
+// 500ms 以内の同じプロジェクトの再クリックは無視する（実測: 28%が1秒以内の再クリックで
+// 開閉がすぐ元に戻されていた）。
+check("first", toggleBlocked(undefined, 1000), false);
+check("just-under", toggleBlocked(1000, 1499), true);
+check("boundary", toggleBlocked(1000, 1500), false);
+check("old", toggleBlocked(1000, 9999), false);
+console.log("toggle OK");
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("toggle OK", result.stdout)
+
+
+class ToggleWiringTest(unittest.TestCase):
+    def test_header_and_caret_use_guard(self):
+        # 見出し・キャレット両方の開閉をガード越しにする。見出しの利用記録は
+        # 実際に開閉したときだけ（連打の二重計上を防ぐ）。
+        self.assertIn("function toggleProject(groupId)", SOURCE)
+        self.assertIn("if (toggleBlocked(projectToggleAt[groupId], Date.now())) return false;", SOURCE)
+        self.assertIn("if (!toggleProject(group.id)) return;", SOURCE)
+        self.assertIn('usageRecord(localStorage, "ui:project-toggle");', SOURCE)
+        caret = SOURCE[SOURCE.index("caret.onclick = (event) => {"):]
+        self.assertIn("toggleProject(group.id);", caret[:caret.index("};")])
 
 
 if __name__ == "__main__":
