@@ -52,9 +52,9 @@ jobs:
         env:
           API: https://git.kigawa.net/api/v1/repos/kigawa-net/kigawa-net-k8s
           FILE: opencode/baton/deployment.yaml
-          # baton-ci ユーザーの Forgejo トークン（write:repository スコープ）。
-          # kigawa-net-k8s だけに書き込み権限のコラボレータとして登録している。
-          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          # baton-ci ユーザーの Forgejo トークン（read/write:repository スコープ）。
+          # FORGEJO_TOKEN は Forgejo Actions のビルトイントークン名のため上書きできない。
+          FORGEJO_TOKEN: ${{ secrets.BATON_MANIFEST_TOKEN }}
           IMAGE: harbor.kigawa.net/private/baton:main-${{ github.sha }}
         run: |
           set -euo pipefail
