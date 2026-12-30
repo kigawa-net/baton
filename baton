@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.595"
+VERSION = "0.10.596"
 HOME = Path.home()
 
 
@@ -6946,6 +6946,11 @@ LIMIT_RESET_NAIVE_RE = re.compile(
     r"resets? (?:at|on) (\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2})(?::(\d{2}))?\b"
     + _LIMIT_TZ_LOOKAHEAD, re.IGNORECASE)
 # 日付の無い24時間表記（"resets at 01:23:45"）。次に訪れるその時刻。
+# 年の無い UTC 表記（Alibaba Token Plan: "will reset at 01-22 16:00:00 UTC"）。
+# 観測時刻から見て次に訪れるその日時とする（12月に見た 01-22 は翌年）。
+LIMIT_RESET_MD_UTC_RE = re.compile(
+    r"resets? (?:at|on) (\d{2})-(\d{2}) (\d{2}):(\d{2})(?::(\d{2}))? ?(?:UTC|Z)\b",
+    re.IGNORECASE)
 LIMIT_RESET_TIME_RE = re.compile(
     r"resets? (?:at|on) (\d{1,2}):(\d{2})(?::(\d{2}))?\b" + _LIMIT_TZ_LOOKAHEAD,
     re.IGNORECASE)
@@ -6960,6 +6965,8 @@ LIMIT_RETRY_UNITS = {"d": 86400, "day": 86400, "days": 86400,
                      "m": 60, "min": 60, "mins": 60, "minute": 60, "minutes": 60,
                      "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
 LIMIT_RETRY_MAX_S = 30 * 86400  # 相対表現として認める上限（月次の解除は月内）
+# 上限が推論の実行中に出るプラン。送信の受理を解除の証拠にしない。
+PLAN_LIMIT_PROVIDERS = {"zai-coding-plan", "alibaba-token-plan"}
 LIMIT_ERROR_TYPES = {
     "provider.quota", "provider.go-limit", "provider.free-limit",
     "provider.budget-limit", "provider.model-budget-limit",
@@ -6972,7 +6979,9 @@ LIMIT_TEXT_MARKERS = ("usage limit", "weekly usage", "free usage limit",
                       "insufficient credits", "credit balance is too low",
                       "out of credits", "billing limit", "spending limit",
                       "resource_exhausted", "resource has been exhausted",
-                      "exceeded your current quota", "limit reset")
+                      "exceeded your current quota", "limit reset",
+                      # Alibaba Token Plan: "Your token-plan 1-month quota has been exhausted."
+                      "quota has been exhausted")
 # 上限を示唆するが "rate limit exceeded" にも当たりうる語。rate limit を含まない
 # 文面だけ「上限」とみなす（rate limit は一時的なレート制限として別経路）。
 LIMIT_WEAK_MARKERS = ("limit reached", "limit exceeded",
@@ -7038,6 +7047,7 @@ def _parse_reset_ms(text, base_ms=None, provider_id=None):
         日付が無いときは base から見て次に訪れるその時刻（サーバ現地時刻）
       - "resets on 2026-12-17 01:23:45" — 日付+24時間。provider_id が
         zai-coding-plan なら UTC+8、それ以外はサーバ現地時刻
+      - "will reset at 01-22 16:00:00 UTC" — 年なしの UTC。次に訪れるその日時
       - "resets at 01:23:45" — 日付なしの24時間。次に訪れるその時刻
       - "try again in 45 seconds" / "resets in 2 days" — 相対表現。base 起点の
         絶対時刻にする
@@ -7107,6 +7117,20 @@ def _parse_reset_ms(text, base_ms=None, provider_id=None):
         if provider_id == "zai-coding-plan":
             dt = dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
         return int(dt.timestamp() * 1000)
+    if match := LIMIT_RESET_MD_UTC_RE.search(text):
+        month, day, hour, minute = (int(v) for v in match.groups()[:4])
+        second = int(match.group(5) or 0)
+        # 1日の猶予: 過ぎたばかりの解除時刻を翌年と読まない。
+        floor = base.astimezone(datetime.timezone.utc) - datetime.timedelta(days=1)
+        for year in range(floor.year, floor.year + 2):
+            try:
+                at = datetime.datetime(year, month, day, hour, minute, second,
+                                       tzinfo=datetime.timezone.utc)
+            except ValueError:
+                continue
+            if at >= floor:
+                return int(at.timestamp() * 1000)
+        return 0
     if match := LIMIT_RESET_TIME_RE.search(text):
         hour, minute = int(match.group(1)), int(match.group(2))
         second = int(match.group(3)) if match.group(3) else 0
@@ -38253,9 +38277,9 @@ class Handler(BaseHTTPRequestHandler):
         # 認証エラー回避はプロバイダ単位。成功したプロバイダなら解除する。
         if current.get("providerID") and is_avoided(current.get("providerID")):
             clear_auth_avoid(current.get("providerID"))
-        # Z.ai の送信受理だけではプラン上限の解除を確認できない。
+        # Z.ai・Alibaba Token Plan の送信受理だけではプラン上限の解除を確認できない。
         # 並行セッションの受理で、別の送信が記録した解除期限を消さない。
-        if current.get("id") and current.get("providerID") != "zai-coding-plan":
+        if current.get("id") and current.get("providerID") not in PLAN_LIMIT_PROVIDERS:
             clear_limit(current.get("providerID"), current.get("id"))
 
     def prompt_with_fallback(self, session_id, payload, switched):

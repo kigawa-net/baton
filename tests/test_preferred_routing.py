@@ -217,6 +217,30 @@ class PreferredRoutingTest(unittest.TestCase):
         self.handler.note_model_ok("ses_1")
         self.assertEqual(baton.limit_until("zai-coding-plan"), GLM_RESET)
 
+    def test_alibaba_token_plan_quota_is_a_limit_until_its_reset(self):
+        # 実際の文面（2026-12-30）。NOW は12月なので、年の無い 01-22 は翌年。
+        text = ("Your token-plan 1-month quota has been exhausted. "
+                "The quota will reset at 01-22 16:00:00 UTC.")
+        reset = int(datetime.datetime(2027, 1, 22, 16,
+                                      tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        self.assertTrue(baton.looks_like_limit(text, for_routing=True))
+        self.assertEqual(baton._parse_reset_ms(text), reset)
+        january = int(datetime.datetime(2027, 1, 5,
+                                        tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        self.assertEqual(baton._parse_reset_ms(text, january), reset)
+        # 解除の直後に読んでも、翌年の日付にしない。
+        self.assertEqual(baton._parse_reset_ms(text, reset + 60_000), reset)
+        self.assertTrue(baton.note_limit_text(
+            text, "alibaba-token-plan", "deepseek-v4.1-flash", "provider.quota"))
+        self.assertEqual(baton.limit_until("alibaba-token-plan", "qwen3.8-flash"), reset)
+        # 送信の受理は解除の証拠にしない（429 は推論の実行中に出る）。
+        self.sessions["ses_1"] = "alibaba-token-plan/deepseek-v4.1-flash"
+        self.handler.note_model_ok("ses_1")
+        self.assertEqual(baton.limit_until("alibaba-token-plan"), reset)
+
+    def test_reset_without_year_ignores_impossible_dates(self):
+        self.assertEqual(baton._parse_reset_ms("will reset at 13-40 16:00:00 UTC"), 0)
+
     def test_assumed_zai_messages_mark_provider_until_utc_plus_eight_reset(self):
         weekly_reset = int(datetime.datetime(2026, 12, 19, 16,
                                             tzinfo=datetime.timezone.utc).timestamp() * 1000)
