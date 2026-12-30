@@ -14,8 +14,9 @@ class ListFeedbackTest(unittest.TestCase):
         self.assertIn("setListStatus(note, LIST_UNDO_MS, undefined, {", block)
         self.assertIn('label: archived ? "元に戻す" : "アーカイブに戻す",', block)
         idx = SOURCE.index("async function removeSession()")
-        block = SOURCE[idx:idx + 900]
-        self.assertIn('setListStatus("削除しました");', block)
+        block = SOURCE[idx:idx + 1100]
+        # 削除の結果を一覧側にも出す（専用 pod の削除報告が付くことがある）。
+        self.assertIn('setListStatus("削除しました" + podNote2);', block)
 
 
 if __name__ == "__main__":

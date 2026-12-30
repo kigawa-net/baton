@@ -13,6 +13,7 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - 実行中の操作の停止（ヘッダーの「停止」ボタン。セッション選択中は常に押せる。実行中と判定できないときは確認してから送る。v0.10.111）。実行中の表示バーにも「停止」ボタンを出す。実行中のまま進捗（メッセージの更新）が30分無いときは「応答なし」を添えて出す（v0.10.378。固まった run が `/active` に残り続けると実行中表示が数時間続くため）
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
 - プロジェクトごとの pod は、使っていないときに自動で止まり（`replicas=0`）、アクセスすると自動で起動する（v0.10.285。下記「コールドスタート」）。起動は**裏側（スレッド）で進める**（v0.10.435）。起動を待つリクエストは無く、表示は baton が持っている一覧・会話で応え、送信は baton の送信待ち（`send-queue.json`）に入って pod が上がった時点で自動で送る。新規セッション宛の送信も預かり、上がった時点で作成してから送る。**起動中であることは UI に出さない**（v0.10.438。一覧の「💤 停止中」・オフライン帯の起動中文言・ステータス行の起動中表示・送信待ちの予告をやめ、通常の操作と同じ表示にする）。ただしチャット本文では、送信を預かって起動を待っている間に生成中と同じ動作バーを出す（v0.10.558。「OpenCode を起動中…（送信した内容は起動後に自動で届きます）」。pod が上がって送信が届くと実行中バーへそのまま入れ替わる。この間は「💤 停止中」の帯は隠れる）
+- **新規セッションはセッション専用の pod（1セッション=1pod）に作る**（v0.10.596。下記「セッション専用 pod」）。同じプロジェクトのセッションが1つの pod に挤られて同時実行が重くならないように、作成のたびに専用 pod を複製して分散させる。使わなくなればコールドスタートが止め、セッションを削除すると pod も workspace（PVC）も消える。`baton.json` の `{"sessionPods": {"enabled": false}}`（環境変数 `BATON_SESSION_PODS=0`）で従来のプロジェクト割り当てに戻せる
 - 自分自身の API をリモート MCP として公開する（`POST /mcp`。OpenCode などから baton の操作をツールとして使える。v0.10.412）
 - main backend（ホスト直結の接続先）を段階的に廃止する。新規セッションは pod に作られ、UI では main に「非推奨」を表示する（v0.10.419。下記「main backend の段階的な廃止」）
 
@@ -157,7 +158,7 @@ curl -s 'http://127.0.0.1:8788/sessions?limit=20&archived=all&search=infra'
 curl -s -X PATCH http://127.0.0.1:8788/sessions/ses_xxx -d '{"title":"新しい名前"}'
 curl -s -X PATCH http://127.0.0.1:8788/sessions/ses_xxx -d '{"archived":true}'
 
-# 削除（子セッションも削除される）
+# 削除（子セッションも削除される。専用 pod は pod/PVC ごと消える。v0.10.596）
 curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 ```
 
@@ -173,7 +174,7 @@ curl -s -X DELETE http://127.0.0.1:8788/sessions/ses_xxx
 | `GET` | `/projects` | プロジェクトの一覧（`order` 付き） |
 | `POST` | `/projects/order` | プロジェクトの並び順を保存（`ids`） |
 | `GET` | `/sessions` | セッション一覧（`directory`, `project`, `limit`, `search`, `archived=false\|true\|all`） |
-| `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`, `backend`, `createDirectory`, `gitRepo`。`gitRepo` は clone してから作成。v0.10.575） |
+| `POST` | `/sessions` | セッション作成（`title`, `directory`, `agent`, `model`, `backend`, `createDirectory`, `gitRepo`。`gitRepo` は clone してから作成。v0.10.575。`backend` 省略時はセッション専用 pod に作る。v0.10.596） |
 | `POST` | `/sessions/repair` | プロジェクト外セッションを修復（`dryRun`, `includeArchived`） |
 | `PATCH` | `/sessions/{id}` | `title` / `archived` の更新 |
 | `DELETE` | `/sessions/{id}` | セッション削除 |
@@ -1416,6 +1417,19 @@ backend と全く同じ経路を通ります。
 - 停止は `kubectl --context prod scale` で行います。ArgoCD 管理の2つの pod（`opencode-backend-baton` / `opencode-backend-infra`。main pod は 2026-12-20 に廃止）は、同期時に git の `replicas: 1` が適用されると一度起きます（放置すればまた止まります）
 - スクリプトから API を直接叩く場合、停止中の pod 宛ては `503` と `{"waking": true}` が返ります。`POST /pods/{name}/start` で起こすか、少し待って再試行してください（UI は自動で再試行します）
 - API: `GET /backends` の各項目に `coldStart`（対象か）/ `asleep`（停止中か）/ `waking`（起動中か）/ `deprecated`（ホスト直結・廃止予定）が付き、全体設定として `newSessionsToPods`（新規セッションの pod 寄せが有効か）を返します
+
+### セッション専用 pod（1セッション=1pod、v0.10.596）
+
+新規セッションは、そのセッション専用の pod（接続先名 `s-<16進8桁>`）に作ります。
+同じプロジェクトのセッションが1つの pod に挤られて、同時実行で重くなるのを防ぎます。
+
+- 作成のたびに、従来の割り当て先（ディレクトリ最長一致）の pod 定義を複製して専用 pod を作り（`provider=k8s`）、そこにセッションを作ります。起動待ちは既存のコールドスタート経路と同じで、作成リクエストは pod が Ready になるのを同期で待ちます（90秒で打ち切り、その後は UI の自動再試行に任せます）。kubectl が使えない・クラスタ障害のときは、従来どおりプロジェクト割り当ての pod に作って続行します
+- ワークスペースは空で作り、最初のリクエストでディレクトリが無ければホストのリモートから clone します（プロジェクト pod と同じ経路）。**セッションごとに別の clone で作業する**ため、同じプロジェクトの別セッションのファイル変更は見えません（worktree のような使い方になります）
+- 使わなくなった専用 pod はコールドスタートが `replicas=0` に止め、アクセスで起こします（設定・アカウント・シークレット・git 識別情報の seed も通常の pod と同じ）
+- セッションを削除すると、そのセッション専用の pod は **Deployment/Service/PVC も一緒に削除**します（workspace の未コミット変更は失われます。UI は確認文で伝えます）。別のセッションが同じ pod を覚えている（明示的に接続先を指定して作った）ときは pod を残します。`baton.json` の `{"sessionPods": {"deletePvc": false}}` で PVC だけ残せます
+- 無効化: `baton.json` の `{"sessionPods": {"enabled": false}}` または環境変数 `BATON_SESSION_PODS=0`。無効なら従来どおりプロジェクト割り当ての pod に作ります
+- API: `GET /backends` の各項目に `sessionPod`（専用 pod か）、全体設定に `sessionPods`（有効か）を返します。作成ダイアログやプロジェクト作成の接続先選択肢からは専用 pod を除きます（明示的に接続先を指定したときはその pod に作るので、専用 pod にはなりません）
+- baton を通らない削除（OpenCode 側で直接消す等）の後、専用 pod は誰にも使われず停止状態で残ることがあります（計算資源は使わない。設定の接続先から削除してください）
 
 ### アカウント(認証情報)のまとめてログイン
 

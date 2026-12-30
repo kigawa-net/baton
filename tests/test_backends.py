@@ -76,6 +76,8 @@ class BackendsTest(unittest.TestCase):
             mock.patch.object(baton, "_oc_request_to", side_effect=fake),
             mock.patch.object(baton, "read_service", return_value=("http://main", "u", "p")),
             mock.patch.object(baton, "load_config", return_value={}),
+            # セッション専用 pod（既定有効）はこのファイルの対象外。環境変数で無効化する。
+            mock.patch.dict(baton.os.environ, {"BATON_SESSION_PODS": "0"}),
         ]
         for p in self.patches:
             p.start()

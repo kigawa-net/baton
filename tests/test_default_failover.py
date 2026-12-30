@@ -74,6 +74,8 @@ class FailoverTest(unittest.TestCase):
             mock.patch.object(baton, "read_service", return_value=("http://main", "u", "p")),
             mock.patch.object(baton, "load_config", side_effect=fake_load_config),
             mock.patch.object(baton, "coldstart_targets", return_value={}),
+            # セッション専用 pod（既定有効）はこのファイルの対象外。環境変数で無効化する。
+            mock.patch.dict(baton.os.environ, {"BATON_SESSION_PODS": "0"}),
         ]
         for p in self.patches:
             p.start()
