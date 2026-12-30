@@ -53,8 +53,11 @@ jobs:
           API: https://git.kigawa.net/api/v1/repos/kigawa-net/kigawa-net-k8s
           FILE: opencode/baton/deployment.yaml
           # baton-ci ユーザーの Forgejo トークン（read/write:repository スコープ）。
-          # FORGEJO_TOKEN は Forgejo Actions のビルトイントークン名のため上書きできない。
-          FORGEJO_TOKEN: ${{ secrets.BATON_MANIFEST_TOKEN }}
+          # GitHub Actions 側の secret 名は FORGEJO_TOKEN のまま（登録済み）。
+          # 「Forgejo Actions のビルトイントークン名との衝突」は Forgejo 側で
+          # 動く workflow の話で、GitHub で動くこの workflow には影響しない
+          # （BATON_MANIFEST_TOKEN に変えるなら secret の登録・移行が必要）。
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
           IMAGE: harbor.kigawa.net/private/baton:main-${{ github.sha }}
         run: |
           set -euo pipefail
