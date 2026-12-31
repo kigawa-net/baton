@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.598"
+VERSION = "0.10.599"
 HOME = Path.home()
 
 
@@ -9904,11 +9904,25 @@ _SESSIONS_CACHE = {"at": 0.0, "key": None, "value": None}
 # 表示の鮮度は、操作（作成・アーカイブ・削除・送信など）のたびに
 # invalidate_sessions_cache() して、古い一覧を返さない。
 SESSIONS_CACHE_TTL = 20.0  # 秒
+# 同じ一覧の取得の同時実行を1つに束ねる（single-flight）。上流が停滞すると
+# 5秒ポーリングごとに新しい取得が積み上がり、20接続先への扇が同時に多数走る
+# （実測 2026-12-31: 12:05 JST に /sessions が8件同時に滞留し、42秒後に一斉に
+# 返った。遅い /sessions の96回の大半がこの種の滞留）。進行中の取得には
+# 付いていって同じ結果を受け取る。待ちの上限は最初の頁のタイムアウト10秒と
+# 頁送り予算を足した程度。
+SESSIONS_INFLIGHT_WAIT = 35.0  # 秒
+_SESSIONS_INFLIGHT_LOCK = threading.Lock()
+_SESSIONS_INFLIGHT = {}  # key -> (世代, Event)。無効化で世代を上げ、古い取得には付かない
+_SESSIONS_INFLIGHT_GEN = 0
 
 
 def invalidate_sessions_cache():
     """一覧のキャッシュを捨てる（セッションの変更を伴う操作のあとに呼ぶ）。"""
-    _SESSIONS_CACHE.update(at=0.0, key=None, value=None)
+    global _SESSIONS_INFLIGHT_GEN
+    with _SESSIONS_INFLIGHT_LOCK:
+        _SESSIONS_CACHE.update(at=0.0, key=None, value=None)
+        # 進行中の取得があっても、変更後の一覧は取り直させる（古い取得に付かない）。
+        _SESSIONS_INFLIGHT_GEN += 1
 
 
 # 本文（/messages）の実行中判定用の索引。一覧のキャッシュはパラメータごとに
@@ -9944,7 +9958,8 @@ def fetch_all_sessions(params):
     """セッション一覧をカーソルで全件取る（頁数と合計時間に上限あり）。
 
     直近の取得を短時間だけ共有する（15秒ポーリングの 2 回に 1 回は
-    上流へ行かない。変更操作で必ず捨てる）。
+    上流へ行かない。変更操作で必ず捨てる）。取得の進行中も共有する
+    （single-flight。停滞時にポーリングのたびに扇が積み上がるのを防ぐ）。
 
     50件で切ると古い履歴が見えないため、カーソルを辿って全件取る。
     1頁ごとの待ちも予算に数える（最初の頁を予算の外に置くと、上流の滞留で
@@ -9955,22 +9970,47 @@ def fetch_all_sessions(params):
     now = time.time()
     if _SESSIONS_CACHE["key"] == key and now - _SESSIONS_CACHE["at"] < SESSIONS_CACHE_TTL:
         return _SESSIONS_CACHE["value"]
-    paging_started = time.time()
-    data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
-    sessions = list((data or {}).get("data") or [])
-    cursor = (data.get("cursor") or {}).get("next")
-    for _ in range(SESSION_MAX_PAGES):
-        if not cursor:
-            break
-        if time.time() - paging_started > SESSION_PAGING_BUDGET:
-            break
-        params["cursor"] = cursor
+    with _SESSIONS_INFLIGHT_LOCK:
+        entry = _SESSIONS_INFLIGHT.get(key)
+        event = entry[1] if entry and entry[0] == _SESSIONS_INFLIGHT_GEN else None
+        if event is None:
+            event = threading.Event()
+            _SESSIONS_INFLIGHT[key] = (_SESSIONS_INFLIGHT_GEN, event)
+            owner = True
+        else:
+            owner = False
+    if not owner:
+        # 同じ一覧の取得が進行中。完成を待って全員で同じ結果を受け取る。
+        started = time.time()
+        event.wait(SESSIONS_INFLIGHT_WAIT)
+        if _SESSIONS_CACHE["key"] == key and _SESSIONS_CACHE["at"] >= started:
+            return _SESSIONS_CACHE["value"]
+        # 持ち主が失敗した・待ち切ったときは空を返さず上流を見に行かせる
+        # （空一覧を返すと UI の一覧が消える。全滅時は 503 で UI は前の一覧を保つ）。
+        raise RelayError("セッション一覧の取得が他のリクエストと重複しています（上流が遅延しています）", 503)
+    try:
+        paging_started = time.time()
         data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
-        sessions.extend((data or {}).get("data") or [])
+        sessions = list((data or {}).get("data") or [])
         cursor = (data.get("cursor") or {}).get("next")
-    _SESSIONS_CACHE.update(at=time.time(), key=key, value=sessions)
-    index_sessions(sessions)
-    return sessions
+        for _ in range(SESSION_MAX_PAGES):
+            if not cursor:
+                break
+            if time.time() - paging_started > SESSION_PAGING_BUDGET:
+                break
+            params["cursor"] = cursor
+            data = oc_request("GET", "/api/session?" + urllib.parse.urlencode(params), timeout=10)
+            sessions.extend((data or {}).get("data") or [])
+            cursor = (data.get("cursor") or {}).get("next")
+        _SESSIONS_CACHE.update(at=time.time(), key=key, value=sessions)
+        index_sessions(sessions)
+        return sessions
+    finally:
+        with _SESSIONS_INFLIGHT_LOCK:
+            entry = _SESSIONS_INFLIGHT.get(key)
+            if entry and entry[1] is event:
+                del _SESSIONS_INFLIGHT[key]
+        event.set()
 
 
 
