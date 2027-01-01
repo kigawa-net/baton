@@ -146,7 +146,7 @@ class GonePayloadTest(unittest.TestCase):
         self.addCleanup(baton.SESSION_BACKEND.clear)
 
     def test_messages_view_sets_gone_flag(self):
-        def fake(session_id, limit, tail, flags=None):
+        def fake(session_id, limit, tail, flags=None, background=False):
             if flags is not None:
                 flags["gone"] = True
             return (CACHED["messages"], True, False, CACHED["at"])
@@ -162,7 +162,7 @@ class GonePayloadTest(unittest.TestCase):
     def test_fetch_conversation_receives_flags(self):
         calls = []
 
-        def fake(session_id, limit, tail, flags=None):
+        def fake(session_id, limit, tail, flags=None, background=False):
             calls.append(flags)
             if flags is not None:
                 flags["gone"] = True

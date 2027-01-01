@@ -62,6 +62,28 @@ class FeedOnTest(FeedBase):
         super().setUp()
         baton.message_feed_start()
 
+    def test_background_tail_does_not_register_watched(self):
+        # 裏の回答待ちチェック（background=True）は「見ている」登録をしない。
+        # 登録すると90秒間、定期取り直しが誰も見ていない会話を上流へ取り続ける
+        # （実測 2027-01-02: 10分ごとの裏チェックが毎回 1.5〜4.7秒かかっていた）。
+        with mock.patch.object(baton, "message_cache_disk_get", return_value=None), \
+                mock.patch.object(baton, "message_cache_disk_put"), \
+                mock.patch.object(baton, "oc_request",
+                                  return_value={"data": MSGS}) as oc:
+            messages, *_ = baton._fetch_conversation(SID, 15, True, background=True)
+        self.assertEqual(oc.call_count, 1)
+        self.assertEqual(messages, MSGS)
+        self.assertEqual(baton._MESSAGE_FEED["request"], {})
+        self.assertFalse(baton.message_feed_due(SID))
+
+    def test_viewing_tail_registers_watched(self):
+        with mock.patch.object(baton, "message_cache_disk_get", return_value=None), \
+                mock.patch.object(baton, "message_cache_disk_put"), \
+                mock.patch.object(baton, "oc_request",
+                                  return_value={"data": MSGS}):
+            baton._fetch_conversation(SID, 15, True)
+        self.assertIn(SID, baton._MESSAGE_FEED["request"])
+
     def test_serves_from_feed_within_freshness(self):
         baton.message_feed_request(SID, 15)
         baton.message_feed_store(SID, MSGS, 15)
@@ -314,6 +336,17 @@ class FeedWiringTest(unittest.TestCase):
         self.assertIn("message_feed_store(session_id, messages, limit)", head)
         # 「起動して読み込む」（wake=1）は配布分を使わない。
         self.assertIn("if not wake_wanted():\n                served = message_feed_take(session_id, limit)", head)
+
+    def test_background_pending_check_is_marked_bg(self):
+        # 裏の回答待ちチェックは bg=1 を付ける（サーバーに「見ている」と
+        # 登録させず、定期取り直しを90秒走らせない）。
+        idx = SOURCE.index("async function refreshPendingQ()")
+        block = SOURCE[idx:idx + 1200]
+        self.assertIn('&limit=15&tail=1&bg=1', block)
+        view = SOURCE[SOURCE.index("def messages_view(self, query, packed=False):"):]
+        view = view[:view.index("queued_now = queued_count_for_session(session_id)")]
+        self.assertIn('bg = bool((query.get("bg") or [""])[0])', view)
+        self.assertIn("background=bg)", view)
 
 
 if __name__ == "__main__":

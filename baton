@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.601"
+VERSION = "0.10.602"
 HOME = Path.home()
 
 
@@ -23669,7 +23669,9 @@ async function refreshPendingQ() {
     checked += 1;
     try {
       const t0 = Date.now();
-      const data = await api("/messages?sessionID=" + encodeURIComponent(s.id) + "&limit=15&tail=1");
+      // bg=1: 裏の回答待ちチェック。サーバーに「見ている」と登録させない
+      // （登録すると90秒間、定期取り直しが上流の会話を何度も取りに行く）。
+      const data = await api("/messages?sessionID=" + encodeURIComponent(s.id) + "&limit=15&tail=1&bg=1");
       if (setPendingQ(s.id, hasPendingQuestion(data.messages), s.updated)) renderSessions();
       // 上流が遅いとき（ストリーミング中など45秒級になる）は1件で打ち切る。
       // 直列に10件見に行くと1回の実行が数分になり、回答待ちの検知が遅れる。
@@ -36292,7 +36294,7 @@ def _tail_page_truncated(messages, raw_limit):
     return len(messages or []) >= max(1, int(raw_limit or 0))
 
 
-def _fetch_conversation(session_id, limit, tail, flags=None):
+def _fetch_conversation(session_id, limit, tail, flags=None, background=False):
     # 会話の取り直し。tail は回答待ち検知用の1ページ、それ以外は先頭ページだけ
     # 取り直して古い分はキャッシュから引く。上流が止まっている間は保存してある
     # 会話に落とす。戻り値は (messages, offline, waking_now, cached_at)。
@@ -36300,6 +36302,11 @@ def _fetch_conversation(session_id, limit, tail, flags=None):
     # tail のページが limit に達して打ち切られた（古い生メッセージが残っている）
     # ときは flags["truncated"]=True を立てる。表示用メッセージはツール実行を
     # 畳むので、render 後の件数だけでは全履歴が入ったか判定できない。
+    # background=True は裏の回答待ちチェック（誰も画面で見ていない）。配布分は
+    # 読んでよいが「見ている」登録（message_feed_request）はしない。登録すると
+    # 90秒間、定期取り直しが上流の会話を何度も取りに行く（実測 2027-01-02:
+    # 10分ごとの裏チェックが毎回 1.5〜4.7秒かかり、誰も見ていない会話を
+    # 上流へ取り続けていた）。
     offline = False
     waking_now = False
     cached_at = None
@@ -36331,7 +36338,10 @@ def _fetch_conversation(session_id, limit, tail, flags=None):
             # baton が定期的に取り直した結果を配る（複数タブ・端末でも上流は
             # 1本）。wake=1（利用者の「起動して読み込む」）は配布分を使わず、
             # 必ず取り直して pod を起こす。
-            message_feed_request(session_id, limit)
+            # 裏の回答待ちチェック（background=True）は「見ている」登録をしない。
+            # 登録すると90秒間、定期取り直しが上流の会話を何度も取りに行く。
+            if not background:
+                message_feed_request(session_id, limit)
             served = None
             if not wake_wanted():
                 served = message_feed_take(session_id, limit)
@@ -38434,10 +38444,11 @@ class Handler(BaseHTTPRequestHandler):
             raise RelayError("sessionID が不正です。", 400)
         limit = int_param(query, "limit", 20, 1, message_page_max())
         tail = bool((query.get("tail") or [""])[0])
+        bg = bool((query.get("bg") or [""])[0])
         fetch_started = time.time()
         flags = {}
         messages, offline, waking_now, cached_at = _fetch_conversation(
-            session_id, limit, tail, flags=flags)
+            session_id, limit, tail, flags=flags, background=bg)
         queued_now = queued_count_for_session(session_id)
         # 会話の取得が遅い＝上流が停滞の兆候。tail の場合、このあとに続く
         # active（最長10秒）・inbox（最長15秒）の直列待ちで 10-30 秒になる
