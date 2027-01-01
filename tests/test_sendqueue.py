@@ -118,11 +118,14 @@ class SendQueueTest(unittest.TestCase):
         self.upstream.side_effect = None
         self.upstream.return_value = {"data": {"id": "msg_sent"}}
         self.patch("limit_state", return_value={"providers": {}, "models": {}})
+        # 預けたときに決めた ID で送る（届いたか不明なときの送り直しで二重にしない）。
+        prompt_id = baton.list_send_queue()["queue"][0]["promptID"]
+        self.assertRegex(prompt_id, r"^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$")
         baton.send_queue_tick(self.directory)
         self.assertEqual(baton.list_send_queue()["queue"], [])
         self.upstream.assert_called_with(
             "POST", "/api/session/ses_a/prompt",
-            {"text": "こんにちは", "delivery": "queue"})
+            {"text": "こんにちは", "delivery": "queue", "id": prompt_id})
         self.assertEqual(self.post(pendingId="pending-1")[1]["itemID"], "msg_sent")
         self.assertEqual(self.upstream.call_count, 2)
 

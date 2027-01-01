@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.599"
+VERSION = "0.10.600"
 HOME = Path.home()
 
 
@@ -1800,7 +1800,8 @@ def import_opencode_assets():
         (ASSET_CONFIG_PREFIX, HOME / ".config/opencode", ASSET_CONFIG_SKIP),
         (ASSET_STATE_PREFIX, POD_PASSWORD_BASE, ASSET_STATE_SKIP),
         # baton 本体の設定・状態（backends/schedules 等）。2 pod で共有するため。
-        (OWN_ASSET_PREFIX, CONFIG_DIR, set()),
+        # 送信待ちは DB が正。古いファイルで上書きすると、配達済みの送信が復活する。
+        (OWN_ASSET_PREFIX, CONFIG_DIR, {"send-queue.json"}),
     ]
     for prefix, root, skip in trees:
         files = _walk_asset_files(root, skip, prefix)
@@ -1868,6 +1869,7 @@ _OWN_FILES = {
     "token_usage": "token-usage.json",
     "accounts": "accounts.json",
     "personal": "personal-agent.json",
+    "sendqueue": "send-queue.json",
 }
 _LEADER = {"db": False, "since": 0.0}
 
@@ -9151,8 +9153,12 @@ def default_model():
         return None
 
 
-def create_session(directory, title=None, agent=None, model=None, backend=None):
+def create_session(directory, title=None, agent=None, model=None, backend=None,
+                   session_id=None):
     body = {}
+    if session_id:
+        # 同じ ID の作成は既存のセッションが返る（送り直しで二重に作らない）。
+        body["id"] = session_id
     if title:
         body["title"] = title
     if directory:
@@ -9202,13 +9208,15 @@ def parse_model(value):
     raise RelayError('model は "provider/model" の形式で指定してください。', 400)
 
 
-def choose_session(directory, session_id=None, new_session=False, title=None, agent=None, model=None):
+def choose_session(directory, session_id=None, new_session=False, title=None, agent=None, model=None,
+                   new_session_id=None):
     if session_id:
         if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
             raise RelayError(f"sessionID の形式が不正です: {session_id}", 400)
         return session_id, "given"
     if new_session:
-        return create_session(directory, title, agent, model)["id"], "new"
+        return create_session(directory, title, agent, model,
+                              session_id=new_session_id)["id"], "new"
 
     try:
         active = set(((oc_request("GET", "/api/session/active", timeout=10) or {}).get("data") or {}).keys())
@@ -18497,24 +18505,47 @@ def execute_prompt(body, default_directory):
     return handler.prompt(merged)
 
 
-SEND_QUEUE_LOCK = threading.Lock()
+# 送信待ちの置き場所。DB モードでは共有ストア（MariaDB）が正で、どの pod が受けた
+# 送信もリーダーが届けられる（v0.10.600。pod ごとのファイルだった頃は、リーダーで
+# ない pod が預かった送信が誰にも届けられずに残った）。DB が無いときはファイル。
+# 読み書きは StoreLock で pod 間でも直列化する。
+SEND_QUEUE_LOCK = StoreLock("sendqueue")
 SEND_QUEUE_TICK_LOCK = threading.Lock()
-SEND_QUEUE_INFLIGHT = set()
 SEND_QUEUE_TTL = 24 * 60 * 60
+# 送信中の印（claim）の有効期間。起こして送るまで（起動待ち + 送信）より長くする。
+# 送信中に pod が落ちたら、これを過ぎてから別の pod が同じ ID で送り直す。
+SEND_QUEUE_CLAIM_TTL = 10 * 60
+SEND_QUEUE_SENT_MAX = 200
+SEND_QUEUE_COUNTS_TTL = 2.0  # 秒。一覧・会話の「起動待ち」件数用（DB モードだけ）
+_SEND_QUEUE_COUNTS = {"at": 0.0, "value": {}}
 SEND_QUEUE_FIELDS = ("sessionID", "text", "directory", "delivery", "pendingId",
                      "resume", "metadata", "skills", "newSession", "title",
                      "agent", "model")
 
 
 def _load_send_queue():
-    # 呼び出し側が SEND_QUEUE_LOCK を保持する。
-    try:
-        return json.loads((CONFIG_DIR / "send-queue.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {"queue": [], "failures": []}
+    # 更新するときは、呼び出し側が SEND_QUEUE_LOCK を保持する。
+    # 壊れていたら例外にする（空とみなして保存すると、預かった送信が消える）。
+    if db_enabled():
+        raw = asset_get(own_asset_path("sendqueue"))
+        state = json.loads(raw.decode("utf-8")) if raw is not None else {}
+    else:
+        try:
+            state = json.loads((CONFIG_DIR / "send-queue.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            state = {}
+    state.setdefault("queue", [])
+    state.setdefault("failures", [])
+    return state
 
 
 def _save_send_queue(state):
+    _SEND_QUEUE_COUNTS["at"] = 0.0
+    if db_enabled():
+        # 本文を含むので、pod のファイルには写しを残さない。
+        asset_put(own_asset_path("sendqueue"),
+                  json.dumps(state, ensure_ascii=False).encode("utf-8"))
+        return
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     path = CONFIG_DIR / "send-queue.json"
     fd, name = tempfile.mkstemp(dir=CONFIG_DIR, prefix=".send-queue-")
@@ -18530,6 +18561,19 @@ def _save_send_queue(state):
         tmp.unlink(missing_ok=True)
 
 
+def _opencode_id(prefix, now=None, descending=False):
+    """OpenCode と同じ形の ID（48bit の時刻 16進 + 乱数14文字）。
+
+    同じ ID の送信・作成は OpenCode が1件にまとめるので、届いたか分からない
+    ときも安全に送り直せる。"""
+    value = int((time.time() if now is None else now) * 1000) * 0x1000 + 1
+    if descending:
+        value = ~value
+    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    return (prefix + format(value & 0xFFFFFFFFFFFF, "012x")
+            + "".join(secrets.choice(alphabet) for _ in range(14)))
+
+
 def _find_queued_prompt(state, pending_id):
     if isinstance(pending_id, str) and pending_id:
         return next((item for item in state["queue"]
@@ -18541,12 +18585,34 @@ def _send_queue_response(item):
     return {"queued": True, "queueID": item["id"], "sessionID": item.get("sessionID")}
 
 
+def _send_queue_claimed(item, now=None):
+    """どこかの pod が今送っている最中か（期限切れの印は送信中とみなさない）。"""
+    claim = item.get("claim")
+    if not isinstance(claim, dict):
+        return False
+    now = time.time() if now is None else now
+    return now - float(claim.get("at") or 0) < SEND_QUEUE_CLAIM_TTL
+
+
 def queued_prompt(pending_id):
+    """同じ pendingId の送信が預かり中・配達済みなら、その応答を返す。"""
     if not isinstance(pending_id, str) or not pending_id:
         return None
-    with SEND_QUEUE_LOCK:
-        item = _find_queued_prompt(_load_send_queue(), pending_id)
-        return _send_queue_response(item) if item else None
+    try:
+        state = _load_send_queue()
+    except (RelayError, ValueError) as error:
+        # DB が一時的に使えないだけで、生きている pod への送信まで止めない。
+        print(f"baton send queue: 確認できません: {error}", file=sys.stderr)
+        return None
+    item = _find_queued_prompt(state, pending_id)
+    if item:
+        return _send_queue_response(item)
+    # 別の pod（リーダー）が届けた分。この pod の PROMPT_IDS は知らないので、
+    # 画面の送り直しがもう一度送られないようにここで止める。
+    for sent in reversed(state.get("sent") or []):
+        if sent.get("pendingId") == pending_id:
+            return {**(sent.get("result") or {}), "duplicate": True}
+    return None
 
 
 def enqueue_prompt(body, directory, text):
@@ -18554,19 +18620,37 @@ def enqueue_prompt(body, directory, text):
         state = _load_send_queue()
         item = _find_queued_prompt(state, body.get("pendingId"))
         if item is None:
+            now = time.time()
             item = {key: body[key] for key in SEND_QUEUE_FIELDS if key in body}
             item.update(id=secrets.token_hex(16), directory=directory, text=text,
-                        createdAt=time.time(), attempts=0)
-            if body.get("id"):
-                item["promptID"] = body["id"]
+                        createdAt=now, attempts=0,
+                        promptID=body.get("id") or _opencode_id("msg_", now))
             state["queue"].append(item)
             _save_send_queue(state)
         return _send_queue_response(item)
 
 
 def list_send_queue():
-    with SEND_QUEUE_LOCK:
-        return _load_send_queue()
+    return _load_send_queue()
+
+
+def _send_queue_counts():
+    """sessionID -> 送信待ちの件数。
+
+    一覧は全セッション分を聞くので、DB モードでは短く覚えて読み取りをまとめる。"""
+    now = time.monotonic()
+    if db_enabled() and _SEND_QUEUE_COUNTS["at"] \
+            and now - _SEND_QUEUE_COUNTS["at"] < SEND_QUEUE_COUNTS_TTL:
+        return _SEND_QUEUE_COUNTS["value"]
+    counts = {}
+    try:
+        for item in _load_send_queue()["queue"]:
+            sid = item.get("sessionID")
+            counts[sid] = counts.get(sid, 0) + 1
+    except Exception:  # noqa: BLE001 - 件数はおまけ。読めなければ直前の値で応える
+        counts = _SEND_QUEUE_COUNTS["value"] if db_enabled() else {}
+    _SEND_QUEUE_COUNTS.update(at=now, value=counts)
+    return counts
 
 
 def queued_count_for_session(session_id):
@@ -18576,13 +18660,7 @@ def queued_count_for_session(session_id):
     会話表示の「起動待ち」バーだけに使うおまけの値で、壊れても 0 を返す。"""
     if not isinstance(session_id, str) or not SESSION_RE.match(session_id):
         return 0
-    try:
-        with SEND_QUEUE_LOCK:
-            state = _load_send_queue()
-        return sum(1 for item in state.get("queue") or []
-                   if isinstance(item, dict) and item.get("sessionID") == session_id)
-    except Exception:  # noqa: BLE001 - 件数はおまけ。読めなくても会話は返す
-        return 0
+    return _send_queue_counts().get(session_id, 0)
 
 
 def session_startup_wait(session):
@@ -18609,9 +18687,9 @@ def cancel_send_queue(queue_id):
     if not isinstance(queue_id, str) or not queue_id:
         raise RelayError("id を指定してください。", 400)
     with SEND_QUEUE_LOCK:
-        if queue_id in SEND_QUEUE_INFLIGHT:
-            raise RelayError("この送信は処理中です。", 409)
         state = _load_send_queue()
+        if any(item["id"] == queue_id and _send_queue_claimed(item) for item in state["queue"]):
+            raise RelayError("この送信は処理中です。", 409)
         queue = [item for item in state["queue"] if item["id"] != queue_id]
         if len(queue) == len(state["queue"]):
             raise RelayError("送信待ちが見つかりません。", 404)
@@ -18621,45 +18699,65 @@ def cancel_send_queue(queue_id):
 
 
 def _send_queued_prompt(queue_id, default_directory):
+    """預かった送信を1件届ける。False なら同じセッションの後続も次回に回す。"""
+    owner = secrets.token_hex(8)
     with SEND_QUEUE_LOCK:
         state = _load_send_queue()
         item = next((item for item in state["queue"] if item["id"] == queue_id), None)
         if item is None:  # 復帰確認中に取り消された
             return True
+        if _send_queue_claimed(item):
+            # リーダー交代の直後など、前の担当がまだ送っている。
+            return False
         item["attempts"] += 1
+        item["claim"] = {"owner": owner, "at": time.time()}
+        # ID は送る前に保存する。送信中に落ちても、次の担当が同じ ID で送り直す。
+        if not item.get("promptID"):
+            item["promptID"] = _opencode_id("msg_")
+        if item.get("newSession") and not item.get("sessionID") and not item.get("newSessionID"):
+            item["newSessionID"] = _opencode_id("ses_", descending=True)
         _save_send_queue(state)
-        SEND_QUEUE_INFLIGHT.add(queue_id)
+    body = {key: item[key] for key in SEND_QUEUE_FIELDS if key in item}
+    body["id"] = item["promptID"]
+    if item.get("newSessionID"):
+        body["newSessionID"] = item["newSessionID"]
+    if not isinstance(body.get("pendingId"), str) or not PROMPT_ID_RE.match(body["pendingId"]):
+        body["pendingId"] = "sendqueue-" + queue_id
+    result = error = None
     try:
-        body = {key: item[key] for key in SEND_QUEUE_FIELDS if key in item}
-        if item.get("promptID"):
-            body["id"] = item["promptID"]
-        if not isinstance(body.get("pendingId"), str) or not PROMPT_ID_RE.match(body["pendingId"]):
-            body["pendingId"] = "sendqueue-" + queue_id
-        error = None
-        try:
-            execute_prompt(body, default_directory)
-        except Exception as exc:  # noqa: BLE001
-            error = exc
-        retry = isinstance(error, RelayError) and error.status == 503
-        with SEND_QUEUE_LOCK:
-            state = _load_send_queue()
-            if retry:
-                current = next(item for item in state["queue"] if item["id"] == queue_id)
-                current["lastError"] = str(error)[:1000]
-            else:
-                state["queue"] = [item for item in state["queue"] if item["id"] != queue_id]
-                if error is not None:
-                    state["failures"].append({
-                        "id": queue_id, "sessionID": item["sessionID"],
-                        "createdAt": item["createdAt"], "attempts": item["attempts"],
-                        "failedAt": time.time(), "lastError": str(error)[:1000],
-                    })
-                    state["failures"] = state["failures"][-100:]
-            _save_send_queue(state)
-        return not retry
-    finally:
-        with SEND_QUEUE_LOCK:
-            SEND_QUEUE_INFLIGHT.discard(queue_id)
+        result = execute_prompt(body, default_directory)
+    except Exception as exc:  # noqa: BLE001
+        error = exc
+    retry = isinstance(error, RelayError) and error.status == 503
+    with SEND_QUEUE_LOCK:
+        state = _load_send_queue()
+        current = next((entry for entry in state["queue"] if entry["id"] == queue_id), None)
+        if current is None:
+            return not retry
+        if (current.get("claim") or {}).get("owner") != owner and error is not None:
+            # 印の期限が切れて別の担当に移った。失敗の扱いはそちらに任せる。
+            return False
+        if retry:
+            current["lastError"] = str(error)[:1000]
+            current.pop("claim", None)
+            # 送信に失敗した新規セッションは消してあるので、次は新しい ID で作る。
+            current.pop("newSessionID", None)
+        else:
+            state["queue"] = [entry for entry in state["queue"] if entry["id"] != queue_id]
+            if error is not None:
+                state["failures"].append({
+                    "id": queue_id, "sessionID": item.get("sessionID"),
+                    "createdAt": item["createdAt"], "attempts": item["attempts"],
+                    "failedAt": time.time(), "lastError": str(error)[:1000],
+                })
+                state["failures"] = state["failures"][-100:]
+            elif item.get("pendingId"):
+                state["sent"] = ((state.get("sent") or []) + [{
+                    "pendingId": item["pendingId"], "at": time.time(),
+                    "result": result if isinstance(result, dict) else {},
+                }])[-SEND_QUEUE_SENT_MAX:]
+        _save_send_queue(state)
+    return not retry
 
 
 def send_queue_tick(default_directory, now=None):
@@ -18668,8 +18766,12 @@ def send_queue_tick(default_directory, now=None):
         with SEND_QUEUE_LOCK:
             state = _load_send_queue()
             queue = [item for item in state["queue"] if now - item["createdAt"] <= SEND_QUEUE_TTL]
-            if len(queue) != len(state["queue"]):
+            sent = [item for item in state.get("sent") or []
+                    if now - item["at"] <= SEND_QUEUE_TTL]
+            if (len(queue) != len(state["queue"])
+                    or len(sent) != len(state.get("sent") or [])):
                 state["queue"] = queue
+                state["sent"] = sent
                 _save_send_queue(state)
         if not queue:
             return
@@ -38421,7 +38523,7 @@ class Handler(BaseHTTPRequestHandler):
         # 返して終わる（タイムアウトのあとの送り直しで二重にならない）。
         pending_id = body.get("pendingId")
         target = body.get("sessionID")
-        # 送信先が止まっているときは baton の送信待ち（send-queue.json）に預けて、
+        # 送信先が止まっているときは baton の送信待ち（send-queue）に預けて、
         # 復帰後に自動で送る。既存セッション宛のほか、新規セッション宛も預かる
         # （復帰後に作ってから送る。directory は必ず決まっている）。添付は
         # 一時ファイルの期限（24時間）と絡むため預けない。
@@ -38463,6 +38565,7 @@ class Handler(BaseHTTPRequestHandler):
                 title=body.get("title"),
                 agent=body.get("agent"),
                 model=body.get("model"),
+                new_session_id=body.get("newSessionID"),
             )
             if how == "new":
                 new_session_id = session_id
