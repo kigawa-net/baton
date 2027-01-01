@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.600"
+VERSION = "0.10.601"
 HOME = Path.home()
 
 
@@ -1350,7 +1350,7 @@ ASSET_MAX_FILE = 15 * 1024 * 1024  # MariaDB MEDIUMBLOB(16MB) の安全側
 # max_user_connections=50 に対し余裕を残す。2026-12-28 に 50 超過で 503 を出した反省）。
 _DB = {"schema": False, "schema_lock": threading.Lock(),
        "pool": _ConnPool(2),
-       "leader_conn": None, "leader_lock": threading.Lock(),
+       "leader_conn": None, "leader_lock": threading.RLock(),
        "fail_until": 0.0, "fail_error": ""}
 _DB_TLS = threading.local()
 
@@ -1539,7 +1539,8 @@ def _db_leader_conn():
     """リーダーの名前付きロックを持つ専用の接続（プールとは別に1本だけ保つ）。
 
     GET_LOCK は接続に紐づくので、呼ぶスレッドが変わっても同じ接続で
-    IS_USED_LOCK = CONNECTION_ID() を見る。
+    IS_USED_LOCK = CONNECTION_ID() を見る。返した接続を使い終わるまで、
+    呼び出し側が _DB["leader_lock"] を保持する（接続は同時に使えない）。
     """
     with _DB["leader_lock"]:
         conn = _DB.get("leader_conn")
@@ -1996,7 +1997,18 @@ def ui_state_apply(changes, removals=None):
 
 
 def _db_become_leader():
-    """MariaDB の名前付きロックでリーダーを決める（接続が切れると自動で外れる）。"""
+    """MariaDB の名前付きロックでリーダーを決める（接続が切れると自動で外れる）。
+
+    裏方のスレッドが何本も同じ接続で確かめに来るので、確認から取得までを1本ずつ
+    行う。以前は接続を取り出すところだけを排他していて、問い合わせが混ざって
+    接続が壊れ、担当を手放して取り直していた（v0.10.601。TLS の接続では
+    プロセスごと落ちることもある）。
+    """
+    with _DB["leader_lock"]:
+        return _db_become_leader_locked()
+
+
+def _db_become_leader_locked():
     if _LEADER["db"]:
         try:
             if _db_leader_alive():
@@ -2029,6 +2041,11 @@ def _db_become_leader():
 
 
 def _db_leader_alive():
+    with _DB["leader_lock"]:
+        return _db_leader_alive_locked()
+
+
+def _db_leader_alive_locked():
     for attempt in range(2):
         try:
             conn = _db_leader_conn()
