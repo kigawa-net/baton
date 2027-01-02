@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.627"
+VERSION = "0.10.628"
 HOME = Path.home()
 
 
@@ -6539,6 +6539,10 @@ def backend_for_session(cfg, session_id):
 FANOUT_COLD_TIMEOUT = 5.0
 # 接続先が多い環境（30件前後）で 8 固定だと ceil(N/8) 回待つ。
 FANOUT_MAX_WORKERS = 32
+# 一覧の扇で待つ接続先ごとの上限（秒）。ホストの負荷で固まった接続先が1件あるだけで
+# 一覧・プロジェクトが 10〜20 秒待つ（2027-01-02 実測: main が応答せず /sessions 15 秒・
+# /projects 9 秒）。待ち切れない接続先は古いキャッシュで返し、裏の周期で回復させる。
+FANOUT_TIMEOUT_CAP = 3.0
 
 
 def _fanout_get(cfg, jobs, timeout):
@@ -6546,7 +6550,10 @@ def _fanout_get(cfg, jobs, timeout):
 
     戻り値は {name: (data, error)}。停止中（replicas=0 と観測済み）の pod には送らず、
     すぐ RelayError を返す。コールドスタート対象は短い待ち時間で諦める。
-    直列だと、無応答の pod の数だけ待ち時間が積み上がる（17 個で最大 90 秒）。"""
+    直列だと、無応答の pod の数だけ待ち時間が積み上がる（17 個で最大 90 秒）。
+    直近で応答しなかった接続先（backend_down）も待たずに失敗を返す（呼び出し側は
+    保存済みの一覧を返す）。成功で記憶を戻す。
+    """
     def run(job):
         name, path = job
         if coldstart_asleep(name):
@@ -6555,15 +6562,23 @@ def _fanout_get(cfg, jobs, timeout):
         # 待たされ、一覧取得が5秒前後伸びる）。
         if coldstart_waking(name) or coldstart_wake_window(name):
             return name, None, RelayError("pod は起動中です。", 503)
-        wait = min(timeout, FANOUT_COLD_TIMEOUT) if coldstart_is_target(name) else timeout
+        if backend_down(name):
+            return name, None, RelayError(f"{name} は一時的に応答しません。", 503)
+        wait = min(timeout, FANOUT_COLD_TIMEOUT) if coldstart_is_target(name) \
+            else min(timeout, FANOUT_TIMEOUT_CAP)
         try:
             conn = backend_conn(cfg["backends"][name])
-            return name, _oc_request_to(conn, "GET", path, None, wait), None
+            data = _oc_request_to(conn, "GET", path, None, wait)
+            backend_mark_ok(name)
+            return name, data, None
         except RelayError as error:
+            if getattr(error, "status", 0) == 503:
+                backend_mark_bad(name)
             return name, None, error
         except Exception as error:  # noqa: BLE001 - 一つの backend の想外の失敗で合成を壊さない
             # IncompleteRead など RelayError 以外も「その backend が駄目だった」に変換する。
             # ここを素通りするとマージ全体が死んで一覧が 500 になる（2026-12-17 実測）。
+            backend_mark_bad(name)
             return name, None, RelayError(f"{name}: {type(error).__name__}: {error}", 502)
 
     if not jobs:
@@ -7006,7 +7021,10 @@ def warm_backends():
         except Exception:  # noqa: BLE001 - 接続できない/遅いだけ。次の周期で見る
             up = False
         was = _BACKEND_UP.get(name)
-        _BACKEND_UP[name] = up
+        if up:
+            backend_mark_ok(name)  # 扇の待ちをやめた記憶も戻す
+        else:
+            _BACKEND_UP[name] = False
         if up and coldstart_asleep(name):
             # 別の baton pod が起こした pod に応答した。休止の記憶を直す。
             coldstart_note(name, 1)
@@ -15933,12 +15951,12 @@ def fetch_all_projects(timeout=20):
     for name in cfg["order"]:
         data, error = results[name]
         if error is not None:
-            # 停止中の pod は、最後に取得したプロジェクト一覧を使う。
-            if coldstart_is_target(name):
-                for item in session_cache_projects(name):
-                    if isinstance(item, dict) and item.get("id") and item["id"] not in seen:
-                        seen.add(item["id"])
-                        out.append(item)
+            # 停止中・一時的に応答しない接続先は、最後に取得したプロジェクト一覧を使う
+            # （main のようなコールドスタート対象外が固まったときも落とさない）。
+            for item in session_cache_projects(name):
+                if isinstance(item, dict) and item.get("id") and item["id"] not in seen:
+                    seen.add(item["id"])
+                    out.append(item)
             continue
         if isinstance(data, dict):
             data = data.get("data", data)

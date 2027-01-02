@@ -21,6 +21,11 @@ def cfg():
 
 
 class FanoutTest(unittest.TestCase):
+    def setUp(self):
+        # 接続先の死活記憶はモジュール共有なので、テストごとに戻す。
+        baton._BACKEND_BAD.clear()
+        baton._BACKEND_UP.clear()
+
     def patch(self, asleep=(), waking=(), windows=(), targets=("a", "b", "c"), request=None):
         stack = [
             mock.patch.object(baton, "coldstart_asleep", lambda n: n in asleep),
@@ -99,8 +104,48 @@ class FanoutTest(unittest.TestCase):
 
         self.patch(request=req)
         baton._fanout_get(cfg(), [(n, "/x") for n in NAMES], 20)
-        self.assertEqual(seen["http://x/main"], 20)
+        # 対象外の接続先も扇では上限で打ち切る（固まった1件で一覧全体を待たない）。
+        self.assertEqual(seen["http://x/main"], min(20, baton.FANOUT_TIMEOUT_CAP))
         self.assertEqual(seen["http://x/a"], baton.FANOUT_COLD_TIMEOUT)
+
+    def test_timeout_marks_backend_bad_and_next_fanout_skips_it(self):
+        called = []
+
+        def req(conn, method, path, body, timeout):
+            called.append(conn)
+            if conn == "http://x/a":
+                raise baton.RelayError("timed out", 503)
+            return {"data": []}
+
+        self.patch(request=req)
+        res = baton._fanout_get(cfg(), [(n, "/x") for n in NAMES], 20)
+        self.assertEqual(res["a"][1].status, 503)
+        self.assertTrue(baton.backend_down("a"))
+        called.clear()
+        res = baton._fanout_get(cfg(), [(n, "/x") for n in NAMES], 20)
+        self.assertNotIn("http://x/a", called)
+        self.assertEqual(res["a"][1].status, 503)
+        # 成功で記憶が戻れば、また呼ぶ。
+        baton.backend_mark_ok("a")
+        called.clear()
+        baton._fanout_get(cfg(), [(n, "/x") for n in NAMES], 20)
+        self.assertIn("http://x/a", called)
+
+    def test_success_clears_bad_memory(self):
+        baton.backend_mark_bad("b")
+        called = []
+
+        def req(conn, method, path, body, timeout):
+            called.append(conn)
+            return {"data": []}
+
+        self.patch(request=req)
+        baton._fanout_get(cfg(), [("b", "/x")], 20)
+        self.assertNotIn("http://x/b", called)  # 悪い間は呼ばない
+        baton.backend_mark_ok("b")
+        baton._fanout_get(cfg(), [("b", "/x")], 20)
+        self.assertIn("http://x/b", called)
+        self.assertFalse(baton.backend_down("b"))
 
     def test_error_is_returned_not_raised(self):
         def req(conn, method, path, body, timeout):
@@ -122,6 +167,22 @@ class FanoutTest(unittest.TestCase):
             out = baton.fetch_all_projects(timeout=20)
         ids = [p["id"] for p in out]
         self.assertEqual(ids, ["p-n", "cached-a", "p-b", "p-c"])
+
+    def test_projects_use_cache_for_failing_awake_backend(self):
+        # main のようなコールドスタート対象外が固まっても、保存した一覧で埋める。
+        def req(conn, method, path, body, timeout):
+            if conn == "http://x/main":
+                raise baton.RelayError("timed out", 503)
+            return {"data": [{"id": "p-" + conn[-1]}]}
+
+        self.patch(targets=(), request=req)
+        with mock.patch.object(baton, "load_backends", cfg), \
+                mock.patch.object(baton, "session_cache_projects",
+                                  lambda n: [{"id": "cached-" + n}]), \
+                mock.patch.object(baton, "session_cache_put_projects", lambda n, i: None):
+            out = baton.fetch_all_projects(timeout=20)
+        ids = [p["id"] for p in out]
+        self.assertEqual(ids, ["cached-main", "p-a", "p-b", "p-c"])
 
 
 if __name__ == "__main__":
