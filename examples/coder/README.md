@@ -13,9 +13,12 @@ baton の設定・シークレット登録・イメージ更新は別途承認�
   - パスワードは rich parameter `opencode-password`（Baton の `passwordParameter`）
   - IntelliJ の初期フォルダーは rich parameter `project-directory`（Baton の `folderParameter`）
   - `registry.coder.com/coder/jetbrains/coder` 1.4.1 を組み込み、`default = ["IU"]`（IntelliJ IDEA）
-  - 作業ツリー `/home/kigawa`（50GiB, `rook-ceph-rbd`）と
-    OpenCode の data/state `/data/opencode`（5GiB, `rook-ceph-rbd-ssd`）を別 PVC で永続化
+  - 作業ツリー `/home/kigawa`（既定 20GiB, `rook-ceph-rbd`）と
+    OpenCode の data/state `/data/opencode`（既定 2GiB, `rook-ceph-rbd-ssd`）を別 PVC で永続化
+    （10 ワークスペース保持でも 200GiB + 20GiB。容量はパラメータで増やせる）
   - CPU/メモリの上限は既定 4 コア / 8GiB（JetBrains 推奨。パラメータで変更可）
+  - 起動スクリプトは Baton の seed 完了マーカー `/data/opencode/.seeded` を待ち、
+    30 秒以内に seed できない場合は OpenCode を起動せず失敗する（fail closed）
 - `baton-coder.example.json`: `baton.json` にマージする coder 設定の例
   （トークンは含めません）
 
@@ -57,6 +60,8 @@ idle 停止しません（`sessionPod` の Coder workspace はコールドスタ
 - **Coder のセッショントークンは JSON に書きません。** 既存のシークレットの仕組みで
   `coder-token`（backend は `main`）として保存します（MCP の `put_secret`、
   `name: "coder-token"`、backend 省略＝main）。baton は毎回このシークレットを読みます。
+  トークンのスコープは Baton に必要な最小限（`coder:workspaces.create` と
+  `coder:workspaces.access`。テンプレート更新用の author 権限は付けません）。
 - `user` は Coder の workspace owner（`kigawa`）。異なる owner の workspace は
   「IntelliJで開く」で 409 になり開きません。
 - `passwordParameter` / `folderParameter` は `baton-workspace/main.tf` の
