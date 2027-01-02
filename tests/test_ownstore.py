@@ -171,6 +171,39 @@ class OwnStoreDbModeTest(OwnStoreTestBase):
         baton.own_write("config", on_host, {"a": 2})
         self.assertEqual(json.loads(on_host.read_text(encoding="utf-8")), {"a": 2})
 
+    def test_hot_config_reads_are_cached_and_writes_invalidate(self):
+        # 送信経路で models/config/policy を何十回も読むため、DB モードでは
+        # 短い TTL で覚える。返り値を書き換えてもキャッシュを壊さない。
+        self.assets.put(baton.own_asset_path("config"),
+                        json.dumps({"routing": {"x": 1}}).encode("utf-8"))
+        calls = []
+        orig_get = self.assets.get
+
+        def counting_get(path):
+            calls.append(path)
+            return orig_get(path)
+
+        with mock.patch.object(baton, "asset_get", side_effect=counting_get):
+            first = baton.load_config()
+            self.assertEqual(first["routing"], {"x": 1})
+            first["routing"]["x"] = 99
+            self.assertEqual(baton.load_config()["routing"], {"x": 1})
+            self.assertEqual(len(calls), 1)
+            baton.own_write("config", baton.CONFIG_FILE,
+                            {"routing": {"x": 2}})
+            self.assertEqual(baton.load_config()["routing"], {"x": 2})
+            self.assertEqual(len(calls), 2)
+
+    def test_hot_config_cache_is_db_mode_only(self):
+        # ファイルモードは即時反映（テストや単体運用でファイルを直接書く）。
+        self.db_enabled = False
+        baton.CONFIG_FILE.write_text(json.dumps({"routing": {"x": 1}}),
+                                     encoding="utf-8")
+        self.assertEqual(baton.load_config()["routing"], {"x": 1})
+        baton.CONFIG_FILE.write_text(json.dumps({"routing": {"x": 2}}),
+                                     encoding="utf-8")
+        self.assertEqual(baton.load_config()["routing"], {"x": 2})
+
     def test_nested_store_lock_is_reentrant(self):
         # own_write は StoreLock の内側。呼び出し側がさらに握ってもデッドロックしない。
         with baton.StoreLock("config"):

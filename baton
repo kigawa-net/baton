@@ -17,6 +17,7 @@ import argparse
 import base64
 import concurrent.futures
 import contextlib
+import copy
 import datetime
 import email.utils
 import fcntl
@@ -56,7 +57,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.630"
+VERSION = "0.10.631"
 HOME = Path.home()
 
 
@@ -1883,6 +1884,25 @@ def own_asset_path(name):
     return OWN_ASSET_PREFIX + filename
 
 
+# 送信経路で何度も読む設定を短い TTL で覚える（DB モードのみ）。
+# 1 回の送信で model_selectable がモデルごとに models.json を読み、
+# routing_preferred/policy も何度も読むため、そのままでは送信ごとに
+# 何十回も MariaDB の 2 本の接続プールへ問い合わせて詰まる（2027-01-02）。
+# 自分の pod の書き込みは即無効化し、別 pod の書き込みは TTL で追いつく。
+_OWN_READ_CACHE_TTL = {"config": 5.0, "models": 5.0, "policy": 2.0}
+_OWN_READ_CACHE = {}
+_OWN_READ_CACHE_LOCK = threading.Lock()
+
+
+def _own_read_cache_clear(name=None):
+    with _OWN_READ_CACHE_LOCK:
+        if name is None:
+            _OWN_READ_CACHE.clear()
+            return
+        for key in [k for k in _OWN_READ_CACHE if k[0] == name]:
+            _OWN_READ_CACHE.pop(key, None)
+
+
 def own_read(name, path, default_factory):
     """baton 本体の設定・状態を共有ストアから読む。
 
@@ -1892,13 +1912,26 @@ def own_read(name, path, default_factory):
     """
     if not db_enabled():
         return _read_json_file(path) if path.exists() else default_factory()
+    ttl = _OWN_READ_CACHE_TTL.get(name, 0.0)
+    cache_key = (name, str(path))
+    if ttl:
+        now = time.monotonic()
+        with _OWN_READ_CACHE_LOCK:
+            entry = _OWN_READ_CACHE.get(cache_key)
+            if entry is not None and now - entry[0] < ttl:
+                return copy.deepcopy(entry[1])
     raw = asset_get(own_asset_path(name))
     if raw is not None:
         try:
-            return json.loads(raw.decode("utf-8"))
+            value = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as error:
             print(f"baton: {name} が壊れています: {error}", file=sys.stderr)
             return default_factory()
+        if ttl:
+            with _OWN_READ_CACHE_LOCK:
+                _OWN_READ_CACHE[cache_key] = (time.monotonic(),
+                                              copy.deepcopy(value))
+        return value
     if path.exists():
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
@@ -1909,6 +1942,10 @@ def own_read(name, path, default_factory):
                       json.dumps(value, ensure_ascii=False).encode("utf-8"))
         except RelayError as error:
             print(f"baton: {name} の取り込みに失敗: {error}", file=sys.stderr)
+        if ttl:
+            with _OWN_READ_CACHE_LOCK:
+                _OWN_READ_CACHE[cache_key] = (time.monotonic(),
+                                              copy.deepcopy(value))
         return value
     return default_factory()
 
@@ -1928,6 +1965,7 @@ def _own_write_locked(name, path, value):
     if db_enabled():
         asset_put(own_asset_path(name),
                   json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        _own_read_cache_clear(name)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.exists():
