@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.603"
+VERSION = "0.10.604"
 HOME = Path.home()
 
 
@@ -7916,13 +7916,47 @@ def looks_like_block(text, etype=""):
     return any(marker in lowered for marker in BLOCK_TEXT_MARKERS)
 
 
-def note_avoid(provider_id, model_id, duration_ms=AVOID_BLOCK_MS):
-    """モデルを一定時間だけフォールバック候補から外す（上限表示はしない）。"""
+def note_avoid(provider_id, model_id, duration_ms=AVOID_BLOCK_MS, observed_ms=None):
+    """モデルを一定時間だけフォールバック候補から外す（上限表示はしない）。
+
+    observed_ms は失敗文面の観測時刻（epoch ms）。履歴走査（送信時の再スキャン
+    など）はメッセージの時刻を渡す:
+    - 観測時刻が古い（LIMIT_MESSAGE_STALE_MS より前）文面では記録しない
+      （モデルは回復している可能性がある）。
+    - 期限は観測時刻起点にする。同じ文面を何度読んでも期限が延びない。
+    live の失敗（observed_ms 無し）は常に記録する（起点は現在時刻）。
+
+    記録元（呼び出し元の関数名）も stderr に出す（v0.10.604）。
+    """
     if not provider_id or not model_id:
         return
+    now_ms = int(time.time() * 1000)
+    observed = 0
+    if observed_ms:
+        try:
+            observed = int(observed_ms)
+        except (TypeError, ValueError):
+            observed = 0
+    if observed and now_ms - observed > LIMIT_MESSAGE_STALE_MS:
+        return  # 古い文面では今の回避状態を上書きしない
+    base = min(observed, now_ms) if observed else now_ms
+    until = base + duration_ms
+    key = f"{provider_id}/{model_id}"
     with AVOID_LOCK:
-        _avoid_until[f"{provider_id}/{model_id}"] = int(time.time() * 1000) + duration_ms
+        if _avoid_until.get(key, 0) >= until:
+            return  # より長い回避が既にある。短くしない。
+        _avoid_until[key] = until
     save_routing_state()
+    caller = "?"
+    for frame in reversed(traceback.extract_stack()):
+        if frame.name not in ("note_avoid", "note_unavailable_text",
+                              "note_unavailable_error", "note_limit_error"):
+            caller = frame.name
+            break
+    print(f"baton avoid: model={key} "
+          f"until={datetime.datetime.fromtimestamp(until / 1000, tz=datetime.timezone.utc).strftime('%m-%d %H:%M:%SZ')} "
+          f"({duration_ms // 60000}min) observed={observed} from={caller}",
+          file=sys.stderr)
 
 
 def is_avoided(provider_id, model_id=None):
@@ -7970,7 +8004,7 @@ def looks_like_model_unavailable(text, etype=""):
     return any(marker in lowered for marker in UNAVAILABLE_TEXT_MARKERS)
 
 
-def note_unavailable_text(text, provider_id=None, model_id=None):
+def note_unavailable_text(text, provider_id=None, model_id=None, observed_ms=None):
     """利用不可の文面からモデルを特定して回避記録に入れる。判定できたら True。
 
     文面の "Model unavailable: p/m" を優先する（メッセージに model が
@@ -7983,7 +8017,8 @@ def note_unavailable_text(text, provider_id=None, model_id=None):
         provider_id, model_id = match.group(1), match.group(2)
     if not provider_id or not model_id:
         return False
-    note_avoid(provider_id, model_id, duration_ms=AVOID_UNAVAILABLE_MS)
+    note_avoid(provider_id, model_id, duration_ms=AVOID_UNAVAILABLE_MS,
+               observed_ms=observed_ms)
     return True
 
 
@@ -7999,7 +8034,8 @@ def note_unavailable_error(message, provider_id=None, model_id=None):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
     return note_unavailable_text(
-        text, model.get("providerID") or provider_id, model.get("id") or model_id)
+        text, model.get("providerID") or provider_id, model.get("id") or model_id,
+        observed_ms=message_time(message))
 
 
 def looks_like_auth_error(text, etype=""):
@@ -8212,6 +8248,19 @@ def clear_limits(provider_id="", model_id=""):
             strikes.pop(provider_id, None)
         else:
             strikes.clear()
+    # 回避記録（利用不可・ブロック・認証）も解除の対象にする。認証回避は
+    # 成功するまで解除する API が無く、誤記録時は期限切れを待つしかなかった。
+    with AVOID_LOCK:
+        if provider_id:
+            avoid_keys = ([f"{provider_id}/{model_id}"] if model_id else
+                          [key for key in _avoid_until
+                           if key.startswith(provider_id + "/")])
+            auth_keys = [provider_id]
+        else:
+            avoid_keys = list(_avoid_until)
+            auth_keys = list(_auth_avoid_until)
+        cleared += [key for key in avoid_keys if _avoid_until.pop(key, 0)]
+        cleared += [key for key in auth_keys if _auth_avoid_until.pop(key, 0)]
     if cleared:
         save_routing_state()
         print(f"baton limit: cleared {cleared}", file=sys.stderr)
@@ -13328,7 +13377,8 @@ def switch_if_blocked(session_id):
         return switch_if_limited(session_id)
     if not looks_like_block(text, etype):
         return None
-    note_avoid(current["providerID"], current["id"])
+    note_avoid(current["providerID"], current["id"],
+               observed_ms=message_time(newest))
     alt = fallback_model(exclude=current_key,
                          exclude_provider=current["providerID"],
                          session_id=session_id)

@@ -95,6 +95,40 @@ class UnavailableDetectTest(unittest.TestCase):
         self.assertFalse(baton.has_model_avoid())
         self.assertEqual(baton._avoid_until, {})
 
+    def test_stale_unavailable_does_not_record(self):
+        # 古い利用不可文面（履歴の再スキャン）では今の回避状態を記録しない。
+        msg = unavailable_message()
+        msg["time"] = {"created": int(time.time() * 1000)
+                       - (baton.LIMIT_MESSAGE_STALE_MS + 60_000)}
+        self.assertTrue(baton.note_unavailable_error(msg))
+        self.assertFalse(baton.has_model_avoid())
+        self.assertFalse(baton.is_avoided("xiaomi-token-plan-sgp",
+                                          "mimo-v2.6-flash"))
+
+    def test_recent_unavailable_records_from_observed_time(self):
+        # 期限は観測時刻起点（now 起点にしない）。
+        created = int(time.time() * 1000) - 60_000
+        msg = unavailable_message()
+        msg["time"] = {"created": created}
+        self.assertTrue(baton.note_unavailable_error(msg))
+        until = baton._avoid_until["xiaomi-token-plan-sgp/mimo-v2.6-flash"]
+        self.assertLessEqual(until, created + baton.AVOID_UNAVAILABLE_MS + 1000)
+
+    def test_rereading_same_unavailable_does_not_extend(self):
+        # 同じ失敗文面の再読で期限が延びない。
+        msg = unavailable_message()
+        msg["time"] = {"created": int(time.time() * 1000) - 60_000}
+        self.assertTrue(baton.note_unavailable_error(msg))
+        first = baton._avoid_until["xiaomi-token-plan-sgp/mimo-v2.6-flash"]
+        self.assertTrue(baton.note_unavailable_error(msg))
+        self.assertEqual(
+            baton._avoid_until["xiaomi-token-plan-sgp/mimo-v2.6-flash"], first)
+
+    def test_live_unavailable_always_records(self):
+        # observed 無し（live の失敗）は常に記録する。
+        baton.note_avoid("p1", "m1")
+        self.assertTrue(baton.is_avoided("p1", "m1"))
+
 
 class UnavailableSwitchTest(unittest.TestCase):
     """送信前の事前切り替えと代替候補の除外。"""

@@ -747,6 +747,49 @@ class SwitchIfBlockedTest(unittest.TestCase):
         self.patch(self.block_msg())
         self.assertIsNone(baton.switch_if_blocked("ses_1"))
 
+    def test_stale_block_switches_without_recording_avoid(self):
+        # 古いブロック文面でも逃がし自体は行うが、回避記録は残さない。
+        msg = self.block_msg()
+        msg["time"] = {"created": int(time.time() * 1000)
+                       - (baton.LIMIT_MESSAGE_STALE_MS + 60_000)}
+        self.patch(msg)
+        out = baton.switch_if_blocked("ses_1")
+        self.assertEqual(out["reason"], "blocked")
+        self.assertFalse(baton.is_avoided("xiaomi-token-plan-sgp",
+                                          "mimo-v2.6-flash"))
+
+
+class ClearAvoidWithLimitsTest(unittest.TestCase):
+    """/limits/clear は制限に加えて回避記録（利用不可・認証）も消す。"""
+
+    def setUp(self):
+        self.orig_state = dict(baton._limit_state)
+        self.orig_avoid = dict(baton._avoid_until)
+        self.orig_auth = dict(baton._auth_avoid_until)
+        baton._limit_state = {"providers": {}, "models": {}}
+        baton._avoid_until = {}
+        baton._auth_avoid_until = {}
+        self.addCleanup(setattr, baton, "_limit_state", self.orig_state)
+        self.addCleanup(setattr, baton, "_avoid_until", self.orig_avoid)
+        self.addCleanup(setattr, baton, "_auth_avoid_until", self.orig_auth)
+
+    def test_clear_limits_also_clears_avoid_and_auth_avoid(self):
+        baton.note_avoid("p1", "m1")
+        baton.note_auth_provider("p2")
+        out = baton.clear_limits()
+        self.assertIn("p1/m1", out["cleared"])
+        self.assertIn("p2", out["cleared"])
+        self.assertFalse(baton.is_avoided("p1", "m1"))
+        self.assertFalse(baton.is_avoided("p2"))
+
+    def test_clear_limits_for_one_provider_keeps_other_avoids(self):
+        baton.note_avoid("p1", "m1")
+        baton.note_auth_provider("p2")
+        out = baton.clear_limits("p1")
+        self.assertEqual(out["cleared"], ["p1/m1"])
+        self.assertFalse(baton.is_avoided("p1", "m1"))
+        self.assertTrue(baton.is_avoided("p2"))
+
 
 class PreferredRoutingTest(unittest.TestCase):
     """送信ごとに期限の近いサブスクへ寄せる（「送信ごとに寄せる」）。"""
