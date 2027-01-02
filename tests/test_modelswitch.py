@@ -2,6 +2,7 @@ import importlib.machinery
 import importlib.util
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +51,29 @@ class ListModelsTest(unittest.TestCase):
             {"providerID": "p1", "id": "m1", "name": "M1", "price": 0.0},
             {"providerID": "p2", "id": "m2", "name": "m2", "price": 0.0}
         ])
+
+    def test_reports_avoided_models(self):
+        # 一時回避（利用不可・ブロック・認証エラー）のモデルは avoided を付ける。
+        self.patch([{"providerID": "p1", "id": "m1"},
+                    {"providerID": "p1", "id": "m2"}])
+        orig_avoid = dict(baton._avoid_until)
+        orig_auth = dict(baton._auth_avoid_until)
+        self.addCleanup(setattr, baton, "_avoid_until", orig_avoid)
+        self.addCleanup(setattr, baton, "_auth_avoid_until", orig_auth)
+        until = int(time.time() * 1000) + 60_000
+        baton._avoid_until = {"p1/m1": until}
+        baton._auth_avoid_until = {}
+        out = baton.list_models()["models"]
+        m1 = next(m for m in out if m["id"] == "m1")
+        m2 = next(m for m in out if m["id"] == "m2")
+        self.assertTrue(m1.get("avoided"))
+        self.assertEqual(m1.get("avoidedUntil"), until)
+        self.assertNotIn("avoided", m2)
+        # 認証回避はプロバイダ全体のモデルに効く。
+        baton._avoid_until = {}
+        baton._auth_avoid_until = {"p1": until}
+        out = baton.list_models()["models"]
+        self.assertTrue(all(m.get("avoided") for m in out))
 
     def test_skip_disabled_and_deprecated(self):
         self.patch([

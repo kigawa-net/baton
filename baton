@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.613"
+VERSION = "0.10.614"
 HOME = Path.home()
 
 
@@ -8097,30 +8097,38 @@ def note_avoid(provider_id, model_id, duration_ms=AVOID_BLOCK_MS, observed_ms=No
           file=sys.stderr)
 
 
+def avoid_until(provider_id, model_id=None):
+    """回避期間中なら解除時刻（epoch ms）、そうでなければ 0。期限切れは捨てる。
+
+    認証エラー（プロバイダ全体）と利用不可・ブロック（モデル単位）の両方を
+    見る。モデル未指定ならプロバイダ単位の認証回避だけを見る。
+    """
+    if not provider_id:
+        return 0
+    now_ms = int(time.time() * 1000)
+    with AVOID_LOCK:
+        until = _auth_avoid_until.get(provider_id, 0)
+        if until and until <= now_ms:
+            _auth_avoid_until.pop(provider_id, None)
+            until = 0
+        if model_id:
+            key = f"{provider_id}/{model_id}"
+            model_until = _avoid_until.get(key, 0)
+            if model_until and model_until <= now_ms:
+                _avoid_until.pop(key, None)
+                model_until = 0
+            if model_until > until:
+                until = model_until
+    return until if until > now_ms else 0
+
+
 def is_avoided(provider_id, model_id=None):
     """回避期間中なら True。期限切れは捨てる。
 
     プロバイダ単位の認証回避はモデル未指定でも判定する（プロバイダ全体が
     対象のため）。
     """
-    if not provider_id:
-        return False
-    with AVOID_LOCK:
-        now_ms = int(time.time() * 1000)
-        auth_until = _auth_avoid_until.get(provider_id, 0)
-        if auth_until:
-            if auth_until <= now_ms:
-                _auth_avoid_until.pop(provider_id, None)
-            else:
-                return True
-        if not model_id:
-            return False
-        key = f"{provider_id}/{model_id}"
-        until = _avoid_until.get(key, 0)
-        if until and until <= now_ms:
-            _avoid_until.pop(key, None)
-            return False
-        return bool(until)
+    return bool(avoid_until(provider_id, model_id))
 
 
 def has_model_avoid():
@@ -12991,6 +12999,12 @@ def list_models(all_models=False):
         if is_model_limited(m.get("providerID"), m.get("id")):
             item["limited"] = True
             item["limitedUntil"] = limit_until(m.get("providerID"), m.get("id"))
+        avoided_until = avoid_until(m.get("providerID"), m.get("id"))
+        if avoided_until:
+            # 一時回避（利用不可・ブロック・認証エラー）。モデル選択で
+            # 「使えない」ことが見えるようにする（v0.10.614）。
+            item["avoided"] = True
+            item["avoidedUntil"] = avoided_until
         if all_models:
             item["allowed"] = allow is None or key in allow
             item["disabled"] = is_disabled
@@ -13085,6 +13099,10 @@ def session_model(session_id):
     if is_model_limited(out["providerID"], out["id"]):
         out["limited"] = True
         out["limitedUntil"] = limit_until(out["providerID"], out["id"])
+    avoided_until = avoid_until(out["providerID"], out["id"])
+    if avoided_until:
+        out["avoided"] = True
+        out["avoidedUntil"] = avoided_until
     if is_model_deprecated(out["providerID"], out["id"]):
         out["deprecated"] = True
     return {"sessionID": session_id, "agent": info.get("agent"), "model": out}
@@ -30499,7 +30517,7 @@ function modelSelect(models, placeholder) {
     const opt = document.createElement("option");
     opt.value = m.providerID + "/" + m.id;
     opt.textContent = (m.name || m.id) + " [" + m.providerID + "] · " + modelPriceLabel(m)
-      + (m.limited ? "（上限中）" : "");
+      + (m.limited ? "（上限中）" : (m.avoided ? "（一時回避中）" : ""));
     select.appendChild(opt);
   }
   if (!models.length) head.textContent = "追加できるモデルがありません";
@@ -34674,8 +34692,9 @@ function fillModelSelect(select, models, cur) {
       // 利用上限に当たったモデルは選べないようにする（自動切り替えの対象）。
       // 解除期限が分かれば併記する（いつ戻れるかが見える）。
       opt.textContent = (m.name || m.id) + " · " + modelPriceLabel(m)
-        + (m.limited ? "（上限中" + (m.limitedUntil ? "・" + limitResetText(m.limitedUntil) + "解除" : "") + "）" : "");
-      opt.disabled = !!m.limited;
+        + (m.limited ? "（上限中" + (m.limitedUntil ? "・" + limitResetText(m.limitedUntil) + "解除" : "") + "）"
+           : (m.avoided ? "（一時回避中" + (m.avoidedUntil ? "・" + limitResetText(m.avoidedUntil) + "解除" : "") + "）" : ""));
+      opt.disabled = !!(m.limited || m.avoided);
       if (cur && cur.providerID === m.providerID && cur.id === m.id) {
         opt.selected = true;
         matched = true;
@@ -34956,7 +34975,8 @@ async function openModelDialog() {
     dialogModels = models;
     $("model-current").textContent = cur.id
       ? ("現在: " + cur.providerID + "/" + cur.id
-         + (cur.deprecated ? "（廃止）" : (cur.limited ? "（上限中）" : "")))
+         + (cur.deprecated ? "（廃止）" : (cur.limited ? "（上限中）"
+            : (cur.avoided ? "（一時回避中）" : ""))))
       : "現在: 不明";
     fillModelSelect($("model-select"), filterModelsByPolicy(models, dialogPolicy), cur);
     $("model-limit-row").style.display = models.some((m) => m.limited) ? "" : "none";

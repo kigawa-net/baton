@@ -58,6 +58,24 @@ class AuthDetectTest(unittest.TestCase):
         self.assertTrue(baton.looks_like_auth_error(AUTH_TEXT))
         self.assertTrue(baton.looks_like_auth_error("boom", "provider.auth"))
         self.assertTrue(baton.looks_like_auth_error("Invalid API Key"))
+
+    def test_avoid_until_combines_auth_and_model_avoids(self):
+        now = int(time.time() * 1000)
+        baton._auth_avoid_until["p1"] = now + 60_000
+        baton._avoid_until["p1/m1"] = now + 30_000
+        # 認証回避（プロバイダ全体）の方が優先される。
+        self.assertEqual(baton.avoid_until("p1", "m1"), now + 60_000)
+        self.assertEqual(baton.avoid_until("p1"), now + 60_000)
+        # モデル回避だけなら、そのモデルだけが対象。
+        baton._auth_avoid_until = {}
+        baton._avoid_until = {"p1/m1": now + 30_000}
+        self.assertEqual(baton.avoid_until("p1", "m1"), now + 30_000)
+        self.assertEqual(baton.avoid_until("p1"), 0)
+        self.assertEqual(baton.avoid_until("p1", "m2"), 0)
+        # 期限切れは捨てて 0。
+        baton._avoid_until = {"p1/m1": now - 1000}
+        self.assertEqual(baton.avoid_until("p1", "m1"), 0)
+        self.assertEqual(baton._avoid_until, {})
         self.assertTrue(baton.looks_like_auth_error("[401] Unauthorized"))
         self.assertTrue(baton.looks_like_auth_error("Authentication required"))
         self.assertFalse(baton.looks_like_auth_error("quota exhausted", "provider.quota"))

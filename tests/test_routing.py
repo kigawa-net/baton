@@ -551,7 +551,7 @@ class BlockEscapeTest(unittest.TestCase):
         self.assertFalse(baton.looks_like_block(None))
 
     def test_avoid_expires(self):
-        baton.note_avoid("p1", "m1", duration_ms=50)
+        baton.note_avoid("p1", "m1", duration_ms=60_000)
         self.assertTrue(baton.is_avoided("p1", "m1"))
         self.assertFalse(baton.is_avoided("p1", "other"))
         self.assertFalse(baton.is_avoided("p1"))
@@ -1202,6 +1202,32 @@ if (!opts[0].textContent.includes("上限中・") || !opts[0].textContent.includ
   console.error("deadline label failed: " + opts[0].textContent); process.exit(1);
 }
 if (opts[0].disabled !== true) { console.error("limited not disabled"); process.exit(1); }
+if (opts[1].textContent !== "M2 · 無料") { console.error("normal option changed"); process.exit(1); }
+console.log("ok");
+''')
+        proc = subprocess.run(["node", "-e", script],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_avoided_option_shows_deadline(self):
+        script = (extract("modelKey") + extract("modelPriceLabel")
+                  + extract("limitResetText") + extract("fillModelSelect") + r'''
+function el(tag) {
+  return { tag, children: [], value: "", textContent: "", label: "", selected: false,
+    disabled: false,
+    appendChild(c) { this.children.push(c); return c; } };
+}
+globalThis.document = { createElement: (tag) => el(tag) };
+const sel = el("select");
+fillModelSelect(sel, [
+  { providerID: "p1", id: "m1", name: "M1", price: 0, avoided: true, avoidedUntil: 1796600000000 },
+  { providerID: "p1", id: "m2", name: "M2", price: 0 },
+], {});
+const opts = sel.children[1].children;
+if (!opts[0].textContent.includes("一時回避中・") || !opts[0].textContent.includes("解除")) {
+  console.error("avoid label failed: " + opts[0].textContent); process.exit(1);
+}
+if (opts[0].disabled !== true) { console.error("avoided not disabled"); process.exit(1); }
 if (opts[1].textContent !== "M2 · 無料") { console.error("normal option changed"); process.exit(1); }
 console.log("ok");
 ''')
