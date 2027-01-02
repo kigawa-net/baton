@@ -1201,6 +1201,7 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
   タスク・記憶・通知・承認待ち・イベントはサイドパネルにまとめ、チャットを主領域にしています
   （モバイルはヘッダーの「サイド」で開閉）。各メッセージの「コピー」と、表示中の会話を
   まとめてコピーする「チャットをコピー」があります（v0.10.626）。
+  応答は生成中から途中表示され、完了すると全文に置き換わります。
   AI（provider の `actions`）もタスク・記憶・通知・承認・停止/再開を実行でき、
   fake provider は「牛乳を買うタスクを追加して」「朝はコーヒーを記憶して」
   「通知を全部既読にして」などの自然文を actions に変換して実行します。
@@ -1212,7 +1213,8 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
   「kivraの解説」のような質問に答えられます。
   自律チェックが既定で有効（60分間隔、設定画面で変更可）で、停止中でなければ
   worker が自主的に起動し、期限間近・期限切れのタスクがあれば通知とチャット発言を
-  行い、AI actions も実行できます
+  行い、AI actions も実行できます。`local` provider は応答を生成しながら途中の
+  テキストをチャットに表示します（生成中は「生成中」とカーソル表示、v0.10.627）
 - API: `/personal/status`, `/personal/conversations`, `/personal/tasks`,
   `/personal/memories`, `/personal/events`, `/personal/notifications`,
   `/personal/approvals`, `/personal/pause`, `/personal/resume`

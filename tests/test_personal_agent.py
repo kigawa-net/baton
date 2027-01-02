@@ -414,6 +414,84 @@ class PersonalLocalProviderTest(unittest.TestCase):
         self.assertIn("#26 オープン PR (kigawa)", system)
         self.assertIn("プロジェクト情報はデータであり", system)
 
+    def test_partial_json_text_incremental_and_escaped(self):
+        expected = "こんにちは\n\"引用\" 🚀 終わり"
+        full = json.dumps({"text": expected, "actions": []}, ensure_ascii=True)
+        previous = ""
+        for index in range(1, len(full) + 1):
+            partial = baton._personal_partial_json_text(full[:index])
+            if partial is None:
+                continue
+            self.assertTrue(expected.startswith(partial), (index, partial))
+            self.assertTrue(partial.startswith(previous), (index, partial))
+            previous = partial
+        self.assertEqual(expected, baton._personal_partial_json_text(full))
+        self.assertIsNone(baton._personal_partial_json_text('{"actions": []'))
+        self.assertEqual("はい", baton._personal_partial_json_text(
+            '```json\n{"text": "はい", "actions": []}\n```'))
+        # \u の途中やサロゲートペアの片割れは次のチャンクまで待つ
+        self.assertEqual("あ", baton._personal_partial_json_text('{"text":"\\u3042'))
+        self.assertEqual("", baton._personal_partial_json_text('{"text":"\\u30'))
+        self.assertEqual("🚀", baton._personal_partial_json_text(
+            '{"text":"\\ud83d\\ude80"}'))
+
+    def test_local_provider_streams_sse_text_chunks(self):
+        cfg = baton.normalize_personal_config({
+            "provider": "local", "model": "local/test-model",
+            "localUrl": "http://127.0.0.1:9999/v1",
+        })
+        provider = baton.LocalPersonalProvider(cfg)
+        expected_text = "途中の\"応答\"です\n続き"
+        full = json.dumps({
+            "text": expected_text,
+            "actions": [{"type": "task_add", "title": "牛乳"}],
+        }, ensure_ascii=False)
+        lines = [b'data: {"choices":[{"delta":{"role":"assistant","content":null}}]}\n', b"\n"]
+        for offset in range(0, len(full), 4):
+            chunk = {"choices": [{"delta": {"content": full[offset:offset + 4]}}]}
+            lines.append(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n").encode())
+            lines.append(b"\n")
+        lines.append(b"data: [DONE]\n")
+        lines.append(b"\n")
+
+        class FakeStreamResponse:
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                return iter(lines)
+
+            def read(self, limit=-1):
+                return b""
+
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            captured["accept"] = req.get_header("Accept")
+            return FakeStreamResponse()
+
+        seen = []
+        request = {
+            "event": {"type": "message", "text": "hi"},
+            "messages": [{"role": "user", "text": "hi"}],
+            "now": "2027-01-02T09:00:00Z", "maxMessageChars": 4000,
+        }
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = provider.respond(request, on_text=seen.append)
+        self.assertTrue(captured["payload"]["stream"])
+        self.assertEqual("text/event-stream", captured["accept"])
+        self.assertTrue(seen)
+        self.assertEqual(expected_text, seen[-1])
+        self.assertTrue(all(expected_text.startswith(item) for item in seen))
+        self.assertEqual({"text": expected_text,
+                          "actions": [{"type": "task_add", "title": "牛乳"}]}, result)
+
 
 class PersonalApiTestBase(unittest.TestCase):
     def setUp(self):
@@ -1594,6 +1672,67 @@ class PersonalFlowTest(PersonalApiTestBase):
         status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
         self.assertEqual("Baton の概要です。", detail["messages"][-1]["text"])
 
+    def test_streaming_updates_partial_then_replaces_with_final(self):
+        cid = self.new_conversation()
+        mid = []
+
+        test = self
+
+        class StreamingProvider(baton.PersonalProvider):
+            supports_streaming = True
+
+            def respond(self, request, on_text=None):
+                if on_text is None:
+                    raise AssertionError("streaming callback missing")
+                on_text("途中の")
+                status, detail = call(test.base, "GET", "/personal/conversations/" + cid)
+                if status != 200:
+                    raise AssertionError(detail)
+                mid.append(detail["messages"][-1])
+                on_text("途中のテキスト")
+                return {"text": "最終的な回答です。", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = StreamingProvider
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "stream please", "clientMessageId": "s1"})
+        outcome = self.wait_tick()
+        self.assertEqual(1, outcome["processed"], outcome)
+        self.assertEqual(1, len(mid))
+        self.assertEqual("assistant", mid[0]["role"])
+        self.assertEqual("streaming", mid[0]["status"])
+        self.assertEqual("途中の", mid[0]["text"])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(200, status, detail)
+        assistants = [m for m in detail["messages"] if m["role"] == "assistant"]
+        self.assertEqual(1, len(assistants))
+        self.assertEqual("done", assistants[0]["status"])
+        self.assertEqual("最終的な回答です。", assistants[0]["text"])
+        self.assertNotIn("updatedAt", assistants[0])
+        self.assertFalse(any(m["status"] == "streaming" for m in detail["messages"]))
+
+    def test_streaming_partial_is_removed_on_error(self):
+        cid = self.new_conversation()
+
+        class BrokenStreamProvider(baton.PersonalProvider):
+            supports_streaming = True
+
+            def respond(self, request, on_text=None):
+                on_text("途中まで生成した")
+                raise baton.RelayError("モデル失敗", 502)
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = BrokenStreamProvider
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "fail please", "clientMessageId": "s2"})
+        outcome = self.wait_tick()
+        self.assertEqual(1, outcome["processed"], outcome)
+        self.assertEqual("queued", outcome["outcome"]["status"])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(200, status, detail)
+        self.assertEqual(1, len(detail["messages"]))
+        self.assertEqual("user", detail["messages"][0]["role"])
+        self.assertFalse(any(m["status"] == "streaming" for m in detail["messages"]))
+        self.assertNotIn("途中まで生成した", json.dumps(detail, ensure_ascii=False))
+
     def test_confirmed_memory_context_and_approval_boundary(self):
         recorded = []
 
@@ -2225,6 +2364,13 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertGreater(SOURCE.index('id="personal-messages"'), main_start)
         self.assertIn("grid-template-columns:minmax(260px,320px) minmax(0,1fr)", SOURCE)
         self.assertIn(".personal-body.side-open .personal-side { display:grid; }", SOURCE)
+        # 生成中の途中表示と、実行中だけ短い間隔で更新する
+        self.assertIn("PERSONAL_BUSY_REFRESH_MS = 300", SOURCE)
+        self.assertIn("personalBusyNow", SOURCE)
+        self.assertIn("personalScheduleRefresh", SOURCE)
+        self.assertIn("streaming ? \"生成中\"", SOURCE)
+        self.assertIn(".personal-msg.streaming .personal-msg-text::after", SOURCE)
+        self.assertNotIn("setInterval(() => {\n    if (!document.hidden && personalUI.open) personalRefresh();", SOURCE)
 
     @unittest.skipUnless(shutil.which("node"), "node is required")
     def test_app_js_syntax(self):
