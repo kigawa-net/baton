@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.619"
+VERSION = "0.10.620"
 HOME = Path.home()
 
 
@@ -19468,6 +19468,7 @@ PERSONAL_AI_ACTION_ALIASES = {
     "complete_task": "task_done",
     "reopen_task": "task_reopen",
     "update_task": "task_update",
+    "remind_task": "task_remind",
     "add_memory": "memory_add",
     "create_memory": "memory_add",
     "confirm_memory": "memory_confirm",
@@ -19814,6 +19815,7 @@ def _personal_task_view(task):
         "title": task.get("title") or "",
         "dueAt": task.get("dueAt"),
         "recurrence": task.get("recurrence") or "none",
+        "remindBeforeMinutes": int(task.get("remindBeforeMinutes") or 0),
         "status": task.get("status") or "open",
         "createdAt": task.get("createdAt"),
         "updatedAt": task.get("updatedAt"),
@@ -19899,6 +19901,12 @@ class FakePersonalProvider(PersonalProvider):
     def respond(self, request):
         event = request.get("event") or {}
         limit = int(request.get("maxMessageChars") or 4000)
+        if event.get("type") == "task_soon":
+            task = request.get("task") or {}
+            title = str(task.get("title") or event.get("text") or "")
+            due = str(task.get("dueAt") or "")
+            text = "期限前リマインダー: " + title + (("（期限 " + due + "）") if due else "")
+            return {"text": text[:limit], "actions": []}
         if event.get("type") == "task_due":
             task = request.get("task") or {}
             title = str(task.get("title") or event.get("text") or "")
@@ -20393,6 +20401,38 @@ def _personal_split_task_fields(text):
     return title, due, recurrence
 
 
+PERSONAL_REMIND_BEFORE_MAX = 10080
+
+
+def _personal_normalize_remind_before(value):
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        raise RelayError(
+            "remindBeforeMinutes は 0〜10080 の整数（分）で指定してください。", 400)
+    if isinstance(value, str):
+        raw = value.strip().lower()
+        if raw in ("", "none", "なし", "off", "-", "解除"):
+            return 0
+        try:
+            number = int(raw)
+        except ValueError:
+            raise RelayError(
+                "remindBeforeMinutes は 0〜10080 の整数（分）で指定してください。", 400)
+    elif isinstance(value, (int, float)):
+        if isinstance(value, float) and not value.is_integer():
+            raise RelayError(
+                "remindBeforeMinutes は 0〜10080 の整数（分）で指定してください。", 400)
+        number = int(value)
+    else:
+        raise RelayError(
+            "remindBeforeMinutes は 0〜10080 の整数（分）で指定してください。", 400)
+    if number < 0 or number > PERSONAL_REMIND_BEFORE_MAX:
+        raise RelayError(
+            "remindBeforeMinutes は 0〜10080 の整数（分）で指定してください。", 400)
+    return number
+
+
 def personal_create_task(principal, body, now=None):
     body = body if isinstance(body, dict) else {}
     title = str(body.get("title") or "").strip()
@@ -20404,6 +20444,10 @@ def personal_create_task(principal, body, now=None):
     recurrence = _personal_normalize_recurrence(body.get("recurrence"))
     if recurrence != "none" and not due_at:
         raise RelayError("繰り返しを指定するときは dueAt も指定してください。", 400)
+    remind_before = _personal_normalize_remind_before(
+        body.get("remindBeforeMinutes", body.get("remindBefore", 0)))
+    if remind_before and not due_at:
+        raise RelayError("期限前通知を指定するときは dueAt も指定してください。", 400)
     ts = _personal_epoch(now)
     stamp = _personal_iso(ts)
     task = {
@@ -20411,6 +20455,7 @@ def personal_create_task(principal, body, now=None):
         "title": title,
         "dueAt": due_at,
         "recurrence": recurrence,
+        "remindBeforeMinutes": remind_before,
         "status": "open",
         "createdAt": stamp,
         "updatedAt": stamp,
@@ -20466,26 +20511,42 @@ def personal_update_task(principal, task_id, body, now=None):
             if "recurrence" in body else (task.get("recurrence") or "none")
         if new_recurrence != "none" and not new_due:
             raise RelayError("繰り返しを設定するときは dueAt も指定してください。", 400)
+        remind_changed = "remindBeforeMinutes" in body or "remindBefore" in body
+        if remind_changed:
+            raw_remind = body.get("remindBeforeMinutes", body.get("remindBefore"))
+            new_remind = _personal_normalize_remind_before(raw_remind)
+        else:
+            new_remind = int(task.get("remindBeforeMinutes") or 0)
+        if new_remind and not new_due:
+            raise RelayError("期限前通知を設定するときは dueAt も指定してください。", 400)
         new_status = None
         if "status" in body:
             new_status = str(body.get("status") or "").strip()
             if new_status not in ("open", "done"):
                 raise RelayError('status は "open" か "done" にしてください。', 400)
+        old_due = task.get("dueAt")
+        old_remind = int(task.get("remindBeforeMinutes") or 0)
         if new_title is not None:
             task["title"] = new_title
         if "dueAt" in body:
             task["dueAt"] = new_due
         if "recurrence" in body:
             task["recurrence"] = new_recurrence
+        if remind_changed:
+            task["remindBeforeMinutes"] = new_remind
         if new_status is not None:
             task["status"] = new_status
             task["completedAt"] = stamp if new_status == "done" else None
+        if old_due != task.get("dueAt") or old_remind != int(task.get("remindBeforeMinutes") or 0):
+            _personal_cancel_task_events(record, task_id, stamp,
+                                         reason="期限が変更されたためキャンセル")
         task["updatedAt"] = stamp
         personal_store_save(store)
         return {"task": _personal_task_view(task)}
 
 
-def _personal_cancel_task_events(record, task_id, stamp):
+def _personal_cancel_task_events(record, task_id, stamp,
+                                 reason="タスクが削除されたためキャンセル"):
     cancelled = 0
     for event in (record.get("events") or {}).values():
         if not isinstance(event, dict) or event.get("taskId") != task_id:
@@ -20493,7 +20554,7 @@ def _personal_cancel_task_events(record, task_id, stamp):
         if event.get("status") not in ("queued", "running"):
             continue
         event["status"] = "cancelled"
-        event["error"] = "タスクが削除されたためキャンセル"
+        event["error"] = reason
         event["leaseId"] = None
         event["leaseUntil"] = None
         event["updatedAt"] = stamp
@@ -20811,6 +20872,7 @@ PERSONAL_CHAT_HELP = """Personal Agent のチャットコマンド:
 /task title <番号|id> <新しい名前> タスク名を変更
 /task due <番号|id> <期限|none> 期限を変更
 /task repeat <番号|id> <繰り返し|none> 繰り返しを変更（例: 毎日・毎週・毎月・平日）
+/task remind <番号|id> <分|none> 期限前通知（何分前に通知するか。0/none で解除）
 /task delete <番号|id|名前> タスクを削除
 /memories 記憶一覧
 /memory add <内容> 記憶を提案
@@ -20895,6 +20957,11 @@ def _personal_parse_chat_command(text):
                 return {"name": "task_repeat",
                         "ref": parts[0] if parts else "",
                         "recurrence": parts[1].strip() if len(parts) > 1 else ""}
+            if sub == "remind":
+                parts = rest.split(None, 1)
+                return {"name": "task_remind",
+                        "ref": parts[0] if parts else "",
+                        "value": parts[1].strip() if len(parts) > 1 else ""}
             if sub == "delete":
                 return {"name": "task_delete", "ref": rest}
             return {"name": "unknown", "raw": line}
@@ -20982,6 +21049,12 @@ def _personal_parse_chat_command(text):
     arg = _personal_strip_jp_command(line, ("タスク削除",))
     if arg is not None:
         return {"name": "task_delete", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("タスク期限前", "期限前通知", "期限前"))
+    if arg is not None:
+        parts = arg.split(None, 1)
+        return {"name": "task_remind",
+                "ref": parts[0] if parts else "",
+                "value": parts[1].strip() if len(parts) > 1 else ""}
     arg = _personal_strip_jp_command(line, ("記憶確認", "記憶を確認"))
     if arg is not None:
         return {"name": "memory_confirm", "ref": arg}
@@ -21070,6 +21143,9 @@ def _personal_cmd_task_line(index, task):
     recurrence = task.get("recurrence") or "none"
     if recurrence != "none":
         due += "、" + PERSONAL_RECURRENCE_LABELS.get(recurrence, recurrence)
+    remind_before = int(task.get("remindBeforeMinutes") or 0)
+    if remind_before > 0:
+        due += f"、{remind_before}分前通知"
     return (f"{index}. [{status}] {task.get('title') or ''}（{due}）"
             f" id={task.get('id')}")
 
@@ -21161,11 +21237,16 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         if recurrence != "none" and not due_at:
             raise RelayError(
                 "繰り返しタスクには期限を指定してください。例: /task add ゴミ出し | +1d | 毎日")
+        remind_before = _personal_normalize_remind_before(
+            command.get("remindBeforeMinutes", 0))
+        if remind_before and not due_at:
+            raise RelayError("期限前通知を設定するときは期限を指定してください。")
         task = {
             "id": _personal_new_id("ptk_"),
             "title": title,
             "dueAt": due_at,
             "recurrence": recurrence,
+            "remindBeforeMinutes": remind_before,
             "status": "open",
             "createdAt": stamp,
             "updatedAt": stamp,
@@ -21175,6 +21256,8 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         due = task["dueAt"] or "期限なし"
         if recurrence != "none":
             due += "、" + PERSONAL_RECURRENCE_LABELS.get(recurrence, recurrence)
+        if remind_before:
+            due += f"、{remind_before}分前通知"
         return f"タスクを追加しました: {title}（{due}） id={task['id']}"
     if name in ("task_done", "task_reopen"):
         items = _personal_sorted_tasks(record)
@@ -21208,20 +21291,56 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         if "recurrence" in command:
             new_recurrence = _personal_normalize_recurrence(command.get("recurrence"))
             changed.append("繰り返し")
+        new_remind = int(task.get("remindBeforeMinutes") or 0)
+        if "remindBeforeMinutes" in command:
+            new_remind = _personal_normalize_remind_before(
+                command.get("remindBeforeMinutes"))
+            changed.append("期限前通知")
         if new_recurrence != "none" and not new_due:
             raise RelayError("繰り返しを設定するときは期限も指定してください。")
+        if new_remind and not new_due:
+            raise RelayError("期限前通知を設定するときは期限も指定してください。")
         if not changed:
-            raise RelayError("変更する項目（title / dueAt / recurrence）を指定してください。")
+            raise RelayError("変更する項目（title / dueAt / recurrence / remindBeforeMinutes）を指定してください。")
+        old_due = task.get("dueAt")
+        old_remind = int(task.get("remindBeforeMinutes") or 0)
         if command.get("hasDue"):
             task["dueAt"] = new_due
         if "recurrence" in command:
             task["recurrence"] = new_recurrence
+        if "remindBeforeMinutes" in command:
+            task["remindBeforeMinutes"] = new_remind
+        if old_due != task.get("dueAt") or old_remind != new_remind:
+            _personal_cancel_task_events(record, task["id"], stamp,
+                                         reason="期限が変更されたためキャンセル")
         task["updatedAt"] = stamp
         detail = task.get("dueAt") or "期限なし"
         if new_recurrence != "none":
             detail += "、" + PERSONAL_RECURRENCE_LABELS.get(new_recurrence, new_recurrence)
+        if new_remind:
+            detail += f"、{new_remind}分前通知"
         return (f"タスクを更新しました: {task.get('title')}"
                 f"（{detail}） id={task.get('id')}")
+    if name == "task_remind":
+        ref = str(command.get("ref") or "").strip()
+        raw_value = str(command.get("value") or "").strip()
+        if not ref or not raw_value:
+            raise RelayError("タスクの番号か id と期限前通知の分数（0〜10080 または none）を指定してください。")
+        items = _personal_sorted_tasks(record)
+        task = _personal_command_resolve(items, ref, "タスク", title_key="title")
+        minutes = _personal_normalize_remind_before(raw_value)
+        if minutes and not task.get("dueAt"):
+            raise RelayError("期限前通知を設定するには期限が必要です。先に /task due で期限を指定してください。")
+        old_remind = int(task.get("remindBeforeMinutes") or 0)
+        task["remindBeforeMinutes"] = minutes
+        if minutes != old_remind:
+            _personal_cancel_task_events(record, task["id"], stamp,
+                                         reason="期限前通知が変更されたためキャンセル")
+        task["updatedAt"] = stamp
+        if minutes == 0:
+            return f"期限前通知を解除しました: {task.get('title')} id={task.get('id')}"
+        return (f"期限前通知を{minutes}分前に設定しました: {task.get('title')} "
+                f"id={task.get('id')}")
     if name == "task_repeat":
         ref = str(command.get("ref") or "").strip()
         raw_recurrence = str(command.get("recurrence") or "").strip()
@@ -21400,21 +21519,15 @@ def _personal_generate_due_events(record, cfg, ts, principal):
     tasks = sorted(
         (task for task in record["tasks"].values() if isinstance(task, dict)),
         key=lambda t: (str(t.get("dueAt") or ""), str(t.get("id") or "")))
-    for task in tasks:
-        if task.get("status") != "open" or not task.get("dueAt"):
-            continue
-        due_ts = _personal_time_epoch(task.get("dueAt"))
-        if not due_ts or due_ts > ts:
-            continue
-        dedupe_key = f"task_due:{task.get('id')}:{task.get('dueAt')}"
-        if dedupe_key in existing:
-            continue
-        if queued >= cfg["maxQueuedEvents"]:
-            break
+
+    def add_event(kind, task, dedupe_key):
+        nonlocal queued, created
+        if dedupe_key in existing or queued >= cfg["maxQueuedEvents"]:
+            return
         event_id = _personal_new_id("pev_")
         events[event_id] = {
             "id": event_id,
-            "type": "task_due",
+            "type": kind,
             "status": "queued",
             "taskId": task.get("id"),
             "text": str(task.get("title") or ""),
@@ -21432,8 +21545,26 @@ def _personal_generate_due_events(record, cfg, ts, principal):
         existing.add(dedupe_key)
         queued += 1
         created += 1
-    return created
 
+    for task in tasks:
+        if task.get("status") != "open" or not task.get("dueAt"):
+            continue
+        due_ts = _personal_time_epoch(task.get("dueAt"))
+        if not due_ts:
+            continue
+        try:
+            remind_before = int(task.get("remindBeforeMinutes") or 0)
+        except (TypeError, ValueError):
+            remind_before = 0
+        if remind_before > 0 and ts < due_ts:
+            soon_at = due_ts - remind_before * 60
+            if ts >= soon_at:
+                add_event("task_soon", task,
+                          f"task_soon:{task.get('id')}:{task.get('dueAt')}")
+        if ts >= due_ts:
+            add_event("task_due", task,
+                      f"task_due:{task.get('id')}:{task.get('dueAt')}")
+    return created
 
 def _personal_generate_autonomy_events(record, cfg, ts):
     """停止中でなければ一定間隔で自律チェックイベントを1件だけ積む。"""
@@ -21580,9 +21711,12 @@ def _personal_ai_action_command(action):
             title = action.get("name")
         due = action.get("dueAt", action.get("due", ""))
         recurrence = action.get("recurrence", action.get("repeat", ""))
+        remind = action.get("remindBeforeMinutes",
+                            action.get("remindBefore", action.get("remindMinutes", "")))
         return {"name": "task_add", "title": str(title or "").strip(),
                 "due": "" if due is None else str(due),
-                "recurrence": "" if recurrence is None else str(recurrence)}
+                "recurrence": "" if recurrence is None else str(recurrence),
+                "remindBeforeMinutes": "" if remind is None else str(remind)}
     if canonical == "task_update":
         command = {"name": "task_update", "ref": ref or ""}
         if any(key in action for key in ("title", "newTitle", "name")):
@@ -21593,7 +21727,19 @@ def _personal_ai_action_command(action):
             command["hasDue"] = True
         if "recurrence" in action or "repeat" in action:
             command["recurrence"] = action.get("recurrence", action.get("repeat"))
+        if any(key in action for key in ("remindBeforeMinutes", "remindBefore", "remindMinutes")):
+            command["remindBeforeMinutes"] = action.get(
+                "remindBeforeMinutes",
+                action.get("remindBefore", action.get("remindMinutes")))
         return command
+    if canonical == "task_remind":
+        if not ref:
+            ref = str(action.get("title") or "").strip()
+        value = action.get("minutes",
+                           action.get("remindBeforeMinutes",
+                                      action.get("remindBefore", "")))
+        return {"name": "task_remind", "ref": ref or "",
+                "value": "" if value is None else str(value)}
     if canonical in ("task_done", "task_reopen"):
         if not ref:
             ref = str(action.get("title") or "").strip()
@@ -21951,6 +22097,29 @@ def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
                     record["notifications"] = record["notifications"][-PERSONAL_NOTIFICATIONS_MAX:]
                     notification_id = notification["id"]
             event["result"] = {"text": reply_text, "notificationId": notification_id}
+            if action_outcomes:
+                event["result"]["actions"] = action_outcomes
+        elif event.get("type") == "task_soon":
+            task = record["tasks"].get(event.get("taskId"))
+            if isinstance(task, dict) and task.get("status") == "open":
+                already = any(isinstance(n, dict) and n.get("eventId") == event.get("id")
+                              for n in record["notifications"])
+                if not already:
+                    notification = {
+                        "id": _personal_new_id("pnt_"),
+                        "eventId": event.get("id"),
+                        "taskId": task.get("id"),
+                        "kind": "soon",
+                        "text": text or ("期限前: " + str(task.get("title") or "")),
+                        "read": False,
+                        "createdAt": stamp,
+                    }
+                    record["notifications"].append(notification)
+                    record["notifications"] = record["notifications"][-PERSONAL_NOTIFICATIONS_MAX:]
+                    notification_id = notification["id"]
+                event["result"] = {"text": text, "notificationId": notification_id}
+            else:
+                event["result"] = {"text": text, "skipped": "タスクは完了済み"}
             if action_outcomes:
                 event["result"]["actions"] = action_outcomes
         elif event.get("type") == "task_due":
@@ -24702,6 +24871,7 @@ INDEX_HTML = r"""<!doctype html>
           <option value="weekly">毎週</option>
           <option value="monthly">毎月</option>
         </select>
+        <input id="personal-task-remind" type="number" min="0" max="10080" placeholder="期限前通知(分)" title="期限の何分前に通知するか（0は期限ちょうど）">
         <button id="personal-task-add" class="secondary" type="button">タスクを追加</button>
       </div>
       <div id="personal-tasks" class="personal-list"></div>
@@ -33560,8 +33730,10 @@ function personalRenderTasks(items) {
   for (const t of items) {
     const repeatLabel = t.recurrence && t.recurrence !== "none"
       ? "（" + personalRecurrenceLabel(t.recurrence) + "）" : "";
+    const remindLabel = t.remindBeforeMinutes > 0
+      ? " · " + t.remindBeforeMinutes + "分前通知" : "";
     const meta = (t.status === "done" ? "完了" : "未完了")
-      + (t.dueAt ? " · 期限: " + personalFmt(t.dueAt) + repeatLabel : " · 期限なし");
+      + (t.dueAt ? " · 期限: " + personalFmt(t.dueAt) + repeatLabel + remindLabel : " · 期限なし");
     const card = personalCard(t.title || "", meta);
     const row = personalEl("div", "personal-row");
     if (t.status !== "done") {
@@ -33762,6 +33934,7 @@ async function personalAddTask() {
   }
   const dueRaw = ($("personal-task-due").value || "").trim();
   const recurrence = ($("personal-task-repeat").value || "none");
+  const remindRaw = ($("personal-task-remind").value || "").trim();
   let dueAt = "";
   if (dueRaw) {
     const parsed = new Date(dueRaw);
@@ -33771,15 +33944,29 @@ async function personalAddTask() {
     }
     dueAt = parsed.toISOString();
   }
+  let remindBeforeMinutes = 0;
+  if (remindRaw) {
+    const number = Number(remindRaw);
+    if (!Number.isInteger(number) || number < 0 || number > 10080) {
+      personalSetStatus("期限前通知は 0〜10080 の整数（分）で指定してください", true);
+      return;
+    }
+    remindBeforeMinutes = number;
+  }
   if (recurrence !== "none" && !dueAt) {
     personalSetStatus("繰り返しタスクには期限を指定してください", true);
     return;
   }
+  if (remindBeforeMinutes > 0 && !dueAt) {
+    personalSetStatus("期限前通知には期限を指定してください", true);
+    return;
+  }
   await personalAction(async () => {
-    await api("/personal/tasks", {method: "POST", body: JSON.stringify({title, dueAt, recurrence})});
+    await api("/personal/tasks", {method: "POST", body: JSON.stringify({title, dueAt, recurrence, remindBeforeMinutes})});
     $("personal-task-title").value = "";
     $("personal-task-due").value = "";
     $("personal-task-repeat").value = "none";
+    $("personal-task-remind").value = "";
     personalSetStatus("タスクを追加しました");
   });
 }
