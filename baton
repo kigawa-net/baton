@@ -584,7 +584,7 @@ def _validate_coder_block(block, name):
         if not CODER_WORKSPACE_RE.match(ws):
             raise RelayError(f"coder.workspace の形式が不正です: {ws}", 400)
         out["workspace"] = ws
-    for key in ("url", "user", "app", "template", "passwordParameter"):
+    for key in ("url", "user", "app", "template", "passwordParameter", "workspaceId"):
         value = str(block.get(key) or "").strip()
         if value:
             out[key] = value.rstrip("/") if key == "url" else value
@@ -2787,7 +2787,7 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
       ときは Coder のワークスペースを作成する（Pod 機能の Coder 版）。
       ワークスペースは作ると同時に build が走るため start は効かない。
     - session_pod=True はセッション専用 pod（1セッション=1pod）の印を
-      backends.json に残す。専用 pod は必ず k8s で作る（Coder は対象外）。
+      backends.json に残す。Coder/Kubernetes 共通。
     """
     short = str(short or "")
     if not BACKEND_NAME_RE.match(short) or short == "main":
@@ -2799,7 +2799,8 @@ def pod_create(short, from_short=None, image=None, start=True, node_port=None,
             short, template=template, parameters=parameters,
             wait_ready_s=(CODER_BUILD_WAIT_S if wait_ready_s is None
                           else wait_ready_s),
-            wait_password_s=60 if wait_password_s is None else wait_password_s)
+            wait_password_s=60 if wait_password_s is None else wait_password_s,
+            session_pod=session_pod)
     if provider != "k8s":
         raise RelayError(f"不明な provider です: {provider}", 400)
     wait_ready_s = 120 if wait_ready_s is None else wait_ready_s
@@ -3014,6 +3015,7 @@ def coder_settings():
         "template": pick("CODER_TEMPLATE", "template"),
         "app": pick("CODER_APP", "app", CODER_APP_DEFAULT),
         "passwordParameter": pick("CODER_PASSWORD_PARAMETER", "passwordParameter"),
+        "folderParameter": pick("CODER_FOLDER_PARAMETER", "folderParameter"),
         "parameters": params if isinstance(params, dict) else {},
     }
 
@@ -3478,7 +3480,8 @@ def coder_exec_argv(short, directory):
             coder_workspace_name(short), "--", "/bin/sh", "-c", inner]
 
 
-def _coder_register_backend(short, url, password_file, workspace, settings=None):
+def _coder_register_backend(short, url, password_file, workspace, settings=None,
+                            session_pod=False, workspace_id=None):
     """backends.json へ Coder backend として登録（url・password・coder ブロック）。"""
     s = settings or coder_settings()
     entry = {"name": short, "url": url, "password_file": password_file,
@@ -3486,6 +3489,10 @@ def _coder_register_backend(short, url, password_file, workspace, settings=None)
                        "url": str(s.get("url") or ""),
                        "user": str(s.get("user") or ""),
                        "app": str(s.get("app") or CODER_APP_DEFAULT)}}
+    if session_pod:
+        entry["sessionPod"] = True
+    if workspace_id:
+        entry["coder"]["workspaceId"] = str(workspace_id)
     try:
         raw = read_backends_raw()
         names = [b["name"] for b in (raw.get("backends") or [])] if raw else []
@@ -3499,7 +3506,7 @@ def _coder_register_backend(short, url, password_file, workspace, settings=None)
 
 
 def pod_create_coder(short, template=None, parameters=None, wait_ready_s=CODER_BUILD_WAIT_S,
-                     wait_password_s=60):
+                     wait_password_s=60, session_pod=False):
     """Coder のワークスペースを作り backends.json に登録する（Pod作成の Coder 版）。
 
     - ワークスペースは作ると同時に build（=起動）が走るため start は常に True。
@@ -3526,12 +3533,17 @@ def pod_create_coder(short, template=None, parameters=None, wait_ready_s=CODER_B
                                 password=_read_pod_password(short),
                                 wait_s=wait_ready_s, settings=s)
     workspace_name = str((ws or {}).get("name") or coder_workspace_name(short))
+    if (ws or {}).get("owner_name"):
+        if session_pod and s.get("user") not in ("", "me", ws["owner_name"]):
+            raise RelayError("作成した Coder workspace の所有者が設定と一致しません。", 409)
+        s = dict(s, user=ws["owner_name"])
     url = coder_app_url(ws, s, short)
     if not url:
         warnings.append(f"アプリ {s.get('app') or CODER_APP_DEFAULT} が見つかりません"
                         "（テンプレートの app を確認してください）")
     else:
-        warning = _coder_register_backend(short, url, password_file, workspace_name, s)
+        warning = _coder_register_backend(short, url, password_file, workspace_name, s,
+                                          session_pod=session_pod, workspace_id=(ws or {}).get("id"))
         if warning:
             warnings.append(warning)
     if wait_password_s and not Path(password_file).is_file():
@@ -4351,8 +4363,7 @@ def ensure_group_directory(name, directory, plans):
     for child, remote, url in plans:
         args += [url, child, remote]
     try:
-        kubectl_run(["exec", "deploy/" + pod_full_of(name), "--", "sh", "-c", script, "sh"] + args,
-                    timeout=60)
+        pod_shell_run(name, script, args, timeout=60)
     except RelayError as error:
         print(f"baton: {name} に {directory} を作れません: {error}", file=sys.stderr)
         return False
@@ -4383,8 +4394,7 @@ def ensure_pod_directory(name, directory):
               '{ [ -n "$4" ] && git clone -q -o "$3" -b "$4" -- "$1" "$2" 2>/dev/null; } || '
               '{ rm -rf "$2"; git clone -q -o "$3" -- "$1" "$2"; }')
     try:
-        kubectl_run(["exec", "deploy/" + pod_full_of(name), "--", "sh", "-c", script,
-                     "sh", url, str(directory), remote, branch], timeout=300)
+        pod_shell_run(name, script, [url, str(directory), remote, branch], timeout=300)
     except RelayError as error:
         print(f"baton: {name} に {directory} を clone できません: {error}", file=sys.stderr)
         return False
@@ -4813,6 +4823,10 @@ def coldstart_idle_tick(now=None):
             state = coder_workspace_state(coder_ws.get(coder_workspace_name(name)))
             coldstart_note(name, 1 if state in ("starting", "running") else 0)
             if state in ("stopped", "missing", "deleting", "failed"):
+                continue
+            if (cfg.get("backends", {}).get(name) or {}).get("sessionPod"):
+                # IDE/SSH は Baton のターミナル数に現れない。専用 Coder 環境は
+                # Coder 側の activity-aware autostop を使用する。
                 continue
             if state == "starting":
                 # build の途中は止めない（殺すと最初からやり直しになる）。
@@ -6135,6 +6149,20 @@ def session_pod_name(cfg):
     raise RelayError("専用 pod の名前を決められませんでした。", 500)
 
 
+def session_pod_provider():
+    """Coder を優先。未設定の旧環境は k8s、明示指定も尊重する。"""
+    try:
+        section = load_config().get("sessionPods") or {}
+    except (RelayError, AttributeError):
+        section = {}
+    provider = (os.environ.get("BATON_SESSION_PROVIDER")
+                or (section.get("provider") if isinstance(section, dict) else None)
+                or ("coder" if coder_settings().get("url") else "k8s"))
+    if provider not in ("coder", "k8s"):
+        raise RelayError("sessionPods.provider は coder または k8s を指定してください。", 400)
+    return provider
+
+
 def backend_for_new_session(cfg, directory):
     """新規セッションの接続先。sessionPods 有効時は専用 pod を作って返す。
 
@@ -6144,6 +6172,9 @@ def backend_for_new_session(cfg, directory):
     """
     if not session_pods_enabled():
         return backend_for_new(cfg, directory)
+    if session_pod_provider() == "coder":
+        # Coder の失敗時に共有 backend に流さない。
+        return session_pod_create_for(cfg, directory)
     try:
         return session_pod_create_for(cfg, directory)
     except RelayError as error:
@@ -6163,16 +6194,29 @@ def session_pod_create_for(cfg, directory):
     """
     source = backend_for_new(cfg, directory)
     short = session_pod_name(cfg)
-    if shutil.which("kubectl") is None:
+    provider = session_pod_provider()
+    if provider == "coder" and not (coder_configured() and coder_settings().get("template")):
+        raise RelayError("Coder の URL・トークン・テンプレートを設定してください。", 503)
+    if provider == "k8s" and shutil.which("kubectl") is None:
         # クラスタ操作の無い環境（CI・開発機）では、テストなどがうっかり
         # 実 cluster に届かないようここで即座に諦める（従来経路へフォールバック）。
         raise RelayError("kubectl がありません", 503)
+    params = None
+    if provider == "coder":
+        folder_parameter = coder_settings().get("folderParameter")
+        if folder_parameter and directory:
+            params = {folder_parameter: remote_clone_target(directory)}
     try:
         pod_create(short, from_short=source, start=True,
                    wait_ready_s=SESSION_POD_WAIT_READY_S,
                    wait_password_s=SESSION_POD_WAIT_PASSWORD_S,
-                   provider="k8s", session_pod=True)
-    except RelayError:
+                   provider=provider, session_pod=True, **({"parameters": params} if params else {}))
+    except RelayError as error:
+        if provider == "coder":
+            # API タイムアウト後にも作成済みの可能性がある。別 workspace へ
+            # フォールバックしたり、名前だけを根拠に削除したりしない。
+            raise RelayError(f"Coder workspace {short} の準備に失敗しました: {error}",
+                             getattr(error, "status", 502) or 502) from error
         # 半端に残った専用 pod は誰にも使われないので消しておく
         # （登録前の失敗は pod_delete が 404 で終わるだけ）。
         try:
@@ -6183,7 +6227,7 @@ def session_pod_create_for(cfg, directory):
     raw = read_backends_raw()
     value = _backends_value_of(raw) if isinstance(raw, dict) else None
     if not value or short not in value["backends"]:
-        raise RelayError(f"専用 pod {short} を接続先に登録できませんでした", 500)
+        raise RelayError(f"専用環境 {short} を接続先に登録できませんでした", 500)
     # 呼び出し元の cfg は作成前の読み値（TTL キャッシュに新規分が無い）。
     # ここで最新化しておかないと直後の送信で KeyError になる。
     cfg.update(value)
@@ -6202,6 +6246,8 @@ def session_pod_mark(name, session_id):
         return
     backend = (cfg or {}).get("backends", {}).get(name) or {}
     current = backend.get("sessionPod")
+    if not current:
+        return
     if isinstance(current, str) and current and current != session_id:
         return
     try:
@@ -6247,6 +6293,9 @@ def session_pod_cleanup(session_id, pod_short):
         print(f"baton: {pod_short} は他のセッションがあるため消しません: "
               + ", ".join(sorted(others)[:5]), file=sys.stderr)
         return None
+    if pod_provider(pod_short) == "coder":
+        # IDE の未コミット作業をセッションの削除に巻き込まない。
+        return None
     try:
         result = pod_delete(pod_short, keep_pvc=not session_pods_delete_pvc())
     except RelayError as error:
@@ -6283,6 +6332,36 @@ def backend_for_new(cfg, directory):
         if not backend_down(cand):
             return cand
     return pods[0] if pods else best
+
+
+def session_intellij_workspace(session_id):
+    """本人の Coder ログインで開く workspace。秘密・OpenCode の認証値は返さない。"""
+    if not isinstance(session_id, str) or not SESSION_RE.fullmatch(session_id):
+        raise RelayError("sessionID の形式が不正です。", 400)
+    cfg = load_backends() or {}
+    backend_name = SESSION_BACKEND.get(session_id) or session_backend_load().get(session_id)
+    backend = (cfg.get("backends") or {}).get(backend_name) or {}
+    block = backend.get("coder")
+    if not isinstance(block, dict):
+        raise RelayError("このセッションには Coder workspace がありません。", 409)
+    s = coder_settings_for(block)
+    workspace = str(block.get("workspace") or coder_workspace_name(backend_name))
+    base = urllib.parse.urlsplit(str(s.get("url") or ""))
+    if (base.scheme not in ("https", "http") or not base.hostname
+            or base.username or base.password or base.query or base.fragment):
+        raise RelayError("Coder URL の形式が不正です。", 400)
+    ws = coder_workspaces(s, refresh=True).get(workspace)
+    if block.get("workspaceId") and (ws or {}).get("id") != block["workspaceId"]:
+        raise RelayError("Coder workspace の ID が一致しません。", 409)
+    owner = str((ws or {}).get("owner_name") or "")
+    if not ws or not ws.get("id") or ws.get("name") != workspace or not owner:
+        raise RelayError("セッションの Coder workspace を確認できません。", 404)
+    configured_owner = str(block.get("user") or "")
+    if configured_owner not in ("", "me", owner):
+        raise RelayError("Coder workspace の所有者が一致しません。", 409)
+    url = (str(s["url"]).rstrip("/") + "/@" + urllib.parse.quote(owner, safe="")
+           + "/" + urllib.parse.quote(workspace, safe=""))
+    return {"url": url, "workspace": workspace, "state": coder_workspace_state(ws)}
 
 
 def backend_for_session(cfg, session_id):
@@ -6831,9 +6910,18 @@ def oc_request(method: str, path: str, body=None, timeout: float = 120.0,
         send_body = dict(body) if isinstance(body, dict) else body
         if isinstance(send_body, dict):
             send_body.pop("backend", None)
-        data = coldstart_request(name, backend_conn(cfg["backends"][name]),
-                                  method, path, send_body, timeout,
-                                  cfg=cfg, cached_only=cached_only)
+        try:
+            data = coldstart_request(name, backend_conn(cfg["backends"][name]),
+                                      method, path, send_body, timeout,
+                                      cfg=cfg, cached_only=cached_only)
+        except RelayError as error:
+            if not hinted and (cfg["backends"][name].get("coder")
+                               and cfg["backends"][name].get("sessionPod")):
+                # waking=true で作成 POST を再送すると別 workspace が作られる。
+                # 作成結果が曖昧な状態での新規リトライは避け、名前を明示する。
+                raise RelayError(f"Coder workspace {name} のセッション作成を確認できません: {error}",
+                                 409) from error
+            raise
         sid = (((data or {}).get("data")) or {}).get("id")
         if sid:
             session_backend_note(sid, name)
@@ -7003,6 +7091,7 @@ def backends_status():
                 "managed": cfg is not None,
                 # セッション専用 pod（1セッション=1pod。sessionPods）。
                 "sessionPod": bool(backend.get("sessionPod")),
+                "provider": "coder" if backend.get("coder") else "k8s",
                 # コールドスタートの対象か。停止中はアクセス時に自動で起動する。
                 "coldStart": name in targets,
                 "asleep": coldstart_asleep(name),
@@ -7034,7 +7123,7 @@ def backends_status():
         out = list(pool.map(probe, entries))
     return {"backends": out, "default": default, "managed": cfg is not None,
             "newSessionsToPods": new_sessions_to_pods_enabled(),
-            "sessionPods": session_pods_enabled()}
+            "sessionPods": session_pods_enabled(), "sessionProvider": session_pod_provider()}
 
 
 # OpenCode の集計 API は重い（10秒前後）。取得中は同じ OpenCode への別
@@ -9291,6 +9380,10 @@ def create_session(directory, title=None, agent=None, model=None, backend=None,
     else:
         data = oc_request("POST", "/api/session", body)
         session = (data or {}).get("data") or {}
+    if session.get("id") and not session.get("backend"):
+        name = SESSION_BACKEND.get(session["id"])
+        if name:
+            session["backend"] = name
     if not session.get("id"):
         raise RelayError("セッションを作成できませんでした。", 502)
     if substituted and requested:
@@ -23194,6 +23287,7 @@ INDEX_HTML = r"""<!doctype html>
             <!-- アーカイブがメニュー操作の65%（利用統計）なので先頭へ（v0.10.470）。 -->
             <button id="archive" class="secondary" disabled>アーカイブ</button>
             <button id="rename" class="secondary" disabled>名前変更</button>
+            <button id="intellij" class="secondary" disabled title="Coderで同じ作業ツリーを開く">IntelliJで開く</button>
             <button id="rewind" class="secondary" disabled title="この会話を途中の発言の手前まで巻き戻す">巻き戻し</button>
             <button id="inbox" class="secondary" disabled title="送信待ちの一覧">送信待ち</button>
             <div class="menusec">表示・ツール</div>
@@ -25643,7 +25737,7 @@ function paintRunningDetail() {
 }
 function updateHeader() {
   const session = state.current;
-  const buttons = ["rename", "archive", "rewind", "model", "model-menu", "inbox", "remove", "clear-chat", "send", "stop"];
+  const buttons = ["intellij", "rename", "archive", "rewind", "model", "model-menu", "inbox", "remove", "clear-chat", "send", "stop"];
   syncMenuBadge();
   if (!session) {
     $("title").textContent = "セッションを選んでください";
@@ -25670,6 +25764,7 @@ function updateHeader() {
   // 停止は実行中と判定できなくても押せるようにする（検出漏れで止められない事故を防ぐ）。
   // 実行中でないときは stopSession 側で確認を出す。
   for (const id of buttons) $(id).disabled = false;
+  $("intellij").disabled = !(state.backends || []).some((b) => b.name === session.backend && b.provider === "coder");
   $("inbox").textContent = "送信待ち" + (state.inboxCount ? " (" + state.inboxCount + ")" : "");
   $("archive").textContent = session.archived ? "復元" : "アーカイブ";
   $("archive").title = session.archived
@@ -28418,6 +28513,7 @@ async function refreshBackends() {
     state.backendDefault = data.default || (data.status && data.status.default) || "";
     state.newSessionsToPods = (data.newSessionsToPods !== false)
       && ((data.status || {}).newSessionsToPods !== false);
+    state.sessionProvider = data.sessionProvider || (data.status || {}).sessionProvider || "k8s";
     state.sessionPods = (data.sessionPods !== false)
       && ((data.status || {}).sessionPods !== false);
     if (!state.backendDefault) {
@@ -28429,6 +28525,9 @@ async function refreshBackends() {
   }
   try { syncNewBackendOptions(); } catch (error) {}
   try { syncPanelBackendOptions(); } catch (error) {}
+  if ($("intellij") && state.current) {
+    $("intellij").disabled = !state.backends.some((b) => b.name === state.current.backend && b.provider === "coder");
+  }
   return state.backends;
 }
 function backendsStatus(text) {
@@ -28744,7 +28843,7 @@ function syncNewBackendOptions() {
   const auto = document.createElement("option");
   auto.value = "";
   if (state.sessionPods) {
-    auto.textContent = "自動（セッション専用 pod）";
+    auto.textContent = state.sessionProvider === "coder" ? "自動（セッション専用 Coder workspace）" : "自動（セッション専用 pod）";
   } else {
     const autoName = (state.backends || []).length
       ? backendForNew(dir, state.backends, state.backendDefault) || state.backendDefault || "既定"
@@ -28776,7 +28875,9 @@ function updateNewBackendNote() {
   if (sel.value) {
     note.textContent = "このセッションは " + sel.value + " に作成し、" + (dir || "このディレクトリ") + " の割り当ても " + sel.value + " に付け替えます。";
   } else if (state.sessionPods) {
-    note.textContent = "セッション専用の pod を作ってそこに作成します（削除すると pod も消えます）。";
+    note.textContent = state.sessionProvider === "coder"
+      ? "専用 Coder workspace に作成します。IDE接続は Coder の本人認証を使用し、セッション削除後も workspace は保持します。"
+      : "セッション専用の pod を作ってそこに作成します（削除すると pod も消えます）。";
   } else if (dir) {
     note.textContent = "自動では " + (autoName || "既定") + " に作成されます。";
   } else {
@@ -29037,7 +29138,9 @@ async function removeSession() {
     ? "\n実行中です。削除すると実行も止まります。" : "";
   // セッション専用 pod のときは、pod と workspace（PVC）も一緒に消える。
   // 未コミットの変更が消えるため、確認文で伝える。
-  const podNote = (session.backend && /^s-[0-9a-f]{8}$/.test(session.backend))
+  const coder = (state.backends || []).some((b) => b.name === session.backend && b.provider === "coder");
+  const podNote = coder ? "\nCoder workspace と作業ファイルは保持されます。"
+    : (session.backend && /^s-[0-9a-f]{8}$/.test(session.backend))
     ? "\nセッション専用 pod のため、pod と workspace も削除されます（未コミットの変更は失われます）。" : "";
   if (!confirm("セッション「" + (session.title || session.id) + "」を削除しますか？" + note + podNote)) return;
   try {
@@ -32911,6 +33014,7 @@ async function loadBackends() {
     state.backendDefault = data.default || "";
     state.newSessionsToPods = data.newSessionsToPods !== false;
     state.sessionPods = data.sessionPods !== false;
+    state.sessionProvider = data.sessionProvider || "k8s";
     box.textContent = "";
     box.className = "";
     if (!backends.length) {
@@ -34031,6 +34135,21 @@ $("sessions").addEventListener("scroll", () => {
 window.addEventListener("resize", updateLogBottomBtn);
 window.addEventListener("resize", syncChatVisibility);
 $("rename").onclick = renameSession;
+$("intellij").onclick = async () => {
+  if (!state.current) return;
+  const session = state.current;
+  // await 後の window.open はブロックされるため、クリック時点で空タブを開く。
+  const tab = window.open("about:blank", "_blank");
+  if (!tab) { setStatus("ポップアップを許可してください"); return; }
+  tab.opener = null;
+  try {
+    const data = await api("/sessions/" + encodeURIComponent(session.id) + "/intellij");
+    const url = new URL(data.url);
+    if (!["https:", "http:"].includes(url.protocol)) throw new Error("Coder URL が不正です");
+    tab.location.replace(url.href);
+    setStatus("Coder で IntelliJ/Toolbox を選択。プロジェクト: " + (session.directory || ""));
+  } catch (error) { tab.close(); fail(error); }
+};
 $("archive").onclick = () => toggleArchive();
 // タイトルのダブルクリックでも名前を変更できる（メニューまで開かなくてよい）。
 $("title").ondblclick = () => { if (state.current) renameSession(); };
@@ -38195,6 +38314,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_payload(200, get_secret(
                 (query.get("backend") or [""])[0] or None, parts[1]))
             return True
+        if len(parts) == 3 and parts[0] == "sessions" and parts[2] == "intellij":
+            if self._session_id_of(parts, path) is None:
+                return True
+            self.send_payload(200, session_intellij_workspace(parts[1]))
+            return True
         if len(parts) == 3 and parts[0] == "sessions" and parts[2] in ("model", "inbox"):
             if self._session_id_of(parts, path) is None:
                 return True
@@ -38543,12 +38667,26 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_backends()
             if not cfg or backend not in cfg["backends"]:
                 raise RelayError(f"backend がありません: {backend}", 404)
+        title = body.get("title")
+        if title is not None and not isinstance(title, str):
+            raise RelayError("title は文字列で指定してください。", 400)
         if git_repo:
             git_repo = normalize_git_repo_url(git_repo)
             if not str(body.get("directory") or "").strip():
                 raw_directory = git_repo_directory(git_repo, self.server.directory)
+        dedicated = False
+        # gitRepo/createDirectory は作成先と clone 先が一致する必要がある。
+        if not backend and session_pods_enabled() and session_pod_provider() == "coder":
+            cfg = load_backends()
+            if cfg and (git_repo or body.get("createDirectory")):
+                remote_clone_target(raw_directory)
+                backend = backend_for_new_session(cfg, raw_directory)
+                dedicated = True
+        if git_repo:
             resolved = resolve_project_backend(raw_directory, backend)
             directory = clone_project_repo(raw_directory, git_repo, resolved)
+        elif dedicated and body.get("createDirectory"):
+            directory = create_directory_in_pod(backend, raw_directory)
         else:
             try:
                 directory = validate_directory(raw_directory)
@@ -38561,10 +38699,7 @@ class Handler(BaseHTTPRequestHandler):
                     directory = create_directory_in_pod(resolved, raw_directory)
                 else:
                     directory = create_directory(raw_directory)
-        title = body.get("title")
-        if title is not None and not isinstance(title, str):
-            raise RelayError("title は文字列で指定してください。", 400)
-        if backend:
+        if backend and not dedicated:
             # 明示指定はプロジェクトの割り当てとして保存する（次回から自動で同じ pod）。
             try:
                 assign_directory_backend(directory, backend)
@@ -38578,6 +38713,9 @@ class Handler(BaseHTTPRequestHandler):
             model=body.get("model"),
             backend=backend,
         )
+        if dedicated:
+            session_pod_mark(backend, session["id"])
+            session["backend"] = backend
         return {"session": self.simplify_session(session, set()),
                 "directory": directory}
 
