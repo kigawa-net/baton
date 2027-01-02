@@ -13,6 +13,9 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
   本人専用のチャット（主体ごとに1つ）、タスク・期限リマインダー、確認済み記憶、停止/再開、
   承認待ち・通知・イベント状態を扱える。タスク・記憶・通知・承認・停止/再開は
   チャットのコマンドでも全て操作できる（`/help` で一覧）
+- 自律チェック（既定で有効・既定60分間隔）: 停止中でなければ一定間隔で worker が
+  `autonomy` イベントを積み、provider（AI）が会話・タスク・記憶を見て自主的に発言・
+  actions の実行を行う。発言が空なら静かに完了し、通知は作らない
 - 状態は本人の安定した主体ごとに永続化し、再起動・複数 pod でも引き継ぐ
 - 常駐は「イベントを受け取れるサービス」。無制限にモデルを連続起動しない。
   期限付きイベントキュー + bounded worker（同時実行1・1 tick 最大1件）
@@ -37,6 +40,8 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 {
   "personal": {
     "enabled": true,
+    "autonomy": true,
+    "autonomyIntervalMinutes": 60,
     "provider": "fake",
     "model": "fake/personal-echo",
     "singleUser": "kigawa",
@@ -53,6 +58,8 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 | フィールド | 内容 |
 | --- | --- |
 | `enabled` | 既定 `true`。false のあいだは `/personal/status` が `enabled:false` を返し、他の API は 403 `personal_disabled` |
+| `autonomy` | 既定 `true`。false のあいだは自律チェックイベントを生成しない |
+| `autonomyIntervalMinutes` | 自律チェックの間隔（分、1〜10080、既定 60）。停止中は生成せず、`nextAutonomyAt` を次回時刻として保存 |
 | `provider` | MVP は `fake` のみ。それ以外は 400（実モデル adapter は未登録・未接続） |
 | `model` | 既定 `fake/personal-echo`。`opencode/` は既存ルーティング方針で除外するため 400。`provider=fake` のときは `fake/...` のみ |
 | `singleUser` | OIDC を使わない経路（静的トークン・ローカル）の明示的な単一ユーザーID。空なら主体を特定できない経路の個人機能は 403。OIDC ログイン時は使われず `sub` 単位で隔離する |
@@ -89,13 +96,14 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 ```text
 PrincipalState
   principal, paused, pausedAt, createdAt
+  nextAutonomyAt, lastAutonomyMessageAt
   conversations: {pcn_...: {id, title, createdAt, updatedAt,
                              messages: [{id, role(user|assistant), kind, text,
                                          eventId?, clientMessageId?, status, createdAt}]}}
   tasks:        {ptk_...: {id, title, dueAt(ISO UTC|null), status(open|done),
                            createdAt, updatedAt, completedAt}}
   memories:     {pmem_...: {id, text, status(proposed|confirmed), createdAt, confirmedAt}}
-  events:       {pev_...: {id, type(message|task_due), status, conversationId?, taskId?,
+  events:       {pev_...: {id, type(message|task_due|autonomy), status, conversationId?, taskId?,
                            text, dedupeKey?, attempts, maxAttempts, availableAt,
                            createdAt, updatedAt, leaseId?, leaseUntil?,
                            error?, result?}}
@@ -111,6 +119,8 @@ PrincipalState
 - 会話メッセージ上限 200 件、通知 200 件、イベント一覧は新しい順 100 件を返す
 - 予定/リマインダーは MVP では「期限付きタスク」として表現する。期限イベントは
   `task_due:<taskId>:<dueAt>` を `dedupeKey` にし、同じ期限で二重に作らない
+- 自律チェックは `nextAutonomyAt` を過ぎたら `autonomy:<前回のnextAt>` を dedupeKey に
+  1件だけ積み、次回を `now + interval` へ進める（停止中の遅延分をまとめて溜めない）
 - 記憶は `proposed` の間は provider へ渡さず、`POST /personal/memories/{id}/confirm`
   で `confirmed` にしたものだけを会話コンテキストへ含める
 
@@ -131,14 +141,18 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   1 pod だけが `personal_worker_tick()` を回す（複数 pod の二重実行防止）
 - `personal_worker_tick(now)` はテスト用に時刻を注入可能。1 tick の流れ:
   1. 全主体の running で lease 期限切れを復旧（queued/failed）
-  2. 停止中でない主体の期限付き open タスクから due イベントを**重複排除**して生成
+  2. 停止中でない主体の期限付き open タスクから due イベントを**重複排除**して生成。
+     あわせて `autonomy` 有効なら `nextAutonomyAt` 到来時に自律チェックイベントを1件生成
   3. `availableAt <= now` の queued を期限順に走査し、**1件だけ** running に claim
      （attempts+1、leaseId/leaseUntil 付与、runs に時刻記録、時間/日上限チェック）
   4. ストアのロックを外して provider.respond(request) を呼ぶ（入力は本人の
-     会話末尾20件・確認済み記憶・対象タスク・イベントだけ）
+     会話末尾20件・確認済み記憶・対象タスク・未完了タスク一覧・現在時刻・
+     前回の自律発言時刻・イベントだけ）
   5. 再ロックし、leaseId と running のままか（停止・別ワーカーで変わっていないか）を
      確認してから結果を反映。メッセージなら assistant を1件追記、task_due なら
-     通知を1件作成、actions は承認待ち/拒否として記録
+     通知を1件作成、autonomy は返信があれば assistant（kind=autonomy）と未読通知を作成し
+     `lastAutonomyMessageAt` を更新（返信が空なら静かに完了）、actions は実行または
+     承認待ち/拒否として記録
 - メッセージ重複排除: `clientMessageId` から `msg:<conversation>:<client>` を作り、
   同じキーの既存イベントがあれば新規作成せずその結果を `duplicate:true` で返す。
   既存イベントが done でも同じ
@@ -151,6 +165,11 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   cancelled（running は lease を外し、完了後の結果も破棄）。停止中は期限イベントも
   生成しない。再開（resume）してもキャンセル済みイベントは再実行しない
 - 利用上限超過はイベントを failed にして error に残し、provider を呼ばない
+- 自律チェックの event も通常の queued イベントとして claim されるため、1時間・1日の
+  実行上限（`maxRunsPerHour` / `maxRunsPerDay`）と lease 復旧の対象になる
+- Fake provider の自律チェックは、期限が24時間以内または期限切れの未完了タスクがあれば
+  一覧を要約して返す（同じ発言から12時間以内は黙る）。該当が無ければ何も言わない。
+  actions を返すこともでき、通常のメッセージと同じく実行される
 
 ## 6. 権限・承認・モデル境界
 
@@ -248,6 +267,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - AI（provider）の `actions` でタスク・記憶・通知・承認・停止/再開が実行されること、
   不正 action はエラー記録・未知 action は denied のままであること、fake provider が
   自然文から actions を生成して実行すること
+- 自律チェック: 初回は次回時刻だけ決め、間隔経過で autonomy イベントを生成して
+  期限間近タスクを通知すること、12時間以内の連投を抑えること、対象が無ければ黙ること、
+  停止中は生成しないこと、自律イベントから AI actions（記憶追加など）が実行されること
 - 期限タスク + fake clock: 期限前は通知なし、期限後1回だけ通知、再照合で重複なし、
   完了済みタスクは通知なし
 - 停止で queued/running がキャンセルされ worker が実行しない・再開後も旧イベントは

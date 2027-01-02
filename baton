@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.610"
+VERSION = "0.10.611"
 HOME = Path.home()
 
 
@@ -19214,11 +19214,13 @@ PERSONAL_DEFAULT_LIMITS = {
     "maxMessageChars": 4000,
     "leaseSeconds": 60,
     "maxAttempts": 3,
+    "autonomyIntervalMinutes": 60,
 }
 PERSONAL_CONFIG_KEYS = {
-    "enabled", "provider", "model", "singleUser",
+    "enabled", "provider", "model", "singleUser", "autonomy",
     "maxQueuedEvents", "maxRunsPerHour", "maxRunsPerDay",
     "maxMessageChars", "leaseSeconds", "maxAttempts",
+    "autonomyIntervalMinutes",
 }
 PERSONAL_SINGLE_USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
 PERSONAL_ID_RE = re.compile(r"^p(?:cn|msg|tk|ev|nt|mem|ap)_[A-Za-z0-9_-]{1,64}$")
@@ -19266,6 +19268,9 @@ def normalize_personal_config(raw):
     enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         raise RelayError("personal.enabled は true / false で指定してください。", 400)
+    autonomy = raw.get("autonomy", True)
+    if not isinstance(autonomy, bool):
+        raise RelayError("personal.autonomy は true / false で指定してください。", 400)
     provider = str(raw.get("provider") or "fake").strip().lower()
     if provider not in PERSONAL_PROVIDERS:
         raise RelayError(
@@ -19293,6 +19298,7 @@ def normalize_personal_config(raw):
         "provider": provider,
         "model": model,
         "singleUser": single_user,
+        "autonomy": autonomy,
     }
     ranges = {
         "maxQueuedEvents": (1, 1000),
@@ -19301,6 +19307,7 @@ def normalize_personal_config(raw):
         "maxMessageChars": (100, 20000),
         "leaseSeconds": (5, 3600),
         "maxAttempts": (1, 10),
+        "autonomyIntervalMinutes": (1, 10080),
     }
     for key, (low, high) in ranges.items():
         value = raw.get(key, PERSONAL_DEFAULT_LIMITS[key])
@@ -19408,6 +19415,8 @@ def _personal_blank_principal(principal, ts):
         "notifications": [],
         "approvals": {},
         "runs": [],
+        "nextAutonomyAt": None,
+        "lastAutonomyMessageAt": None,
     }
 
 
@@ -19520,6 +19529,8 @@ def _personal_get_state(store, principal, create=True, now=None):
         record["approvals"] = {}
     if not isinstance(record.get("runs"), list):
         record["runs"] = []
+    record.setdefault("nextAutonomyAt", None)
+    record.setdefault("lastAutonomyMessageAt", None)
     record["paused"] = bool(record.get("paused"))
     record.setdefault("principal", principal)
     record.setdefault("createdAt", _personal_iso(now))
@@ -19650,6 +19661,28 @@ class FakePersonalProvider(PersonalProvider):
             due = str(task.get("dueAt") or "")
             text = "リマインダー: " + title + (("（期限 " + due + "）") if due else "")
             return {"text": text[:limit], "actions": []}
+        if event.get("type") == "autonomy":
+            now_ts = _personal_time_epoch(request.get("now")) or time.time()
+            last = _personal_time_epoch(request.get("lastAutonomyMessageAt"))
+            if last and now_ts - last < 12 * 3600:
+                return {"text": "", "actions": []}
+            urgent = []
+            for item in request.get("openTasks") or []:
+                if not isinstance(item, dict):
+                    continue
+                due_ts = _personal_time_epoch(item.get("dueAt"))
+                if due_ts and due_ts <= now_ts + 86400:
+                    urgent.append((due_ts, item))
+            if not urgent:
+                return {"text": "", "actions": []}
+            urgent.sort(key=lambda pair: (pair[0], str(pair[1].get("id") or "")))
+            lines = ["自主チェック: 期限が近い・過ぎたタスクがあります。"]
+            for due_ts, item in urgent[:5]:
+                state = "期限切れ" if due_ts <= now_ts else "期限間近"
+                lines.append(f"- {item.get('title') or ''}（{state}: {item.get('dueAt')}）")
+            if len(urgent) > 5:
+                lines.append(f"…ほか {len(urgent) - 5} 件")
+            return {"text": "\n".join(lines)[:limit], "actions": []}
         user_text = str(event.get("text") or "")
         if not user_text:
             for message in reversed(request.get("messages") or []):
@@ -19959,6 +19992,12 @@ def personal_status(principal, cfg=None):
         "externalConnected": False,
         "model": cfg["model"],
         "limits": {key: cfg[key] for key in PERSONAL_DEFAULT_LIMITS},
+        "autonomy": {
+            "enabled": bool(cfg.get("autonomy")),
+            "intervalMinutes": cfg.get("autonomyIntervalMinutes"),
+            "nextAt": record.get("nextAutonomyAt"),
+            "lastMessageAt": record.get("lastAutonomyMessageAt"),
+        },
         "counts": {
             "conversations": len(conversations),
             "tasksOpen": sum(1 for t in tasks.values() if t.get("status") != "done"),
@@ -20817,6 +20856,46 @@ def _personal_generate_due_events(record, cfg, ts, principal):
     return created
 
 
+def _personal_generate_autonomy_events(record, cfg, ts):
+    """停止中でなければ一定間隔で自律チェックイベントを1件だけ積む。"""
+    if not cfg.get("autonomy") or record.get("paused"):
+        return 0
+    interval = int(cfg.get("autonomyIntervalMinutes") or 60) * 60
+    next_at = record.get("nextAutonomyAt")
+    if not next_at:
+        record["nextAutonomyAt"] = _personal_iso(ts + interval)
+        return 0
+    if _personal_time_epoch(next_at) > ts:
+        return 0
+    record["nextAutonomyAt"] = _personal_iso(ts + interval)
+    dedupe_key = "autonomy:" + str(next_at)
+    existing = {event.get("dedupeKey") for event in record["events"].values()
+                if isinstance(event, dict) and event.get("dedupeKey")}
+    if dedupe_key in existing or _personal_queue_count(record) >= cfg["maxQueuedEvents"]:
+        return 0
+    conversation, _changed = _personal_single_conversation(record, now=ts, create=True)
+    stamp = _personal_iso(ts)
+    event_id = _personal_new_id("pev_")
+    record["events"][event_id] = {
+        "id": event_id,
+        "type": "autonomy",
+        "status": "queued",
+        "conversationId": conversation.get("id"),
+        "text": "定期チェック",
+        "dedupeKey": dedupe_key,
+        "attempts": 0,
+        "maxAttempts": cfg["maxAttempts"],
+        "availableAt": stamp,
+        "createdAt": stamp,
+        "updatedAt": stamp,
+        "leaseId": None,
+        "leaseUntil": None,
+        "error": None,
+        "result": None,
+    }
+    return 1
+
+
 def _personal_recover_stale(record, cfg, ts):
     """落ちたワーカーの running イベントを再試行または失敗へ戻す。"""
     recovered = 0
@@ -20867,7 +20946,7 @@ def _personal_limit_error(record, cfg, ts):
     return ""
 
 
-def _personal_build_request(record, event, cfg):
+def _personal_build_request(record, event, cfg, ts=None):
     conversation = None
     messages = []
     if event.get("conversationId"):
@@ -20883,13 +20962,21 @@ def _personal_build_request(record, event, cfg):
         if isinstance(memory, dict) and memory.get("status") == "confirmed"
     ]
     memories.sort(key=lambda m: str(m.get("confirmedAt") or m.get("createdAt") or ""))
+    open_tasks = [
+        _personal_task_view(item)
+        for item in _personal_sorted_tasks(record)
+        if item.get("status") != "done"
+    ]
     return {
         "principal": record.get("principal"),
         "event": _personal_event_view(event),
         "conversation": _personal_conversation_view(conversation) if conversation else None,
         "messages": messages[:20],
         "task": _personal_task_view(task) if isinstance(task, dict) else None,
+        "openTasks": open_tasks[:30],
         "memories": memories,
+        "now": _personal_iso(ts) if ts is not None else None,
+        "lastAutonomyMessageAt": record.get("lastAutonomyMessageAt"),
         "maxMessageChars": cfg["maxMessageChars"],
     }
 
@@ -21060,9 +21147,10 @@ def _personal_claim_next(cfg, ts, principal=None):
         changed = False
         due_created = 0
         recovered = 0
+        autonomy_created = 0
         chosen = None
         chosen_principal = None
-        # まず復旧と期限イベント生成を全主体へ。停止中の主体は生成しない。
+        # まず復旧と期限・自律イベント生成を全主体へ。停止中の主体は生成しない。
         for record in records:
             before = recovered
             recovered += _personal_recover_stale(record, cfg, ts)
@@ -21071,6 +21159,11 @@ def _personal_claim_next(cfg, ts, principal=None):
             before_due = due_created
             due_created += _personal_generate_due_events(record, cfg, ts, record.get("principal"))
             if due_created != before_due:
+                changed = True
+            before_auto = autonomy_created
+            before_next = record.get("nextAutonomyAt")
+            autonomy_created += _personal_generate_autonomy_events(record, cfg, ts)
+            if autonomy_created != before_auto or record.get("nextAutonomyAt") != before_next:
                 changed = True
         # 期限順に1件だけ claim する（bounded worker: 同時実行1）。
         candidates = []
@@ -21117,19 +21210,19 @@ def _personal_claim_next(cfg, ts, principal=None):
             record["runs"].append(ts)
             chosen = event
             chosen_principal = record.get("principal")
-            request = _personal_build_request(record, event, cfg)
+            request = _personal_build_request(record, event, cfg, ts=ts)
             changed = True
             break
         if changed:
             personal_store_save(store)
         if chosen is None:
-            return None, due_created, recovered
+            return None, due_created, recovered, autonomy_created
         return {
             "principal": chosen_principal,
             "eventId": chosen.get("id"),
             "leaseId": chosen.get("leaseId"),
             "request": request,
-        }, due_created, recovered
+        }, due_created, recovered, autonomy_created
 
 
 def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
@@ -21221,6 +21314,42 @@ def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
             event["result"] = {"text": reply_text}
             if action_outcomes:
                 event["result"]["actions"] = action_outcomes
+        elif event.get("type") == "autonomy":
+            if reply_text:
+                conversation = record["conversations"].get(event.get("conversationId"))
+                if not isinstance(conversation, dict):
+                    conversation, _created = _personal_single_conversation(record, now=ts, create=True)
+                    event["conversationId"] = conversation.get("id")
+                conversation.setdefault("messages", []).append({
+                    "id": _personal_new_id("pmsg_"),
+                    "role": "assistant",
+                    "kind": "autonomy",
+                    "text": reply_text,
+                    "eventId": event.get("id"),
+                    "status": "done",
+                    "createdAt": stamp,
+                })
+                conversation["messages"] = conversation["messages"][-PERSONAL_CONVERSATION_MESSAGES_MAX:]
+                conversation["updatedAt"] = stamp
+                record["lastAutonomyMessageAt"] = stamp
+                already = any(isinstance(n, dict) and n.get("eventId") == event.get("id")
+                              for n in record["notifications"])
+                if not already:
+                    notification = {
+                        "id": _personal_new_id("pnt_"),
+                        "eventId": event.get("id"),
+                        "taskId": None,
+                        "kind": "autonomy",
+                        "text": reply_text[:cfg["maxMessageChars"]],
+                        "read": False,
+                        "createdAt": stamp,
+                    }
+                    record["notifications"].append(notification)
+                    record["notifications"] = record["notifications"][-PERSONAL_NOTIFICATIONS_MAX:]
+                    notification_id = notification["id"]
+            event["result"] = {"text": reply_text, "notificationId": notification_id}
+            if action_outcomes:
+                event["result"]["actions"] = action_outcomes
         elif event.get("type") == "task_due":
             task = record["tasks"].get(event.get("taskId"))
             if isinstance(task, dict) and task.get("status") == "open":
@@ -21259,9 +21388,11 @@ def personal_worker_tick(now=None, config=None, principal=None, recover_only=Fal
     if not cfg.get("enabled"):
         return {"disabled": True, "processed": 0}
     ts = _personal_epoch(now)
-    claim, due_created, recovered = _personal_claim_next(cfg, ts, principal=principal)
+    claim, due_created, recovered, autonomy_created = _personal_claim_next(
+        cfg, ts, principal=principal)
     if recover_only or claim is None:
-        return {"processed": 0, "dueCreated": due_created, "recovered": recovered}
+        return {"processed": 0, "dueCreated": due_created,
+                "autonomyCreated": autonomy_created, "recovered": recovered}
     try:
         provider = personal_get_provider(cfg)
         result = provider.respond(claim["request"])
@@ -21271,6 +21402,7 @@ def personal_worker_tick(now=None, config=None, principal=None, recover_only=Fal
     return {
         "processed": 1,
         "dueCreated": due_created,
+        "autonomyCreated": autonomy_created,
         "recovered": recovered,
         "eventId": claim["eventId"],
         "principal": claim["principal"],
@@ -23679,6 +23811,9 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         <h4>Personal Agent（Baton 独自の個人用エージェント。既定は有効）</h4>
         <label class="check"><input id="cfg-personal-on" type="checkbox"> Personal Agent を有効にする</label>
+        <label class="check"><input id="cfg-personal-autonomy" type="checkbox"> 自律的に動く（定期チェック）</label>
+        <label>自律チェック間隔（分。1〜10080、既定 60）</label>
+        <input id="cfg-personal-autonomy-interval" type="number" min="1" max="10080" placeholder="60">
         <label>単一ユーザーID（OIDC を使わない経路のみ。空なら主体を特定できない経路を拒否）</label>
         <input id="cfg-personal-single" placeholder="例: kigawa">
         <div class="muted">MVP の provider は fake のみ（外部モデルへ接続・課金しません）。opencode/ は personal.model に指定できません。外部連携は無効です。</div>
@@ -30250,8 +30385,10 @@ async function loadConfigBasic() {
     $("cfg-git-name").value = config.git_name || "";
     $("cfg-git-email").value = config.git_email || "";
     $("cfg-discord-client-id").value = config.discord_client_id || "";
-    cfgPersonalLoaded = Object.assign({enabled: true}, config.personal || {});
+    cfgPersonalLoaded = Object.assign({enabled: true, autonomy: true, autonomyIntervalMinutes: 60}, config.personal || {});
     $("cfg-personal-on").checked = !!cfgPersonalLoaded.enabled;
+    $("cfg-personal-autonomy").checked = cfgPersonalLoaded.autonomy !== false;
+    $("cfg-personal-autonomy-interval").value = cfgPersonalLoaded.autonomyIntervalMinutes || 60;
     $("cfg-personal-single").value = cfgPersonalLoaded.singleUser || "";
     cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
     $("cfg-auto").checked = !!config.auto_update;
@@ -31567,6 +31704,8 @@ function collectConfig(restart) {
   if (cfgPersonalLoaded) {
     body.personal = Object.assign({}, cfgPersonalLoaded, {
       enabled: $("cfg-personal-on").checked,
+      autonomy: $("cfg-personal-autonomy").checked,
+      autonomyIntervalMinutes: Number($("cfg-personal-autonomy-interval").value || 60),
       singleUser: $("cfg-personal-single").value.trim(),
     });
   }
@@ -32934,8 +33073,13 @@ async function personalRefresh() {
     personalRenderMessages(detail && !detail.error ? detail.messages || [] : []);
     const unread = (status.counts || {}).unreadNotifications || 0;
     const pending = (status.counts || {}).pendingApprovals || 0;
+    const autonomy = status.autonomy || {};
+    const autoText = autonomy.enabled
+      ? " · 自律 " + (autonomy.nextAt ? personalFmt(autonomy.nextAt) : "待機中")
+      : "";
     personalSetStatus("未読通知 " + unread + " 件 · 承認待ち " + pending + " 件 · キュー "
-      + ((status.counts || {}).queuedEvents || 0) + " 件" + (status.paused ? " · 停止中" : ""));
+      + ((status.counts || {}).queuedEvents || 0) + " 件" + autoText
+      + (status.paused ? " · 停止中" : ""));
   } catch (error) {
     personalSetStatus("失敗: " + (error && error.message ? error.message : error), true);
   }
