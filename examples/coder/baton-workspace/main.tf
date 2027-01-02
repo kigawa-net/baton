@@ -170,6 +170,17 @@ resource "coder_agent" "main" {
       sleep 1
       i=$((i+1))
     done
+    # 既存 k8s pod と同じく seed 済みの GitHub 認証（gh/hosts.yml）で private repo を
+    # clone できるようにする。workspace には gh CLI が無いので git credential helper を置く。
+    echo 'IyEvYmluL3NoCnNldCAtZXUKaG9zdHM9IiR7R0hfSE9TVFNfRklMRTotL2RhdGEvb3BlbmNvZGUvY29uZmlnL2doL2hvc3RzLnltbH0iCmNhc2UgIiR7MTotfSIgaW4KICBnZXQpCiAgICB1c2VyPSQoYXdrICcvXltbOnNwYWNlOl1dK1tBLVphLXowLTlfLV0rOltbOnNwYWNlOl1dKiQvIHt1PSQxOyBzdWIoIjokIiwiIix1KX0gL29hdXRoX3Rva2VuOi8ge3ByaW50IHU7IGV4aXR9JyAiJGhvc3RzIiAyPi9kZXYvbnVsbCB8fCB0cnVlKQogICAgdG9rZW49JChhd2sgJy9vYXV0aF90b2tlbjovIHtwcmludCAkMjsgZXhpdH0nICIkaG9zdHMiIDI+L2Rldi9udWxsIHx8IHRydWUpCiAgICBbIC1uICIkdG9rZW4iIF0gfHwgZXhpdCAxCiAgICBwcmludGYgJ3VzZXJuYW1lPSVzXG5wYXNzd29yZD0lc1xuJyAiJHt1c2VyOi14LWFjY2Vzcy10b2tlbn0iICIkdG9rZW4iCiAgICA7OwogIHN0b3JlfGVyYXNlKSA7Owplc2FjCg==' \
+      | base64 -d > /home/kigawa/.local/bin/git-credential-gh
+    chmod 700 /home/kigawa/.local/bin/git-credential-gh
+    if [ -s /data/opencode/config/gh/hosts.yml ]; then
+      git config --global --replace-all credential.https://github.com.helper ""
+      git config --global --add credential.https://github.com.helper "!/home/kigawa/.local/bin/git-credential-gh"
+      git config --global --replace-all credential.https://gist.github.com.helper ""
+      git config --global --add credential.https://gist.github.com.helper "!/home/kigawa/.local/bin/git-credential-gh"
+    fi
     # pgrep/pkill の -f は使わない。この script 自身が上の printf に起動コマンドの
     # 文字列を含むため、自分に一致して「起動済み」と誤る・自分を止めてしまう。
     if ! pgrep -x opencode >/dev/null 2>&1; then

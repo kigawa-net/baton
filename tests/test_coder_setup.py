@@ -68,6 +68,12 @@ class CoderTemplateTest(unittest.TestCase):
         self.assertIn("ln -sfn /data/opencode/state /home/kigawa/.local/state/opencode", TEMPLATE)
         self.assertIn("/data/opencode/.seeded", TEMPLATE)
 
+    def test_github_credential_helper_uses_seeded_gh_hosts(self):
+        self.assertIn("git-credential-gh", TEMPLATE)
+        self.assertIn("credential.https://github.com.helper", TEMPLATE)
+        self.assertIn("credential.https://gist.github.com.helper", TEMPLATE)
+        self.assertIn("/data/opencode/config/gh/hosts.yml", TEMPLATE)
+
     def test_pvc_defaults_are_small_for_multiple_workspaces(self):
         workspace = _param_block("workspace_disk_size")
         data = _param_block("data_disk_size")
