@@ -120,6 +120,7 @@ class AutoResendTest(unittest.TestCase):
 
     def test_success_drops_the_watch(self):
         branch = self._oc({"type": "assistant", "finish": "stop",
+                           "model": {"providerID": "opencode-go", "id": "a"},
                            "content": [{"type": "text", "text": "done"}],
                            "time": {"created": int(time.time() * 1000)}})
         baton.watch_async_failure("ses_1", {"text": "hi"})
@@ -127,6 +128,23 @@ class AutoResendTest(unittest.TestCase):
         self.assertEqual(self._tick(watch_at), 0)
         self.assertEqual(branch["prompts"], [])
         self.assertNotIn("ses_1", baton.ASYNC_WATCH)
+
+    def test_success_clears_escalation_strikes_for_the_provider(self):
+        # 推論が成功した証拠（エラーの無い assistant 応答）が得られたら、
+        # 推測で延ばした段階を戻す。上限の期限自体は並行記録と競合するので消さない。
+        baton._limit_state["strikes"] = {
+            "opencode-go": {"n": 2, "at": int(time.time() * 1000)},
+            "p2": {"n": 1, "at": int(time.time() * 1000)},
+        }
+        self._oc({"type": "assistant", "finish": "stop",
+                  "model": {"providerID": "opencode-go", "id": "a"},
+                  "content": [{"type": "text", "text": "done"}],
+                  "time": {"created": int(time.time() * 1000)}})
+        baton.watch_async_failure("ses_1", {"text": "hi"})
+        watch_at = baton.ASYNC_WATCH["ses_1"]["at"]
+        self.assertEqual(self._tick(watch_at), 0)
+        self.assertNotIn("opencode-go", baton._limit_state.get("strikes") or {})
+        self.assertIn("p2", baton._limit_state.get("strikes") or {})
 
     def test_user_message_only_keeps_waiting(self):
         branch = self._oc({"type": "user", "text": "hi",

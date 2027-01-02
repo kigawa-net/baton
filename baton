@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.617"
+VERSION = "0.10.618"
 HOME = Path.home()
 
 
@@ -7312,7 +7312,11 @@ LIMIT_RETRY_UNITS = {"d": 86400, "day": 86400, "days": 86400,
                      "s": 1, "sec": 1, "secs": 1, "second": 1, "seconds": 1}
 LIMIT_RETRY_MAX_S = 30 * 86400  # 相対表現として認める上限（月次の解除は月内）
 # 上限が推論の実行中に出るプラン。送信の受理を解除の証拠にしない。
-PLAN_LIMIT_PROVIDERS = {"zai-coding-plan", "alibaba-token-plan"}
+# opencode-go の monthly/weekly usage limit も provider.go-limit として
+# 非同期の assistant エラーで現れる（2027-01-02 実測）。受理で解除すると
+# 再発の段階（1時間→6時間→24時間）が毎回リセットされ、スケジュール実行が
+# 1時間おきに上限に当たり続ける。
+PLAN_LIMIT_PROVIDERS = {"zai-coding-plan", "alibaba-token-plan", "opencode-go"}
 LIMIT_ERROR_TYPES = {
     "provider.quota", "provider.go-limit", "provider.free-limit",
     "provider.budget-limit", "provider.model-budget-limit",
@@ -8450,6 +8454,23 @@ def clear_limit(provider_id, model_id=None):
     return bool(clear_limits(provider_id, model_id or "")["cleared"])
 
 
+def clear_strikes(provider_id):
+    """推測で延ばした回避段階（strikes）だけを消す（上限の期限は触らない）。
+
+    非同期の推論が成功した（エラーの出ない assistant 応答が付いた）証拠が
+    得られたときに使う。プロバイダ上限の時刻は並行セッションの失敗記録と
+    競合するため、ここでは消さない。
+    """
+    if not provider_id:
+        return False
+    with LIMIT_LOCK:
+        strikes = _limit_state.get("strikes") or {}
+        removed = strikes.pop(provider_id, None) is not None
+    if removed:
+        save_routing_state()
+    return removed
+
+
 # ------------------------------------------------------- 非同期の上限失敗の自動再送
 # prompt は受理され、上限の 429 はモデルの実行中にセッションのメッセージとして
 # 後から現れる（HTTP 応答は 2xx）。Baton は直近に送ったセッションを少しの間
@@ -8584,6 +8605,11 @@ def async_watch_tick(now_ms=None):
         if kind == "user":
             continue  # まだ処理待ち（または queue）
         if kind == "assistant":
+            # エラーの無い assistant 応答が返った＝そのプロバイダは推論を
+            # 実行できた。推測の段階（strikes）を戻し、次の上限は短く始める。
+            mdl = newest.get("model") if isinstance(newest.get("model"), dict) else {}
+            if mdl.get("providerID"):
+                clear_strikes(mdl["providerID"])
             has_text = any(
                 isinstance(part, dict) and part.get("type") == "text"
                 and (part.get("text") or "").strip()
@@ -40576,8 +40602,9 @@ class Handler(BaseHTTPRequestHandler):
         # 認証エラー回避はプロバイダ単位。成功したプロバイダなら解除する。
         if current.get("providerID") and is_avoided(current.get("providerID")):
             clear_auth_avoid(current.get("providerID"))
-        # Z.ai・Alibaba Token Plan の送信受理だけではプラン上限の解除を確認できない。
-        # 並行セッションの受理で、別の送信が記録した解除期限を消さない。
+        # Z.ai・Alibaba Token Plan・OpenCode Go の送信受理だけではプラン上限の
+        # 解除を確認できない（429 は推論の実行中に非同期で出る）。並行セッションの
+        # 受理で、別の送信が記録した解除期限や再発段階を消さない。
         if current.get("id") and current.get("providerID") not in PLAN_LIMIT_PROVIDERS:
             clear_limit(current.get("providerID"), current.get("id"))
 

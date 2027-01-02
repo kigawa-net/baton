@@ -1294,7 +1294,8 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
         remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
         self.assertGreater(remaining, 47 * 3600 * 1000)
 
-    def _fake_oc(self, prompts=None):
+    def _fake_oc(self, prompts=None, provider="opencode-go",
+                 model="muse-spark-1.3-contributor"):
         """送信は必ず通り、他は空を返す偽の OpenCode。"""
         prompts = prompts if prompts is not None else []
 
@@ -1303,11 +1304,9 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
                 prompts.append(body)
                 return {"data": {"id": "msg_1"}}
             if path == "/api/session/ses_1":
-                return {"data": {"model": {"providerID": "opencode-go",
-                                           "id": "muse-spark-1.3-contributor"}}}
+                return {"data": {"model": {"providerID": provider, "id": model}}}
             if path == "/api/model":
-                return {"data": [{"providerID": "opencode-go",
-                                  "id": "muse-spark-1.3-contributor"}]}
+                return {"data": [{"providerID": provider, "id": model}]}
             if path.startswith("/api/session/ses_1/message"):
                 return {"data": []}
             if path == "/api/session/active":
@@ -1318,25 +1317,48 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
 
         return fake
 
-    def test_successful_send_clears_limit(self):
-        baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
+    def test_prompt_acceptance_keeps_opencode_go_plan_limit_and_strikes(self):
+        # OpenCode Go の monthly/weekly limit は推論の実行中に非同期で出る。
+        # 送信の受理で解除すると再発の段階がリセットされ、1時間おきに
+        # 上限へ当たり続ける（2026-12-21 実測）。
+        now = int(time.time() * 1000)
+        self.assertTrue(baton.note_limit_error(
+            self._message(self.MONTHLY, now - 20 * 60_000)))
         baton.oc_request = self._fake_oc()
         handler = object.__new__(baton.Handler)
         handler.server = SimpleNamespace(directory="/tmp")
         out = handler.prompt({"sessionID": "ses_1", "text": "hi"})
         self.assertEqual(out["itemID"], "msg_1")
-        self.assertFalse(baton.is_model_limited("opencode-go", "muse-spark-1.3-contributor"))
-        self.assertNotIn("opencode-go", baton.limit_state()["providers"])
+        self.assertTrue(baton.is_model_limited(
+            "opencode-go", "muse-spark-1.3-contributor"))
+        self.assertEqual(baton._limit_state["strikes"]["opencode-go"]["n"], 1)
+        # 10分後の再発は別の失敗として数え、6時間へ延ばす。
+        self.assertTrue(baton.note_limit_error(
+            self._message(self.MONTHLY, now - 10 * 60_000)))
+        remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
+        self.assertGreater(remaining, 5 * 3600 * 1000)
+        self.assertLess(remaining, 6 * 3600 * 1000)
 
-    def test_successful_send_keeps_other_provider_limit(self):
-        baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
+    def test_successful_send_clears_non_plan_limit(self):
         baton.note_limit_text("quota exhausted", "p2", "m2")
-        baton.oc_request = self._fake_oc()
+        baton.oc_request = self._fake_oc(provider="p2", model="m2")
+        handler = object.__new__(baton.Handler)
+        handler.server = SimpleNamespace(directory="/tmp")
+        out = handler.prompt({"sessionID": "ses_1", "text": "hi"})
+        self.assertEqual(out["itemID"], "msg_1")
+        self.assertFalse(baton.is_model_limited("p2", "m2"))
+        self.assertNotIn("p2", baton.limit_state()["providers"])
+
+    def test_successful_send_clears_only_that_provider(self):
+        baton.note_limit_text("quota exhausted", "p2", "m2")
+        baton.note_limit_text("quota exhausted", "p3", "m3")
+        baton.oc_request = self._fake_oc(provider="p2", model="m2")
         handler = object.__new__(baton.Handler)
         handler.server = SimpleNamespace(directory="/tmp")
         handler.prompt({"sessionID": "ses_1", "text": "hi"})
         # 通ったモデルのプロバイダだけ消す。無関係な制限は残す。
-        self.assertTrue(baton.is_model_limited("p2", "m2"))
+        self.assertFalse(baton.is_model_limited("p2", "m2"))
+        self.assertTrue(baton.is_model_limited("p3", "m3"))
 
     def test_manual_switch_clears_limit(self):
         baton.note_limit_text(self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor")
