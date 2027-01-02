@@ -717,6 +717,212 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn("状態:", status_reply)
         self.assertIn("承認待ち:", status_reply)
 
+    def test_ai_actions_execute_personal_operations(self):
+        cid = self.new_conversation()
+
+        class ActionProvider(baton.PersonalProvider):
+            def respond(self, request):
+                event = request.get("event") or {}
+                if event.get("type") == "task_due":
+                    return {"text": "期限です", "actions": []}
+                text = str(event.get("text") or "")
+                if text == "plan1":
+                    return {"text": "了解", "actions": [
+                        {"type": "task_add", "title": "AIタスク",
+                         "dueAt": "2030-01-01T00:00:00Z"},
+                        {"type": "task_add", "title": "AIタスク2"},
+                        {"type": "memory_add", "text": "朝はコーヒー"},
+                        {"type": "memory_confirm", "ref": "1"},
+                        {"type": "propose_task", "title": "AI提案"},
+                    ]}
+                if text == "plan2":
+                    return {"text": "更新します", "actions": [
+                        {"type": "task_update", "ref": "1", "title": "AIタスク改",
+                         "dueAt": "2030-02-01T00:00:00Z"},
+                        {"type": "task_done", "ref": "2"},
+                        {"type": "task_reopen", "ref": "2"},
+                    ]}
+                if text.startswith("propose:"):
+                    return {"text": "", "actions": [
+                        {"type": "propose_task", "title": text.split(":", 1)[1]}]}
+                if text.startswith("approve:"):
+                    return {"text": "", "actions": [
+                        {"type": "approval_decide", "ref": text.split(":", 1)[1],
+                         "approve": True}]}
+                if text.startswith("reject:"):
+                    return {"text": "", "actions": [
+                        {"type": "approval_decide", "ref": text.split(":", 1)[1],
+                         "approve": False}]}
+                if text == "readall":
+                    return {"text": "", "actions": [{"type": "notification_read", "all": True}]}
+                if text == "unreadall":
+                    return {"text": "", "actions": [{"type": "notification_unread", "all": True}]}
+                if text == "pause":
+                    return {"text": "", "actions": [{"type": "pause_agent"}]}
+                if text == "resume":
+                    return {"text": "", "actions": [{"type": "resume_agent"}]}
+                if text == "bad":
+                    return {"text": "", "actions": [
+                        {"type": "task_add", "title": ""},
+                        {"type": "send_email", "to": "x@example.com"},
+                    ]}
+                return {"text": "了解", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = ActionProvider
+
+        def send(text):
+            status, payload = call(self.base, "POST",
+                                   "/personal/conversations/" + cid + "/messages",
+                                   {"text": text})
+            self.assertEqual(200, status, payload)
+            return payload
+
+        base_now = time.time() + 10
+        send("plan1")
+        outcome = self.wait_tick(now=base_now)
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(["AIタスク", "AIタスク2"], [t["title"] for t in tasks["tasks"]])
+        self.assertEqual("2030-01-01T00:00:00Z", tasks["tasks"][0]["dueAt"])
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual("confirmed", memories["memories"][0]["status"])
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        pending = [a for a in approvals["approvals"] if a["status"] == "pending"]
+        self.assertEqual(["AI提案"], [a["action"]["title"] for a in pending])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertIn("タスクを追加しました", detail["messages"][-1]["text"])
+        status, events = call(self.base, "GET", "/personal/events")
+        plan1_event = next(e for e in events["events"] if e["text"] == "plan1")
+        self.assertTrue(plan1_event["result"]["actions"])
+        self.assertTrue(all(a["ok"] for a in plan1_event["result"]["actions"]))
+
+        send("plan2")
+        outcome = self.wait_tick(now=base_now + 10)
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        by_title = {t["title"]: t for t in tasks["tasks"]}
+        self.assertIn("AIタスク改", by_title)
+        self.assertEqual("2030-02-01T00:00:00Z", by_title["AIタスク改"]["dueAt"])
+        self.assertEqual("open", by_title["AIタスク2"]["status"])
+
+        # AI の提案を AI の action で承認・却下する
+        send("approve:" + pending[0]["id"])
+        self.wait_tick(now=base_now + 20)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertIn("AI提案", [t["title"] for t in tasks["tasks"]])
+        send("propose:却下タスク")
+        self.wait_tick(now=base_now + 30)
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        target = next(a for a in approvals["approvals"]
+                      if a["action"].get("title") == "却下タスク")
+        send("reject:" + target["id"])
+        self.wait_tick(now=base_now + 40)
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        statuses = {a["action"].get("title"): a["status"] for a in approvals["approvals"]}
+        self.assertEqual("approved", statuses["AI提案"])
+        self.assertEqual("rejected", statuses["却下タスク"])
+
+        # 期限通知を作り、AI の action で既読・未読を切り替える
+        due_ts = baton._personal_time_epoch("2030-02-01T00:00:00Z")
+        fired = baton.personal_worker_tick(now=due_ts + 1)
+        self.assertEqual(1, fired["processed"], fired)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        self.assertFalse(notes["notifications"][0]["read"])
+        send("readall")
+        self.wait_tick(now=due_ts + 2)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertTrue(notes["notifications"][0]["read"])
+        send("unreadall")
+        self.wait_tick(now=due_ts + 3)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertFalse(notes["notifications"][0]["read"])
+
+        # pause は AI action でも効く。resume は API で再開後、action 自体の実行を確認。
+        send("pause")
+        self.wait_tick(now=due_ts + 4)
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertTrue(st["paused"])
+        call(self.base, "POST", "/personal/resume", {})
+        send("resume")
+        self.wait_tick(now=due_ts + 5)
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertFalse(st["paused"])
+        status, events = call(self.base, "GET", "/personal/events")
+        resume_event = next(e for e in events["events"] if e["text"] == "resume")
+        self.assertTrue(resume_event["result"]["actions"][0]["ok"])
+        self.assertIn("再開しました", resume_event["result"]["actions"][0]["summary"])
+
+        # 不正な action はエラーとして記録し、未許可 action は従来どおり denied
+        send("bad")
+        self.wait_tick(now=due_ts + 6)
+        status, events = call(self.base, "GET", "/personal/events")
+        bad_event = next(e for e in events["events"] if e["text"] == "bad")
+        outcomes = bad_event["result"]["actions"]
+        self.assertFalse(outcomes[0]["ok"])
+        self.assertIn("エラー", outcomes[0]["summary"])
+        self.assertFalse(outcomes[1]["ok"])
+        self.assertEqual("denied", outcomes[1]["status"])
+
+    def test_fake_provider_executes_natural_language_via_actions(self):
+        cid = self.new_conversation()
+
+        def send_and_tick(text, now=None):
+            status, payload = call(self.base, "POST",
+                                   "/personal/conversations/" + cid + "/messages",
+                                   {"text": text})
+            self.assertEqual(200, status, payload)
+            outcome = self.wait_tick(now=now)
+            self.assertEqual(1, outcome["processed"], outcome)
+            return outcome
+
+        send_and_tick("牛乳を買うタスクを追加して")
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(["牛乳を買う"], [t["title"] for t in tasks["tasks"]])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertIn("タスクを追加しました", detail["messages"][-1]["text"])
+
+        send_and_tick("牛乳を買うタスクを完了して")
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual("done", tasks["tasks"][0]["status"])
+
+        send_and_tick("朝はコーヒーを記憶して")
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual("proposed", memories["memories"][0]["status"])
+        send_and_tick("朝はコーヒーの記憶を確認して")
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual("confirmed", memories["memories"][0]["status"])
+
+        send_and_tick("タスクを追加して: 期限タスク | 2030-01-01T00:00:00Z")
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertIn("期限タスク", [t["title"] for t in tasks["tasks"]])
+        due_ts = baton._personal_time_epoch("2030-01-01T00:00:00Z")
+        fired = baton.personal_worker_tick(now=due_ts + 1)
+        self.assertEqual(1, fired["processed"], fired)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        status, payload = call(self.base, "POST",
+                               "/personal/conversations/" + cid + "/messages",
+                               {"text": "通知を全部既読にして"})
+        self.assertEqual(200, status, payload)
+        self.wait_tick(now=due_ts + 2)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertTrue(notes["notifications"][0]["read"])
+
+        # 自然文の停止・再開はコマンドとして即時実行され、停止中でも再開できる
+        status, payload = call(self.base, "POST",
+                               "/personal/conversations/" + cid + "/messages",
+                               {"text": "停止して"})
+        self.assertEqual(200, status, payload)
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertTrue(st["paused"])
+        status, payload = call(self.base, "POST",
+                               "/personal/conversations/" + cid + "/messages",
+                               {"text": "再開して"})
+        self.assertEqual(200, status, payload)
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertFalse(st["paused"])
+
     def test_existing_routes_still_work_with_personal_enabled(self):
         # personal は OpenCode の接続を必要としない。既存ルートもそのまま動く。
         with mock.patch.object(baton, "oc_request", side_effect=AssertionError("OpenCode called")), \
