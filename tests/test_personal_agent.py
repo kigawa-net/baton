@@ -942,6 +942,171 @@ class PersonalFlowTest(PersonalApiTestBase):
             status, tasks = call(self.base, "GET", "/personal/tasks")
             self.assertEqual(expected, tasks["tasks"][0]["remindBeforeMinutes"], msg)
 
+    def test_task_snooze_api_and_chat(self):
+        due = "2030-01-01T09:00:00Z"
+        status, created = call(self.base, "POST", "/personal/tasks",
+                               {"title": "会議", "dueAt": due})
+        self.assertEqual(200, status, created)
+        task_id = created["task"]["id"]
+        before = time.time()
+        status, snoozed = call(self.base, "POST",
+                               "/personal/tasks/" + task_id + "/snooze",
+                               {"minutes": 30})
+        self.assertEqual(200, status, snoozed)
+        after = time.time()
+        self.assertEqual(snoozed["snoozedUntil"], snoozed["task"]["dueAt"])
+        due_ts = baton._personal_time_epoch(snoozed["task"]["dueAt"])
+        self.assertAlmostEqual(due_ts, before + 1800, delta=2.0)
+        self.assertLessEqual(due_ts, after + 1802)
+        for bad in ({}, {"minutes": 0}, {"minutes": 43201}, {"minutes": "x"},
+                    {"minutes": True}, {"until": "2000-01-01T00:00:00Z"},
+                    {"duration": "none"}, {"duration": "100d"}):
+            status, payload = call(self.base, "POST",
+                                   "/personal/tasks/" + task_id + "/snooze", bad)
+            self.assertEqual(400, status, (bad, payload))
+        status, payload = call(self.base, "POST",
+                               "/personal/tasks/ptk_missing/snooze",
+                               {"minutes": 30})
+        self.assertEqual(404, status, payload)
+        status, done = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                            {"status": "done"})
+        self.assertEqual(200, status, done)
+        status, payload = call(self.base, "POST",
+                               "/personal/tasks/" + task_id + "/snooze",
+                               {"minutes": 30})
+        self.assertEqual(409, status, payload)
+
+        cid = self.new_conversation()
+
+        def send(text):
+            status, payload = call(self.base, "POST",
+                                   "/personal/conversations/" + cid + "/messages",
+                                   {"text": text})
+            self.assertEqual(200, status, payload)
+            return payload["reply"]["text"]
+
+        self.assertIn("タスクを追加しました", send("/task add 会議2 | 2030-01-01T09:00:00Z"))
+        self.assertIn("タスクを延期しました", send("/task snooze 会議2 +2h"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        target = next(t for t in tasks["tasks"] if t["title"] == "会議2")
+        target_ts = baton._personal_time_epoch(target["dueAt"])
+        self.assertGreater(target_ts, time.time() + 7000)
+        self.assertLess(target_ts, time.time() + 7400)
+        future = baton._personal_iso(time.time() + 86400)
+        self.assertIn("タスクを延期しました", send("/task snooze 会議2 " + future))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        target = next(t for t in tasks["tasks"] if t["title"] == "会議2")
+        self.assertEqual(future, target["dueAt"])
+        self.assertIn("タスクを延期しました", send("延期: 会議2 +1h"))
+        self.assertIn("エラー:", send("/task snooze 会議2 none"))
+        self.assertIn("完了にしました", send("/task done 会議2"))
+        self.assertIn("エラー:", send("/task snooze 会議2 +1h"))
+
+    def test_task_snooze_cancels_pending_events_and_preserves_recurrence(self):
+        status, st = call(self.base, "GET", "/personal/status")
+        principal = st["principal"]
+        due = "2030-01-01T09:00:00Z"
+        due_ts = baton._personal_time_epoch(due)
+        status, created = call(self.base, "POST", "/personal/tasks",
+                               {"title": "毎朝", "dueAt": due, "recurrence": "daily"})
+        self.assertEqual(200, status, created)
+        task_id = created["task"]["id"]
+        snoozed = baton.personal_snooze_task(
+            principal, task_id, {"minutes": 60}, now=due_ts - 1800)
+        self.assertEqual("2030-01-01T09:30:00Z",
+                         snoozed["task"]["dueAt"])
+        tick = baton.personal_worker_tick(now=due_ts + 1800 + 1)
+        self.assertEqual(1, tick["processed"], tick)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual("2030-01-02T09:00:00Z", tasks["tasks"][0]["dueAt"])
+        call(self.base, "PATCH", "/personal/tasks/" + task_id, {"status": "done"})
+
+        # 待機中の期限前イベントは延期でキャンセルされる
+        later_due = "2030-05-01T10:00:00Z"
+        later_ts = baton._personal_time_epoch(later_due)
+        status, a = call(self.base, "POST", "/personal/tasks",
+                         {"title": "A", "dueAt": later_due, "remindBeforeMinutes": 30})
+        status, b = call(self.base, "POST", "/personal/tasks",
+                         {"title": "B", "dueAt": later_due, "remindBeforeMinutes": 30})
+        self.assertEqual(200, status, b)
+        first = baton.personal_worker_tick(now=later_ts - 30 * 60 + 1)
+        self.assertEqual(2, first["dueCreated"], first)
+        self.assertEqual(1, first["processed"], first)
+        status, events = call(self.base, "GET", "/personal/events")
+        queued = [e for e in events["events"]
+                  if e["type"] == "task_soon" and e["status"] == "queued"]
+        self.assertEqual(1, len(queued), events)
+        result = baton.personal_snooze_task(
+            principal, queued[0]["taskId"], {"duration": "1h"},
+            now=later_ts - 30 * 60 + 1)
+        self.assertEqual(1, result["cancelledEvents"])
+        follow = baton.personal_worker_tick(now=later_ts - 30 * 60 + 2)
+        self.assertEqual(0, follow["processed"], follow)
+        status, events = call(self.base, "GET", "/personal/events")
+        statuses = {e["id"]: e["status"] for e in events["events"]}
+        self.assertEqual("cancelled", statuses[queued[0]["id"]])
+
+    def test_chat_due_change_cancels_pending_task_events(self):
+        cid = self.new_conversation()
+        due = "2030-01-01T00:00:00Z"
+        due_ts = baton._personal_time_epoch(due)
+        for title in ("変更A", "変更B"):
+            status, payload = call(self.base, "POST", "/personal/tasks",
+                                   {"title": title, "dueAt": due})
+            self.assertEqual(200, status, payload)
+        first = baton.personal_worker_tick(now=due_ts + 1)
+        self.assertEqual(2, first["dueCreated"], first)
+        self.assertEqual(1, first["processed"], first)
+        status, events = call(self.base, "GET", "/personal/events")
+        queued = [e for e in events["events"]
+                  if e["type"] == "task_due" and e["status"] == "queued"]
+        self.assertEqual(1, len(queued), events)
+        target_id = queued[0]["taskId"]
+        status, payload = call(self.base, "POST",
+                               "/personal/conversations/" + cid + "/messages",
+                               {"text": "/task due " + target_id + " 2031-01-01T00:00:00Z"})
+        self.assertEqual(200, status, payload)
+        self.assertIn("期限を変更しました", payload["reply"]["text"])
+        status, events = call(self.base, "GET", "/personal/events")
+        statuses = {e["id"]: e["status"] for e in events["events"]}
+        self.assertEqual("cancelled", statuses[queued[0]["id"]])
+        after = baton.personal_worker_tick(now=due_ts + 2)
+        self.assertEqual(0, after["processed"], after)
+
+    def test_ai_actions_snooze_task(self):
+        cid = self.new_conversation()
+        call(self.base, "POST", "/personal/tasks",
+             {"title": "AI会議", "dueAt": "2030-01-01T10:00:00Z"})
+
+        class SnoozeProvider(baton.PersonalProvider):
+            def respond(self, request):
+                text = str((request.get("event") or {}).get("text") or "")
+                if text == "snooze-ai":
+                    return {"text": "", "actions": [
+                        {"type": "snooze_task", "ref": "AI会議", "minutes": 30}]}
+                if text == "snooze-ai-2":
+                    return {"text": "", "actions": [
+                        {"type": "task_snooze", "ref": "AI会議", "duration": "+1h"}]}
+                return {"text": "ok", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = SnoozeProvider
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "snooze-ai", "clientMessageId": "sn1"})
+        before = time.time()
+        outcome = self.wait_tick(now=time.time() + 10)
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        due_ts = baton._personal_time_epoch(tasks["tasks"][0]["dueAt"])
+        self.assertGreaterEqual(due_ts, before + 29 * 60)
+        self.assertLessEqual(due_ts, time.time() + 31 * 60)
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "snooze-ai-2", "clientMessageId": "sn2"})
+        outcome2 = self.wait_tick(now=time.time() + 20)
+        self.assertEqual(1, outcome2["processed"], outcome2)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        due2 = baton._personal_time_epoch(tasks["tasks"][0]["dueAt"])
+        self.assertGreater(due2, due_ts + 25 * 60)
+
     def test_pause_cancels_and_prevents_execution_until_new_message(self):
         cid = self.new_conversation()
         status, sent = call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
@@ -1649,6 +1814,8 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn('personalMemoryDelete', SOURCE)
         self.assertIn('personalNotificationDelete', SOURCE)
         self.assertIn('id="personal-task-remind"', SOURCE)
+        self.assertIn('personalTaskSnooze', SOURCE)
+        self.assertIn('/snooze', SOURCE)
         side_start = SOURCE.index('id="personal-side"')
         main_start = SOURCE.index('class="personal-main personal-chatcol"')
         for element_id in ("personal-task-title", "personal-task-repeat", "personal-task-remind",
