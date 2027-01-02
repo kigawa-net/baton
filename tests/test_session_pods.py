@@ -47,6 +47,8 @@ class Base(unittest.TestCase):
             mock.patch.object(baton, "BACKENDS_FILE", self.f),
             mock.patch.object(baton, "load_config", side_effect=fake_load_config),
             mock.patch.object(baton, "coldstart_targets", return_value={}),
+            # CI（kubectl の無いコンテナ）でも専用 pod 作成経路をテストできるようにする。
+            mock.patch.object(baton.shutil, "which", return_value="/usr/bin/kubectl"),
             mock.patch.dict(baton.os.environ, {}, clear=False),
         ]
         for p in self.patches:
