@@ -1,6 +1,7 @@
 """Personal Agent（MVP）の設定・API・ワーカー・隔離・停止・永続性を検証する。"""
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -118,6 +119,182 @@ class PersonalConfigTest(unittest.TestCase):
         self.assertEqual(shown["personal"]["autonomyIntervalMinutes"], 60)
         with self.assertRaises(baton.RelayError):
             baton.validate_config_update({"personal": {"provider": "real"}})
+
+    def test_local_provider_config_and_validation(self):
+        cfg = baton.normalize_personal_config({"provider": "local"})
+        self.assertEqual("local", cfg["provider"])
+        self.assertEqual("local/production-llm", cfg["model"])
+        self.assertEqual(baton.PERSONAL_LOCAL_DEFAULT_URL, cfg["localUrl"])
+        cfg = baton.normalize_personal_config({
+            "provider": "local", "model": "local/other-model",
+            "localUrl": "http://127.0.0.1:9999/v1/",
+        })
+        self.assertEqual("local/other-model", cfg["model"])
+        self.assertEqual("http://127.0.0.1:9999/v1", cfg["localUrl"])
+        # fake の既定はこれまでどおり
+        self.assertEqual("fake/personal-echo",
+                         baton.normalize_personal_config({})["model"])
+        self.assertEqual(
+            baton.PERSONAL_LOCAL_DEFAULT_URL,
+            baton.sanitize_config({"personal": {"provider": "local"}})["personal"]["localUrl"])
+        data = baton.validate_config_update({"personal": {
+            "provider": "local", "model": "local/production-llm",
+            "localUrl": "http://qwen4.example/v1",
+        }})
+        self.assertEqual("local", data["personal"]["provider"])
+        cases = [
+            {"provider": "local", "model": "fake/personal-echo"},
+            {"provider": "local", "model": "other/model"},
+            {"provider": "local", "model": "opencode/claude-sonnet"},
+            {"provider": "fake", "model": "local/production-llm"},
+            {"provider": "openai"},
+            {"provider": "local", "localUrl": "ftp://example.test/v1"},
+            {"provider": "local", "localUrl": "http://user:pw@example.test/v1"},
+            {"provider": "local", "localUrl": "http://example.test/v1?x=1"},
+            {"provider": "local", "localUrl": "http://example.test/v1#frag"},
+            {"provider": "local", "localUrl": "http://" + "a" * 500},
+            {"provider": "local", "localUrl": 123},
+        ]
+        for raw in cases:
+            with self.assertRaises(baton.RelayError, msg=str(raw)):
+                baton.normalize_personal_config(raw)
+
+
+class _FakeUrlResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, limit=-1):
+        raw = json.dumps(self.payload).encode("utf-8")
+        return raw if limit < 0 else raw[:limit]
+
+
+class PersonalLocalProviderTest(unittest.TestCase):
+    def test_parse_local_reply_json_fenced_text_and_actions(self):
+        parsed = baton._personal_parse_local_reply(
+            '{"text": "了解", "actions": [{"type": "task_add", "title": "牛乳"}]}', 100)
+        self.assertEqual("了解", parsed["text"])
+        self.assertEqual([{"type": "task_add", "title": "牛乳"}], parsed["actions"])
+        fenced = '```json\n{"text": "はい", "actions": []}\n```'
+        self.assertEqual({"text": "はい", "actions": []},
+                         baton._personal_parse_local_reply(fenced, 100))
+        surrounded = '結果です: {"text": "ok", "actions": []} 以上'
+        self.assertEqual({"text": "ok", "actions": []},
+                         baton._personal_parse_local_reply(surrounded, 100))
+        plain = baton._personal_parse_local_reply("ただの文章", 3)
+        self.assertEqual({"text": "ただの", "actions": []}, plain)
+        actions = [{"type": "t%d" % i} for i in range(8)]
+        actions.insert(0, {"title": "no type"})
+        actions.insert(1, "not-a-dict")
+        parsed = baton._personal_parse_local_reply(
+            json.dumps({"text": 123, "actions": actions}), 100)
+        self.assertEqual("123", parsed["text"])
+        self.assertEqual(5, len(parsed["actions"]))
+        self.assertTrue(all(a["type"].startswith("t") for a in parsed["actions"]))
+        with self.assertRaises(baton.RelayError):
+            baton._personal_parse_local_reply("   ", 100)
+
+    def test_local_provider_builds_request_and_parses_reply(self):
+        cfg = baton.normalize_personal_config({
+            "provider": "local", "model": "local/test-model",
+            "localUrl": "http://127.0.0.1:9999/v1/", "maxMessageChars": 500,
+            "leaseSeconds": 20,
+        })
+        provider = baton.LocalPersonalProvider(cfg)
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return _FakeUrlResponse({"choices": [{"message": {
+                "content": json.dumps({"text": "応答です", "actions": [
+                    {"type": "task_add", "title": "牛乳"}]}, ensure_ascii=False),
+            }}]})
+
+        request = {
+            "principal": "single:owner",
+            "event": {"id": "pev_1", "type": "message", "text": "牛乳を追加して"},
+            "conversation": None,
+            "messages": [
+                {"role": "user", "text": "前の発言"},
+                {"role": "assistant", "text": "前の返答"},
+                {"role": "user", "text": "牛乳を追加して"},
+            ],
+            "task": None,
+            "openTasks": [{"id": "ptk_1", "title": "請求書", "dueAt": "2027-01-03T00:00:00Z",
+                           "recurrence": "none", "status": "open"}],
+            "memories": [{"id": "pmem_1", "text": "朝はコーヒー", "status": "confirmed"}],
+            "now": "2027-01-02T09:00:00Z",
+            "lastAutonomyMessageAt": None,
+            "maxMessageChars": 500,
+        }
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = provider.respond(request)
+        self.assertEqual({"text": "応答です", "actions": [
+            {"type": "task_add", "title": "牛乳"}]}, result)
+        self.assertEqual("http://127.0.0.1:9999/v1/chat/completions", captured["url"])
+        self.assertEqual(20, captured["timeout"])
+        payload = captured["payload"]
+        self.assertEqual("test-model", payload["model"])
+        self.assertEqual({"type": "json_object"}, payload["response_format"])
+        self.assertEqual({"enable_thinking": False}, payload["chat_template_kwargs"])
+        roles = [m["role"] for m in payload["messages"]]
+        self.assertEqual(["system", "user", "assistant", "user"], roles)
+        system = payload["messages"][0]["content"]
+        self.assertIn("確認済み記憶", system)
+        self.assertIn("朝はコーヒー", system)
+        self.assertIn("請求書", system)
+        self.assertIn("2027-01-02T09:00:00Z", system)
+        self.assertEqual("牛乳を追加して", payload["messages"][-1]["content"])
+        self.assertEqual(512, payload["max_tokens"])
+
+    def test_local_provider_errors_are_relay_errors(self):
+        cfg = baton.normalize_personal_config({"provider": "local"})
+        provider = baton.LocalPersonalProvider(cfg)
+        request = {
+            "event": {"type": "message", "text": "hi"},
+            "messages": [{"role": "user", "text": "hi"}],
+            "now": "2027-01-02T09:00:00Z", "maxMessageChars": 4000,
+        }
+
+        def http_error(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 503, "unavailable", {},
+                                         io.BytesIO(b"busy"))
+
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=http_error):
+            with self.assertRaises(baton.RelayError) as caught:
+                provider.respond(request)
+        self.assertEqual(502, caught.exception.status)
+        self.assertIn("HTTP 503", str(caught.exception))
+
+        def url_error(req, timeout=None):
+            raise urllib.error.URLError("connection refused")
+
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=url_error):
+            with self.assertRaises(baton.RelayError) as caught:
+                provider.respond(request)
+        self.assertIn("接続できません", str(caught.exception))
+
+        def bad_body(req, timeout=None):
+            return _FakeUrlResponse({"unexpected": True})
+
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=bad_body):
+            with self.assertRaises(baton.RelayError):
+                provider.respond(request)
+
+        def empty_content(req, timeout=None):
+            return _FakeUrlResponse({"choices": [{"message": {"content": ""}}]})
+
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=empty_content):
+            with self.assertRaises(baton.RelayError):
+                provider.respond(request)
 
 
 class PersonalApiTestBase(unittest.TestCase):
@@ -1200,6 +1377,48 @@ class PersonalFlowTest(PersonalApiTestBase):
         by_id = {e["id"]: e for e in events["events"]}
         self.assertEqual("failed", by_id[sent["event"]["id"]]["status"])
 
+    def test_local_provider_end_to_end_creates_task_and_reply(self):
+        self.personal_cfg = baton.normalize_personal_config({
+            "enabled": True, "singleUser": "owner", "autonomy": False,
+            "provider": "local", "model": "local/production-llm",
+            "localUrl": "http://qwen4.test/v1",
+        })
+        cid = self.new_conversation()
+        sent = []
+
+        def fake_urlopen(req, timeout=None):
+            sent.append(json.loads(req.data.decode("utf-8")))
+            return _FakeUrlResponse({"choices": [{"message": {"content": json.dumps({
+                "text": "タスクに追加しました。",
+                "actions": [{"type": "task_add", "title": "牛乳を買う",
+                             "dueAt": "2030-01-01T09:00:00Z"}],
+            }, ensure_ascii=False)}}]})
+
+        status, payload = call(self.base, "POST",
+                               "/personal/conversations/" + cid + "/messages",
+                               {"text": "牛乳を買うタスクを追加して",
+                                "clientMessageId": "l1"})
+        self.assertEqual(200, status, payload)
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertEqual(200, status, st)
+        self.assertEqual("local", st["providerMode"])
+        self.assertEqual("local/production-llm", st["model"])
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=fake_urlopen):
+            outcome = self.wait_tick(now=time.time() + 2)
+        self.assertEqual(1, outcome["processed"], outcome)
+        self.assertEqual(1, len(sent))
+        self.assertEqual("production-llm", sent[0]["model"])
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(["牛乳を買う"], [t["title"] for t in tasks["tasks"]])
+        self.assertEqual("2030-01-01T09:00:00Z", tasks["tasks"][0]["dueAt"])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertIn("タスクに追加しました", detail["messages"][-1]["text"])
+        status, events = call(self.base, "GET", "/personal/events")
+        done = next(e for e in events["events"]
+                    if e["text"] == "牛乳を買うタスクを追加して")
+        self.assertEqual("done", done["status"])
+        self.assertTrue(done["result"]["actions"][0]["ok"])
+
     def test_confirmed_memory_context_and_approval_boundary(self):
         recorded = []
 
@@ -1804,6 +2023,9 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn('id="cfg-personal-autonomy"', SOURCE)
         self.assertIn('id="cfg-personal-autonomy-interval"', SOURCE)
         self.assertIn('id="cfg-personal-single"', SOURCE)
+        self.assertIn('id="cfg-personal-provider"', SOURCE)
+        self.assertIn('id="cfg-personal-model"', SOURCE)
+        self.assertIn('id="cfg-personal-url"', SOURCE)
         self.assertIn("/personal/conversations", SOURCE)
         self.assertIn("Personal Agent（開発セッションとは別の全画面ビュー）", SOURCE)
         # タスク・記憶・通知・承認・イベントはサイドパネル、チャットだけを主領域に置く

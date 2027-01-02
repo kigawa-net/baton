@@ -29,8 +29,9 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 - 常駐は「イベントを受け取れるサービス」。無制限にモデルを連続起動しない。
   期限付きイベントキュー + bounded worker（同時実行1・1 tick 最大1件）
 - メッセージ送信・期限到来のイベントは重複排除し、停止（pause）後の実行を防ぐ
-- provider は副作用のない adapter 境界とし、MVP は `fake` のみ。実モデルの
-  認証情報コピー・変更・課金は行わない
+- provider は副作用のない adapter 境界とし、`fake`（決定的エコー）と
+  `local`（クラスタ内の OpenAI 互換モデル。既定 qwen4 `production-llm`）を使える。
+  外部サービスの認証情報コピー・変更・課金は行わない
 
 ### 非目標（MVP では権限を付与しない）
 
@@ -53,6 +54,7 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
     "autonomyIntervalMinutes": 60,
     "provider": "fake",
     "model": "fake/personal-echo",
+    "localUrl": "http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1",
     "singleUser": "kigawa",
     "maxQueuedEvents": 50,
     "maxRunsPerHour": 20,
@@ -69,8 +71,9 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 | `enabled` | 既定 `true`。false のあいだは `/personal/status` が `enabled:false` を返し、他の API は 403 `personal_disabled` |
 | `autonomy` | 既定 `true`。false のあいだは自律チェックイベントを生成しない |
 | `autonomyIntervalMinutes` | 自律チェックの間隔（分、1〜10080、既定 60）。停止中は生成せず、`nextAutonomyAt` を次回時刻として保存 |
-| `provider` | MVP は `fake` のみ。それ以外は 400（実モデル adapter は未登録・未接続） |
-| `model` | 既定 `fake/personal-echo`。`opencode/` は既存ルーティング方針で除外するため 400。`provider=fake` のときは `fake/...` のみ |
+| `provider` | `fake`（決定的エコー、既定）または `local`（クラスタ内の OpenAI 互換モデル）。それ以外は 400 |
+| `model` | 既定は `fake` のとき `fake/personal-echo`、`local` のとき `local/production-llm`。`opencode/` は既存ルーティング方針で除外するため 400。`provider=fake` は `fake/...`、`provider=local` は `local/...` のみ |
+| `localUrl` | `provider=local` の接続先ベース URL（既定 `http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1`）。http/https のベース URL のみ（認証情報・クエリ・フラグメント不可） |
 | `singleUser` | OIDC を使わない経路（静的トークン・ローカル）の明示的な単一ユーザーID。空なら主体を特定できない経路の個人機能は 403。OIDC ログイン時は使われず `sub` 単位で隔離する |
 | `maxQueuedEvents` | 1主体の queued+running 上限（既定 50） |
 | `maxRunsPerHour` / `maxRunsPerDay` | provider 呼び出し回数の上限（既定 20 / 100）。超えたイベントは失敗として記録し実行しない |
@@ -203,14 +206,21 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 ## 6. 権限・承認・モデル境界
 
 - provider adapter は `PersonalProvider.respond(request) -> {text, actions}`。
-  現在のレジストリは `fake` のみ。`FakePersonalProvider` は通常発言を echo し、
+  レジストリは `fake` と `local`。`FakePersonalProvider` は通常発言を echo し、
   期限リマインダーを返し、自然文の指示（例: 「牛乳を買うタスクを追加して」
   「朝はコーヒーを記憶して」「通知を全部既読にして」）を actions に変換する。
-  実モデル接続用の adapter はこの PR では未実装・未設定で、認証情報の読み込みや
-  外部 HTTP 呼び出しは一切しない
-- 将来 adapter を追加するときはレジストリに登録し、既存のモデル許可リスト
-  （`models.json` の allow/disabled）と `opencode/` 除外を検証する。個人データは
-  その adapter の明示的な呼び出しにだけ渡す（開発セッションへは渡さない）
+  `LocalPersonalProvider` は `localUrl + /chat/completions` に OpenAI 互換の
+  チャット補完を送り、会話末尾20件・確認済み記憶・未完了タスク・対象タスク・
+  現在時刻と、使える actions の説明を system メッセージにまとめて渡す。
+  `response_format: json_object`（と `enable_thinking: false`）で
+  `{"text": ..., "actions": [...]}` の JSON だけを返させ、壊れた JSON は
+  そのまま本文（actions なし）として扱う。返答と actions は最大文字数・
+  最大5件に制限し、失敗（HTTP エラー・接続不可・解釈不能）はイベントの
+  エラーとして記録して既存の再試行に乗せる。タイムアウトは leaseSeconds から
+  決める（10〜120秒）
+- `local` はクラスタ内サービスのみを対象にし、外部サービスへの送信・課金・
+  認証情報の読み込みはしない。`opencode/` は設定で拒否し、個人データは
+  provider の明示的な呼び出しにだけ渡す（開発セッションへは渡さない）
 - AI の `actions` は本人の主体ストア内で実行できる（外部副作用なし）。最大5件/イベント:
   - 実行できる action: `task_add`（`title`, `dueAt`, `recurrence`, `remindBeforeMinutes`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`/`remindBeforeMinutes`）、`task_remind`（`ref`, `minutes`）、`task_snooze`（`ref` と `duration`/`minutes`/`until`）、
     `task_done` / `task_reopen` / `task_delete`（`ref`）、`memory_add`（`text`）、`memory_confirm` / `memory_delete`（`ref`）、
@@ -289,14 +299,15 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   行い、Baton の既存 OIDC と混同しない
 - Agent Relay（Meta Muse/Dot 用）は別タスク・別認証で未デプロイのため、この PR では
   接続・設定・ネットワーク許可を追加していない
-- 実モデル provider は adapter を追加し、許可リスト・課金上限・鍵の扱いを別途
-  決めてから有効にする（現在は `fake` と未接続状態のみ）
+- 外部モデル provider を追加する場合は、許可リスト・課金上限・鍵の扱いを別途
+  決めてから有効にする（現在は `fake` とクラスタ内 `local` のみで、外部接続はない）
 
 ## 10. テスト
 
 `tests/test_personal_agent.py`:
 
-- 設定の既定 enabled / 明示無効 / `opencode/` 拒否 / 未知 provider 拒否 / 上限検証
+- 設定の既定 enabled / 明示無効 / `opencode/` 拒否 / 未知 provider 拒否 / 上限検証 /
+  `local` provider の既定モデル・`localUrl` 検証（認証情報・クエリ・フラグメント拒否）
 - 無効時 403、主体未特定 403、静的トークンは `singleUser` 明示時のみ許可
 - OIDC `sub` ごとのデータ隔離（他会話・他タスクは見えない/404）
 - API 経由の会話・メッセージ・`clientMessageId` 重複排除・fake provider 応答
@@ -332,6 +343,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - 確認済み記憶だけが provider 入力に入ること、承認前はタスクを作らないこと、
   未許可 action が拒否されること
 - 1時間あたり実行上限で provider を呼ばないこと
+- `local` provider: リクエスト JSON（model・system メッセージ・会話履歴・
+  `response_format`）と JSON 応答の解釈（コードフェンス・非 JSON 本文・actions 上限）、
+  HTTP/接続/解釈エラーの `RelayError`、worker 経由のタスク作成と返信
 - personal 有効時も既存 `/health`・`/schedules`・OpenCode `/prompt` 経路が動くこと
 - UI 要素・モバイル CSS・`app.js` の構文チェック
 
