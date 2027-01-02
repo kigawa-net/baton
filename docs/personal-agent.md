@@ -18,6 +18,8 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
   actions の実行を行う。発言が空なら静かに完了し、通知は作らない
 - 繰り返しタスク: 期限付きタスクに `recurrence`（毎日・平日・毎週・毎月）を設定すると、
   期限通知のたびに期限を次回へ進めて繰り返し通知する。完了にすると止まる
+- タスク・記憶・通知は削除でき、記憶は内容を編集できる。タスクを削除すると待機中の
+  期限イベントもキャンセルする
 - 状態は本人の安定した主体ごとに永続化し、再起動・複数 pod でも引き継ぐ
 - 常駐は「イベントを受け取れるサービス」。無制限にモデルを連続起動しない。
   期限付きイベントキュー + bounded worker（同時実行1・1 tick 最大1件）
@@ -191,12 +193,14 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   その adapter の明示的な呼び出しにだけ渡す（開発セッションへは渡さない）
 - AI の `actions` は本人の主体ストア内で実行できる（外部副作用なし）。最大5件/イベント:
   - 実行できる action: `task_add`（`title`, `dueAt`, `recurrence`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`）、
-    `task_done` / `task_reopen`（`ref`）、`memory_add`（`text`）、`memory_confirm`（`ref`）、
-    `notification_read` / `notification_unread`（`ref` または `all:true`）、
+    `task_done` / `task_reopen` / `task_delete`（`ref`）、`memory_add`（`text`）、`memory_confirm` / `memory_delete`（`ref`）、
+    `memory_update`（`ref`, `text`）、`notification_read` / `notification_unread`（`ref` または `all:true`）、
+    `notification_delete`（`ref` または `all:true`/`read:true`）、
     `approval_decide`（`ref`, `approve`）、`pause`、`resume`。
     `ref` は一覧の番号・id・先頭一致・タスク/記憶は本文一致も可。別名として
-    `add_task` / `complete_task` / `update_task` / `add_memory` / `confirm_memory` /
-    `read_notification` / `decide_approval` なども受け付ける
+    `add_task` / `complete_task` / `update_task` / `delete_task` / `add_memory` /
+    `confirm_memory` / `delete_memory` / `edit_memory` / `read_notification` /
+    `delete_notification` / `decide_approval` なども受け付ける
   - 実行結果は `event.result.actions` に `{type, ok, summary|error}` で残し、assistant の
     返信文にも実行結果を追記する。実行回数上限は provider 呼び出し（イベント）単位で、
     action 自体は追加のモデル呼び出しをしない
@@ -218,11 +222,15 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 | POST | `/personal/conversations/{id}/messages` | `text`, `clientMessageId?` を送信。通常発言は message イベントを積み、チャットコマンドはその場で実行して assistant 返信を会話へ追記（同一IDは重複排除） |
 | GET/POST | `/personal/tasks` | タスク一覧 / 作成（`title`, `dueAt?` ISO 8601, `recurrence?` none/daily/weekdays/weekly/monthly または 毎日/平日/毎週/毎月） |
 | PATCH | `/personal/tasks/{id}` | `status` (`done`/`open`), `title`, `dueAt`, `recurrence`（繰り返しには `dueAt` が必要） |
+| DELETE | `/personal/tasks/{id}` | タスクを削除（待機中・実行中の期限イベントをキャンセル） |
 | GET/POST | `/personal/memories` | 記憶一覧 / 提案（未確認で作成） |
+| PATCH | `/personal/memories/{id}` | `text` で記憶の内容を編集（確認済みの状態は維持） |
+| DELETE | `/personal/memories/{id}` | 記憶を削除（以後 provider の参照対象から外れる） |
 | POST | `/personal/memories/{id}/confirm` | 記憶を確認（以後 provider の参照対象） |
 | GET | `/personal/events` | イベントキュー状態（attempts/error/result 含む） |
 | GET | `/personal/notifications` | 内部通知一覧 |
 | PATCH | `/personal/notifications/{id}` | `read: true/false` |
+| DELETE | `/personal/notifications/{id}` | 通知を削除 |
 | GET | `/personal/approvals` | 承認待ち・拒否済み一覧 |
 | POST | `/personal/approvals/{id}/decision` | `approve: true/false`（許可アクションのみ適用） |
 | POST | `/personal/pause` / `/personal/resume` | 停止（待機中をキャンセル） / 再開 |
@@ -232,16 +240,16 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - サイドバーの「Personal」ボタン（スマホの一覧画面にも表示）と、チャットの
   `︙` メニューから開く**独立した全画面ビュー**（`#personal-view`）。開発チャットや
   セッション一覧と同じ画面には混ぜない
-- サイドパネル（`#personal-side`、デスクトップは左側）: タスク作成（タイトル・期限・繰り返し）と完了、
-  記憶の提案と確認、通知（既読）、承認待ち（承認/却下）、イベント状態をまとめる
+- サイドパネル（`#personal-side`、デスクトップは左側）: タスク作成（タイトル・期限・繰り返し）と完了・削除、
+  記憶の提案と確認・削除、通知（既読・削除）、承認待ち（承認/却下）、イベント状態をまとめる
 - 主領域（チャット）: 単一チャットのメッセージと送信欄（Enter送信・Shift+Enter改行）、
   停止/再開はヘッダー。チャット切り替え・新規チャットボタンは置かない
-- チャット欄から `/help` でコマンド一覧を表示。タスク（add/list/done/reopen/title/due/repeat）、
-  記憶（add/list/confirm）、通知（list/read/unread/all）、承認（list/approve/reject）、
+- チャット欄から `/help` でコマンド一覧を表示。タスク（add/list/done/reopen/title/due/repeat/delete）、
+  記憶（add/list/confirm/edit/delete）、通知（list/read/unread/delete(read|all)）、承認（list/approve/reject）、
   イベント・状態表示、停止/再開をコマンドで操作できる。`/task add 名前 | 期限` の期限は
   ISO 8601・`+2h`・`+30m`・`+1d`・`none`。`/task add 名前 | 期限 | 繰り返し` と
   `/task repeat <番号|id> <繰り返し|none>` で繰り返しを指定。日本語エイリアス（`タスク追加: 名前 | 期限 | 繰り返し`、
-  `繰り返し: 1 毎日`、
+  `繰り返し: 1 毎日`、`タスク削除: 1`、`記憶削除: 1`、`記憶変更: 1 新しい内容`、`通知削除: read`、
   `完了: 1`、`記憶: 内容`、`既読: all`、`承認: 1`、`却下: 1`、`停止`、`再開` など）も使える
 - チャットコマンドは本人の明示操作としてその場で実行し、モデル呼び出し・実行回数上限・
   イベント待ち行列には数えない。通常の発言だけが provider と worker を通る
@@ -285,6 +293,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   期限通知ごとに次回へ期限が進み再通知されること、遅延時は未来の次回まで飛ばすこと、
   平日は週末を飛ばし月次は月末を丸めること、完了で止まること、チャットコマンド
   （`/task add ... | 毎日`・`/task repeat`・`繰り返し:`）と AI actions の `recurrence`
+- 削除・編集: タスク削除で待機中の期限イベントがキャンセルされること、記憶の編集
+  （確認済みの状態を維持）と削除、通知の削除、API の 400/404、チャットコマンド・
+  AI actions（削除/編集の別名含む）・fake 自然文からの削除・編集
 - 停止で queued/running がキャンセルされ worker が実行しない・再開後も旧イベントは
   実行しない・新規メッセージは実行する・provider 実行中の停止で結果を破棄
 - 永続化（サーバー再起動相当）と stale lease 復旧 / 再試行上限

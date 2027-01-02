@@ -569,6 +569,200 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertEqual("none", tasks["tasks"][0]["recurrence"])
         self.assertEqual("2030-01-01T00:00:00Z", tasks["tasks"][0]["dueAt"])
 
+    def test_delete_and_edit_api_and_task_due_cancel(self):
+        # タスク削除で、待機中の期限イベントもキャンセルされる
+        due = "2030-01-01T00:00:00Z"
+        due_ts = baton._personal_time_epoch(due)
+        status, first = call(self.base, "POST", "/personal/tasks",
+                             {"title": "残すタスク", "dueAt": due})
+        self.assertEqual(200, status, first)
+        status, second = call(self.base, "POST", "/personal/tasks",
+                              {"title": "消すタスク", "dueAt": due})
+        self.assertEqual(200, status, second)
+        fired = baton.personal_worker_tick(now=due_ts + 1)
+        self.assertEqual(2, fired["dueCreated"], fired)
+        self.assertEqual(1, fired["processed"], fired)
+        status, events = call(self.base, "GET", "/personal/events")
+        queued = [e for e in events["events"]
+                  if e["type"] == "task_due" and e["status"] == "queued"]
+        self.assertEqual(1, len(queued), events)
+        status, deleted = call(self.base, "DELETE", "/personal/tasks/" + queued[0]["taskId"])
+        self.assertEqual(200, status, deleted)
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(1, deleted["cancelledEvents"])
+        after = baton.personal_worker_tick(now=due_ts + 2)
+        self.assertEqual(0, after["processed"], after)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        status, third = call(self.base, "POST", "/personal/tasks",
+                             {"title": "削除テスト", "dueAt": "2030-02-01T00:00:00Z"})
+        self.assertEqual(200, status, third)
+        task_id = third["task"]["id"]
+        status, removed = call(self.base, "DELETE", "/personal/tasks/" + task_id)
+        self.assertEqual(200, status, removed)
+        self.assertEqual("削除テスト", removed["task"]["title"])
+        status, missing = call(self.base, "DELETE", "/personal/tasks/" + task_id)
+        self.assertEqual(404, status, missing)
+        status, bad = call(self.base, "DELETE", "/personal/tasks/not-an-id")
+        self.assertEqual(400, status, bad)
+
+        # 記憶の編集（確認済みの状態は維持）と削除
+        status, created = call(self.base, "POST", "/personal/memories",
+                               {"text": "朝はコーヒー"})
+        self.assertEqual(200, status, created)
+        memory_id = created["memory"]["id"]
+        status, edited = call(self.base, "PATCH", "/personal/memories/" + memory_id,
+                              {"text": "朝は紅茶"})
+        self.assertEqual(200, status, edited)
+        self.assertEqual("朝は紅茶", edited["memory"]["text"])
+        status, confirmed = call(self.base, "POST",
+                                 "/personal/memories/" + memory_id + "/confirm", {})
+        self.assertEqual(200, status, confirmed)
+        status, edited2 = call(self.base, "PATCH", "/personal/memories/" + memory_id,
+                               {"text": "朝は緑茶"})
+        self.assertEqual(200, status, edited2)
+        self.assertEqual("confirmed", edited2["memory"]["status"])
+        self.assertEqual("朝は緑茶", edited2["memory"]["text"])
+        status, removed_mem = call(self.base, "DELETE", "/personal/memories/" + memory_id)
+        self.assertEqual(200, status, removed_mem)
+        self.assertTrue(removed_mem["deleted"])
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual([], memories["memories"])
+
+        # 通知の削除
+        note_id = notes["notifications"][0]["id"]
+        status, removed_note = call(self.base, "DELETE",
+                                    "/personal/notifications/" + note_id)
+        self.assertEqual(200, status, removed_note)
+        self.assertTrue(removed_note["deleted"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual([], notes["notifications"])
+        status, missing_note = call(self.base, "DELETE",
+                                    "/personal/notifications/" + note_id)
+        self.assertEqual(404, status, missing_note)
+
+    def test_chat_commands_delete_and_edit(self):
+        cid = self.new_conversation()
+
+        def send(text):
+            status, payload = call(self.base, "POST",
+                                   "/personal/conversations/" + cid + "/messages",
+                                   {"text": text})
+            self.assertEqual(200, status, payload)
+            return payload["reply"]["text"]
+
+        self.assertIn("タスクを追加しました", send("/task add 消すタスク | 2030-01-01T00:00:00Z"))
+        self.assertIn("タスクを追加しました", send("/task add 残すタスク | 2030-01-01T00:00:00Z"))
+        self.assertIn("タスクを削除しました", send("/task delete 消すタスク"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(["残すタスク"], [t["title"] for t in tasks["tasks"]])
+        self.assertIn("タスクを削除しました", send("タスク削除: 1"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual([], tasks["tasks"])
+
+        self.assertIn("記憶を提案しました", send("/memory add 古い記憶"))
+        self.assertIn("記憶を更新しました", send("/memory edit 1 新しい記憶"))
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual("新しい記憶", memories["memories"][0]["text"])
+        self.assertIn("記憶を更新しました", send("記憶変更: 1 更新後"))
+        self.assertIn("記憶を削除しました", send("/memory delete 更新後"))
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual([], memories["memories"])
+        self.assertIn("記憶を提案しました", send("記憶: 消す記憶"))
+        self.assertIn("記憶を削除しました", send("記憶削除: 1"))
+
+        # 通知は個別・既読のみ・全件で削除できる
+        self.assertIn("タスクを追加しました", send("/task add 通知A | 2030-01-01T00:00:00Z"))
+        self.assertIn("タスクを追加しました", send("/task add 通知B | 2030-01-01T00:00:00Z"))
+        due_ts = baton._personal_time_epoch("2030-01-01T00:00:00Z")
+        self.assertEqual(1, baton.personal_worker_tick(now=due_ts + 1)["processed"])
+        self.assertEqual(1, baton.personal_worker_tick(now=due_ts + 2)["processed"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(2, len(notes["notifications"]))
+        send("/notify read 1")
+        self.assertIn("既読の通知を削除しました（1 件）", send("/notify delete read"))
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        self.assertIn("通知を削除しました", send("/notify delete 1"))
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual([], notes["notifications"])
+        self.assertIn("すべての通知を削除しました", send("通知削除: all"))
+
+    def test_ai_actions_delete_and_update(self):
+        cid = self.new_conversation()
+        call(self.base, "POST", "/personal/tasks",
+             {"title": "消すタスク", "dueAt": "2031-01-01T00:00:00Z"})
+        call(self.base, "POST", "/personal/tasks",
+             {"title": "期限タスク", "dueAt": "2030-01-01T00:00:00Z"})
+        call(self.base, "POST", "/personal/memories", {"text": "古い記憶"})
+        due_ts = baton._personal_time_epoch("2030-01-01T00:00:00Z")
+        self.assertEqual(1, baton.personal_worker_tick(now=due_ts + 1)["processed"])
+
+        class CleanupProvider(baton.PersonalProvider):
+            def respond(self, request):
+                text = str((request.get("event") or {}).get("text") or "")
+                if text == "cleanup":
+                    return {"text": "片付けます", "actions": [
+                        {"type": "delete_task", "ref": "消すタスク"},
+                        {"type": "update_memory", "ref": "古い記憶", "text": "新しい記憶"},
+                        {"type": "delete_notification", "ref": "1"},
+                    ]}
+                if text == "cleanup2":
+                    return {"text": "", "actions": [
+                        {"type": "memory_delete", "ref": "新しい記憶"},
+                        {"type": "task_delete", "ref": "期限タスク"},
+                    ]}
+                return {"text": "ok", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = CleanupProvider
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "cleanup", "clientMessageId": "del1"})
+        first = self.wait_tick(now=time.time() + 10)
+        self.assertEqual(1, first["processed"], first)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(["期限タスク"], [t["title"] for t in tasks["tasks"]])
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual(["新しい記憶"], [m["text"] for m in memories["memories"]])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual([], notes["notifications"])
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "cleanup2", "clientMessageId": "del2"})
+        second = self.wait_tick(now=time.time() + 20)
+        self.assertEqual(1, second["processed"], second)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual([], tasks["tasks"])
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual([], memories["memories"])
+
+    def test_fake_natural_actions_delete_and_edit(self):
+        cid = self.new_conversation()
+        call(self.base, "POST", "/personal/tasks",
+             {"title": "消すタスク", "dueAt": "2030-01-01T00:00:00Z"})
+        call(self.base, "POST", "/personal/memories", {"text": "古い記憶"})
+        due_ts = baton._personal_time_epoch("2030-01-01T00:00:00Z")
+        self.assertEqual(1, baton.personal_worker_tick(now=due_ts + 20)["processed"])
+
+        def say(text):
+            status, payload = call(self.base, "POST",
+                                   "/personal/conversations/" + cid + "/messages",
+                                   {"text": text})
+            self.assertEqual(200, status, payload)
+            outcome = self.wait_tick(now=time.time() + 10)
+            self.assertEqual(1, outcome["processed"], outcome)
+
+        say("古い記憶を新しい記憶に変更して")
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual(["新しい記憶"], [m["text"] for m in memories["memories"]])
+        say("タスクを削除: 消すタスク")
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual([], tasks["tasks"])
+        say("新しい記憶を削除して")
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual([], memories["memories"])
+        say("通知を全部削除して")
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual([], notes["notifications"])
+
     def test_pause_cancels_and_prevents_execution_until_new_message(self):
         cid = self.new_conversation()
         status, sent = call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
@@ -1272,6 +1466,9 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn('id="personal-side"', SOURCE)
         self.assertIn('id="personal-side-toggle"', SOURCE)
         self.assertIn('personalToggleSide', SOURCE)
+        self.assertIn('personalTaskDelete', SOURCE)
+        self.assertIn('personalMemoryDelete', SOURCE)
+        self.assertIn('personalNotificationDelete', SOURCE)
         side_start = SOURCE.index('id="personal-side"')
         main_start = SOURCE.index('class="personal-main personal-chatcol"')
         for element_id in ("personal-task-title", "personal-task-repeat", "personal-memory-text",

@@ -1188,10 +1188,13 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
 
 - UI: サイドバーの「Personal」から独立した全画面ビューを開く（モバイル対応）。
   主体ごとに1つのチャット、タスク・期限リマインダー（繰り返しは毎日・平日・毎週・毎月）、
-  確認済み記憶、通知、承認待ち、イベント状態、停止・再開を扱えます。チャットの `/help` で
+  確認済み記憶、通知、承認待ち、イベント状態、停止・再開を扱えます。タスク・記憶・通知は
+  削除でき、記憶は編集もできます。チャットの `/help` で
   コマンド一覧を表示し、`/task add 牛乳 | 2030-01-01T09:00:00Z`、
-  `/task add ゴミ出し | +1d | 毎日`、`/task repeat 1 毎週`、`/task done 1`、`/memory add 朝はコーヒー`、
-  `/approve 1`、`/notify read all`、`/pause`、`/resume` のようにチャットから全操作できます。
+  `/task add ゴミ出し | +1d | 毎日`、`/task repeat 1 毎週`、`/task delete 1`、`/task done 1`、
+  `/memory add 朝はコーヒー`、`/memory edit 1 朝は紅茶`、`/memory delete 1`、
+  `/approve 1`、`/notify read all`、`/notify delete read`、`/pause`、`/resume` のように
+  チャットから全操作できます。
   タスク・記憶・通知・承認待ち・イベントはサイドパネルにまとめ、チャットを主領域にしています
   （モバイルはヘッダーの「サイド」で開閉）。
   AI（provider の `actions`）もタスク・記憶・通知・承認・停止/再開を実行でき、
