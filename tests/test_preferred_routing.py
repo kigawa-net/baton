@@ -186,6 +186,39 @@ class PreferredRoutingTest(unittest.TestCase):
         self.assertIsNone(self.prompt()["modelSwitched"])
         self.assertEqual(self.switches, [GLM, GO, GLM])
 
+    def expired_return(self, from_key, to_key):
+        baton.AUTO_RETURN["ses_1"] = {"from": from_key, "to": to_key,
+                                      "until": int(NOW * 1000) - 1000,
+                                      "at": NOW}
+
+    def test_expired_limit_does_not_detour_through_non_preferred_original(self):
+        # 非優先モデル（MIMO）が上限になって GLM へ逃がしたあと、MIMO の解除で
+        # 戻すとその送信だけ MIMO を使い、次の送信でまた GLM へ寄せられる。
+        # 無駄な1往復を作らず、記録を捨てて優先ルーティングに任せる。
+        self.settings([GLM, GO])
+        self.allow(MIMO, GO, GLM)
+        self.sessions["ses_1"] = GLM
+        self.expired_return(MIMO, GLM)
+        out = self.prompt()
+        self.assertIsNone(out["modelSwitched"])
+        self.assertEqual(self.sends, [GLM])
+        self.assertEqual(self.switches, [])
+        self.assertNotIn("ses_1", baton.AUTO_RETURN)
+
+    def test_expired_limit_hands_over_to_preferred_in_same_prompt(self):
+        # 元モデルも優先外で、優先候補の先頭が現在と違うときは、同じ送信で
+        # 優先候補へ切り替える（元モデルへ戻してから翌回また切り替えない）。
+        self.settings([GO, GLM])
+        self.allow(MIMO, GO, GLM)
+        self.sessions["ses_1"] = GLM
+        self.expired_return(MIMO, GLM)
+        out = self.prompt()
+        self.assertEqual(out["modelSwitched"]["reason"], "preferred")
+        self.assertEqual(out["modelSwitched"]["to"], GO)
+        self.assertEqual(self.sends, [GO])
+        self.assertEqual(self.switches, [GO])
+        self.assertNotIn("ses_1", baton.AUTO_RETURN)
+
     def test_retargeting_keeps_pending_auto_return(self):
         self.settings([GLM, GO])
         self.sessions["ses_1"] = GLM
