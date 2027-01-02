@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.620"
+VERSION = "0.10.621"
 HOME = Path.home()
 
 
@@ -19469,6 +19469,7 @@ PERSONAL_AI_ACTION_ALIASES = {
     "reopen_task": "task_reopen",
     "update_task": "task_update",
     "remind_task": "task_remind",
+    "snooze_task": "task_snooze",
     "add_memory": "memory_add",
     "create_memory": "memory_add",
     "confirm_memory": "memory_confirm",
@@ -20380,15 +20381,16 @@ def _personal_next_recurrence_at(due_at, recurrence):
 
 def _personal_advance_recurring_due(task, ts):
     recurrence = task.get("recurrence") or "none"
-    due_at = task.get("dueAt")
-    if recurrence not in ("daily", "weekdays", "weekly", "monthly") or not due_at:
+    base_due = task.get("recurrenceBaseAt") or task.get("dueAt")
+    if recurrence not in ("daily", "weekdays", "weekly", "monthly") or not base_due:
         return None
-    next_due = _personal_next_recurrence_at(due_at, recurrence)
+    next_due = _personal_next_recurrence_at(base_due, recurrence)
     guard = 0
     while _personal_time_epoch(next_due) <= ts and guard < 10000:
         next_due = _personal_next_recurrence_at(next_due, recurrence)
         guard += 1
     task["dueAt"] = next_due
+    task.pop("recurrenceBaseAt", None)
     return next_due
 
 
@@ -20530,8 +20532,10 @@ def personal_update_task(principal, task_id, body, now=None):
             task["title"] = new_title
         if "dueAt" in body:
             task["dueAt"] = new_due
+            task.pop("recurrenceBaseAt", None)
         if "recurrence" in body:
             task["recurrence"] = new_recurrence
+            task.pop("recurrenceBaseAt", None)
         if remind_changed:
             task["remindBeforeMinutes"] = new_remind
         if new_status is not None:
@@ -20543,6 +20547,82 @@ def personal_update_task(principal, task_id, body, now=None):
         task["updatedAt"] = stamp
         personal_store_save(store)
         return {"task": _personal_task_view(task)}
+
+
+PERSONAL_SNOOZE_MAX_MINUTES = 43200
+
+
+def _personal_snooze_until(raw, ts):
+    text = str(raw or "").strip()
+    if not text:
+        raise RelayError("延期する時間を指定してください（例: +1h / 30m / 60）。", 400)
+    if text.isdigit():
+        text = text + "m"
+    if re.match(r"^\d+\s*(m|h|d|分|時間|時|日)$", text.lower()):
+        text = "+" + text
+    target = _personal_command_due(text, ts)
+    if not target:
+        raise RelayError("延期先の期限を指定してください（例: +1h / 30m / 60）。", 400)
+    delta = _personal_time_epoch(target) - ts
+    if delta <= 0 or delta > PERSONAL_SNOOZE_MAX_MINUTES * 60:
+        raise RelayError("延期先は現在から30日以内の未来にしてください。", 400)
+    return target
+
+
+def _personal_snooze_target(body, ts):
+    body = body if isinstance(body, dict) else {}
+    if "until" in body:
+        target = _personal_parse_time(body.get("until"), "until")
+        if not target:
+            raise RelayError("until は ISO 8601 の日時で指定してください。", 400)
+        delta = _personal_time_epoch(target) - ts
+        if delta <= 0 or delta > PERSONAL_SNOOZE_MAX_MINUTES * 60:
+            raise RelayError("until は現在から30日以内の未来にしてください。", 400)
+        return target
+    if "minutes" in body:
+        raw = body.get("minutes")
+        if isinstance(raw, bool):
+            raise RelayError("minutes は 1〜43200 の整数（分）で指定してください。", 400)
+        try:
+            if isinstance(raw, float) and not raw.is_integer():
+                raise ValueError
+            minutes = int(str(raw).strip()) if isinstance(raw, str) else int(raw)
+        except (TypeError, ValueError):
+            raise RelayError("minutes は 1〜43200 の整数（分）で指定してください。", 400)
+        if minutes < 1 or minutes > PERSONAL_SNOOZE_MAX_MINUTES:
+            raise RelayError("minutes は 1〜43200 の整数（分）で指定してください。", 400)
+        return _personal_iso(ts + minutes * 60)
+    if "duration" in body:
+        return _personal_snooze_until(body.get("duration"), ts)
+    raise RelayError("until / minutes / duration のいずれかを指定してください。", 400)
+
+
+def personal_snooze_task(principal, task_id, body, now=None):
+    if not isinstance(task_id, str) or not PERSONAL_ID_RE.match(task_id):
+        raise RelayError("task id の形式が不正です。", 400)
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        task = ((record or {}).get("tasks") or {}).get(task_id)
+        if not isinstance(task, dict):
+            raise RelayError("タスクが見つかりません。", 404)
+        if task.get("status") == "done":
+            raise RelayError("完了済みのタスクは延期できません。", 409)
+        target = _personal_snooze_target(body, ts)
+        old_due = task.get("dueAt")
+        if (task.get("recurrence") or "none") != "none" and old_due \
+                and not task.get("recurrenceBaseAt"):
+            task["recurrenceBaseAt"] = old_due
+        task["dueAt"] = target
+        cancelled = _personal_cancel_task_events(
+            record, task_id, stamp, reason="延期されたためキャンセル")
+        task["updatedAt"] = stamp
+        personal_store_save(store)
+        return {"task": _personal_task_view(task),
+                "snoozedUntil": target,
+                "cancelledEvents": cancelled}
 
 
 def _personal_cancel_task_events(record, task_id, stamp,
@@ -20873,6 +20953,7 @@ PERSONAL_CHAT_HELP = """Personal Agent のチャットコマンド:
 /task due <番号|id> <期限|none> 期限を変更
 /task repeat <番号|id> <繰り返し|none> 繰り返しを変更（例: 毎日・毎週・毎月・平日）
 /task remind <番号|id> <分|none> 期限前通知（何分前に通知するか。0/none で解除）
+/task snooze <番号|id> <+1h|30m|60> 延期（繰り返しは今回だけ延期し次回は元の時刻）
 /task delete <番号|id|名前> タスクを削除
 /memories 記憶一覧
 /memory add <内容> 記憶を提案
@@ -20962,6 +21043,11 @@ def _personal_parse_chat_command(text):
                 return {"name": "task_remind",
                         "ref": parts[0] if parts else "",
                         "value": parts[1].strip() if len(parts) > 1 else ""}
+            if sub == "snooze":
+                parts = rest.split(None, 1)
+                return {"name": "task_snooze",
+                        "ref": parts[0] if parts else "",
+                        "arg": parts[1].strip() if len(parts) > 1 else ""}
             if sub == "delete":
                 return {"name": "task_delete", "ref": rest}
             return {"name": "unknown", "raw": line}
@@ -21055,6 +21141,12 @@ def _personal_parse_chat_command(text):
         return {"name": "task_remind",
                 "ref": parts[0] if parts else "",
                 "value": parts[1].strip() if len(parts) > 1 else ""}
+    arg = _personal_strip_jp_command(line, ("タスク延期", "延期"))
+    if arg is not None:
+        parts = arg.split(None, 1)
+        return {"name": "task_snooze",
+                "ref": parts[0] if parts else "",
+                "arg": parts[1].strip() if len(parts) > 1 else ""}
     arg = _personal_strip_jp_command(line, ("記憶確認", "記憶を確認"))
     if arg is not None:
         return {"name": "memory_confirm", "ref": arg}
@@ -21306,8 +21398,10 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         old_remind = int(task.get("remindBeforeMinutes") or 0)
         if command.get("hasDue"):
             task["dueAt"] = new_due
+            task.pop("recurrenceBaseAt", None)
         if "recurrence" in command:
             task["recurrence"] = new_recurrence
+            task.pop("recurrenceBaseAt", None)
         if "remindBeforeMinutes" in command:
             task["remindBeforeMinutes"] = new_remind
         if old_due != task.get("dueAt") or old_remind != new_remind:
@@ -21341,6 +21435,27 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
             return f"期限前通知を解除しました: {task.get('title')} id={task.get('id')}"
         return (f"期限前通知を{minutes}分前に設定しました: {task.get('title')} "
                 f"id={task.get('id')}")
+    if name == "task_snooze":
+        ref = str(command.get("ref") or "").strip()
+        raw_arg = str(command.get("arg") or "").strip()
+        if not ref or not raw_arg:
+            raise RelayError("タスクの番号か id と延期時間（例: +1h / 30m / 60）を指定してください。")
+        items = _personal_sorted_tasks(record)
+        task = _personal_command_resolve(items, ref, "タスク", title_key="title")
+        if task.get("status") == "done":
+            raise RelayError("完了済みのタスクは延期できません。")
+        target = _personal_snooze_until(raw_arg, ts)
+        old_due = task.get("dueAt")
+        if (task.get("recurrence") or "none") != "none" and old_due \
+                and not task.get("recurrenceBaseAt"):
+            task["recurrenceBaseAt"] = old_due
+        task["dueAt"] = target
+        cancelled = _personal_cancel_task_events(
+            record, task["id"], stamp, reason="延期されたためキャンセル")
+        task["updatedAt"] = stamp
+        extra = f"（待機イベント {cancelled} 件をキャンセル）" if cancelled else ""
+        return (f"タスクを延期しました: {task.get('title')}（{target}） "
+                f"id={task.get('id')}{extra}")
     if name == "task_repeat":
         ref = str(command.get("ref") or "").strip()
         raw_recurrence = str(command.get("recurrence") or "").strip()
@@ -21354,6 +21469,7 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         task["recurrence"] = recurrence
         task["updatedAt"] = stamp
         if recurrence == "none":
+            task.pop("recurrenceBaseAt", None)
             return f"繰り返しを解除しました: {task.get('title')} id={task.get('id')}"
         return (f"繰り返しを「{PERSONAL_RECURRENCE_LABELS.get(recurrence, recurrence)}」に設定しました: "
                 f"{task.get('title')} id={task.get('id')}")
@@ -21378,6 +21494,9 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         if not new_due and (task.get("recurrence") or "none") != "none":
             raise RelayError("繰り返し設定中の期限は解除できません。先に /task repeat <番号|id> none で解除してください。")
         task["dueAt"] = new_due
+        task.pop("recurrenceBaseAt", None)
+        _personal_cancel_task_events(record, task["id"], stamp,
+                                     reason="期限が変更されたためキャンセル")
         task["updatedAt"] = stamp
         return f"期限を変更しました: {task.get('title')}（{task.get('dueAt') or '期限なし'}）"
     if name == "task_delete":
@@ -21740,6 +21859,19 @@ def _personal_ai_action_command(action):
                                       action.get("remindBefore", "")))
         return {"name": "task_remind", "ref": ref or "",
                 "value": "" if value is None else str(value)}
+    if canonical == "task_snooze":
+        if not ref:
+            ref = str(action.get("title") or "").strip()
+        if "duration" in action:
+            value = action.get("duration")
+        elif "until" in action:
+            value = action.get("until")
+        elif "minutes" in action:
+            value = action.get("minutes")
+        else:
+            value = action.get("minutesFromNow", action.get("snoozeMinutes", ""))
+        return {"name": "task_snooze", "ref": ref or "",
+                "arg": "" if value is None else str(value)}
     if canonical in ("task_done", "task_reopen"):
         if not ref:
             ref = str(action.get("title") or "").strip()
@@ -33738,6 +33870,7 @@ function personalRenderTasks(items) {
     const row = personalEl("div", "personal-row");
     if (t.status !== "done") {
       row.appendChild(personalButton("完了", () => personalTaskComplete(t.id)));
+      if (t.dueAt) row.appendChild(personalButton("1h後", () => personalTaskSnooze(t.id, 60)));
     }
     row.appendChild(personalButton("削除", () => personalTaskDelete(t.id)));
     card.appendChild(row);
@@ -33975,6 +34108,14 @@ function personalTaskComplete(id) {
     await api("/personal/tasks/" + encodeURIComponent(id),
       {method: "PATCH", body: JSON.stringify({status: "done"})});
     personalSetStatus("タスクを完了にしました");
+  });
+}
+function personalTaskSnooze(id, minutes) {
+  return personalAction(async () => {
+    await api("/personal/tasks/" + encodeURIComponent(id) + "/snooze", {
+      method: "POST", body: JSON.stringify({minutes}),
+    });
+    personalSetStatus("タスクを延期しました");
   });
 }
 function personalTaskDelete(id) {
@@ -39625,6 +39766,11 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[0] == "personal" \
                 and parts[1] == "approvals" and parts[3] == "decision":
             self.send_payload(200, personal_decide_approval(
+                self.personal_require_principal(), parts[2], body or {}))
+            return True
+        if len(parts) == 4 and parts[0] == "personal" \
+                and parts[1] == "tasks" and parts[3] == "snooze":
+            self.send_payload(200, personal_snooze_task(
                 self.personal_require_principal(), parts[2], body or {}))
             return True
         if len(parts) == 3 and parts[0] == "schedules" and parts[2] == "run":

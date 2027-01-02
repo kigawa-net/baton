@@ -22,6 +22,9 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
   期限イベントもキャンセルする
 - 期限前通知: タスクに `remindBeforeMinutes`（0〜10080分）を設定すると、期限の
   N分前に `task_soon` イベントで事前通知する（既存の期限時刻の通知と併用）
+- 延期（スヌーズ）: 未完了タスクを現在から指定時間（最大30日）または日時へ延期できる。
+  待機中の期限系イベントはキャンセルされ、繰り返しタスクは今回分だけ延期して
+  次回は元の予定時刻に戻る（内部で `recurrenceBaseAt` を保持）
 - 状態は本人の安定した主体ごとに永続化し、再起動・複数 pod でも引き継ぐ
 - 常駐は「イベントを受け取れるサービス」。無制限にモデルを連続起動しない。
   期限付きイベントキュー + bounded worker（同時実行1・1 tick 最大1件）
@@ -108,6 +111,7 @@ PrincipalState
                                          eventId?, clientMessageId?, status, createdAt}]}}
   tasks:        {ptk_...: {id, title, dueAt(ISO UTC|null),
                            recurrence(none|daily|weekdays|weekly|monthly),
+                           recurrenceBaseAt?(延期中の繰り返し基準時刻),
                            remindBeforeMinutes(0..10080),
                            status(open|done), createdAt, updatedAt, completedAt}}
   memories:     {pmem_...: {id, text, status(proposed|confirmed), createdAt, confirmedAt}}
@@ -131,6 +135,11 @@ PrincipalState
   （daily=+1日、weekdays=次の平日、weekly=+7日、monthly=翌月同日・月末は丸める）。
   ワーカーが遅れて起動して過去の occurrence が複数経過していても、現在より未来の
   次回までまとめて飛ばす。完了（done）にすると繰り返し通知は止まる
+- 延期（`POST /personal/tasks/{id}/snooze` や `/task snooze`）は `dueAt` を現在から
+  N分後または指定日時（最大30日先）へ変え、待機中・実行中の期限系イベントをキャンセルする。
+  繰り返しタスクでは最初の延期時に元の `dueAt` を `recurrenceBaseAt` に保存し、
+  延期後の `task_due` 処理時はその基準時刻から次回を計算してから `recurrenceBaseAt` を消す
+  （期限を手動変更した場合は `recurrenceBaseAt` を消して新しい時刻を基準にする）
 - 期限前通知は `remindBeforeMinutes` > 0 のとき、`dueAt - remindBeforeMinutes*60` 以降かつ
   期限時刻より前に `task_soon:<taskId>:<dueAt>` を dedupeKey にして1件作る。期限を
   過ぎてから初めて照合された場合は作らず `task_due` だけにする。`task_soon` は通知
@@ -203,7 +212,7 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   （`models.json` の allow/disabled）と `opencode/` 除外を検証する。個人データは
   その adapter の明示的な呼び出しにだけ渡す（開発セッションへは渡さない）
 - AI の `actions` は本人の主体ストア内で実行できる（外部副作用なし）。最大5件/イベント:
-  - 実行できる action: `task_add`（`title`, `dueAt`, `recurrence`, `remindBeforeMinutes`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`/`remindBeforeMinutes`）、`task_remind`（`ref`, `minutes`）、
+  - 実行できる action: `task_add`（`title`, `dueAt`, `recurrence`, `remindBeforeMinutes`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`/`remindBeforeMinutes`）、`task_remind`（`ref`, `minutes`）、`task_snooze`（`ref` と `duration`/`minutes`/`until`）、
     `task_done` / `task_reopen` / `task_delete`（`ref`）、`memory_add`（`text`）、`memory_confirm` / `memory_delete`（`ref`）、
     `memory_update`（`ref`, `text`）、`notification_read` / `notification_unread`（`ref` または `all:true`）、
     `notification_delete`（`ref` または `all:true`/`read:true`）、
@@ -233,6 +242,7 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 | POST | `/personal/conversations/{id}/messages` | `text`, `clientMessageId?` を送信。通常発言は message イベントを積み、チャットコマンドはその場で実行して assistant 返信を会話へ追記（同一IDは重複排除） |
 | GET/POST | `/personal/tasks` | タスク一覧 / 作成（`title`, `dueAt?` ISO 8601, `recurrence?` none/daily/weekdays/weekly/monthly または 毎日/平日/毎週/毎月, `remindBeforeMinutes?` 0〜10080） |
 | PATCH | `/personal/tasks/{id}` | `status` (`done`/`open`), `title`, `dueAt`, `recurrence`（繰り返しには `dueAt` が必要）, `remindBeforeMinutes` |
+| POST | `/personal/tasks/{id}/snooze` | 未完了タスクを延期（`minutes` 1〜43200 / `duration` 例 `+1h` / `until` ISO 8601、現在から30日以内）。待機中の期限イベントをキャンセル、繰り返しは今回分のみ延期して次回は元の予定時刻 |
 | DELETE | `/personal/tasks/{id}` | タスクを削除（待機中・実行中の期限イベントをキャンセル） |
 | GET/POST | `/personal/memories` | 記憶一覧 / 提案（未確認で作成） |
 | PATCH | `/personal/memories/{id}` | `text` で記憶の内容を編集（確認済みの状態は維持） |
@@ -251,16 +261,17 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - サイドバーの「Personal」ボタン（スマホの一覧画面にも表示）と、チャットの
   `︙` メニューから開く**独立した全画面ビュー**（`#personal-view`）。開発チャットや
   セッション一覧と同じ画面には混ぜない
-- サイドパネル（`#personal-side`、デスクトップは左側）: タスク作成（タイトル・期限・繰り返し・期限前通知）と完了・削除、
+- サイドパネル（`#personal-side`、デスクトップは左側）: タスク作成（タイトル・期限・繰り返し・期限前通知）と完了・1h後延期・削除、
   記憶の提案と確認・削除、通知（既読・削除）、承認待ち（承認/却下）、イベント状態をまとめる
 - 主領域（チャット）: 単一チャットのメッセージと送信欄（Enter送信・Shift+Enter改行）、
   停止/再開はヘッダー。チャット切り替え・新規チャットボタンは置かない
-- チャット欄から `/help` でコマンド一覧を表示。タスク（add/list/done/reopen/title/due/repeat/remind/delete）、
+- チャット欄から `/help` でコマンド一覧を表示。タスク（add/list/done/reopen/title/due/repeat/remind/snooze/delete）、
   記憶（add/list/confirm/edit/delete）、通知（list/read/unread/delete(read|all)）、承認（list/approve/reject）、
   イベント・状態表示、停止/再開をコマンドで操作できる。`/task add 名前 | 期限` の期限は
   ISO 8601・`+2h`・`+30m`・`+1d`・`none`。`/task add 名前 | 期限 | 繰り返し` と
   `/task repeat <番号|id> <繰り返し|none>` で繰り返しを指定。`/task remind <番号|id> <分|none>`
-  （日本語 `期限前: 1 30`）で期限前通知を指定。日本語エイリアス（`タスク追加: 名前 | 期限 | 繰り返し`、
+  （日本語 `期限前: 1 30`）で期限前通知を、`/task snooze <番号|id> <+1h|30m|60|日時>`
+  （日本語 `延期: 1 +1h`）で延期を指定。日本語エイリアス（`タスク追加: 名前 | 期限 | 繰り返し`、
   `繰り返し: 1 毎日`、`タスク削除: 1`、`記憶削除: 1`、`記憶変更: 1 新しい内容`、`通知削除: read`、
   `完了: 1`、`記憶: 内容`、`既読: all`、`承認: 1`、`却下: 1`、`停止`、`再開` など）も使える
 - チャットコマンドは本人の明示操作としてその場で実行し、モデル呼び出し・実行回数上限・
@@ -305,6 +316,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   期限通知ごとに次回へ期限が進み再通知されること、遅延時は未来の次回まで飛ばすこと、
   平日は週末を飛ばし月次は月末を丸めること、完了で止まること、チャットコマンド
   （`/task add ... | 毎日`・`/task repeat`・`繰り返し:`）と AI actions の `recurrence`
+- 延期: `minutes`/`duration`/`until` の API 検証と 400/404/409（完了済み）、期限イベントの
+  キャンセル、繰り返しタスクの次回が元の予定時刻に戻ること、チャット（`/task snooze`・
+  `延期:`）と `/task due` 変更時の期限イベントキャンセル、AI actions の `task_snooze`
 - 期限前通知: `remindBeforeMinutes` の API 検証（範囲・期限必須）とチャット
   （`/task remind`・`期限前:`）、期限前の `task_soon` 通知・期限時刻の `task_due`・
   重複なし・期限超過時のスキップ・期限変更での旧イベントキャンセル・繰り返しとの併用・
