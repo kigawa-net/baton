@@ -204,6 +204,99 @@ class PersonalFlowTest(PersonalApiTestBase):
             status, detail2 = call(self.base, "GET", "/personal/conversations/" + cid)
             self.assertEqual(2, len(detail2["messages"]))
 
+    def test_conversation_is_single_per_principal(self):
+        cid = self.new_conversation()
+        status, again = call(self.base, "POST", "/personal/conversations", {})
+        self.assertEqual(200, status, again)
+        self.assertEqual(cid, again["conversation"]["id"])
+        status, convs = call(self.base, "GET", "/personal/conversations")
+        self.assertEqual(200, status, convs)
+        self.assertEqual([cid], [c["id"] for c in convs["conversations"]])
+
+    def test_legacy_multiple_conversations_are_merged_into_one_chat(self):
+        self.new_conversation()
+        saved = json.loads(baton.PERSONAL_FILE.read_text(encoding="utf-8"))
+        record = next(iter(saved["principals"].values()))
+        first = "pcn_legacy1"
+        second = "pcn_legacy2"
+        record["conversations"] = {
+            first: {
+                "id": first, "title": "最初のチャット",
+                "createdAt": "2030-01-01T00:00:00Z",
+                "updatedAt": "2030-01-01T00:00:03Z",
+                "messages": [
+                    {"id": "pmsg_1", "role": "user", "kind": "message",
+                     "text": "u1", "eventId": "pev_1", "status": "done",
+                     "createdAt": "2030-01-01T00:00:01Z"},
+                    {"id": "pmsg_2", "role": "assistant", "kind": "message",
+                     "text": "a1", "eventId": "pev_1", "status": "done",
+                     "createdAt": "2030-01-01T00:00:03Z"},
+                ],
+            },
+            second: {
+                "id": second, "title": "二つ目",
+                "createdAt": "2030-01-01T00:01:00Z",
+                "updatedAt": "2030-01-01T00:01:10Z",
+                "messages": [
+                    {"id": "pmsg_3", "role": "user", "kind": "message",
+                     "text": "u2", "eventId": "pev_2", "status": "done",
+                     "createdAt": "2030-01-01T00:01:05Z",
+                     "clientMessageId": "legacy-c1"},
+                    {"id": "pmsg_4", "role": "assistant", "kind": "message",
+                     "text": "a2", "eventId": "pev_2", "status": "done",
+                     "createdAt": "2030-01-01T00:01:10Z"},
+                ],
+            },
+        }
+        record["events"] = {
+            "pev_2": {
+                "id": "pev_2", "type": "message", "status": "done",
+                "conversationId": second, "text": "u2",
+                "dedupeKey": "msg:" + second + ":legacy-c1",
+                "attempts": 1, "maxAttempts": 3,
+                "availableAt": "2030-01-01T00:01:05Z",
+                "createdAt": "2030-01-01T00:01:05Z",
+                "updatedAt": "2030-01-01T00:01:10Z",
+                "result": {"text": "a2"},
+            },
+        }
+        record["approvals"] = {
+            "pap_legacy1": {
+                "id": "pap_legacy1", "eventId": "pev_2",
+                "conversationId": second,
+                "action": {"type": "propose_task", "title": "提案"},
+                "status": "pending",
+                "createdAt": "2030-01-01T00:01:10Z",
+                "decidedAt": None,
+            },
+        }
+        baton.PERSONAL_FILE.write_text(json.dumps(saved), encoding="utf-8")
+
+        status, convs = call(self.base, "GET", "/personal/conversations")
+        self.assertEqual(200, status, convs)
+        self.assertEqual([first], [c["id"] for c in convs["conversations"]])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + first)
+        self.assertEqual(200, status, detail)
+        self.assertEqual(["u1", "a1", "u2", "a2"],
+                         [m["text"] for m in detail["messages"]])
+        status, events = call(self.base, "GET", "/personal/events")
+        self.assertEqual(first, events["events"][0]["conversationId"])
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        self.assertEqual(first, approvals["approvals"][0]["conversationId"])
+        status, again = call(self.base, "POST", "/personal/conversations", {})
+        self.assertEqual(first, again["conversation"]["id"])
+        saved = json.loads(baton.PERSONAL_FILE.read_text(encoding="utf-8"))
+        record = next(iter(saved["principals"].values()))
+        self.assertEqual([first], list(record["conversations"]))
+        event = record["events"]["pev_2"]
+        self.assertEqual("msg:" + first + ":legacy-c1", event["dedupeKey"])
+        # 統合後も同じ clientMessageId の再送は重複として扱う
+        status, dup = call(self.base, "POST",
+                           "/personal/conversations/" + first + "/messages",
+                           {"text": "u2", "clientMessageId": "legacy-c1"})
+        self.assertEqual(200, status, dup)
+        self.assertTrue(dup["duplicate"])
+
     def test_persistence_across_server_restart(self):
         cid = self.new_conversation()
         status, _ = call(self.base, "POST", "/personal/tasks",
@@ -519,7 +612,8 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn('id="personal-view"', SOURCE)
         self.assertIn('id="open-personal"', SOURCE)
         self.assertIn('id="personal-menu"', SOURCE)
-        self.assertIn('id="personal-new-chat"', SOURCE)
+        self.assertNotIn('id="personal-new-chat"', SOURCE)
+        self.assertIn('personalEnsureConversation', SOURCE)
         self.assertIn('id="personal-task-title"', SOURCE)
         self.assertIn('id="personal-pause"', SOURCE)
         self.assertIn('id="personal-approvals"', SOURCE)

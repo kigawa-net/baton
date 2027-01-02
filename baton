@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.605"
+VERSION = "0.10.606"
 HOME = Path.home()
 
 
@@ -19269,6 +19269,91 @@ def _personal_blank_principal(principal, ts):
     }
 
 
+def _personal_single_conversation(record, now=None, create=False):
+    """主体の会話を1つに保つ。複数ある旧データはメッセージを時系列で統合する。"""
+    convs = record.get("conversations")
+    changed = not isinstance(convs, dict)
+    if not isinstance(convs, dict):
+        convs = {}
+        record["conversations"] = convs
+    valid = [(str(key), value) for key, value in convs.items()
+             if isinstance(value, dict)]
+    if len(valid) != len(convs):
+        changed = True
+    if not valid:
+        if not create:
+            if changed:
+                record["conversations"] = {}
+            return None, changed
+        ts = _personal_epoch(now)
+        stamp = _personal_iso(ts)
+        conversation = {
+            "id": _personal_new_id("pcn_"),
+            "title": "",
+            "createdAt": stamp,
+            "updatedAt": stamp,
+            "messages": [],
+        }
+        record["conversations"] = {conversation["id"]: conversation}
+        return conversation, True
+    valid.sort(key=lambda item: (str(item[1].get("createdAt") or ""), item[0]))
+    canonical_key, canonical = valid[0]
+    if len(valid) > 1:
+        combined = []
+        for cidx, (_key, conv) in enumerate(valid):
+            messages = conv.get("messages") if isinstance(conv.get("messages"), list) else []
+            for midx, message in enumerate(messages):
+                if isinstance(message, dict):
+                    combined.append((str(message.get("createdAt") or ""),
+                                     cidx, midx, message))
+        combined.sort(key=lambda item: (item[0], item[1], item[2]))
+        canonical["messages"] = [item[3] for item in combined][-PERSONAL_CONVERSATION_MESSAGES_MAX:]
+        title = next((str(conv.get("title") or "") for _key, conv in valid
+                      if conv.get("title")), "")
+        if title:
+            canonical["title"] = title
+        created = [str(conv.get("createdAt") or "") for _key, conv in valid
+                   if conv.get("createdAt")]
+        updated = [str(conv.get("updatedAt") or "") for _key, conv in valid
+                   if conv.get("updatedAt")]
+        if created:
+            canonical["createdAt"] = min(created)
+        if updated:
+            canonical["updatedAt"] = max(updated)
+        canonical["id"] = canonical_key
+        record["conversations"] = {canonical_key: canonical}
+        events = record.get("events") if isinstance(record.get("events"), dict) else {}
+        for event in events.values():
+            if not isinstance(event, dict):
+                continue
+            cid = event.get("conversationId")
+            if cid and cid != canonical_key:
+                event["conversationId"] = canonical_key
+                dedupe = event.get("dedupeKey")
+                prefix = "msg:" + str(cid) + ":"
+                if isinstance(dedupe, str) and dedupe.startswith(prefix):
+                    event["dedupeKey"] = "msg:" + canonical_key + ":" + dedupe[len(prefix):]
+        approvals = record.get("approvals") if isinstance(record.get("approvals"), dict) else {}
+        for approval in approvals.values():
+            if not isinstance(approval, dict):
+                continue
+            cid = approval.get("conversationId")
+            if cid and cid != canonical_key:
+                approval["conversationId"] = canonical_key
+        changed = True
+    else:
+        if canonical.get("id") != canonical_key:
+            canonical["id"] = canonical_key
+            changed = True
+        if not isinstance(canonical.get("messages"), list):
+            canonical["messages"] = []
+            changed = True
+        if len(convs) != 1 or next(iter(convs)) != canonical_key:
+            record["conversations"] = {canonical_key: canonical}
+            changed = True
+    return canonical, changed
+
+
 def _personal_get_state(store, principal, create=True, now=None):
     key = _personal_principal_key(principal)
     record = store["principals"].get(key)
@@ -19296,6 +19381,9 @@ def _personal_get_state(store, principal, create=True, now=None):
     record["paused"] = bool(record.get("paused"))
     record.setdefault("principal", principal)
     record.setdefault("createdAt", _personal_iso(now))
+    _conversation, conv_changed = _personal_single_conversation(record, create=False)
+    if conv_changed:
+        personal_store_save(store)
     return record
 
 
@@ -19605,19 +19693,16 @@ def personal_create_conversation(principal, body, now=None):
     body = body if isinstance(body, dict) else {}
     title = str(body.get("title") or "").strip()[:120]
     ts = _personal_epoch(now)
-    stamp = _personal_iso(ts)
-    conversation = {
-        "id": _personal_new_id("pcn_"),
-        "title": title,
-        "createdAt": stamp,
-        "updatedAt": stamp,
-        "messages": [],
-    }
     with PERSONAL_LOCK:
         store = personal_store_load()
         record = _personal_get_state(store, principal, create=True, now=ts)
-        record["conversations"][conversation["id"]] = conversation
-        personal_store_save(store)
+        existed = bool(record.get("conversations"))
+        conversation, changed = _personal_single_conversation(record, now=ts, create=True)
+        if title and not existed and not conversation.get("title"):
+            conversation["title"] = title
+            changed = True
+        if changed:
+            personal_store_save(store)
     return {"conversation": _personal_conversation_view(conversation)}
 
 
@@ -22957,9 +23042,6 @@ INDEX_HTML = r"""<!doctype html>
   <div id="personal-status" class="muted" role="status" aria-live="polite"></div>
   <div id="personal-body" class="personal-body">
     <div class="personal-col">
-      <h4>会話</h4>
-      <div class="personal-row"><button id="personal-new-chat" class="secondary" type="button">＋ 新規チャット</button></div>
-      <div id="personal-convs" class="personal-list"></div>
       <h4>タスク・リマインダー</h4>
       <div class="personal-row">
         <input id="personal-task-title" placeholder="タスク">
@@ -22975,7 +23057,7 @@ INDEX_HTML = r"""<!doctype html>
       <div id="personal-memories" class="personal-list"></div>
     </div>
     <div class="personal-col personal-chatcol">
-      <h4><span id="personal-conv-title">会話を選んでください</span></h4>
+      <h4>チャット</h4>
       <div id="personal-messages" class="personal-messages" aria-live="polite"></div>
       <div class="personal-row">
         <textarea id="personal-input" placeholder="Personal Agent へメッセージ（Enter で送信、Shift+Enter で改行）"></textarea>
@@ -31793,24 +31875,6 @@ function personalCard(text, meta, selected) {
   if (meta) card.appendChild(personalEl("div", "meta", meta));
   return card;
 }
-function personalRenderConversations(items) {
-  const box = $("personal-convs");
-  personalClear(box);
-  if (!items.length) {
-    box.appendChild(personalEl("div", "muted", "会話はありません"));
-    return;
-  }
-  for (const c of items) {
-    const card = personalCard(c.title || "（無題）",
-      (c.messageCount || 0) + "件 · " + personalFmt(c.updatedAt), c.id === personalUI.conversationId);
-    card.style.cursor = "pointer";
-    card.onclick = () => {
-      personalUI.conversationId = c.id;
-      personalRefresh();
-    };
-    box.appendChild(card);
-  }
-}
 function personalRenderTasks(items) {
   const box = $("personal-tasks");
   personalClear(box);
@@ -31935,8 +31999,8 @@ async function personalRefresh() {
     $("personal-pause").textContent = status.paused ? "再開" : "停止";
     $("personal-meta").textContent = "主体: " + status.principal + " · " + status.providerMode
       + " / " + status.model + (status.paused ? " · 停止中" : " · 稼働中（イベント待ち）");
-    const query = [api("/personal/conversations", {noWakeRetry: true}),
-      api("/personal/tasks", {noWakeRetry: true}),
+    await personalEnsureConversation();
+    const query = [api("/personal/tasks", {noWakeRetry: true}),
       api("/personal/memories", {noWakeRetry: true}),
       api("/personal/notifications", {noWakeRetry: true}),
       api("/personal/approvals", {noWakeRetry: true}),
@@ -31946,24 +32010,13 @@ async function personalRefresh() {
         {noWakeRetry: true}).catch((error) => ({error})));
     }
     const results = await Promise.all(query);
-    personalRenderConversations(results[0].conversations || []);
-    personalRenderTasks(results[1].tasks || []);
-    personalRenderMemories(results[2].memories || []);
-    personalRenderNotifications(results[3].notifications || []);
-    personalRenderApprovals(results[4].approvals || []);
-    personalRenderEvents(results[5].events || []);
-    const detail = results[6];
-    if (!personalUI.conversationId) {
-      $("personal-conv-title").textContent = "会話を選んでください";
-      personalRenderMessages([]);
-    } else if (!detail || detail.error) {
-      personalUI.conversationId = "";
-      $("personal-conv-title").textContent = "会話を選んでください";
-      personalRenderMessages([]);
-    } else {
-      $("personal-conv-title").textContent = (detail.conversation || {}).title || "会話";
-      personalRenderMessages(detail.messages || []);
-    }
+    personalRenderTasks(results[0].tasks || []);
+    personalRenderMemories(results[1].memories || []);
+    personalRenderNotifications(results[2].notifications || []);
+    personalRenderApprovals(results[3].approvals || []);
+    personalRenderEvents(results[4].events || []);
+    const detail = results[5];
+    personalRenderMessages(detail && !detail.error ? detail.messages || [] : []);
     const unread = (status.counts || {}).unreadNotifications || 0;
     const pending = (status.counts || {}).pendingApprovals || 0;
     personalSetStatus("未読通知 " + unread + " 件 · 承認待ち " + pending + " 件 · キュー "
@@ -31984,23 +32037,22 @@ async function personalAction(fn) {
     personalUI.busy = false;
   }
 }
-async function personalNewConversation() {
-  const data = await api("/personal/conversations", {method: "POST", body: "{}"});
-  personalUI.conversationId = (data.conversation || {}).id || "";
-  personalUI.draftId = "";
-}
-function personalNewChat() {
-  return personalAction(async () => {
-    await personalNewConversation();
-    personalSetStatus("新しい個人チャットを作成しました");
-  });
+async function personalEnsureConversation() {
+  const data = await api("/personal/conversations", {noWakeRetry: true});
+  let conversation = (data.conversations || [])[0];
+  if (!conversation) {
+    const created = await api("/personal/conversations", {method: "POST", body: "{}"});
+    conversation = created.conversation || null;
+  }
+  personalUI.conversationId = conversation ? conversation.id || "" : "";
+  return conversation;
 }
 function personalSend() {
   return personalAction(async () => {
     const input = $("personal-input");
     const text = (input.value || "").trim();
     if (!text) return;
-    if (!personalUI.conversationId) await personalNewConversation();
+    if (!personalUI.conversationId) await personalEnsureConversation();
     if (!personalUI.draftId) {
       personalUI.draftId = "ui-" + Date.now().toString(36) + "-"
         + Math.random().toString(36).slice(2, 10);
@@ -32114,8 +32166,6 @@ const personalRefreshBtn = $("personal-refresh");
 if (personalRefreshBtn && personalRefreshBtn.addEventListener) personalRefreshBtn.onclick = () => personalRefresh();
 const personalPauseBtn = $("personal-pause");
 if (personalPauseBtn && personalPauseBtn.addEventListener) personalPauseBtn.onclick = personalTogglePause;
-const personalNewBtn = $("personal-new-chat");
-if (personalNewBtn && personalNewBtn.addEventListener) personalNewBtn.onclick = personalNewChat;
 const personalSendBtn = $("personal-send");
 if (personalSendBtn && personalSendBtn.addEventListener) personalSendBtn.onclick = personalSend;
 const personalTaskAddBtn = $("personal-task-add");

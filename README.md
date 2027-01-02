@@ -1187,7 +1187,7 @@ Personal Agent で無効にできます（OIDC 利用時は `sub` ごとにデ�
 OIDC を使わない経路は `personal.singleUser` を明示したときだけ許可します）。
 
 - UI: サイドバーの「Personal」から独立した全画面ビューを開く（モバイル対応）。
-  新規個人チャット、タスク・期限リマインダー、確認済み記憶、通知、承認待ち、
+  主体ごとに1つのチャット、タスク・期限リマインダー、確認済み記憶、通知、承認待ち、
   イベント状態、停止・再開を扱えます
 - API: `/personal/status`, `/personal/conversations`, `/personal/tasks`,
   `/personal/memories`, `/personal/events`, `/personal/notifications`,
