@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.629"
+VERSION = "0.10.630"
 HOME = Path.home()
 
 
@@ -32889,7 +32889,7 @@ function renderAccountsPanel() {
   }
   box.textContent = "";
   if (!cfgAccounts) return;
-  if (!cfgAccounts.length) {
+  if (!cfgAccounts.length && !(cfgAddable || []).length) {
     const none = document.createElement("div");
     none.className = "muted";
     none.textContent = "接続できるプロバイダが見つかりません（OpenCode が応答しません）";
@@ -32900,7 +32900,13 @@ function renderAccountsPanel() {
   const shown = (cfgAccounts || []).filter((a) => !q
     || (a.name || "").toLowerCase().includes(q)
     || (a.providerID || "").toLowerCase().includes(q));
-  if (!shown.length) {
+  // 絞り込みは「その他のプロバイダ」（commandcode など）にも掛ける。
+  // accounts に無いプロバイダを名前で探したとき、追加欄ごと消えて
+  // 追加できないように見えるのを防ぐ。
+  const addable = (cfgAddable || []).filter((a) => !q
+    || (a.name || "").toLowerCase().includes(q)
+    || (a.integrationID || "").toLowerCase().includes(q));
+  if (!shown.length && !addable.length) {
     const none = document.createElement("div");
     none.className = "muted";
     none.textContent = "一致するプロバイダがありません";
@@ -32910,11 +32916,12 @@ function renderAccountsPanel() {
   for (const account of shown) {
     box.appendChild(accountRow(account, pending[account.providerID]));
   }
-  box.appendChild(addableRow(pending["__addable__"]));
+  box.appendChild(addableRow(pending["__addable__"], addable, q));
 }
 
 // 一覧に出ないプロバイダ（commandcode など）を、APIキーで追加する欄。
-function addableRow(pendingInput) {
+function addableRow(pendingInput, items, q) {
+  const list = Array.isArray(items) ? items : (cfgAddable || []);
   const row = document.createElement("div");
   row.className = "acct";
   const head = document.createElement("div");
@@ -32923,7 +32930,7 @@ function addableRow(pendingInput) {
   title.textContent = "その他のプロバイダを追加";
   head.appendChild(title);
   row.appendChild(head);
-  if (!cfgAddable.length) {
+  if (!list.length) {
     const none = document.createElement("div");
     none.className = "muted";
     none.textContent = "追加できるプロバイダはありません";
@@ -32934,9 +32941,9 @@ function addableRow(pendingInput) {
   select.id = "addable-select";
   const first = document.createElement("option");
   first.value = "";
-  first.textContent = "プロバイダを選択…（" + cfgAddable.length + "件）";
+  first.textContent = "プロバイダを選択…（" + list.length + "件）";
   select.appendChild(first);
-  for (const item of cfgAddable) {
+  for (const item of list) {
     const option = document.createElement("option");
     option.value = item.integrationID;
     option.textContent = item.name + "（" + item.integrationID + "）";
@@ -32947,12 +32954,17 @@ function addableRow(pendingInput) {
   row.appendChild(holder);
   const show = () => {
     holder.textContent = "";
-    const item = cfgAddable.find((a) => a.integrationID === select.value);
+    const item = list.find((a) => a.integrationID === select.value);
     if (!item) return;
     const method = (item.methods || []).find((m) => m.type === "key");
     holder.appendChild(addCredRow(item, method || {}, null));
   };
   select.onchange = show;
+  // 名前で絞り込んで候補が1つに決まったら、そのまま入力欄を出す。
+  if (q && list.length === 1) {
+    select.value = list[0].integrationID;
+    show();
+  }
   return row;
 }
 

@@ -415,6 +415,62 @@ async function run(fail) {
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertIn("addclear OK", result.stdout)
 
+    @unittest.skipUnless(__import__("shutil").which("node"), "node is required")
+    def test_filter_finds_addable_provider(self):
+        """絞り込みで accounts に無いプロバイダ（commandcode）を探しても追加欄が出る。"""
+        import re
+        import subprocess
+        source = (ROOT / "baton").read_text(encoding="utf-8")
+
+        def fn(name):
+            match = re.compile(
+                r"(?:async\s+)?function\s+" + re.escape(name) + r"\([\s\S]*?\n\}\n"
+            ).search(source)
+            self.assertIsNotNone(match, name)
+            return match.group(0)
+
+        script = (
+            fn("renderAccountsPanel") + fn("accountRow") + fn("addableRow")
+            + fn("credRow") + fn("addCredRow") + r'''
+const box = { children: [], textContent: "",
+  appendChild(c) { this.children.push(c); return c; },
+  querySelectorAll() { return []; } };
+function $(id) { return id === "cfg-accounts" ? box : null; }
+const cfgAccounts = [{ providerID: "p1", name: "Prov", integrationID: "p1",
+  activation: "", methods: [{ type: "key", label: "API key" }], credentials: [] }];
+const cfgAddable = [{ integrationID: "commandcode", name: "CommandCode",
+  methods: [{ type: "key", label: "API key" }] }];
+function cfgFilter() { return "commandcode"; }
+function el(tag) {
+  return { tag, children: [], value: "", textContent: "", type: "", placeholder: "",
+    className: "", disabled: false, title: "", autocomplete: "", id: "",
+    appendChild(c) { this.children.push(c); return c; },
+    querySelectorAll(sel) { return sel === ".keyrow input" ? this._inputs || [] : []; } };
+}
+globalThis.document = { createElement: (tag) => el(tag) };
+globalThis.usageRecordServer = () => {};
+globalThis.api = async () => ({});
+globalThis.loadAccountsPanel = async () => {};
+globalThis.configStatus = () => {};
+renderAccountsPanel();
+const row = box.children[0];
+if (!row || !JSON.stringify(row).includes("commandcode")) {
+  console.error("addable row missing: " + JSON.stringify(box).slice(0, 300));
+  process.exit(1);
+}
+const keyrow = (row.children[row.children.length - 1]).children.find(
+  (c) => c.className === "keyrow");
+if (!keyrow) {
+  console.error("key input not shown: " + JSON.stringify(row.children.map((c) => c.className)));
+  process.exit(1);
+}
+console.log("addablefilter OK");
+'''
+        )
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("addablefilter OK", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
