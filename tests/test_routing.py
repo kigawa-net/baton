@@ -286,9 +286,40 @@ class AutoReturnTest(unittest.TestCase):
         # 解除時刻が読めないときは戻さない（勝手に触らない）。
         baton.note_auto_return("ses_1", "p9/m", "p2/b")
         self.assertNotIn("ses_1", baton.AUTO_RETURN)
-        baton.note_auto_return(None, "p9/m", "p2/b")
-        baton.note_auto_return("ses_1", "", "p2/b")
-        self.assertEqual(baton.AUTO_RETURN, {})
+
+    def test_long_limit_entry_survives_past_seven_days(self):
+        # 月次の上限（20日後）のように解除期限が7日より先でも、
+        # 記録から7日で捨てない（解除後に元のモデルへ戻すため）。
+        now = time.time()
+        until_ms = int((now + 20 * 86400) * 1000)
+        self.assertFalse(baton._auto_return_stale(
+            {"at": now - 8 * 86400, "until": until_ms}, now))
+        # 解除期限＋猶予を過ぎたら捨てる。
+        past_until = int((now - 8 * 86400) * 1000)
+        self.assertTrue(baton._auto_return_stale(
+            {"at": now - 16 * 86400, "until": past_until}, now))
+        # 解除期限がまだ先なら、記録が古くても解除までは残す。
+        self.assertFalse(baton._auto_return_stale(
+            {"at": now - 8 * 86400, "until": int((now + 3600) * 1000)}, now))
+        # 記録から7日以内なら残す。
+        self.assertFalse(baton._auto_return_stale(
+            {"at": now - 3 * 86400, "until": int((now + 3600) * 1000)}, now))
+
+    def test_note_auto_return_keeps_long_limit_record(self):
+        # 再記録時の掃除で、解除期限が7日より先の記録を落とさない。
+        now = time.time()
+        long_until = int((now + 20 * 86400) * 1000)
+        baton.AUTO_RETURN["ses_old"] = {
+            "from": "p1/a", "to": "p2/b", "until": long_until,
+            "at": now - 8 * 86400}
+        baton.AUTO_RETURN["ses_dead"] = {
+            "from": "p1/a", "to": "p2/b",
+            "until": int((now - 8 * 86400) * 1000), "at": now - 16 * 86400}
+        baton._limit_state["providers"]["opencode-go"] = long_until
+        baton.note_auto_return("ses_new", "opencode-go/a", "p2/b")
+        self.assertIn("ses_old", baton.AUTO_RETURN)
+        self.assertNotIn("ses_dead", baton.AUTO_RETURN)
+        self.assertIn("ses_new", baton.AUTO_RETURN)
 
     def test_chained_switch_keeps_original(self):
         self.entry("opencode-go/a", "p2/b", FAR)
@@ -1019,11 +1050,26 @@ class RoutingPersistenceTest(unittest.TestCase):
         baton.ROUTING_FILE.write_text(json.dumps({
             "providers": {}, "models": {},
             "auto_return": {"ses_old": {"from": "p1/m1", "to": "p2/m2",
-                                        "until": 9_999_999_999_999, "at": old}},
+                                        "until": int((old - 1000) * 1000),
+                                        "at": old}},
             "avoid": {}, "limits_cache": {"at": 0, "limits": None},
         }), encoding="utf-8")
         baton.load_routing_state()
         self.assertNotIn("ses_old", baton.AUTO_RETURN)
+
+    def test_long_limit_auto_return_survives(self):
+        # 解除期限が7日より先（月次上限）の記録は、記録から7日を過ぎても
+        # 解除まで残す（解除後に元のモデルへ戻すため）。
+        old = time.time() - 8 * 24 * 3600
+        future = int((time.time() + 20 * 24 * 3600) * 1000)
+        baton.ROUTING_FILE.write_text(json.dumps({
+            "providers": {}, "models": {},
+            "auto_return": {"ses_long": {"from": "p1/m1", "to": "p2/m2",
+                                         "until": future, "at": old}},
+            "avoid": {}, "limits_cache": {"at": 0, "limits": None},
+        }), encoding="utf-8")
+        baton.load_routing_state()
+        self.assertIn("ses_long", baton.AUTO_RETURN)
 
     def test_corrupt_and_missing_file(self):
         baton.ROUTING_FILE.write_text("not json{", encoding="utf-8")

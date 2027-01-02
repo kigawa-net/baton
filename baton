@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.607"
+VERSION = "0.10.608"
 HOME = Path.home()
 
 
@@ -7728,6 +7728,19 @@ def _switch_to_routing_preferred(session_id, preferred):
     order = list(preferred)
     if routing_spread():
         slots = _preferred_slots(order)
+        # 制限中・回避中で今の使えない枠は先に外し、残った枠で重みを
+        # 再正規化する（2027-01-02）。外した枠の重みを次の枠へそのまま
+        # 回すと、残ったプロバイダへ集中して早く上限に当たる（実測:
+        # alibaba 上限後に zai へ 86% 集中し、zai の週次枠を焼き切った）。
+        slots = [
+            slot for slot in slots
+            if any(model_selectable(key)
+                   and not is_model_limited(*key.split("/", 1))
+                   and not is_avoided(*key.split("/", 1))
+                   for key in slot["models"])
+        ]
+        if not slots:
+            return None
         start = _spread_start(session_id, len(slots))
         rotated = slots[start:] + slots[:start]
         order = [key for slot in rotated for key in slot["models"]]
@@ -13156,7 +13169,23 @@ def fallback_model(exclude=None, exclude_provider=None, session_id=None):
 AUTO_RETURN = {}  # session_id -> {"from", "to", "until", "at"}
 AUTO_RETURN_LOCK = threading.Lock()
 AUTO_RETURN_MAX = 256
-AUTO_RETURN_STALE = 7 * 24 * 3600  # 秒。これより古い記録は捨てる
+AUTO_RETURN_STALE = 7 * 24 * 3600  # 秒。これより古い記録は捨てる（解除期限の猶予）
+
+
+def _auto_return_stale(value, now_s):
+    """自動復帰の記録を捨てる時期か。
+
+    解除期限（until）が7日より先でも、その解除を待つ記録は残す。以前は
+    記録から7日で捨てていたため、月次の上限（例: 20日後）の記録が解除前に
+    消え、元のモデルへ戻れなかった（2027-01-02）。捨てるのは「記録から
+    7日」かつ「解除期限＋7日」を過ぎたもの。
+    """
+    try:
+        at = float(value.get("at", 0) or 0)
+        until = int(value.get("until", 0) or 0)
+    except (TypeError, ValueError):
+        return True
+    return now_s - at > AUTO_RETURN_STALE and now_s > until / 1000.0 + AUTO_RETURN_STALE
 
 
 def model_selectable(key):
@@ -13192,7 +13221,7 @@ def note_auto_return(session_id, from_key, to_key):
             until = limit_until(provider_id, model_id or None)
             if until:
                 stale = [sid for sid, value in AUTO_RETURN.items()
-                         if now - value.get("at", 0) > AUTO_RETURN_STALE]
+                         if _auto_return_stale(value, now)]
                 for sid in stale:
                     AUTO_RETURN.pop(sid, None)
                 AUTO_RETURN[session_id] = {"from": from_key, "to": to_key,
@@ -13491,7 +13520,7 @@ def load_routing_state():
                     until = int(value.get("until", 0) or 0)
                 except (TypeError, ValueError):
                     continue
-                if now_s - at > AUTO_RETURN_STALE:
+                if _auto_return_stale(value, now_s):
                     continue
                 AUTO_RETURN[sid] = {"from": value["from"], "to": value["to"],
                                     "until": until, "at": at}
