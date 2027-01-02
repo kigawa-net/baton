@@ -1202,7 +1202,11 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
   （モバイルはヘッダーの「サイド」で開閉）。各メッセージの「コピー」と、表示中の会話を
   まとめてコピーする「チャットをコピー」があります（v0.10.626）。
   応答は生成中から途中表示され、完了すると全文に置き換わります。
-  AI（provider の `actions`）もタスク・記憶・通知・承認・停止/再開を実行でき、
+  AI（provider の `actions`）も許可された範囲でタスク・記憶の追加/編集/削除・通知・
+  停止/再開・提案を作れますが、承認の判断と記憶の確認は本人のみで、AI からは実行できません。
+  AI action は実行前にポリシー判定・期限・冪等性を確認し、本文や秘密を含まない監査ログに
+  判断と結果を残します（`/personal/audit`）。予算は実測した実行回数・provider 時間と、
+  provider が返した token usage だけで判定し、推定額は作りません（v0.10.632）。
   fake provider は「牛乳を買うタスクを追加して」「朝はコーヒーを記憶して」
   「通知を全部既読にして」などの自然文を actions に変換して実行します。
   `local` provider はモデルに JSON（`text` と `actions`）で応答させ、
@@ -1220,12 +1224,14 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
   テキストをチャットに表示します（生成中は「生成中」とカーソル表示、v0.10.627）
 - API: `/personal/status`, `/personal/conversations`, `/personal/tasks`,
   `/personal/memories`, `/personal/events`, `/personal/notifications`,
-  `/personal/approvals`, `/personal/pause`, `/personal/resume`
+  `/personal/approvals`, `/personal/audit`, `/personal/pause`, `/personal/resume`
 - 状態は `personal-agent.json`（DB モードでは `baton/personal-agent.json`）へ
   主体ごとに永続化。イベントは bounded worker が1件ずつ処理し、lease 復旧と
   `clientMessageId`/期限キーで重複を防ぎます
-- モデル出力・外部メッセージは権限を持たず、許可アクションも承認待ちに記録する
-  だけです（外部メール・購入・インフラ変更・シェル実行の権限はありません）
+- モデル出力・自律・外部メッセージは本人の明示権限と分離し、承認判断・記憶確認・
+  承認のなりすましはできません。外部メッセージはチャットコマンドとして即時実行せず、
+  外部メール・購入・インフラ変更・シェル実行の権限はありません。`localUrl` はクラスタ内/
+  ループバック、Forgejo は固定 API の GET 相対パスのみに限定します
 - 詳細な設計（データ構造・状態遷移・権限・コスト上限・テスト）は
   [docs/personal-agent.md](docs/personal-agent.md)
 

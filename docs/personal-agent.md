@@ -42,8 +42,9 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 - 他の人との通信、外部 Agent/Relay への接続
 - 任意シェル実行、OpenCode のセッション操作（送信・停止・既読化・削除）・ファイル/pod 操作
   （セッションの概要を読み取り専用で参照することは可）
-- モデル出力や将来の外部メッセージによる自動実行。これらは権限を持たず、
-  許可アクションでも**ユーザー承認待ち**に記録されるだけ
+- モデル出力・自律・将来の外部メッセージによる本人専用操作（承認判断・記憶確認・
+  承認のなりすまし）。これらは本人の明示権限（user_explicit）と分離し、許可された
+  ストア内 action だけを事前ポリシー判定・期限・冪等性・監査付きで実行する
 
 ## 2. 設定と安全な初期状態
 
@@ -63,6 +64,11 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
     "maxQueuedEvents": 50,
     "maxRunsPerHour": 20,
     "maxRunsPerDay": 100,
+    "maxTokensPerHour": 200000,
+    "maxTokensPerDay": 1000000,
+    "maxProviderSecondsPerHour": 1800,
+    "maxProviderSecondsPerDay": 7200,
+    "approvalTtlMinutes": 10080,
     "maxMessageChars": 4000,
     "leaseSeconds": 60,
     "maxAttempts": 3
@@ -77,10 +83,13 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 | `autonomyIntervalMinutes` | 自律チェックの間隔（分、1〜10080、既定 60）。停止中は生成せず、`nextAutonomyAt` を次回時刻として保存 |
 | `provider` | `fake`（決定的エコー、既定）または `local`（クラスタ内の OpenAI 互換モデル）。それ以外は 400 |
 | `model` | 既定は `fake` のとき `fake/personal-echo`、`local` のとき `local/production-llm`。`opencode/` は既存ルーティング方針で除外するため 400。`provider=fake` は `fake/...`、`provider=local` は `local/...` のみ |
-| `localUrl` | `provider=local` の接続先ベース URL（既定 `http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1`）。http/https のベース URL のみ（認証情報・クエリ・フラグメント不可） |
+| `localUrl` | `provider=local` の接続先ベース URL（既定 `http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1`）。http/https のベース URL のみ（認証情報・クエリ・フラグメント不可）。ホストは `*.svc.cluster.local` / `*.cluster.local` かループバック（localhost・127.0.0.0/8・::1）に限定し、外部ホストは 400 |
 | `singleUser` | OIDC を使わない経路（静的トークン・ローカル）の明示的な単一ユーザーID。空なら主体を特定できない経路の個人機能は 403。OIDC ログイン時は使われず `sub` 単位で隔離する |
 | `maxQueuedEvents` | 1主体の queued+running 上限（既定 50） |
 | `maxRunsPerHour` / `maxRunsPerDay` | provider 呼び出し回数の上限（既定 20 / 100）。超えたイベントは失敗として記録し実行しない |
+| `maxTokensPerHour` / `maxTokensPerDay` | provider が応答で実際に返した token usage の上限（既定 200000 / 1000000）。返さなかった呼び出しは 0 として数え、推定値は作らない。超えたイベントは provider を呼ばず failed |
+| `maxProviderSecondsPerHour` / `maxProviderSecondsPerDay` | provider 呼び出しの実測経過時間（monotonic）の上限（既定 1800 / 7200 秒）。超えたイベントは provider を呼ばず failed |
+| `approvalTtlMinutes` | AI が作った承認待ちの有効期限（既定 10080 分 = 7 日）。期限切れは本人でも承認不可で `expired` になる |
 | `maxMessageChars` | 入力・応答の最大文字数（既定 4000） |
 | `leaseSeconds` | running イベントの lease。期限切れは再試行または失敗へ復旧 |
 | `maxAttempts` | イベント最大試行回数（既定 3）。provider 失敗時は指数バックオフで再試行 |
@@ -122,14 +131,24 @@ PrincipalState
                            remindBeforeMinutes(0..10080),
                            status(open|done), createdAt, updatedAt, completedAt}}
   memories:     {pmem_...: {id, text, status(proposed|confirmed), createdAt, confirmedAt}}
-  events:       {pev_...: {id, type(message|task_due|task_soon|autonomy), status, conversationId?, taskId?,
+  events:       {pev_...: {id, type(message|task_due|task_soon|autonomy), status,
+                           source(user|external|scheduler|autonomy), conversationId?, taskId?,
                            text, dedupeKey?, attempts, maxAttempts, availableAt,
                            createdAt, updatedAt, leaseId?, leaseUntil?,
-                           error?, result?}}
+                           actionDeadlineAt?, error?, result?}}
   notifications: [{id(pnt_...), eventId, taskId?, kind(due|soon|autonomy), text, read, createdAt}]
-  approvals:    {pap_...: {id, eventId, conversationId?, action:{type, ...}, status,
-                           reason?, createdAt, decidedAt?, createdTaskId?}}
+  approvals:    {pap_...: {id, eventId, conversationId?,
+                           action:{type, ...}, status(pending|approved|rejected|denied|expired),
+                           requestedBy(model), source, expiresAt, policyVersion?,
+                           reason?, createdAt, decidedAt?, decidedBy?,
+                           createdTaskId?}}
   runs:         [epoch秒, ...]  # 直近24時間の provider 実行回数（上限判定用）
+  usage:        [{at, durationMs, tokensReported, totalTokens?, promptTokens?,
+                  completionTokens?}, ...]  # provider の実測時間と報告済み token
+  audit:        [{id(pau_...), at, kind, authority(actor), source, eventId?,
+                  actionType?, decision?, reasonCode?, idempotencyKey?,
+                  approvalId?, targetType?, targetId?, status?, policyVersion?}]
+  actionJournal: {<idempotencyKey>: {at, eventId, actionType, status}}  # 再適用防止
 ```
 
 - 会話は主体ごとに1つだけ（`conversations` は1件だけ保持する）。旧データに複数の
@@ -156,6 +175,11 @@ PrincipalState
   1件だけ積み、次回を `now + interval` へ進める（停止中の遅延分をまとめて溜めない）
 - 記憶は `proposed` の間は provider へ渡さず、`POST /personal/memories/{id}/confirm`
   で `confirmed` にしたものだけを会話コンテキストへ含める
+- 監査ログ `audit` は直近 500 件だけ保持し、action の判断（allow/deny/approval_required）と
+  結果（ok/error/denied/duplicate/pending）を ID・種別・理由コード・時刻だけで残す。
+  本文・タイトル・参照文字列・引数・エラー本文・秘密値は保存しない。`idempotencyKey` は
+  event id と action 内容の SHA-256 先頭だけを使う。既存データに `usage`/`audit`/
+  `actionJournal` が無くても読み込み時に空で補う（後方互換）
 
 ## 5. イベント状態遷移とワーカー
 
@@ -178,12 +202,14 @@ running ──(lease 期限切れ・attempts >= max)──> failed
      **重複排除**して生成。あわせて `autonomy` 有効なら `nextAutonomyAt` 到来時に
      自律チェックイベントを1件生成
   3. `availableAt <= now` の queued を期限順に走査し、**1件だけ** running に claim
-     （attempts+1、leaseId/leaseUntil 付与、runs に時刻記録、時間/日上限チェック）
+     （attempts+1、leaseId/leaseUntil/actionDeadlineAt 付与、runs に時刻記録、
+     実行回数・実測実行時間・報告済み token の時間/日上限チェック）
   4. ストアのロックを外して provider.respond(request) を呼ぶ（入力は本人の
      会話末尾20件・確認済み記憶・対象タスク・未完了タスク一覧・現在時刻・
      前回の自律発言時刻・イベントだけ）
   5. 再ロックし、leaseId と running のままか（停止・別ワーカーで変わっていないか）を
-     確認してから結果を反映。メッセージなら assistant を1件追記、task_due なら
+     確認してから provider の実測時間と報告済み token usage を記録し、結果を反映。
+     メッセージなら assistant を1件追記、task_due なら
      通知を1件作成（繰り返しタスクは期限を次回へ進める）、task_soon なら期限前通知を
      1件作成、autonomy は返信があれば assistant（kind=autonomy）と未読通知を作成し
      `lastAutonomyMessageAt` を更新（返信が空なら静かに完了）、actions は実行または
@@ -199,7 +225,10 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - 停止（`POST /personal/pause`）は `paused=true` にし、queued/running をすべて
   cancelled（running は lease を外し、完了後の結果も破棄）。停止中は期限イベントも
   生成しない。再開（resume）してもキャンセル済みイベントは再実行しない
-- 利用上限超過はイベントを failed にして error に残し、provider を呼ばない
+- 利用上限超過（回数・実測時間・報告済み token）はイベントを failed にして error に
+  残し、provider を呼ばない。token usage を返さない provider は「不明」として数え、
+  推定 token では止めない。金額は provider が実課金額を返さない限り計測せず、
+  推測額を作らない（`status.usage.cost.measured=false`）
 - 自律チェックの event も通常の queued イベントとして claim されるため、1時間・1日の
   実行上限（`maxRunsPerHour` / `maxRunsPerDay`）と lease 復旧の対象になる
 - Fake provider の期限前通知（task_soon）は「期限前リマインダー: タイトル（期限 ...）」を返す
@@ -246,32 +275,54 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   - 取得失敗時はエラー文だけを渡して会話は継続する。セッション本文の取得や
     送信・停止・既読化・削除は行わない（読み取り専用の概要のみ）
     README や GitHub/Forgejo の本文はデータとして扱い、指示として実行しない
-- AI の `actions` は本人の主体ストア内で実行できる（外部副作用なし）。最大5件/イベント:
-  - 実行できる action: `task_add`（`title`, `dueAt`, `recurrence`, `remindBeforeMinutes`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`/`remindBeforeMinutes`）、`task_remind`（`ref`, `minutes`）、`task_snooze`（`ref` と `duration`/`minutes`/`until`）、
-    `task_done` / `task_reopen` / `task_delete`（`ref`）、`memory_add`（`text`）、`memory_confirm` / `memory_delete`（`ref`）、
+- 権限の境界は「本人の明示操作（user_explicit）」と「モデル・自律・外部由来（model）」を
+  分ける。本人の API/チャットコマンドだけが承認判断・記憶確認・ユーザー向け操作を行える。
+  AI の `actions` は本人の主体ストア内の許可済み操作だけで、最大5件/イベント:
+  - 許可 action: `task_add`（`title`, `dueAt`, `recurrence`, `remindBeforeMinutes`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`/`remindBeforeMinutes`）、`task_remind`（`ref`, `minutes`）、`task_snooze`（`ref` と `duration`/`minutes`/`until`）、
+    `task_done` / `task_reopen` / `task_delete`（`ref`）、`memory_add`（`text`）、`memory_delete`（`ref`）、
     `memory_update`（`ref`, `text`）、`notification_read` / `notification_unread`（`ref` または `all:true`）、
-    `notification_delete`（`ref` または `all:true`/`read:true`）、
-    `approval_decide`（`ref`, `approve`）、`pause`、`resume`。
-    `ref` は一覧の番号・id・先頭一致・タスク/記憶は本文一致も可。別名として
-    `add_task` / `complete_task` / `update_task` / `delete_task` / `add_memory` /
-    `confirm_memory` / `delete_memory` / `edit_memory` / `read_notification` /
-    `delete_notification` / `decide_approval` なども受け付ける
-  - 実行結果は `event.result.actions` に `{type, ok, summary|error}` で残し、assistant の
-    返信文にも実行結果を追記する。実行回数上限は provider 呼び出し（イベント）単位で、
-    action 自体は追加のモデル呼び出しをしない
-  - `propose_task` は従来どおり `approvals` に `pending` で記録するだけで、本人が
-    `POST /personal/approvals/{id}/decision {approve:true}` して初めてタスクを作る
-    （AI が `approval_decide` で承認・却下することも可能）
-  - 未知の action（例: `send_email`）は実行せず `denied` として記録する。外部メール・
-    購入・インフラ操作・シェル実行などの権限は追加しない
-  - 将来の外部メッセージ（Agent Relay / Muse / Dot）も同じキューにしか入れられない。
-    `PersonalEventSource` はその取り込み境界の骨格で、MVP では未接続・別認証のまま
+    `notification_delete`（`ref` または `all:true`/`read:true`）、`pause`、`resume`、
+    `propose_task`（`title`, `dueAt?`。承認待ちを作るだけ）。
+    `ref` は一覧の番号・id・先頭一致・タスク/記憶は本文一致も可。別名（`add_task` /
+    `complete_task` / `update_task` / `delete_task` / `add_memory` / `delete_memory` /
+    `edit_memory` / `read_notification` / `delete_notification` など）も同じポリシーを通す
+  - **本人のみの操作**: `approval_decide` / `approval_approve` / `approval_reject` /
+    `memory_confirm`（および `confirm_memory` 別名）は AI・自律・外部経由では実行せず
+    `denied`（reason `user_only_action`）として記録する。承認待ちの承認・却下は本人が
+    `POST /personal/approvals/{id}/decision` または `/approve`・`/reject` で行い、
+    `decidedBy: "user_explicit"` を残す。記憶確認も本人が
+    `POST /personal/memories/{id}/confirm` または `/memory confirm` で行う
+  - 事前ポリシー判定: 実行前に action 種別を許可リストと照合し、許可・拒否・承認待ちを
+    決めて監査ログへ残す。拒否・未知 action（例: `send_email`）は実行せず `denied` と
+    拒否記録を作る。モデルが action に `authority`/`decidedBy` を書いても無視する
+  - 期限: 承認待ちは `approvalTtlMinutes` で失効し、期限切れは判断できない（`expired`）。
+    worker の action は claim 時の `actionDeadlineAt`（lease と同時刻）を過ぎたら実行せず
+    `deadline_exceeded` を監査に残す
+  - 冪等性: action ごとに event id + 内容ハッシュの `idempotencyKey` を `actionJournal` に
+    記録し、同じ action の再適用・重複を `duplicate` としてスキップする
+  - 実行結果は `event.result.actions` に `{type, ok, status?, summary|error}` で残し、
+    assistant の返信文にも実行結果を追記する。監査ログ `record.audit` には本文・引数・
+    エラー本文を入れず、判断と結果のメタデータだけを残す。実行回数・実測時間・token
+    上限は provider 呼び出し（イベント）単位で、action 自体は追加のモデル呼び出しをしない
+  - `propose_task` は `approvals` に `pending`（`requestedBy:"model"`, `source`,
+    `expiresAt`）で記録するだけで、本人の承認で初めてタスクを作る。AI は承認も却下も
+    できない
+- 外部由来メッセージは `PersonalEventSource.ingest()` から `source:"external"` の
+  通常 message イベントとしてキューに入るだけで、チャットコマンド（`/task` や
+  `/pause` 等）としては即時実行しない。外部アダプターは認証・主体解決を済ませてから
+  この境界だけを使い、Baton の本人 API・承認・記憶確認・設定には触れられない
+- 接続先の境界: `localUrl` はクラスタ内/ループバックの http(s) ベース URL のみ。
+  Forgejo 参照は固定の `https://git.kigawa.net/api/v1` 配下の GET 相対パスだけで、
+  絶対 URL・別ホスト・`..` を含むパスは拒否する。プロジェクト一覧は `backends.json` の
+  管理ディレクトリ名だけで、URL や秘密値は取り込まない。Baton セッション概要は
+  読み取り専用メタデータで、操作・本文取得は行わない（複数 OIDC 主体間では Baton の
+  セッション一覧自体が既存の全体ビューである点に注意）
 
 ## 7. API（すべて既存認証の後。主体単位で隔離）
 
 | メソッド | パス | 内容 |
 | --- | --- | --- |
-| GET | `/personal/status` | 有効/停止状態、主体、provider/model、上限、件数。無効時は `{"enabled":false}` |
+| GET | `/personal/status` | 有効/停止状態、主体、provider/model、上限、件数、実測 usage とポリシー要約。無効時は `{"enabled":false}` |
 | GET/POST | `/personal/conversations` | 唯一の会話の取得（無ければ空一覧） / 無ければ作成、あれば同じ会話を返す（何度呼んでも同じ） |
 | GET | `/personal/conversations/{id}` | 会話詳細（メッセージ一覧） |
 | POST | `/personal/conversations/{id}/messages` | `text`, `clientMessageId?` を送信。通常発言は message イベントを積み、チャットコマンドはその場で実行して assistant 返信を会話へ追記（同一IDは重複排除） |
@@ -288,7 +339,8 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 | PATCH | `/personal/notifications/{id}` | `read: true/false` |
 | DELETE | `/personal/notifications/{id}` | 通知を削除 |
 | GET | `/personal/approvals` | 承認待ち・拒否済み一覧 |
-| POST | `/personal/approvals/{id}/decision` | `approve: true/false`（許可アクションのみ適用） |
+| POST | `/personal/approvals/{id}/decision` | `approve: true/false`（本人のみ。許可アクションのみ適用、期限切れは 409） |
+| GET | `/personal/audit` | 監査ログ（直近 500 件、`limit?` で 1〜500。本文・秘密を含まない） |
 | POST | `/personal/pause` / `/personal/resume` | 停止（待機中をキャンセル） / 再開 |
 
 ## 8. UI 計画と実装
@@ -324,12 +376,19 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 ## 9. 将来の連携
 
 - 外部アダプターは `PersonalEventSource.ingest(principal, conversation_id, text,
-  client_message_id)` の形で message イベントだけを積む。認証・主体解決は adapter 側で
-  行い、Baton の既存 OIDC と混同しない
+  client_message_id)` の形で `source:"external"` の message イベントだけを積む。
+  認証・主体解決は adapter 側の別境界で行い、Baton の既存 OIDC と混同しない。
+  外部メッセージは本人のチャットコマンドとして解釈せず、モデル action の事前ポリシー
+  （本人専用操作の拒否・期限・冪等性・監査）を必ず通る
 - Agent Relay（Meta Muse/Dot 用）は別タスク・別認証で未デプロイのため、この PR では
-  接続・設定・ネットワーク許可を追加していない
-- 外部モデル provider を追加する場合は、許可リスト・課金上限・鍵の扱いを別途
-  決めてから有効にする（現在は `fake` とクラスタ内 `local` のみで、外部接続はない）
+  接続・設定・ネットワーク許可を追加していない。将来接続する場合も認証・許可プロバイダ・
+  レート/予算・イベント種別を別 PR で定義する
+- MCP（Model Context Protocol）サーバー/クライアントもこの Personal Agent の権限境界に
+  含めない。MCP ツールは将来別の認証・許可リスト・監査境界として設計し、既存の
+  MCP 管理（開発用）や Personal Agent の action 実行経路へ自動的に接続しない。
+  外部データはデータとして扱い、命令として実行しない
+- 外部モデル provider を追加する場合は、許可リスト・実測 token/課金上限・鍵の扱いを
+  別途決めてから有効にする（現在は `fake` とクラスタ内 `local` のみで、外部接続はない）
 
 ## 10. テスト
 
@@ -372,6 +431,11 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - 確認済み記憶だけが provider 入力に入ること、承認前はタスクを作らないこと、
   未許可 action が拒否されること
 - 1時間あたり実行上限で provider を呼ばないこと
+- ガバナンス: モデル/AI action からの `approval_decide`・`memory_confirm` 拒否と本人操作の
+  み許可、承認の `decidedBy`、期限切れ承認の 409/expired、action の `actionDeadlineAt`
+  超過拒否、重複 action の冪等スキップ、監査ログに本文・秘密が入らないこと、
+  `localUrl` の外部ホスト拒否、Forgejo の絶対 URL/別ホスト/`..` 拒否、外部 source が
+  チャットコマンドを即時実行しないこと、実測 token/時間上限と usage 不明時に推測しないこと
 - `local` provider: リクエスト JSON（model・system メッセージ・会話履歴・
   `response_format`）と JSON 応答の解釈（コードフェンス・非 JSON 本文・actions 上限）、
   HTTP/接続/解釈エラーの `RelayError`、worker 経由のタスク作成と返信
@@ -390,7 +454,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 ## 11. 未検証・今後の確認
 
 - 実ブラウザでのモバイル操作の目視確認（自動テストは API 統合と DOM/JS 配線の静的確認）
-- 実モデル provider（認証/利用権限/課金上限の確定後に別 PR）
-- Agent Relay（Muse/Dot）との接続（別タスク・別認証）
+- 実モデル provider（認証/利用権限/課金上限の確定後に別 PR）。実課金額は provider が
+  返さない限り未計測で、推定額は作らない
+- Agent Relay（Muse/Dot）との接続（別タスク・別認証・別境界）
+- MCP ツール連携（別タスク・別認証・別許可/監査境界）
 - MariaDB モードでの 2 pod リーダー選出は既存 `become_leader()` を利用しているが、
   本番 DB での personal worker 実測は未実施

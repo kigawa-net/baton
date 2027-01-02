@@ -139,7 +139,7 @@ class PersonalConfigTest(unittest.TestCase):
             baton.sanitize_config({"personal": {"provider": "local"}})["personal"]["localUrl"])
         data = baton.validate_config_update({"personal": {
             "provider": "local", "model": "local/production-llm",
-            "localUrl": "http://qwen4.example/v1",
+            "localUrl": "http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1",
         }})
         self.assertEqual("local", data["personal"]["provider"])
         cases = [
@@ -152,12 +152,61 @@ class PersonalConfigTest(unittest.TestCase):
             {"provider": "local", "localUrl": "http://user:pw@example.test/v1"},
             {"provider": "local", "localUrl": "http://example.test/v1?x=1"},
             {"provider": "local", "localUrl": "http://example.test/v1#frag"},
+            {"provider": "local", "localUrl": "http://example.com/v1"},
+            {"provider": "local", "localUrl": "http://qwen4.example/v1"},
+            {"provider": "local", "localUrl": "https://8.8.8.8/v1"},
             {"provider": "local", "localUrl": "http://" + "a" * 500},
             {"provider": "local", "localUrl": 123},
         ]
         for raw in cases:
             with self.assertRaises(baton.RelayError, msg=str(raw)):
                 baton.normalize_personal_config(raw)
+
+
+class PersonalGovernanceConfigTest(unittest.TestCase):
+    def test_budget_and_approval_limits_defaults_and_validation(self):
+        cfg = baton.normalize_personal_config(None)
+        self.assertEqual(200000, cfg["maxTokensPerHour"])
+        self.assertEqual(1000000, cfg["maxTokensPerDay"])
+        self.assertEqual(1800, cfg["maxProviderSecondsPerHour"])
+        self.assertEqual(7200, cfg["maxProviderSecondsPerDay"])
+        self.assertEqual(10080, cfg["approvalTtlMinutes"])
+        for key in ("maxTokensPerHour", "maxTokensPerDay",
+                    "maxProviderSecondsPerHour", "maxProviderSecondsPerDay",
+                    "approvalTtlMinutes"):
+            for bad in (0, "x"):
+                with self.assertRaises(baton.RelayError, msg=f"{key}={bad}"):
+                    baton.normalize_personal_config({key: bad})
+        self.assertEqual("user_explicit", baton.PERSONAL_AUTHORITY_USER)
+        self.assertIn("approval_decide", baton.PERSONAL_USER_ONLY_ACTIONS)
+        self.assertIn("memory_confirm", baton.PERSONAL_USER_ONLY_ACTIONS)
+        self.assertNotIn("approval_decide", baton.PERSONAL_AI_ALLOWED_ACTIONS)
+        self.assertNotIn("memory_confirm", baton.PERSONAL_AI_ALLOWED_ACTIONS)
+
+    def test_local_url_is_limited_to_cluster_or_loopback(self):
+        for url in ("http://localhost:9000/v1",
+                    "http://127.0.0.1:9000/v1",
+                    "http://[::1]:9000/v1",
+                    "http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1"):
+            cfg = baton.normalize_personal_config({
+                "provider": "local", "model": "local/test", "localUrl": url})
+            self.assertEqual(url.rstrip("/"), cfg["localUrl"])
+        for url in ("http://example.com/v1", "https://8.8.8.8/v1",
+                    "http://qwen4.example/v1", "http://169.254.169.254/v1"):
+            with self.assertRaises(baton.RelayError, msg=url):
+                baton.normalize_personal_config({
+                    "provider": "local", "model": "local/test", "localUrl": url})
+
+    def test_forgejo_get_rejects_absolute_or_foreign_urls(self):
+        with mock.patch.object(baton.urllib.request, "urlopen",
+                               side_effect=AssertionError("must not fetch")):
+            for path in ("https://evil.example/api/v1/repos/x",
+                         "http://git.kigawa.net/api/v1/repos/x",
+                         "//evil.example/x", "repos/x",
+                         "/../../etc/passwd", "/repos/../secret",
+                         "/repos/%2e%2e/secret"):
+                with self.assertRaises(baton.RelayError, msg=path):
+                    baton._personal_forgejo_get(path)
 
 
 class _FakeUrlResponse:
@@ -254,6 +303,41 @@ class PersonalLocalProviderTest(unittest.TestCase):
         self.assertIn("2027-01-02T09:00:00Z", system)
         self.assertEqual("牛乳を追加して", payload["messages"][-1]["content"])
         self.assertEqual(512, payload["max_tokens"])
+
+    def test_local_provider_records_reported_usage_only(self):
+        cfg = baton.normalize_personal_config({
+            "provider": "local", "model": "local/test-model",
+            "localUrl": "http://127.0.0.1:9999/v1",
+        })
+        provider = baton.LocalPersonalProvider(cfg)
+        request = {
+            "event": {"type": "message", "text": "hi"},
+            "messages": [{"role": "user", "text": "hi"}],
+            "now": "2027-01-02T09:00:00Z", "maxMessageChars": 4000,
+        }
+
+        def fake_urlopen(req, timeout=None):
+            return _FakeUrlResponse({
+                "choices": [{"message": {"content": json.dumps({
+                    "text": "ok", "actions": []})}}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 3,
+                          "total_tokens": 10},
+            })
+
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = provider.respond(request)
+        self.assertEqual({"text": "ok", "actions": [],
+                          "usage": {"promptTokens": 7, "completionTokens": 3,
+                                    "totalTokens": 10}}, result)
+
+        # usage が無い応答では token を捏造しない
+        def no_usage(req, timeout=None):
+            return _FakeUrlResponse({"choices": [{"message": {
+                "content": json.dumps({"text": "ok", "actions": []})}}]})
+
+        with mock.patch.object(baton.urllib.request, "urlopen", side_effect=no_usage):
+            result = provider.respond(request)
+        self.assertNotIn("usage", result)
 
     def test_local_provider_errors_are_relay_errors(self):
         cfg = baton.normalize_personal_config({"provider": "local"})
@@ -1670,7 +1754,7 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.personal_cfg = baton.normalize_personal_config({
             "enabled": True, "singleUser": "owner", "autonomy": False,
             "provider": "local", "model": "local/production-llm",
-            "localUrl": "http://qwen4.test/v1",
+            "localUrl": "http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1",
         })
         cid = self.new_conversation()
         sent = []
@@ -1716,7 +1800,7 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.personal_cfg = baton.normalize_personal_config({
             "enabled": True, "singleUser": "owner", "autonomy": False,
             "provider": "local", "model": "local/production-llm",
-            "localUrl": "http://qwen4.test/v1",
+            "localUrl": "http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1",
         })
         baton._PERSONAL_PROJECT_CACHE["items"].clear()
         self.addCleanup(baton._PERSONAL_PROJECT_CACHE["items"].clear)
@@ -1777,7 +1861,7 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.personal_cfg = baton.normalize_personal_config({
             "enabled": True, "singleUser": "owner", "autonomy": False,
             "provider": "local", "model": "local/production-llm",
-            "localUrl": "http://qwen4.test/v1",
+            "localUrl": "http://qwen4-openai-service.kigawa-net-llm.svc.cluster.local/v1",
         })
         snapshot = {
             "sessions": [{
@@ -2171,7 +2255,7 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertEqual(["AIタスク", "AIタスク2"], [t["title"] for t in tasks["tasks"]])
         self.assertEqual("2030-01-01T00:00:00Z", tasks["tasks"][0]["dueAt"])
         status, memories = call(self.base, "GET", "/personal/memories")
-        self.assertEqual("confirmed", memories["memories"][0]["status"])
+        self.assertEqual("proposed", memories["memories"][0]["status"])
         status, approvals = call(self.base, "GET", "/personal/approvals")
         pending = [a for a in approvals["approvals"] if a["status"] == "pending"]
         self.assertEqual(["AI提案"], [a["action"]["title"] for a in pending])
@@ -2179,8 +2263,13 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn("タスクを追加しました", detail["messages"][-1]["text"])
         status, events = call(self.base, "GET", "/personal/events")
         plan1_event = next(e for e in events["events"] if e["text"] == "plan1")
-        self.assertTrue(plan1_event["result"]["actions"])
-        self.assertTrue(all(a["ok"] for a in plan1_event["result"]["actions"]))
+        plan1_actions = plan1_event["result"]["actions"]
+        self.assertTrue(plan1_actions)
+        denied_memory = [a for a in plan1_actions if a["type"] == "memory_confirm"][0]
+        self.assertFalse(denied_memory["ok"])
+        self.assertEqual("denied", denied_memory["status"])
+        self.assertTrue(all(a["ok"] for a in plan1_actions
+                            if a["type"] != "memory_confirm"))
 
         send("plan2")
         outcome = self.wait_tick(now=base_now + 10)
@@ -2191,11 +2280,15 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertEqual("2030-02-01T00:00:00Z", by_title["AIタスク改"]["dueAt"])
         self.assertEqual("open", by_title["AIタスク2"]["status"])
 
-        # AI の提案を AI の action で承認・却下する
+        # AI の提案を AI の action では承認・却下できない（本人のみ）
         send("approve:" + pending[0]["id"])
         self.wait_tick(now=base_now + 20)
         status, tasks = call(self.base, "GET", "/personal/tasks")
-        self.assertIn("AI提案", [t["title"] for t in tasks["tasks"]])
+        self.assertNotIn("AI提案", [t["title"] for t in tasks["tasks"]])
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        approval_status = next(a["status"] for a in approvals["approvals"]
+                               if a["id"] == pending[0]["id"])
+        self.assertEqual("pending", approval_status)
         send("propose:却下タスク")
         self.wait_tick(now=base_now + 30)
         status, approvals = call(self.base, "GET", "/personal/approvals")
@@ -2205,8 +2298,16 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.wait_tick(now=base_now + 40)
         status, approvals = call(self.base, "GET", "/personal/approvals")
         statuses = {a["action"].get("title"): a["status"] for a in approvals["approvals"]}
-        self.assertEqual("approved", statuses["AI提案"])
-        self.assertEqual("rejected", statuses["却下タスク"])
+        self.assertEqual("pending", statuses["AI提案"])
+        self.assertEqual("pending", statuses["却下タスク"])
+        # 本人の API 操作なら承認できる
+        status, decided = call(self.base, "POST",
+                               "/personal/approvals/" + pending[0]["id"] + "/decision",
+                               {"approve": True})
+        self.assertEqual(200, status, decided)
+        self.assertEqual("user_explicit", decided["approval"]["decidedBy"])
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertIn("AI提案", [t["title"] for t in tasks["tasks"]])
 
         # 期限通知を作り、AI の action で既読・未読を切り替える
         due_ts = baton._personal_time_epoch("2030-02-01T00:00:00Z")
@@ -2275,7 +2376,17 @@ class PersonalFlowTest(PersonalApiTestBase):
         send_and_tick("朝はコーヒーを記憶して")
         status, memories = call(self.base, "GET", "/personal/memories")
         self.assertEqual("proposed", memories["memories"][0]["status"])
+        # AI 経由の記憶確認は拒否され、本人のコマンド/API でのみ確定する
         send_and_tick("朝はコーヒーの記憶を確認して")
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual("proposed", memories["memories"][0]["status"])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertIn("拒否", detail["messages"][-1]["text"])
+        status, confirmed = call(
+            self.base, "POST", "/personal/conversations/" + cid + "/messages",
+            {"text": "/memory confirm 1"})
+        self.assertEqual(200, status, confirmed)
+        self.assertIn("記憶を確認しました", confirmed["reply"]["text"])
         status, memories = call(self.base, "GET", "/personal/memories")
         self.assertEqual("confirmed", memories["memories"][0]["status"])
 
@@ -2414,6 +2525,264 @@ class PersonalFlowTest(PersonalApiTestBase):
         status, notes = call(self.base, "GET", "/personal/notifications")
         self.assertEqual(1, len(notes["notifications"]))
         self.assertEqual("autonomy", notes["notifications"][0]["kind"])
+
+    def test_model_cannot_self_approve_confirm_or_impersonate(self):
+        cid = self.new_conversation()
+
+        class PolicyProvider(baton.PersonalProvider):
+            def respond(self, request):
+                text = str((request.get("event") or {}).get("text") or "")
+                if text == "add-secret-memory":
+                    return {"text": "", "actions": [
+                        {"type": "memory_add", "text": "秘密の記憶XYZ"}]}
+                if text == "try-confirm":
+                    return {"text": "", "actions": [
+                        {"type": "memory_confirm", "ref": "1"}]}
+                if text == "propose-secret":
+                    return {"text": "", "actions": [
+                        {"type": "propose_task", "title": "秘密の提案XYZ"}]}
+                if text.startswith("try-approve:"):
+                    return {"text": "", "actions": [{
+                        "type": "approval_decide",
+                        "ref": text.split(":", 1)[1], "approve": True,
+                        "authority": "user_explicit",
+                        "decidedBy": "user_explicit",
+                    }]}
+                return {"text": "ok", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = PolicyProvider
+        base_now = time.time() + 10
+
+        def send_and_tick(text, offset):
+            status, payload = call(
+                self.base, "POST", "/personal/conversations/" + cid + "/messages",
+                {"text": text})
+            self.assertEqual(200, status, payload)
+            outcome = self.wait_tick(now=base_now + offset)
+            self.assertEqual(1, outcome["processed"], outcome)
+            return outcome
+
+        send_and_tick("add-secret-memory", 0)
+        send_and_tick("try-confirm", 10)
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual("proposed", memories["memories"][0]["status"])
+        status, events = call(self.base, "GET", "/personal/events")
+        confirm_event = next(e for e in events["events"] if e["text"] == "try-confirm")
+        self.assertEqual("denied", confirm_event["result"]["actions"][0]["status"])
+        self.assertIn("本人のみ", confirm_event["result"]["actions"][0]["error"])
+
+        send_and_tick("propose-secret", 20)
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        proposal = next(a for a in approvals["approvals"]
+                        if a["status"] == "pending"
+                        and a["action"].get("title") == "秘密の提案XYZ")
+        self.assertEqual("model", proposal["requestedBy"])
+        self.assertTrue(proposal["expiresAt"])
+        send_and_tick("try-approve:" + proposal["id"], 30)
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        after_ai = next(a for a in approvals["approvals"] if a["id"] == proposal["id"])
+        self.assertEqual("pending", after_ai["status"])
+        self.assertIsNone(after_ai.get("decidedBy"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual([], tasks["tasks"])
+
+        # 本人の明示操作だけが承認・記憶確認できる
+        status, decided = call(
+            self.base, "POST",
+            "/personal/approvals/" + proposal["id"] + "/decision",
+            {"approve": True})
+        self.assertEqual(200, status, decided)
+        self.assertEqual("approved", decided["approval"]["status"])
+        self.assertEqual("user_explicit", decided["approval"]["decidedBy"])
+        status, confirmed = call(
+            self.base, "POST", "/personal/memories/" +
+            memories["memories"][0]["id"] + "/confirm", {})
+        self.assertEqual(200, status, confirmed)
+        self.assertEqual("confirmed", confirmed["memory"]["status"])
+
+        status, audit = call(self.base, "GET", "/personal/audit")
+        self.assertEqual(200, status, audit)
+        self.assertTrue(audit["audit"])
+        reasons = [entry.get("reasonCode") for entry in audit["audit"]]
+        self.assertIn("user_only_action", reasons)
+        decisions = [entry.get("decision") for entry in audit["audit"]]
+        self.assertIn("approved", decisions)
+        self.assertIn("deny", decisions)
+        self.assertIn("denied",
+                      [entry.get("status") for entry in audit["audit"]])
+        raw_audit = json.dumps(audit, ensure_ascii=False)
+        self.assertNotIn("秘密の記憶XYZ", raw_audit)
+        self.assertNotIn("秘密の提案XYZ", raw_audit)
+        for entry in audit["audit"]:
+            self.assertFalse({"text", "title", "ref", "summary", "error"} & set(entry))
+
+    def test_action_idempotency_deadline_and_audit_privacy(self):
+        cid = self.new_conversation()
+
+        class DuplicateProvider(baton.PersonalProvider):
+            def respond(self, request):
+                text = str((request.get("event") or {}).get("text") or "")
+                if text == "duplicate":
+                    action = {"type": "task_add", "title": "一度だけ"}
+                    return {"text": "", "actions": [action, dict(action)]}
+                if text == "propose-deadline":
+                    return {"text": "", "actions": [
+                        {"type": "propose_task", "title": "期限付き提案"}]}
+                return {"text": "ok", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = DuplicateProvider
+        base_now = time.time() + 20
+        status, payload = call(
+            self.base, "POST", "/personal/conversations/" + cid + "/messages",
+            {"text": "duplicate"})
+        self.assertEqual(200, status, payload)
+        outcome = self.wait_tick(now=base_now)
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(1, len(tasks["tasks"]))
+        self.assertEqual("一度だけ", tasks["tasks"][0]["title"])
+        status, events = call(self.base, "GET", "/personal/events")
+        dup_event = next(e for e in events["events"] if e["text"] == "duplicate")
+        self.assertEqual(["ok", "duplicate"],
+                         ["ok" if a.get("ok") else a.get("status")
+                          for a in dup_event["result"]["actions"]])
+
+        # 承認の期限切れは本人でも判断できず expired になる
+        status, payload = call(
+            self.base, "POST", "/personal/conversations/" + cid + "/messages",
+            {"text": "propose-deadline"})
+        self.assertEqual(200, status, payload)
+        self.wait_tick(now=base_now + 10)
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        pending = next(a for a in approvals["approvals"]
+                       if a["action"].get("title") == "期限付き提案")
+        with self.assertRaises(baton.RelayError) as caught:
+            baton.personal_decide_approval(
+                "single:owner", pending["id"], {"approve": True},
+                now=baton._personal_time_epoch(pending["expiresAt"]) + 1)
+        self.assertEqual(409, caught.exception.status)
+        status, approvals = call(self.base, "GET", "/personal/approvals")
+        expired = next(a for a in approvals["approvals"] if a["id"] == pending["id"])
+        self.assertEqual("expired", expired["status"])
+        status, audit = call(self.base, "GET", "/personal/audit")
+        self.assertIn("deadline_exceeded",
+                      [entry.get("reasonCode") for entry in audit["audit"]])
+
+        # 実行期限を過ぎたイベントの action は実行しない
+        with baton.PERSONAL_LOCK:
+            store = baton.personal_store_load()
+            record = next(iter(store["principals"].values()))
+            tasks_before = len(record["tasks"])
+            event = {
+                "id": "pev_deadbeef", "type": "message", "status": "running",
+                "source": "user", "leaseId": "lease", "leaseUntil": "2000-01-01T00:00:00Z",
+                "actionDeadlineAt": "2000-01-01T00:00:00Z",
+            }
+            outcomes = baton._personal_apply_actions(
+                record, event,
+                {"actions": [{"type": "task_add", "title": "期限切れタスク"}]},
+                "2027-01-02T00:00:00Z", cfg=self.personal_cfg,
+                ts=baton._personal_time_epoch("2027-01-02T00:00:00Z"))
+            self.assertEqual("denied", outcomes[0]["status"])
+            self.assertIn("期限切れ", outcomes[0]["error"])
+            self.assertEqual(tasks_before, len(record["tasks"]))
+
+    def test_measured_token_time_budgets_do_not_fabricate_usage(self):
+        cid = self.new_conversation()
+        calls = []
+
+        class UsageProvider(baton.PersonalProvider):
+            def respond(self, request):
+                calls.append(request)
+                text = str((request.get("event") or {}).get("text") or "")
+                if text == "reported":
+                    return {"text": "ok", "actions": [], "usage": {
+                        "prompt_tokens": 6, "completion_tokens": 4,
+                        "total_tokens": 10}}
+                return {"text": "ok", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = UsageProvider
+        self.personal_cfg["maxTokensPerHour"] = 10
+        base_now = time.time() + 30
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "reported"})
+        first = self.wait_tick(now=base_now)
+        self.assertEqual(1, first["processed"], first)
+        status, st = call(self.base, "GET", "/personal/status")
+        hour = st["usage"]["hour"]
+        self.assertEqual(10, hour["tokens"])
+        self.assertEqual(1, hour["tokenReportedCalls"])
+        self.assertEqual(0, hour["tokenUnknownCalls"])
+        self.assertFalse(st["usage"]["cost"]["measured"])
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "blocked by tokens"})
+        second = self.wait_tick(now=base_now + 10)
+        self.assertEqual(0, second["processed"], second)
+        self.assertEqual(1, len(calls))
+        status, events = call(self.base, "GET", "/personal/events")
+        blocked = next(e for e in events["events"]
+                       if e["text"] == "blocked by tokens")
+        self.assertEqual("failed", blocked["status"])
+        self.assertIn("token 上限", blocked["error"])
+
+        # provider が usage を返さなければ token は 0 のまま「不明」と数え、
+        # 実測した時間上限だけで止める（推定値を作らない）
+        self.personal_cfg["maxTokensPerHour"] = 100
+        self.personal_cfg["maxProviderSecondsPerHour"] = 1
+        status, st = call(self.base, "GET", "/personal/status")
+        principal = st["principal"]
+        with baton.PERSONAL_LOCK:
+            store = baton.personal_store_load()
+            record = baton._personal_get_state(store, principal, create=True)
+            record["usage"].append({
+                "at": base_now + 15, "durationMs": 1500,
+                "tokensReported": False,
+            })
+            baton.personal_store_save(store)
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "blocked by time"})
+        third = self.wait_tick(now=base_now + 20)
+        self.assertEqual(0, third["processed"], third)
+        status, events = call(self.base, "GET", "/personal/events")
+        timed = next(e for e in events["events"]
+                     if e["text"] == "blocked by time")
+        self.assertEqual("failed", timed["status"])
+        self.assertIn("実行時間上限", timed["error"])
+        status, st = call(self.base, "GET", "/personal/status")
+        day = st["usage"]["day"]
+        self.assertEqual(10, day["tokens"])
+        self.assertEqual(1, day["tokenReportedCalls"])
+        self.assertGreaterEqual(day["tokenUnknownCalls"], 1)
+        self.assertFalse(st["usage"]["cost"]["measured"])
+
+    def test_external_source_cannot_run_user_chat_commands(self):
+        cid = self.new_conversation()
+        status, st = call(self.base, "GET", "/personal/status")
+        principal = st["principal"]
+        ingested = baton.PersonalEventSource().ingest(
+            principal, cid, "/pause")
+        self.assertFalse(ingested["duplicate"])
+        self.assertEqual("external", ingested["event"]["source"])
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertFalse(st["paused"])
+        outcome = self.wait_tick(now=time.time() + 40)
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertFalse(st["paused"])
+        status, events = call(self.base, "GET", "/personal/events")
+        source_event = next(e for e in events["events"] if e["source"] == "external")
+        self.assertEqual("message", source_event["type"])
+        # 本人の API からのコマンドは従来どおり即時実行される
+        status, payload = call(
+            self.base, "POST", "/personal/conversations/" + cid + "/messages",
+            {"text": "/task add 本人のタスク"})
+        self.assertEqual(200, status, payload)
+        self.assertIn("タスクを追加しました", payload["reply"]["text"])
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(["本人のタスク"], [t["title"] for t in tasks["tasks"]])
+        with self.assertRaises(baton.RelayError):
+            baton.personal_enqueue_message(
+                principal, cid, "bad source", source="model")
 
     def test_existing_routes_still_work_with_personal_enabled(self):
         # personal は OpenCode の接続を必要としない。既存ルートもそのまま動く。
