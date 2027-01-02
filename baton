@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.625"
+VERSION = "0.10.626"
 HOME = Path.home()
 
 
@@ -1098,6 +1098,38 @@ def list_secret_requests(backend=None):
     cfg = load_backends()
     return {"backend": short, "backends": list(cfg["order"]) if cfg else ["main"],
             "requests": _all_secret_requests(short)}
+
+
+SECRET_REQ_ALL_WORKERS = 8
+
+
+def list_all_secret_requests():
+    """全バックエンドの承認待ち登録リクエストをまとめて返す（?all=1）。
+
+    ブラウザは接続先ごとに1回ずつ問い合わせていた。セッション専用 pod で接続先が
+    増えると、1分ごとに 1+N 件（42接続先で43件）のリクエストになり、そのうち
+    1件でも遅いとバッジの更新が詰まる。サーバー側で並列に集めて1回で返す。
+    """
+    cfg = load_backends()
+    names = list(cfg["order"]) if cfg else ["main"]
+
+    def one(name):
+        try:
+            return name, _all_secret_requests(name)
+        except RelayError:
+            return name, []
+
+    by_name = {}
+    workers = max(1, min(SECRET_REQ_ALL_WORKERS, len(names)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for name, items in pool.map(one, names):
+            by_name[name] = items
+    merged = []
+    for name in names:
+        for item in by_name.get(name) or []:
+            merged.append(dict(item, backend=name))
+    return {"backend": names[0] if names else "main", "backends": names,
+            "requests": merged, "all": True}
 
 
 def create_secret_request(body):
@@ -35700,23 +35732,32 @@ async function refreshSecretRequestBadge() {
   if (secretRequestFetching) return;
   secretRequestFetching = true;
   try {
-    const first = await api("/secret-requests");
-    const items = (first.requests || []).map((r) => Object.assign({}, r, {backend: first.backend}));
-    // 接続先ごとに直列で待つと、1件1秒×20接続先で20秒かかる（実測 2026-12-25）。
-    // 6件ずつ並列に取得して待ち時間を縮める。
-    const names = (first.backends || []).filter((name) => name !== first.backend);
-    for (let start = 0; start < names.length; start += 6) {
-      const chunk = names.slice(start, start + 6);
-      const groups = await Promise.all(chunk.map(async (name) => {
-        try {
-          const data = await api("/secret-requests?backend=" + encodeURIComponent(name));
-          return (data.requests || []).map((r) => Object.assign({}, r, {backend: name}));
-        } catch (error) {
-          // 1つの接続先が落ちていても、他は数える。
-          return [];
-        }
-      }));
-      for (const group of groups) items.push(...group);
+    const data = await api("/secret-requests?all=1");
+    let items;
+    if (data && data.all && Array.isArray(data.requests)) {
+      // サーバーが全接続先をまとめて返す（1回の通信で済む。接続先が42件に増えても
+      // 1分ごとの43リクエストにならない）。
+      items = data.requests;
+    } else {
+      // 旧サーバー（?all=1 未対応）向けの互換経路: 接続先ごとに取得する。
+      const first = data || {};
+      items = (first.requests || []).map((r) => Object.assign({}, r, {backend: first.backend}));
+      // 接続先ごとに直列で待つと、1件1秒×20接続先で20秒かかる（実測 2026-12-25）。
+      // 6件ずつ並列に取得して待ち時間を縮める。
+      const names = (first.backends || []).filter((name) => name !== first.backend);
+      for (let start = 0; start < names.length; start += 6) {
+        const chunk = names.slice(start, start + 6);
+        const groups = await Promise.all(chunk.map(async (name) => {
+          try {
+            const data = await api("/secret-requests?backend=" + encodeURIComponent(name));
+            return (data.requests || []).map((r) => Object.assign({}, r, {backend: name}));
+          } catch (error) {
+            // 1つの接続先が落ちていても、他は数える。
+            return [];
+          }
+        }));
+        for (const group of groups) items.push(...group);
+      }
     }
     secretRequestsAll = items;
     secretRequestCount = items.length;
@@ -38777,8 +38818,11 @@ def _get_secrets(self, query):
 
 
 def _get_secret_requests(self, query):
-    self.send_payload(200, list_secret_requests(
-        (query.get("backend") or [""])[0] or None))
+    backend = (query.get("backend") or [""])[0] or None
+    if not backend and (query.get("all") or [""])[0] in ("1", "true", "yes"):
+        self.send_payload(200, list_all_secret_requests())
+        return
+    self.send_payload(200, list_secret_requests(backend))
 
 
 # ------------------------------------------- Discord 連携（チャンネル接続の記録）

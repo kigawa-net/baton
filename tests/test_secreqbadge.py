@@ -42,6 +42,40 @@ class SecretReqBadgePacingTest(unittest.TestCase):
         self.assertIn("start += 6", SOURCE)
         self.assertIn("Promise.all(chunk.map(async (name) =>", SOURCE)
         self.assertIn("const names = (first.backends || []).filter((name) => name !== first.backend);", SOURCE)
+        # 新サーバーは全接続先を1回で返す（?all=1）。互換経路も残す。
+        self.assertIn('api("/secret-requests?all=1")', SOURCE)
+        self.assertIn("data.all && Array.isArray(data.requests)", SOURCE)
+
+    def test_all_endpoint_backends_are_queried_in_parallel(self):
+        script = extract("refreshSecretRequestBadge") + r'''
+globalThis.secretRequestFetching = false;
+globalThis.secretRequestsAll = [];
+globalThis.secretRequestCount = 0;
+globalThis.renderSecretRequestBadge = () => {};
+globalThis.currentMessagesReady = () => false;
+globalThis.renderMessages = () => {};
+globalThis.state = { lastMessages: [] };
+let calls = 0;
+globalThis.api = async (path) => {
+  calls += 1;
+  if (path !== "/secret-requests?all=1") throw new Error("unexpected " + path);
+  return {
+    all: true, backend: "main", backends: ["main", "b"],
+    requests: [{ name: "M", backend: "main" }, { name: "X", backend: "b" }],
+  };
+};
+(async () => {
+  await refreshSecretRequestBadge();
+  if (calls !== 1) { console.error("calls=" + calls); process.exit(1); }
+  if (secretRequestCount !== 2) { console.error("count=" + secretRequestCount); process.exit(1); }
+  if (secretRequestsAll[1].backend !== "b") { console.error("backend"); process.exit(1); }
+  if (secretRequestFetching !== false) { console.error("fetching"); process.exit(1); }
+  console.log("sreqall OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+'''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("sreqall OK", result.stdout)
 
 
 @unittest.skipUnless(shutil.which("node"), "node is required")
@@ -65,7 +99,7 @@ let active = 0;
 let maxActive = 0;
 const names = ["main", "a", "b", "c", "d", "e", "f", "g"];
 globalThis.api = async (path) => {
-  if (path === "/secret-requests") {
+  if (path === "/secret-requests?all=1") {
     return { backend: "main", backends: names, requests: [{ name: "M" }] };
   }
   active += 1;
