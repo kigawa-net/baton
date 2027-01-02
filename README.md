@@ -1182,8 +1182,10 @@ baton は Gateway の `/usage` を30秒おきに取り込み、**トークン利
 ## Personal Agent（MVP）
 
 Baton 独自の常駐パーソナルエージェント（OpenCode の開発セッションとは独立）。
-既定は有効・外部連携なし・provider は `fake` のみです。設定画面「基本」の
-Personal Agent で無効にできます（OIDC 利用時は `sub` ごとにデータを隔離し、
+既定は有効・外部連携なし・provider は `fake`（エコー）です。設定画面「基本」の
+Personal Agent で無効にできます。同じ設定で provider を `local` にすると、
+クラスタ内の OpenAI 互換モデル（既定: qwen4 の `production-llm`）が応答します
+（外部送信・課金・認証情報の利用はありません。OIDC 利用時は `sub` ごとにデータを隔離し、
 OIDC を使わない経路は `personal.singleUser` を明示したときだけ許可します）。
 
 - UI: サイドバーの「Personal」から独立した全画面ビューを開く（モバイル対応）。
@@ -1201,6 +1203,9 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
   AI（provider の `actions`）もタスク・記憶・通知・承認・停止/再開を実行でき、
   fake provider は「牛乳を買うタスクを追加して」「朝はコーヒーを記憶して」
   「通知を全部既読にして」などの自然文を actions に変換して実行します。
+  `local` provider はモデルに JSON（`text` と `actions`）で応答させ、
+  同じ actions を実行します（`personal.model` は `local/production-llm`、
+  `personal.localUrl` で接続先を変更可）。
   自律チェックが既定で有効（60分間隔、設定画面で変更可）で、停止中でなければ
   worker が自主的に起動し、期限間近・期限切れのタスクがあれば通知とチャット発言を
   行い、AI actions も実行できます
