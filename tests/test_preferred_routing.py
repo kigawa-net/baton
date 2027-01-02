@@ -219,6 +219,20 @@ class PreferredRoutingTest(unittest.TestCase):
         self.assertEqual(self.switches, [GO])
         self.assertNotIn("ses_1", baton.AUTO_RETURN)
 
+    def test_expired_limit_does_not_restore_avoided_model(self):
+        # 解除期限が来ても、そのモデルが一時回避中（ブロック等）なら戻さない。
+        # 記録は残し、回避が解けたら戻す。
+        self.settings([GLM])
+        self.allow(MIMO, GLM)
+        self.sessions["ses_1"] = MIMO
+        self.expired_return(GLM, MIMO)
+        baton.note_avoid(*GLM.split("/", 1))
+        out = self.prompt()
+        self.assertIsNone(out["modelSwitched"])
+        self.assertEqual(self.sends, [MIMO])
+        self.assertEqual(self.switches, [])
+        self.assertIn("ses_1", baton.AUTO_RETURN)
+
     def test_retargeting_keeps_pending_auto_return(self):
         self.settings([GLM, GO])
         self.sessions["ses_1"] = GLM

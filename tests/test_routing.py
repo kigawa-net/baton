@@ -1434,6 +1434,20 @@ class MonthlyLimitRecoveryTest(unittest.TestCase):
         self.assertGreater(remaining, 23 * 3600 * 1000)
         self.assertLessEqual(remaining, 24 * 3600 * 1000)
 
+    def test_monthly_escalation_survives_more_than_a_day(self):
+        # 24時間の最終段階まで来たあと、次の再発確認は約24時間後になる。
+        # わずかな遅れで窓の外に出て1時間へ戻らないよう、月次は長い窓を使う。
+        now_ms = int(time.time() * 1000)
+        baton._limit_state["strikes"] = {
+            "opencode-go": {"n": 2, "at": now_ms - 25 * 3600 * 1000,
+                            "monthly": True},
+        }
+        self.assertTrue(baton.note_limit_text(
+            self.MONTHLY, "opencode-go", "muse-spark-1.3-contributor"))
+        remaining = self._remaining("opencode-go", "muse-spark-1.3-contributor")
+        self.assertGreater(remaining, 23 * 3600 * 1000)
+        self.assertLessEqual(remaining, 24 * 3600 * 1000)
+
     def test_live_failure_then_scan_is_one_hit(self):
         # 送信時の失敗（観測時刻なし）の直後に、同じ失敗が履歴走査で
         # 読み返される。同じ出来事を2回数えると、1回の失敗で6時間に
