@@ -46,8 +46,9 @@ jobs:
 
   register:
     needs: validate
+    # Forgejo の server_url はクラスタ内のアドレスなので、GitHub でないことで見分ける。
     if: >-
-      github.server_url == 'https://git.kigawa.net' &&
+      github.server_url != 'https://github.com' &&
       github.event_name != 'pull_request' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
