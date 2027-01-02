@@ -156,7 +156,7 @@ resource "coder_agent" "main" {
 
     printf '%s\n' \
       '#!/bin/sh' \
-      'pkill -f "opencode serve --hostname 0.0.0.0 --port 4096" 2>/dev/null || true' \
+      'pkill -x opencode 2>/dev/null || true' \
       'cd /home/kigawa/dev 2>/dev/null || cd /home/kigawa' \
       'nohup /home/kigawa/.local/bin/opencode serve --hostname 0.0.0.0 --port 4096 >>/data/opencode/opencode.log 2>&1 &' \
       > /home/kigawa/.local/bin/start-opencode.sh
@@ -170,7 +170,9 @@ resource "coder_agent" "main" {
       sleep 1
       i=$((i+1))
     done
-    if ! command -v pgrep >/dev/null 2>&1 || ! pgrep -f "[o]pencode serve --hostname 0.0.0.0 --port 4096" >/dev/null 2>&1; then
+    # pgrep/pkill の -f は使わない。この script 自身が上の printf に起動コマンドの
+    # 文字列を含むため、自分に一致して「起動済み」と誤る・自分を止めてしまう。
+    if ! pgrep -x opencode >/dev/null 2>&1; then
       /home/kigawa/.local/bin/start-opencode.sh
     fi
   EOT

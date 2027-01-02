@@ -79,7 +79,10 @@ class CoderTemplateTest(unittest.TestCase):
         self.assertIn("OpenCode seed marker not found", TEMPLATE)
         self.assertIn("exit 1", TEMPLATE)
         self.assertNotIn("&& [ \"$i\" -lt 30 ]", TEMPLATE)
-        self.assertIn('pgrep -f "[o]pencode serve', TEMPLATE)
+        # pgrep -f は script 自身に一致して OpenCode を起動し損ねる。
+        self.assertIn("pgrep -x opencode", TEMPLATE)
+        self.assertNotIn('pgrep -f "', TEMPLATE)
+        self.assertNotIn('pkill -f "', TEMPLATE)
 
     def test_config_example_loads_with_baton(self):
         with mock.patch.object(baton, "load_config", return_value=CONFIG), \

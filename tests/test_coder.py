@@ -294,7 +294,8 @@ class PodLifecycleTest(unittest.TestCase):
             baton.RelayError("ssh not ready", 502), [],
         ])
         ssh = mock.Mock(return_value="")
-        with mock.patch.object(baton, "coder_seed", seed), \
+        with mock.patch.object(baton, "coder_start_opencode"), \
+                mock.patch.object(baton, "coder_seed", seed), \
                 mock.patch.object(baton, "_coder_ssh_run", ssh), \
                 mock.patch.object(baton.time, "sleep") as sleep:
             warnings = baton._coder_prepare_workspace(
@@ -308,7 +309,8 @@ class PodLifecycleTest(unittest.TestCase):
         ssh = mock.Mock(side_effect=[
             baton.RelayError("OpenCode 未起動", 502), "",
         ])
-        with mock.patch.object(baton, "coder_seed", return_value=[]) as seed, \
+        with mock.patch.object(baton, "coder_start_opencode"), \
+                mock.patch.object(baton, "coder_seed", return_value=[]) as seed, \
                 mock.patch.object(baton, "_coder_ssh_run", ssh), \
                 mock.patch.object(baton.time, "sleep") as sleep:
             warnings = baton._coder_prepare_workspace(
@@ -319,7 +321,8 @@ class PodLifecycleTest(unittest.TestCase):
         self.assertEqual(sleep.call_count, 1)
 
     def test_prepare_workspace_zero_wait_tries_once(self):
-        with mock.patch.object(baton, "coder_seed",
+        with mock.patch.object(baton, "coder_start_opencode"), \
+                mock.patch.object(baton, "coder_seed",
                                side_effect=baton.RelayError("failed", 502)) as seed, \
                 mock.patch.object(baton.time, "sleep") as sleep:
             with self.assertRaises(baton.RelayError):
@@ -569,8 +572,9 @@ class TerminalTest(unittest.TestCase):
         self.assertEqual(argv[0], "env")
         self.assertIn("CODER_CONFIG_DIR=/tmp/ccfg", argv)
         self.assertIn("mkdir -p", argv[-1])
-        self.assertEqual(argv[-3], "/bin/sh")
-        self.assertEqual(argv[-2], "-c")
+        # coder ssh は引数を空白でつなぐので、引用済みの1つの文字列で渡す。
+        self.assertEqual(argv[-2], "--")
+        self.assertEqual(baton.shlex.split(argv[-1])[:2], ["/bin/sh", "-c"])
 
     def test_missing_coder_cli_is_clear_error(self):
         baton.create_backend_entry({

@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.621"
+VERSION = "0.10.622"
 HOME = Path.home()
 
 
@@ -2991,6 +2991,9 @@ CODER_BUILD_WAIT_S = 300.0   # 秒。build を待つ上限
 CODER_LIST_TTL_S = 5.0       # 秒。ワークスペース一覧の間引き
 CODER_AGENT_RETRY_S = 2.0    # 秒。agent 起動待ち・seed の再試行間隔
 CODER_PREPARE_WAIT_S = 90.0  # 秒。agent 起動〜OpenCode 応答待ちの上限
+# 秒。セッション作成で workspace の準備にかける合計の上限（build から OpenCode の
+# 応答まで）。画面の API タイムアウト（120秒）より先に、理由の分かる失敗で返す。
+CODER_SESSION_READY_S = 105.0
 CODER_OPENCODE_READY_SCRIPT = """set -eu
 i=0
 while [ "$i" -lt 30 ]; do
@@ -3359,9 +3362,15 @@ def _coder_prepare_workspace(short, settings=None, wait_s=CODER_PREPARE_WAIT_S):
     limit = (CODER_PREPARE_WAIT_S if wait_s is None
              else min(float(CODER_PREPARE_WAIT_S), max(0.0, float(wait_s))))
     deadline = time.time() + limit
+
+    def remain():
+        # 1回の coder ssh が準備全体の期限を大きく超えないようにする。
+        return max(15.0, min(120.0, deadline - time.time()))
+
     while True:
         try:
-            warnings = coder_seed(short, settings=settings)
+            warnings = coder_seed(short, settings=settings, timeout=remain())
+            coder_start_opencode(short, settings=settings, timeout=min(60.0, remain()))
             break
         except RelayError:
             if time.time() >= deadline:
@@ -3370,7 +3379,7 @@ def _coder_prepare_workspace(short, settings=None, wait_s=CODER_PREPARE_WAIT_S):
     while True:
         try:
             _coder_ssh_run(short, CODER_OPENCODE_READY_SCRIPT,
-                           timeout=35, settings=settings)
+                           timeout=min(35.0, remain()), settings=settings)
             return warnings
         except RelayError as error:
             if time.time() >= deadline:
@@ -3508,6 +3517,17 @@ def coder_cli_config(token=None, settings=None):
     return str(directory)
 
 
+def coder_ssh_argv(config_dir, workspace, command):
+    """coder ssh で command（argv のリスト）を実行する argv。
+
+    coder ssh は `--` の後ろを空白でつないでリモートのシェルに渡すため、
+    引用した1つの文字列にする（別々に渡すと `sh -c` の本体が途中で切れる）。
+    起動スクリプトは seed の完了を待つので、その終了は待たない（--wait=no）。
+    """
+    return ["env", f"CODER_CONFIG_DIR={config_dir}", CODER_BIN, "ssh",
+            "--wait=no", workspace, "--", shlex.join(command)]
+
+
 def coder_exec_argv(short, directory):
     """Coder ワークスペース内でシェルを開く argv（coder ssh）。"""
     s = coder_settings_for(coder_backend_block(short))
@@ -3523,8 +3543,8 @@ def coder_exec_argv(short, directory):
     if target:
         inner = ("mkdir -p " + shlex.quote(target) + " && cd "
                  + shlex.quote(target) + " && " + inner)
-    return ["env", f"CODER_CONFIG_DIR={config_dir}", CODER_BIN, "ssh",
-            coder_workspace_name(short), "--", "/bin/sh", "-c", inner]
+    return coder_ssh_argv(config_dir, coder_workspace_name(short),
+                          ["/bin/sh", "-c", inner])
 
 
 def _coder_register_backend(short, url, password_file, workspace, settings=None,
@@ -3571,6 +3591,7 @@ def pod_create_coder(short, template=None, parameters=None, wait_ready_s=CODER_B
     if short in names:
         raise RelayError(f"同名の backend があります: {short}", 409)
     warnings = []
+    started_at = time.time()
     try:
         ensure_pod_password(short)
     except RelayError as error:
@@ -3595,8 +3616,17 @@ def pod_create_coder(short, template=None, parameters=None, wait_ready_s=CODER_B
             warnings.append(warning)
         try:
             warnings.extend(_coder_prepare_workspace(
-                short, settings=s, wait_s=wait_ready_s))
+                short, settings=s,
+                wait_s=(started_at + CODER_SESSION_READY_S - time.time()
+                        if session_pod else wait_ready_s)))
         except RelayError as error:
+            # warnings は画面に出ない経路があるので、必ずログにも残す。
+            print(f"baton: Coder workspace {workspace_name} の準備に失敗: {error}",
+                  file=sys.stderr)
+            if session_pod:
+                # このまま進めてもセッションは作れない。理由を添えて止める。
+                raise RelayError("OpenCode を準備できませんでした（workspace は残っています）: "
+                                 f"{error}", 504) from error
             warnings.append(f"seed に失敗しました（起動は続行します）: {error}")
     if wait_password_s and not Path(password_file).is_file():
         warnings.append("パスワードファイルがありません（作成に失敗した可能性）")
@@ -7067,6 +7097,24 @@ def _urlopen_total(request, timeout):
     return box.get("raw")
 
 
+def coder_app_unavailable(code, text, method):
+    """Coder のプロキシ自身が返した「アプリに届かない」応答なら、その理由。違えば None。
+
+    agent の接続前は 404（Agent state is "connecting"）、OpenCode の起動前は 502 の
+    HTML が返る。要求は OpenCode に届いていないので、接続できない 503 と同じに扱う。
+    502 は応答の途中で切れた場合もあるため、書き込みは接続拒否のときだけ。
+    """
+    if code not in (404, 502) or 'class="coder-svg"' not in text:
+        return None
+    if code == 404 and "Application Unavailable" not in text:
+        return None
+    if code == 502 and method != "GET" and "connection refused" not in text:
+        return None
+    found = re.search(r"<p>(.*?)</p>", text, re.S)
+    reason = html.unescape(re.sub(r"<[^>]+>", "", found.group(1))).strip() if found else ""
+    return f"Coder の workspace の準備ができていません: {reason[:200] or code}"
+
+
 def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120.0):
     """指定の接続先 (url, username, password) へ送る。conn が None なら従来の read_service()。"""
     target = conn if conn else read_service()
@@ -7103,6 +7151,10 @@ def _oc_request_to(conn, method: str, path: str, body=None, timeout: float = 120
             detail = parsed.get("message") or parsed.get("_tag") or detail
         except (ValueError, AttributeError):
             pass
+        if "Coder-Session-Token" in headers:
+            reason = coder_app_unavailable(error.code, detail, method)
+            if reason:
+                raise RelayError(f"OpenCode に接続できません（{url}）: {reason}", 503)
         status = error.code if 400 <= error.code < 500 or error.code == 503 else 502
         raise RelayError(f"OpenCode {method} {path} が {error.code} を返しました: {detail}", status)
     except (urllib.error.URLError, ConnectionError, TimeoutError,
@@ -10070,9 +10122,8 @@ def _coder_ssh_run(short, script, args=(), timeout=120, input_data=None,
     if not shutil.which(CODER_BIN):
         raise RelayError(f"{CODER_BIN} がありません。", 503)
     config_dir = coder_cli_config(settings=s)
-    params = [str(a) for a in args]
-    argv = ["env", f"CODER_CONFIG_DIR={config_dir}", CODER_BIN, "ssh",
-            coder_workspace_name(short), "--", "/bin/sh", "-c", script, "sh"] + params
+    argv = coder_ssh_argv(config_dir, coder_workspace_name(short),
+                          ["/bin/sh", "-c", script, "sh"] + [str(a) for a in args])
     kwargs = {"capture_output": True, "timeout": timeout}
     if input_data is not None:
         kwargs["input"] = input_data
@@ -10151,6 +10202,33 @@ fi
 """
 
 
+# テンプレートの起動スクリプトが OpenCode を起動し損ねても（.seeded があるのに
+# 起動せず正常終了する版があった。2027-01-02 実機）、ここで起動まで済ませる。
+# start-opencode.sh は起動スクリプトが OpenCode の取得後に書くので、できるまで待つ。
+CODER_START_SCRIPT = """set -eu
+run=/home/kigawa/.local/bin/start-opencode.sh
+i=0
+while [ ! -x "$run" ]; do
+  if [ "$i" -ge "$1" ]; then echo "start-opencode.sh がありません" >&2; exit 1; fi
+  sleep 1
+  i=$((i+1))
+done
+i=0
+while [ "$i" -lt "$2" ]; do
+  if pgrep -x opencode >/dev/null 2>&1; then exit 0; fi
+  sleep 1
+  i=$((i+1))
+done
+"$run" </dev/null
+"""
+
+
+def coder_start_opencode(short, settings=None, timeout=60):
+    """seed 済みの workspace で、OpenCode が動いていなければ起動する。"""
+    _coder_ssh_run(short, CODER_START_SCRIPT, [max(1, int(timeout) - 10), 4],
+                   timeout=timeout, settings=settings)
+
+
 def coder_seed(short, settings=None, timeout=120):
     """Coder ワークスペースの /data/opencode に config/state/share を seed する。
 
@@ -10176,12 +10254,12 @@ def coder_seed(short, settings=None, timeout=120):
     _coder_ssh_run(short, CODER_SEED_SCRIPT, [state_dir], timeout=timeout,
                    input_data=tar_data, settings=settings)
     if auth:
-        _coder_ssh_run(short, CODER_SEED_AUTH_SCRIPT, timeout=60,
+        _coder_ssh_run(short, CODER_SEED_AUTH_SCRIPT, timeout=min(60, timeout),
                        input_data=auth, settings=settings)
     _coder_ssh_run(
         short, CODER_SEED_FINALIZE_SCRIPT,
         [state_dir, "require-auth" if auth else ""],
-        timeout=60, settings=settings)
+        timeout=min(60, timeout), settings=settings)
     if not files:
         warnings.append("seed する config/state が見つかりません（空のまま起動します）")
     return warnings
