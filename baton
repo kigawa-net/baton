@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.626"
+VERSION = "0.10.627"
 HOME = Path.home()
 
 
@@ -20300,9 +20300,12 @@ class PersonalProvider:
     respond(request) は {"text": str, "actions": list[dict]} だけを返す。
     会話・タスク・記憶・通知への反映はワーカーが同じストアで行う。
     モデルはここから Baton の API・シェル・他ユーザーのデータを触れない。
+    supports_streaming が True の provider は respond(request, on_text=...) を
+    受け付け、生成途中の本文を on_text(partial_text) に渡してもよい。
     """
 
     name = "base"
+    supports_streaming = False
 
     def __init__(self, cfg=None):
         self.config = dict(cfg or {})
@@ -20519,6 +20522,69 @@ def _personal_local_chat_messages(request):
                      "content": "上記のイベントを処理して JSON で返してください。"})
     messages.extend(chat)
     return messages
+
+
+def _personal_partial_json_text(raw):
+    """生成途中の JSON 文字列から "text" の値を取り出せる分だけ返す。
+
+    まだ JSON として完成していない・"text" が始まっていないときは None。
+    \\uXXXX やエスケープの途中で切れている場合は、その文字を保留して
+    次のチャンクが来てから解釈する。
+    """
+    source = str(raw or "")
+    match = re.search(r'"text"\s*:\s*"', source)
+    if not match:
+        return None
+    out = []
+    i = match.end()
+    length = len(source)
+    simple = {'"': '"', "\\": "\\", "/": "/", "b": "\b",
+              "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    while i < length:
+        ch = source[i]
+        if ch == '"':
+            break
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= length:
+            break
+        esc = source[i + 1]
+        if esc in simple:
+            out.append(simple[esc])
+            i += 2
+            continue
+        if esc != "u" or i + 6 > length:
+            break
+        try:
+            code = int(source[i + 2:i + 6], 16)
+        except ValueError:
+            break
+        i += 6
+        if 0xD800 <= code <= 0xDBFF:
+            if i >= length or i + 1 >= length:
+                break
+            if source[i:i + 2] != "\\u":
+                out.append("\ufffd")
+                continue
+            if i + 6 > length:
+                break
+            try:
+                low = int(source[i + 2:i + 6], 16)
+            except ValueError:
+                break
+            if not 0xDC00 <= low <= 0xDFFF:
+                out.append("\ufffd")
+                continue
+            out.append(chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)))
+            i += 6
+            continue
+        if 0xDC00 <= code <= 0xDFFF:
+            out.append("\ufffd")
+            continue
+        out.append(chr(code))
+    return "".join(out)
 
 
 def _personal_parse_local_reply(content, max_chars):
@@ -20804,6 +20870,7 @@ class LocalPersonalProvider(PersonalProvider):
     """
 
     name = "local"
+    supports_streaming = True
 
     def __init__(self, cfg=None):
         cfg = cfg or {}
@@ -20816,13 +20883,14 @@ class LocalPersonalProvider(PersonalProvider):
         self.timeout = min(120, max(10, lease))
         self.max_tokens = min(2048, max(512, self.max_chars))
 
-    def respond(self, request):
+    def respond(self, request, on_text=None):
+        stream = callable(on_text)
         payload = {
             "model": self.model,
             "messages": _personal_local_chat_messages(request),
             "max_tokens": self.max_tokens,
             "temperature": 0.4,
-            "stream": False,
+            "stream": stream,
             "response_format": {"type": "json_object"},
             "chat_template_kwargs": {"enable_thinking": False},
         }
@@ -20830,11 +20898,66 @@ class LocalPersonalProvider(PersonalProvider):
         req = urllib.request.Request(
             self.base_url + "/chat/completions", data=body, method="POST",
             headers={"Content-Type": "application/json",
-                     "Accept": "application/json",
+                     "Accept": "text/event-stream" if stream else "application/json",
                      "User-Agent": "baton-personal/" + VERSION})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as response:
-                raw = response.read(2 * 1024 * 1024)
+                headers = getattr(response, "headers", None)
+                content_type = ""
+                if headers is not None:
+                    try:
+                        content_type = str(headers.get("Content-Type") or "").lower()
+                    except Exception:  # noqa: BLE001 - ヘッダが読めなくても続ける
+                        content_type = ""
+                if stream and "text/event-stream" in content_type:
+                    chunks = []
+                    total = 0
+                    last_reported = None
+                    for raw_line in response:
+                        total += len(raw_line)
+                        if total > 2 * 1024 * 1024:
+                            raise RelayError(
+                                "Personal Agent のモデル応答が大きすぎます。", 502)
+                        line = raw_line.decode("utf-8", "replace").strip()
+                        if not line or line.startswith(":"):
+                            continue
+                        if line.startswith("data:"):
+                            item = line[5:].strip()
+                        elif line.startswith("{"):
+                            item = line
+                        else:
+                            continue
+                        if item == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(item)
+                        except ValueError:
+                            continue
+                        choices = chunk.get("choices") if isinstance(chunk, dict) else None
+                        if not isinstance(choices, list) or not choices:
+                            continue
+                        delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                        piece = delta.get("content") if isinstance(delta, dict) else None
+                        if not isinstance(piece, str) or not piece:
+                            continue
+                        chunks.append(piece)
+                        partial = _personal_partial_json_text("".join(chunks))
+                        if partial is None or partial == last_reported:
+                            continue
+                        if not partial.strip():
+                            continue
+                        last_reported = partial
+                        try:
+                            on_text(partial)
+                        except Exception:  # noqa: BLE001 - 表示更新失敗で生成を止めない
+                            pass
+                    content = "".join(chunks)
+                else:
+                    raw = response.read(2 * 1024 * 1024)
+                    data = json.loads(raw.decode("utf-8"))
+                    content = data["choices"][0]["message"]["content"]
+        except RelayError:
+            raise
         except urllib.error.HTTPError as error:
             detail = ""
             try:
@@ -20849,9 +20972,6 @@ class LocalPersonalProvider(PersonalProvider):
         except (urllib.error.URLError, TimeoutError, OSError) as error:
             reason = getattr(error, "reason", error)
             raise RelayError(f"Personal Agent のモデルに接続できません: {reason}", 502)
-        try:
-            data = json.loads(raw.decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError):
             raise RelayError("Personal Agent のモデル応答を解釈できません。", 502)
         return _personal_parse_local_reply(content, self.max_chars)
@@ -22648,6 +22768,10 @@ def _personal_recover_stale(record, cfg, ts):
         event["leaseId"] = None
         event["leaseUntil"] = None
         event["updatedAt"] = stamp
+        if event.get("type") == "message" and event.get("conversationId"):
+            conversation = record["conversations"].get(event["conversationId"])
+            if isinstance(conversation, dict):
+                _personal_drop_streaming_messages(conversation, event.get("id"))
         if attempts < max_attempts:
             event["status"] = "queued"
             event["availableAt"] = stamp
@@ -23014,6 +23138,71 @@ def _personal_claim_next(cfg, ts, principal=None):
         }, due_created, recovered, autonomy_created
 
 
+def _personal_drop_streaming_messages(conversation, event_id):
+    """生成途中の途中メッセージを片付ける（失敗・再試行・復旧時）。"""
+    messages = conversation.get("messages") if isinstance(conversation, dict) else None
+    if not isinstance(messages, list):
+        return
+    messages[:] = [
+        message for message in messages
+        if not (isinstance(message, dict)
+                and message.get("eventId") == event_id
+                and message.get("role") == "assistant"
+                and message.get("status") == "streaming")
+    ]
+
+
+def _personal_stream_update(claim, text, ts=None):
+    """生成中の assistant メッセージを作成/更新する（会話の message イベントだけ）。"""
+    partial = str(text or "")
+    if not partial.strip():
+        return False
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, claim.get("principal"), create=False)
+        if record is None or record.get("paused"):
+            return False
+        event = (record.get("events") or {}).get(claim.get("eventId"))
+        if not isinstance(event, dict):
+            return False
+        if event.get("status") != "running" or event.get("leaseId") != claim.get("leaseId"):
+            return False
+        if event.get("type") != "message" or not event.get("conversationId"):
+            return False
+        conversation = (record.get("conversations") or {}).get(event.get("conversationId"))
+        if not isinstance(conversation, dict):
+            return False
+        messages = conversation.setdefault("messages", [])
+        target = None
+        for message in messages:
+            if (isinstance(message, dict)
+                    and message.get("eventId") == event.get("id")
+                    and message.get("role") == "assistant"):
+                target = message
+                break
+        stamp = _personal_iso(ts if ts is not None else time.time())
+        if target is None:
+            target = {
+                "id": _personal_new_id("pmsg_"),
+                "role": "assistant",
+                "kind": "message",
+                "text": partial,
+                "eventId": event.get("id"),
+                "status": "streaming",
+                "createdAt": stamp,
+                "updatedAt": stamp,
+            }
+            messages.append(target)
+            conversation["messages"] = messages[-PERSONAL_CONVERSATION_MESSAGES_MAX:]
+        else:
+            target["text"] = partial
+            target["status"] = "streaming"
+            target["updatedAt"] = stamp
+        conversation["updatedAt"] = stamp
+        personal_store_save(store)
+        return True
+
+
 def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
     ts = _personal_epoch(ts)
     stamp = _personal_iso(ts)
@@ -23043,6 +23232,10 @@ def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
             event["leaseUntil"] = None
             event["updatedAt"] = stamp
             event["error"] = str(error)[:300]
+            if event.get("type") == "message" and event.get("conversationId"):
+                conversation = record["conversations"].get(event["conversationId"])
+                if isinstance(conversation, dict):
+                    _personal_drop_streaming_messages(conversation, event.get("id"))
             if attempts < max_attempts:
                 delay = min(300, 5 * (2 ** max(0, attempts - 1)))
                 event["status"] = "queued"
@@ -23085,20 +23278,35 @@ def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
             conversation_id = event.get("conversationId")
             conversation = record["conversations"].get(conversation_id)
             if isinstance(conversation, dict):
-                for message in conversation.get("messages") or []:
+                messages = conversation.setdefault("messages", [])
+                partials = [m for m in messages
+                            if isinstance(m, dict)
+                            and m.get("eventId") == event.get("id")
+                            and m.get("role") == "assistant"]
+                partial = partials[-1] if partials else None
+                for extra in partials[:-1]:
+                    messages.remove(extra)
+                for message in messages:
                     if isinstance(message, dict) and message.get("eventId") == event.get("id"):
                         message["status"] = "done"
                 if reply_text:
-                    conversation.setdefault("messages", []).append({
-                        "id": _personal_new_id("pmsg_"),
-                        "role": "assistant",
-                        "kind": "message",
-                        "text": reply_text,
-                        "eventId": event.get("id"),
-                        "status": "done",
-                        "createdAt": stamp,
-                    })
-                    conversation["messages"] = conversation["messages"][-PERSONAL_CONVERSATION_MESSAGES_MAX:]
+                    if partial is not None:
+                        partial["text"] = reply_text
+                        partial["status"] = "done"
+                        partial.pop("updatedAt", None)
+                    else:
+                        messages.append({
+                            "id": _personal_new_id("pmsg_"),
+                            "role": "assistant",
+                            "kind": "message",
+                            "text": reply_text,
+                            "eventId": event.get("id"),
+                            "status": "done",
+                            "createdAt": stamp,
+                        })
+                    conversation["messages"] = messages[-PERSONAL_CONVERSATION_MESSAGES_MAX:]
+                elif partial is not None:
+                    messages.remove(partial)
                 conversation["updatedAt"] = stamp
             event["result"] = {"text": reply_text}
             if action_outcomes:
@@ -23217,7 +23425,26 @@ def personal_worker_tick(now=None, config=None, principal=None, recover_only=Fal
                 _personal_attach_project_context(claim["request"], cfg)
             except Exception:  # noqa: BLE001 - プロジェクト情報は補助。失敗しても会話は続ける
                 pass
-        result = provider.respond(claim["request"])
+        if getattr(provider, "supports_streaming", False):
+            stream_state = {"last": 0.0, "text": ""}
+
+            def on_stream(partial):
+                text = str(partial or "")[:cfg["maxMessageChars"]]
+                if not text or text == stream_state["text"]:
+                    return
+                now_mono = time.monotonic()
+                if stream_state["text"] and now_mono - stream_state["last"] < 0.15:
+                    return
+                stream_state["text"] = text
+                stream_state["last"] = now_mono
+                try:
+                    _personal_stream_update(claim, text, ts=ts)
+                except Exception:  # noqa: BLE001 - 表示更新の失敗で生成本体を止めない
+                    pass
+
+            result = provider.respond(claim["request"], on_text=on_stream)
+        else:
+            result = provider.respond(claim["request"])
         outcome = _personal_finish_event(claim, cfg, result=result, ts=ts)
     except Exception as error:  # noqa: BLE001 - provider の失敗はイベントに残す
         outcome = _personal_finish_event(claim, cfg, error=error, ts=ts)
@@ -25329,6 +25556,8 @@ INDEX_HTML = r"""<!doctype html>
   .personal-msg .copybtn { width:auto; padding:1px 6px; font-size:10px; min-height:0; border:1px solid var(--line); border-radius:4px; background:transparent; color:var(--muted); }
   .personal-msg .copybtn:hover { color:var(--fg); }
   .personal-msg-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+  .personal-msg.streaming .personal-msg-text::after { content:"▍"; color:var(--accent); margin-left:1px; animation:personal-blink 1s steps(2,start) infinite; }
+  @keyframes personal-blink { 50% { opacity:0; } }
   #personal-input { width:100%; min-height:72px; resize:vertical; }
   .personal-main .personal-row > button { flex:none; }
   #personal-side-toggle { display:none; }
@@ -34757,6 +34986,8 @@ const personalUI = {
   open: false, timer: null, status: null, conversationId: "", draftId: "",
   busy: false, messages: [],
 };
+const PERSONAL_REFRESH_MS = 3000;
+const PERSONAL_BUSY_REFRESH_MS = 300;
 function personalSetStatus(text, danger) {
   const el = $("personal-status");
   if (!el) return;
@@ -34887,9 +35118,12 @@ function personalRenderMessages(items) {
   }
   for (const m of items) {
     const role = m.role === "user" ? "あなた" : "Personal Agent";
-    const bubble = personalEl("div", "personal-msg " + (m.role === "user" ? "user" : "assistant"));
+    const streaming = m.status === "streaming";
+    const statusText = streaming ? "生成中" : (m.status && m.status !== "done" ? m.status : "");
+    const bubble = personalEl("div", "personal-msg " + (m.role === "user" ? "user" : "assistant")
+      + (streaming ? " streaming" : ""));
     const head = personalEl("div", "personal-msg-head");
-    head.appendChild(personalEl("span", "role", role + (m.status && m.status !== "done" ? " · " + m.status : "")));
+    head.appendChild(personalEl("span", "role", role + (statusText ? " · " + statusText : "")));
     const copy = personalEl("button", "copybtn", "コピー");
     copy.type = "button";
     copy.title = "このメッセージをコピー";
@@ -34954,6 +35188,24 @@ function personalRenderEvents(items) {
     box.appendChild(personalCard(e.text || e.id, meta));
   }
 }
+function personalBusyNow() {
+  const counts = (personalUI.status && personalUI.status.counts) || {};
+  if ((Number(counts.queuedEvents) || 0) > 0 || (Number(counts.runningEvents) || 0) > 0) {
+    return true;
+  }
+  return (personalUI.messages || []).some((m) => m
+    && (m.status === "streaming" || m.status === "queued"));
+}
+function personalScheduleRefresh(delay) {
+  if (personalUI.timer) clearTimeout(personalUI.timer);
+  personalUI.timer = null;
+  if (!personalUI.open) return;
+  personalUI.timer = setTimeout(async () => {
+    personalUI.timer = null;
+    if (!document.hidden && personalUI.open) await personalRefresh();
+    else personalScheduleRefresh(PERSONAL_REFRESH_MS);
+  }, delay);
+}
 async function personalRefresh() {
   try {
     const status = await api("/personal/status", {noWakeRetry: true});
@@ -35001,6 +35253,10 @@ async function personalRefresh() {
       + (status.paused ? " · 停止中" : ""));
   } catch (error) {
     personalSetStatus("失敗: " + (error && error.message ? error.message : error), true);
+  } finally {
+    if (personalUI.open) {
+      personalScheduleRefresh(personalBusyNow() ? PERSONAL_BUSY_REFRESH_MS : PERSONAL_REFRESH_MS);
+    }
   }
 }
 async function personalAction(fn) {
@@ -35165,10 +35421,6 @@ function personalOpen() {
   $("personal-view").hidden = false;
   personalUI.open = true;
   personalRefresh();
-  if (personalUI.timer) clearInterval(personalUI.timer);
-  personalUI.timer = setInterval(() => {
-    if (!document.hidden && personalUI.open) personalRefresh();
-  }, 3000);
 }
 function personalToggleSide() {
   const body = $("personal-body");
@@ -35184,7 +35436,7 @@ function personalClose() {
   if (body) body.classList.remove("side-open");
   const sideBtn = $("personal-side-toggle");
   if (sideBtn) sideBtn.setAttribute("aria-expanded", "false");
-  if (personalUI.timer) { clearInterval(personalUI.timer); personalUI.timer = null; }
+  if (personalUI.timer) { clearTimeout(personalUI.timer); personalUI.timer = null; }
 }
 const personalOpenBtn = $("open-personal");
 if (personalOpenBtn && personalOpenBtn.addEventListener) personalOpenBtn.onclick = personalOpen;
