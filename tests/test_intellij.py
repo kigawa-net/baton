@@ -66,6 +66,23 @@ class CoderDefault(unittest.TestCase):
             ensure_dir.assert_called_once_with("s-abcd1234", "/dev/a")
             self.assertIn("s-abcd1234", cfg["backends"])
 
+    def test_dedicated_coder_creation_can_skip_directory_prepare(self):
+        raw = {"default": "main", "backends": list(CFG["backends"].values())}
+        cfg = {"default": "main", "order": ["main"], "backends": {"main": {"name": "main"}}}
+        with mock.patch.object(baton, "session_pods_enabled", return_value=True), \
+                mock.patch.object(baton, "session_pod_provider", return_value="coder"), \
+                mock.patch.object(baton, "coder_configured", return_value=True), \
+                mock.patch.object(baton, "coder_settings", return_value={"template": "template"}), \
+                mock.patch.object(baton, "session_pod_name", return_value="s-abcd1234"), \
+                mock.patch.object(baton.shutil, "which", return_value=None), \
+                mock.patch.object(baton, "pod_create"), \
+                mock.patch.object(baton, "ensure_pod_directory") as ensure_dir, \
+                mock.patch.object(baton, "read_backends_raw", return_value=raw):
+            self.assertEqual(
+                baton.session_pod_create_for(cfg, "/dev/a", prepare_directory=False),
+                "s-abcd1234")
+            ensure_dir.assert_not_called()
+
     def test_dedicated_coder_workspace_not_deleted(self):
         with mock.patch.object(baton, "session_pod_owner", return_value="s-abcd1234"), \
                 mock.patch.object(baton, "session_backend_load", return_value={"ses_test": "s-abcd1234"}), \

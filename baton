@@ -6272,27 +6272,29 @@ def session_pod_provider():
     return provider
 
 
-def backend_for_new_session(cfg, directory):
+def backend_for_new_session(cfg, directory, prepare_directory=True):
     """新規セッションの接続先。sessionPods 有効時は専用 pod を作って返す。
 
     専用 pod を作れない環境（kubectl 無し・クラスタ障害・名前衝突）や無効
     設定では従来どおり backend_for_new の割り当て先を返す。作った pod の
     登録が届かなかったときは、後で KeyError にならないようここで失敗させる。
+    prepare_directory=False は、呼び出し元が gitRepo を明示的に clone する
+    経路で使う（先にマッピングから clone すると二重 clone になるため）。
     """
     if not session_pods_enabled():
         return backend_for_new(cfg, directory)
     if session_pod_provider() == "coder":
         # Coder の失敗時に共有 backend に流さない。
-        return session_pod_create_for(cfg, directory)
+        return session_pod_create_for(cfg, directory, prepare_directory=prepare_directory)
     try:
-        return session_pod_create_for(cfg, directory)
+        return session_pod_create_for(cfg, directory, prepare_directory=prepare_directory)
     except RelayError as error:
         print(f"baton: 専用 pod を作れません（従来どおり割り当てます）: {error}",
               file=sys.stderr)
         return backend_for_new(cfg, directory)
 
 
-def session_pod_create_for(cfg, directory):
+def session_pod_create_for(cfg, directory, prepare_directory=True):
     """新規セッション専用の pod を作り、接続先名を返す（失敗は RelayError）。
 
     複製元は従来の割り当て先（backend_for_new）。ワークスペースは空で作り、
@@ -6300,6 +6302,8 @@ def session_pod_create_for(cfg, directory):
     （ensure_pod_directory の既存経路。pod は NFS を見ないため）。作成は
     Registered までを同期で待つ（start=True）ので、呼び出し元はそのまま
     セッションを作れる。コストは pod 作成時の1回だけ。
+    prepare_directory=False なら ensure_pod_directory を呼ばない（gitRepo を
+    明示的に clone する create_session_route 用）。
     """
     source = backend_for_new(cfg, directory)
     short = session_pod_name(cfg)
@@ -6333,7 +6337,7 @@ def session_pod_create_for(cfg, directory):
         except RelayError:
             pass
         raise
-    if provider == "coder" and directory:
+    if provider == "coder" and directory and prepare_directory:
         try:
             if not ensure_pod_directory(short, directory):
                 print(f"baton: {short} に {directory} を用意できませんでした",
@@ -41101,7 +41105,10 @@ class Handler(BaseHTTPRequestHandler):
             cfg = load_backends()
             if cfg and (git_repo or body.get("createDirectory")):
                 remote_clone_target(raw_directory)
-                backend = backend_for_new_session(cfg, raw_directory)
+                # gitRepo は下の clone_project_repo で一度だけ clone する。
+                # ここで ensure_pod_directory にも clone させると二重 clone になる。
+                backend = backend_for_new_session(
+                    cfg, raw_directory, prepare_directory=not bool(git_repo))
                 dedicated = True
         if git_repo:
             resolved = resolve_project_backend(raw_directory, backend)
