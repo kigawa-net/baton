@@ -126,6 +126,9 @@ class CreateTest(Base):
     def setUp(self):
         super().setUp()
         self.calls = []
+        kubectl = mock.patch.object(baton.shutil, "which", return_value="/usr/bin/kubectl")
+        kubectl.start()
+        self.addCleanup(kubectl.stop)
 
         def fake_pod_create(short, from_short=None, **kwargs):
             self.calls.append((short, from_short, kwargs))

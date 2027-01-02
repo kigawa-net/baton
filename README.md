@@ -13,7 +13,7 @@ OpenCode のセッションに、別の端末やスクリプトからプロン�
 - 実行中の操作の停止（ヘッダーの「停止」ボタン。セッション選択中は常に押せる。実行中と判定できないときは確認してから送る。v0.10.111）。実行中の表示バーにも「停止」ボタンを出す。実行中のまま進捗（メッセージの更新）が30分無いときは「応答なし」を添えて出す（v0.10.378。固まった run が `/active` に残り続けると実行中表示が数時間続くため）
 - TUI で最後に見たセッションを自動で開く（`?session=ses_...` のリンクで引き継ぎもできる）
 - プロジェクトごとの pod は、使っていないときに自動で止まり（`replicas=0`）、アクセスすると自動で起動する（v0.10.285。下記「コールドスタート」）。起動は**裏側（スレッド）で進める**（v0.10.435）。起動を待つリクエストは無く、表示は baton が持っている一覧・会話で応え、送信は baton の送信待ち（send-queue）に入って pod が上がった時点で自動で送る。新規セッション宛の送信も預かり、上がった時点で作成してから送る。**起動中であることは UI に出さない**（v0.10.438。一覧の「💤 停止中」・オフライン帯の起動中文言・ステータス行の起動中表示・送信待ちの予告をやめ、通常の操作と同じ表示にする）。ただしチャット本文では、送信を預かって起動を待っている間に生成中と同じ動作バーを出す（v0.10.558。「OpenCode を起動中…（送信した内容は起動後に自動で届きます）」。pod が上がって送信が届くと実行中バーへそのまま入れ替わる。この間は「💤 停止中」の帯は隠れる）
-- **新規セッションはセッション専用の pod（1セッション=1pod）に作る**（v0.10.596。下記「セッション専用 pod」）。同じプロジェクトのセッションが1つの pod に挤られて同時実行が重くならないように、作成のたびに専用 pod を複製して分散させる。使わなくなればコールドスタートが止め、セッションを削除すると pod も workspace（PVC）も消える。`baton.json` の `{"sessionPods": {"enabled": false}}`（環境変数 `BATON_SESSION_PODS=0`）で従来のプロジェクト割り当てに戻せる
+- **新規セッションはセッション専用の実行環境に作る（Coder 設定時は Coder workspace を優先）**（v0.10.596。下記「セッション専用 pod」）。同じプロジェクトのセッションが1つの pod に挤られて同時実行が重くならないように、作成のたびに専用 pod を複製して分散させる。使わなくなればコールドスタートが止め、Kubernetes の専用 pod ではセッション削除時に workspace（PVC）も消える。Coder workspace は保持する。`baton.json` の `{"sessionPods": {"enabled": false}}`（環境変数 `BATON_SESSION_PODS=0`）で従来のプロジェクト割り当てに戻せる
 - 自分自身の API をリモート MCP として公開する（`POST /mcp`。OpenCode などから baton の操作をツールとして使える。v0.10.412）
 - main backend（ホスト直結の接続先）を段階的に廃止する。新規セッションは pod に作られ、UI では main に「非推奨」を表示する（v0.10.419。下記「main backend の段階的な廃止」）
 
@@ -1432,7 +1432,7 @@ backend と全く同じ経路を通ります。
 新規セッションは、そのセッション専用の pod（接続先名 `s-<16進8桁>`）に作ります。
 同じプロジェクトのセッションが1つの pod に挤られて、同時実行で重くなるのを防ぎます。
 
-- 作成のたびに、従来の割り当て先（ディレクトリ最長一致）の pod 定義を複製して専用 pod を作り（`provider=k8s`）、そこにセッションを作ります。起動待ちは既存のコールドスタート経路と同じで、作成リクエストは pod が Ready になるのを同期で待ちます（90秒で打ち切り、その後は UI の自動再試行に任せます）。kubectl が使えない・クラスタ障害のときは、従来どおりプロジェクト割り当ての pod に作って続行します
+- Coder 設定時は専用 Coder workspace を作ります（下記 IntelliJ の節）。Kubernetes の場合は、従来の割り当て先（ディレクトリ最長一致）の pod 定義を複製して専用 pod を作り、そこにセッションを作ります。起動待ちは既存のコールドスタート経路と同じで、作成リクエストは pod が Ready になるのを同期で待ちます（90秒で打ち切り、その後は UI の自動再試行に任せます）。kubectl が使えない・クラスタ障害のときは、従来どおりプロジェクト割り当ての pod に作って続行します
 - ワークスペースは空で作り、最初のリクエストでディレクトリが無ければホストのリモートから clone します（プロジェクト pod と同じ経路）。**セッションごとに別の clone で作業する**ため、同じプロジェクトの別セッションのファイル変更は見えません（worktree のような使い方になります）
 - 使わなくなった専用 pod はコールドスタートが `replicas=0` に止め、アクセスで起こします（設定・アカウント・シークレット・git 識別情報の seed も通常の pod と同じ）
 - セッションを削除すると、そのセッション専用の pod は **Deployment/Service/PVC も一緒に削除**します（workspace の未コミット変更は失われます。UI は確認文で伝えます）。別のセッションが同じ pod を覚えている（明示的に接続先を指定して作った）ときは pod を残します。`baton.json` の `{"sessionPods": {"deletePvc": false}}` で PVC だけ残せます
@@ -1474,3 +1474,53 @@ backend と全く同じ経路を通ります。
 - このリポジトリの `opencode.json` に登録済みです。他のプロジェクトからも使うときは、設定画面の「MCPサーバー」で `local` / `python3 /home/kigawa/dev/kigawa-net/baton/mcp-secrets` を追加します（グローバルの `~/.config/opencode/opencode.json` に保存され、pod にも seed されます。pod 側は workspace に baton リポジトリを clone してから使ってください）
 - GUI で入れた値をエージェントに渡さず、名前だけ伝えて `get_secret` で読ませる使い方ができます。pod 内のファイルは `/data/opencode/state/pods/<接続先>/secrets/<名前>` です
 - 確認: `python3 mcp-secrets --selftest`、テスト: `python3 -m unittest tests.test_mcp_secrets -v`
+
+### Coder を標準にして IntelliJ IDEA で開く
+
+Coder を設定した環境では、新規セッションの自動接続先はセッション専用 Coder workspace です。
+`{"sessionPods":{"provider":"coder"}}` または `BATON_SESSION_PROVIDER=coder` で明示できます。
+既存の Kubernetes backend は移行されません。旧方式を使う場合は `provider: "k8s"` を明示してください。
+Coder 作成エラー時は他の接続先へ自動的に流しません。API タイムアウトでは作成が続いている場合があるため、
+エラーの workspace 名を Coder で確認してから再操作してください。
+Coder のセッション削除では workspace は保持し、削除は Coder から明示的に行います。
+専用 Coder workspace の自動停止は Coder 側の接続 activity を利用した設定に従います。
+Baton の idle 停止だけでは IntelliJ/SSH 接続を検出できないため、自動停止しません。
+
+1. セッションを選択して、その他の操作の「IntelliJで開く」を押します。
+2. Coder の当該 workspace がブラウザーで開きます。本人のアカウントでログインし、
+   停止中なら起動します。
+3. Coder の JetBrains Toolbox プロバイダーで workspace と IntelliJ IDEA を選択し、
+   Baton のセッションに表示された作業ディレクトリを開きます。
+   テンプレートで Toolbox アプリを設定済みなら、workspace 画面の IDE アプリから起動できます。
+
+[Coder 公式: JetBrains Toolbox](https://coder.com/docs/workspaces/workspace-access/jetbrains/toolbox)。
+Baton のサービストークンをデスクトップに渡すことはありません。
+この方式は Coder アカウント自身が workspace の利用権限を持つことを前提とします。
+テンプレートが OpenCode と IDE を同一 agent/永続 workspace で実行し、
+十分な CPU/RAM/ストレージを提供すること、Coder の停止設定が作業中の IDE/AI を切断しないことを実環境で確認してください。
+
+テンプレート側で IDE の初期フォルダーをセッションに合わせる場合は、
+`coder.folderParameter`（環境変数 `CODER_FOLDER_PARAMETER`）を
+テンプレートに用意したパラメーター名に設定します。例えば `project-directory` なら、
+次のように既存 template の agent に Coder 公式 module を組み込めます
+（実際の agent 名や supported Coder 版は環境に合わせてください）。
+
+```hcl
+data "coder_parameter" "project_directory" {
+  name    = "project-directory"
+  type    = "string"
+  default = "/home/kigawa/dev"
+  mutable = false
+}
+module "jetbrains" {
+  count    = data.coder_workspace.me.start_count
+  source   = "registry.coder.com/coder/jetbrains/coder"
+  version  = "1.4.0"
+  agent_id = coder_agent.main.id
+  folder   = data.coder_parameter.project_directory.value
+  default  = ["IU"]
+}
+```
+
+[Coder Registry: JetBrains Toolbox](https://registry.coder.com/modules/jetbrains)。
+初期フォルダーを渡すには template を先に更新し、その後 Baton でパラメーター名を設定してください。
