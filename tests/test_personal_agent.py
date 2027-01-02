@@ -74,6 +74,8 @@ class PersonalConfigTest(unittest.TestCase):
         self.assertEqual(cfg["model"], "fake/personal-echo")
         self.assertEqual(cfg["singleUser"], "")
         self.assertEqual(cfg["maxQueuedEvents"], 50)
+        self.assertTrue(cfg["autonomy"])
+        self.assertEqual(cfg["autonomyIntervalMinutes"], 60)
         self.assertFalse(baton.normalize_personal_config(False)["enabled"])
         self.assertFalse(baton.normalize_personal_config({"enabled": False})["enabled"])
         self.assertFalse(baton.sanitize_config({"personal": False})["personal"]["enabled"])
@@ -88,6 +90,10 @@ class PersonalConfigTest(unittest.TestCase):
             {"singleUser": "bad user"},
             {"maxRunsPerHour": 0},
             {"maxAttempts": "x"},
+            {"autonomy": "yes"},
+            {"autonomyIntervalMinutes": 0},
+            {"autonomyIntervalMinutes": 10081},
+            {"autonomyIntervalMinutes": "x"},
             {"unknown": 1},
         ]
         for raw in cases:
@@ -97,14 +103,19 @@ class PersonalConfigTest(unittest.TestCase):
     def test_config_update_and_sanitize(self):
         data = baton.validate_config_update({"personal": {
             "enabled": True, "singleUser": "kigawa",
+            "autonomy": False, "autonomyIntervalMinutes": 30,
             "maxRunsPerHour": 5,
         }})
         self.assertTrue(data["personal"]["enabled"])
         self.assertEqual(data["personal"]["singleUser"], "kigawa")
         self.assertEqual(data["personal"]["maxRunsPerHour"], 5)
+        self.assertFalse(data["personal"]["autonomy"])
+        self.assertEqual(data["personal"]["autonomyIntervalMinutes"], 30)
         shown = baton.sanitize_config({"personal": {"enabled": True}})
         self.assertTrue(shown["personal"]["enabled"])
         self.assertEqual(shown["personal"]["provider"], "fake")
+        self.assertTrue(shown["personal"]["autonomy"])
+        self.assertEqual(shown["personal"]["autonomyIntervalMinutes"], 60)
         with self.assertRaises(baton.RelayError):
             baton.validate_config_update({"personal": {"provider": "real"}})
 
@@ -120,7 +131,7 @@ class PersonalApiTestBase(unittest.TestCase):
         baton.PERSONAL_FILE = Path(self.tmp.name) / "personal-agent.json"
         self.addCleanup(setattr, baton, "PERSONAL_FILE", self.orig_file)
         self.personal_cfg = baton.normalize_personal_config({
-            "enabled": True, "singleUser": "owner",
+            "enabled": True, "singleUser": "owner", "autonomy": False,
         })
         self.patch_config = mock.patch.object(
             baton, "load_config", side_effect=lambda: {"personal": dict(self.personal_cfg)})
@@ -923,6 +934,112 @@ class PersonalFlowTest(PersonalApiTestBase):
         status, st = call(self.base, "GET", "/personal/status")
         self.assertFalse(st["paused"])
 
+    def test_autonomy_schedules_checks_and_reports_urgent_tasks(self):
+        self.personal_cfg["autonomy"] = True
+        self.personal_cfg["autonomyIntervalMinutes"] = 60
+        cid = self.new_conversation()
+        base_now = time.time() + 10000
+        due_at = baton._personal_iso(base_now + 20 * 3600)
+        status, created = call(self.base, "POST", "/personal/tasks",
+                               {"title": "自主タスク", "dueAt": due_at})
+        self.assertEqual(200, status, created)
+
+        # 初回は次回チェック時刻だけを決める（いきなり走らない）
+        first = baton.personal_worker_tick(now=base_now)
+        self.assertEqual(0, first["autonomyCreated"], first)
+        self.assertEqual(0, first["processed"], first)
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertTrue(st["autonomy"]["enabled"])
+        self.assertEqual(60, st["autonomy"]["intervalMinutes"])
+        self.assertEqual(baton._personal_iso(base_now + 3600),
+                         st["autonomy"]["nextAt"])
+
+        # 60分後: 期限間近のタスクを自律チェックが通知する
+        second = baton.personal_worker_tick(now=base_now + 3601)
+        self.assertEqual(1, second["autonomyCreated"], second)
+        self.assertEqual(1, second["processed"], second)
+        self.assertEqual("done", second["outcome"]["status"])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(1, len(detail["messages"]))
+        self.assertEqual("assistant", detail["messages"][0]["role"])
+        self.assertEqual("autonomy", detail["messages"][0]["kind"])
+        self.assertIn("自主チェック", detail["messages"][0]["text"])
+        self.assertIn("自主タスク", detail["messages"][0]["text"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        self.assertEqual("autonomy", notes["notifications"][0]["kind"])
+        self.assertFalse(notes["notifications"][0]["read"])
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertEqual(1, st["counts"]["unreadNotifications"])
+        self.assertIsNotNone(st["autonomy"]["lastMessageAt"])
+
+        # 12時間以内の次のチェックは動くが、同じ通知は繰り返さない
+        third = baton.personal_worker_tick(now=base_now + 7201)
+        self.assertEqual(1, third["autonomyCreated"], third)
+        self.assertEqual(1, third["processed"], third)
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(1, len(detail["messages"]))
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+
+        # 12時間を過ぎた次のチェックでは再び通知する
+        fourth = baton.personal_worker_tick(now=base_now + 13 * 3600 + 100)
+        self.assertEqual(1, fourth["autonomyCreated"], fourth)
+        self.assertEqual(1, fourth["processed"], fourth)
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(2, len(detail["messages"]))
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(2, len(notes["notifications"]))
+
+        # 停止中は自律イベントを作らない（期限イベントも作らない）
+        call(self.base, "POST", "/personal/pause", {})
+        paused = baton.personal_worker_tick(now=base_now + 20 * 3600 + 100)
+        self.assertEqual(0, paused["autonomyCreated"], paused)
+        self.assertEqual(0, paused["processed"], paused)
+        status, st = call(self.base, "GET", "/personal/status")
+        self.assertTrue(st["paused"])
+
+    def test_autonomy_without_urgent_tasks_is_silent(self):
+        self.personal_cfg["autonomy"] = True
+        self.personal_cfg["autonomyIntervalMinutes"] = 60
+        cid = self.new_conversation()
+        base_now = time.time() + 20000
+        baton.personal_worker_tick(now=base_now)
+        outcome = baton.personal_worker_tick(now=base_now + 3601)
+        self.assertEqual(1, outcome["autonomyCreated"], outcome)
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual([], detail["messages"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual([], notes["notifications"])
+
+    def test_autonomy_can_execute_ai_actions_proactively(self):
+        class AutonomyActionProvider(baton.PersonalProvider):
+            def respond(self, request):
+                event = request.get("event") or {}
+                if event.get("type") == "autonomy":
+                    return {"text": "", "actions": [
+                        {"type": "memory_add", "text": "自主記憶"}]}
+                return {"text": "ok", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = AutonomyActionProvider
+        self.personal_cfg["autonomy"] = True
+        self.personal_cfg["autonomyIntervalMinutes"] = 60
+        cid = self.new_conversation()
+        base_now = time.time() + 30000
+        baton.personal_worker_tick(now=base_now)
+        outcome = baton.personal_worker_tick(now=base_now + 3601)
+        self.assertEqual(1, outcome["autonomyCreated"], outcome)
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, memories = call(self.base, "GET", "/personal/memories")
+        self.assertEqual(["自主記憶"], [m["text"] for m in memories["memories"]])
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual(1, len(detail["messages"]))
+        self.assertIn("記憶を提案しました", detail["messages"][0]["text"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        self.assertEqual("autonomy", notes["notifications"][0]["kind"])
+
     def test_existing_routes_still_work_with_personal_enabled(self):
         # personal は OpenCode の接続を必要としない。既存ルートもそのまま動く。
         with mock.patch.object(baton, "oc_request", side_effect=AssertionError("OpenCode called")), \
@@ -983,6 +1100,8 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn('id="personal-pause"', SOURCE)
         self.assertIn('id="personal-approvals"', SOURCE)
         self.assertIn('id="cfg-personal-on"', SOURCE)
+        self.assertIn('id="cfg-personal-autonomy"', SOURCE)
+        self.assertIn('id="cfg-personal-autonomy-interval"', SOURCE)
         self.assertIn('id="cfg-personal-single"', SOURCE)
         self.assertIn("/personal/conversations", SOURCE)
         self.assertIn("Personal Agent（開発セッションとは別の全画面ビュー）", SOURCE)
