@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.625"
+VERSION = "0.10.626"
 HOME = Path.home()
 
 
@@ -25318,10 +25318,17 @@ INDEX_HTML = r"""<!doctype html>
   .personal-row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
   .personal-row > input, .personal-row > select { flex:1 1 120px; min-width:0; }
   .personal-messages { border:1px solid var(--line); border-radius:6px; background:var(--panel); padding:8px; min-height:180px; max-height:none; flex:1; overflow:auto; display:grid; gap:6px; align-content:start; }
-  .personal-msg { padding:6px 8px; border-radius:6px; white-space:pre-wrap; overflow-wrap:anywhere; max-width:100%; }
+  .personal-chat-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .personal-chat-head h4 { margin:0; }
+  .personal-chat-head button { width:auto; padding:3px 8px; font-size:12px; min-height:0; }
+  .personal-msg { padding:6px 8px; border-radius:6px; overflow-wrap:anywhere; max-width:100%; }
   .personal-msg.user { background:var(--input); }
   .personal-msg.assistant { background:#2f3828; }
-  .personal-msg .role { display:block; font-size:10px; color:var(--muted); margin-bottom:2px; }
+  .personal-msg-head { display:flex; align-items:center; gap:6px; margin-bottom:2px; }
+  .personal-msg .role { font-size:10px; color:var(--muted); flex:1; min-width:0; }
+  .personal-msg .copybtn { width:auto; padding:1px 6px; font-size:10px; min-height:0; border:1px solid var(--line); border-radius:4px; background:transparent; color:var(--muted); }
+  .personal-msg .copybtn:hover { color:var(--fg); }
+  .personal-msg-text { white-space:pre-wrap; overflow-wrap:anywhere; }
   #personal-input { width:100%; min-height:72px; resize:vertical; }
   .personal-main .personal-row > button { flex:none; }
   #personal-side-toggle { display:none; }
@@ -25943,7 +25950,10 @@ INDEX_HTML = r"""<!doctype html>
       <div id="personal-events" class="personal-list"></div>
     </aside>
     <div class="personal-main personal-chatcol">
-      <h4>チャット</h4>
+      <div class="personal-chat-head">
+        <h4>チャット</h4>
+        <button id="personal-copy-chat" class="secondary" type="button" title="表示中の会話をまとめてコピー">チャットをコピー</button>
+      </div>
       <div id="personal-messages" class="personal-messages" aria-live="polite"></div>
       <div class="personal-row">
         <textarea id="personal-input" placeholder="メッセージまたはコマンド（/help で操作一覧、Enter で送信、Shift+Enter で改行）"></textarea>
@@ -34835,7 +34845,39 @@ function personalRenderMemories(items) {
     box.appendChild(card);
   }
 }
+async function personalCopyText(text, button, okMessage) {
+  const ok = await copyText(text || "");
+  if (!ok) {
+    personalSetStatus("コピーできませんでした", true);
+    return false;
+  }
+  if (button) {
+    const label = button.textContent;
+    button.textContent = "✓";
+    setTimeout(() => { button.textContent = label; }, 1200);
+  }
+  personalSetStatus(okMessage || "コピーしました");
+  return true;
+}
+// --- personal chat text (shared, testable) ---
+function personalChatText(messages) {
+  return (messages || [])
+    .filter((m) => m && String(m.text || "").trim())
+    .map((m) => (m.role === "user" ? "あなた" : "Personal Agent")
+      + ":\n" + String(m.text || ""))
+    .join("\n\n");
+}
+// --- /personal chat text ---
+async function personalCopyChat() {
+  const text = personalChatText(personalUI.messages);
+  if (!text) {
+    personalSetStatus("コピーするメッセージがありません");
+    return;
+  }
+  await personalCopyText(text, $("personal-copy-chat"), "チャットをコピーしました");
+}
 function personalRenderMessages(items) {
+  personalUI.messages = items || [];
   const box = $("personal-messages");
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   personalClear(box);
@@ -34846,8 +34888,15 @@ function personalRenderMessages(items) {
   for (const m of items) {
     const role = m.role === "user" ? "あなた" : "Personal Agent";
     const bubble = personalEl("div", "personal-msg " + (m.role === "user" ? "user" : "assistant"));
-    bubble.appendChild(personalEl("span", "role", role + (m.status && m.status !== "done" ? " · " + m.status : "")));
-    bubble.appendChild(document.createTextNode(m.text || ""));
+    const head = personalEl("div", "personal-msg-head");
+    head.appendChild(personalEl("span", "role", role + (m.status && m.status !== "done" ? " · " + m.status : "")));
+    const copy = personalEl("button", "copybtn", "コピー");
+    copy.type = "button";
+    copy.title = "このメッセージをコピー";
+    copy.onclick = () => personalCopyText(m.text || "", copy, "コピーしました");
+    head.appendChild(copy);
+    bubble.appendChild(head);
+    bubble.appendChild(personalEl("div", "personal-msg-text", m.text || ""));
     box.appendChild(bubble);
   }
   if (nearBottom) box.scrollTop = box.scrollHeight;
@@ -35157,6 +35206,8 @@ const personalPauseBtn = $("personal-pause");
 if (personalPauseBtn && personalPauseBtn.addEventListener) personalPauseBtn.onclick = personalTogglePause;
 const personalSendBtn = $("personal-send");
 if (personalSendBtn && personalSendBtn.addEventListener) personalSendBtn.onclick = personalSend;
+const personalCopyChatBtn = $("personal-copy-chat");
+if (personalCopyChatBtn && personalCopyChatBtn.addEventListener) personalCopyChatBtn.onclick = personalCopyChat;
 const personalTaskAddBtn = $("personal-task-add");
 if (personalTaskAddBtn && personalTaskAddBtn.addEventListener) personalTaskAddBtn.onclick = personalAddTask;
 const personalMemoryAddBtn = $("personal-memory-add");

@@ -288,7 +288,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - サイドパネル（`#personal-side`、デスクトップは左側）: タスク作成（タイトル・期限・繰り返し・期限前通知）と完了・1h後延期・削除、
   記憶の提案と確認・削除、通知（既読・削除）、承認待ち（承認/却下）、イベント状態をまとめる
 - 主領域（チャット）: 単一チャットのメッセージと送信欄（Enter送信・Shift+Enter改行）、
-  停止/再開はヘッダー。チャット切り替え・新規チャットボタンは置かない
+  停止/再開はヘッダー。チャット切り替え・新規チャットボタンは置かない。
+  各メッセージに「コピー」、チャット上部に「チャットをコピー」（表示中の全会話を
+  `あなた:` / `Personal Agent:` 付きでコピー）を置く
 - チャット欄から `/help` でコマンド一覧を表示。タスク（add/list/done/reopen/title/due/repeat/remind/snooze/delete）、
   記憶（add/list/confirm/edit/delete）、通知（list/read/unread/delete(read|all)）、承認（list/approve/reject）、
   イベント・状態表示、停止/再開をコマンドで操作できる。`/task add 名前 | 期限` の期限は
