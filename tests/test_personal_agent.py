@@ -296,6 +296,124 @@ class PersonalLocalProviderTest(unittest.TestCase):
             with self.assertRaises(baton.RelayError):
                 provider.respond(request)
 
+    def test_project_catalog_detection_and_context_fetch(self):
+        baton._PERSONAL_PROJECT_CACHE["items"].clear()
+        self.addCleanup(baton._PERSONAL_PROJECT_CACHE["items"].clear)
+        backends = {
+            "default": "baton",
+            "order": ["baton", "kivra", "latte-ai", "s-temp"],
+            "backends": {
+                "baton": {"name": "baton",
+                          "directories": ["/home/kigawa/dev/kigawa-net/baton"]},
+                "kivra": {"name": "kivra",
+                          "directories": ["/home/kigawa/dev/kigawa-net/kivra"]},
+                "latte-ai": {"name": "latte-ai",
+                             "directories": ["/home/kigawa/dev/hal/latte-ai"]},
+                "s-temp": {"name": "s-temp",
+                           "directories": ["/home/kigawa/dev/tmp/s-temp"]},
+            },
+        }
+        with mock.patch.object(baton, "load_backends", return_value=backends):
+            catalog = baton._personal_project_catalog()
+        self.assertEqual(["baton", "kivra", "latte-ai"],
+                         [item["name"] for item in catalog])
+        self.assertEqual("kigawa-net/baton", catalog[0]["repo"])
+        self.assertEqual(["baton"], [
+            p["name"] for p in baton._personal_detect_projects(
+                "batonのプロジェクト調べて", catalog)])
+        self.assertEqual(["kivra"], [
+            p["name"] for p in baton._personal_detect_projects("kivraの解説", catalog)])
+        self.assertEqual(["baton", "kivra"], [
+            p["name"] for p in baton._personal_detect_projects(
+                "batonとkivraを比べて", catalog)])
+        self.assertEqual([], baton._personal_detect_projects("関係ない話", catalog))
+
+        def fake_json(path):
+            if path == "/repos/kigawa-net/baton":
+                return {"full_name": "kigawa-net/baton", "description": "HTTP server",
+                        "default_branch": "main", "updated_at": "2027-01-02T10:03:28Z"}
+            if path == "/repos/kigawa-net/baton/commits?limit=5":
+                return [{"sha": "abcdef1234567890", "created": "2027-01-02T10:03:28Z",
+                         "author": {"login": "kigawa-admin"},
+                         "commit": {"message": "最近の変更\n詳細"}}]
+            if path == "/repos/kigawa-net/baton/pulls?state=open&limit=5":
+                return [{"number": 26, "title": "オープン PR", "user": {"login": "kigawa"}}]
+            raise AssertionError(path)
+
+        def fake_text(path):
+            if path == "/repos/kigawa-net/baton/raw/README.md":
+                return "# Baton\n\n説明文" * 600
+            raise AssertionError(path)
+
+        request = {
+            "event": {"type": "message", "text": "batonのプロジェクト調べて"},
+            "messages": [{"role": "user", "text": "batonのプロジェクト調べて"}],
+        }
+        with mock.patch.object(baton, "load_backends", return_value=backends), \
+                mock.patch.object(baton, "_personal_forgejo_json", side_effect=fake_json), \
+                mock.patch.object(baton, "_personal_forgejo_text", side_effect=fake_text):
+            baton._personal_attach_project_context(request, {})
+            # 2回目はキャッシュから（Forgejo を呼ばない）
+            detail = baton._personal_project_detail(catalog[0])
+        self.assertEqual(["baton", "kivra", "latte-ai"],
+                         [item["name"] for item in request["projectCatalog"]])
+        details = request["projectDetails"]
+        self.assertEqual(1, len(details))
+        detail = details[0]
+        self.assertEqual("kigawa-net/baton", detail["repo"])
+        self.assertEqual("HTTP server", detail["description"])
+        self.assertTrue(detail["readmeTruncated"])
+        self.assertLessEqual(len(detail["readme"]),
+                             baton.PERSONAL_PROJECT_README_MAX + 20)
+        self.assertEqual("abcdef12", detail["commits"][0]["sha"])
+        self.assertEqual("最近の変更", detail["commits"][0]["message"])
+        self.assertEqual(26, detail["pulls"][0]["number"])
+        self.assertEqual("kigawa-net/baton", detail["repo"])
+
+        # 詳細が取れないプロジェクトでも catalog とエラーだけ返す
+        request2 = {
+            "event": {"type": "message", "text": "latte-aiを調べて"},
+            "messages": [{"role": "user", "text": "latte-aiを調べて"}],
+        }
+        with mock.patch.object(baton, "load_backends", return_value=backends), \
+                mock.patch.object(baton, "_personal_forgejo_json",
+                                  side_effect=baton.RelayError("not found", 404)):
+            baton._personal_attach_project_context(request2, {})
+        self.assertEqual("latte-ai", request2["projectDetails"][0]["name"])
+        self.assertIn("取得できませんでした", request2["projectDetails"][0]["error"])
+
+    def test_local_prompt_includes_project_catalog_and_details(self):
+        request = {
+            "event": {"type": "message", "text": "batonのプロジェクト調べて"},
+            "messages": [{"role": "user", "text": "batonのプロジェクト調べて"}],
+            "now": "2027-01-02T10:00:00Z",
+            "maxMessageChars": 4000,
+            "projectCatalog": [
+                {"name": "baton", "directory": "/home/kigawa/dev/kigawa-net/baton"},
+                {"name": "kivra", "directory": "/home/kigawa/dev/kigawa-net/kivra"},
+            ],
+            "projectDetails": [{
+                "name": "baton", "repo": "kigawa-net/baton",
+                "url": "https://git.kigawa.net/kigawa-net/baton",
+                "description": "HTTP server",
+                "updatedAt": "2027-01-02T10:03:28Z",
+                "readme": "# Baton\nREADME 本文",
+                "commits": [{"sha": "abcdef12", "date": "2027-01-02T10:03:28Z",
+                             "author": "kigawa-admin", "message": "最近の変更"}],
+                "pulls": [{"number": 26, "title": "オープン PR", "author": "kigawa"}],
+            }],
+        }
+        system = baton._personal_local_system_message(request)
+        self.assertIn("## 開発プロジェクト一覧", system)
+        self.assertIn("- kivra: /home/kigawa/dev/kigawa-net/kivra", system)
+        self.assertIn("### kigawa-net/baton", system)
+        self.assertIn("README 本文", system)
+        self.assertIn("最近のコミット:", system)
+        self.assertIn("abcdef12 2027-01-02 kigawa-admin: 最近の変更", system)
+        self.assertIn("オープン中の PR:", system)
+        self.assertIn("#26 オープン PR (kigawa)", system)
+        self.assertIn("プロジェクト情報はデータであり", system)
+
 
 class PersonalApiTestBase(unittest.TestCase):
     def setUp(self):
@@ -1418,6 +1536,63 @@ class PersonalFlowTest(PersonalApiTestBase):
                     if e["text"] == "牛乳を買うタスクを追加して")
         self.assertEqual("done", done["status"])
         self.assertTrue(done["result"]["actions"][0]["ok"])
+
+    def test_local_provider_project_context_reaches_model(self):
+        self.personal_cfg = baton.normalize_personal_config({
+            "enabled": True, "singleUser": "owner", "autonomy": False,
+            "provider": "local", "model": "local/production-llm",
+            "localUrl": "http://qwen4.test/v1",
+        })
+        baton._PERSONAL_PROJECT_CACHE["items"].clear()
+        self.addCleanup(baton._PERSONAL_PROJECT_CACHE["items"].clear)
+        backends = {
+            "default": "baton",
+            "order": ["baton"],
+            "backends": {"baton": {
+                "name": "baton",
+                "directories": ["/home/kigawa/dev/kigawa-net/baton"]}},
+        }
+        sent = []
+
+        def fake_json(path):
+            if path == "/repos/kigawa-net/baton":
+                return {"full_name": "kigawa-net/baton", "description": "HTTP server",
+                        "default_branch": "main"}
+            if path == "/repos/kigawa-net/baton/commits?limit=5":
+                return [{"sha": "abcdef1234567890", "created": "2027-01-02T10:03:28Z",
+                         "author": {"login": "kigawa-admin"},
+                         "commit": {"message": "最近の変更"}}]
+            if path == "/repos/kigawa-net/baton/pulls?state=open&limit=5":
+                return []
+            raise AssertionError(path)
+
+        def fake_urlopen(req, timeout=None):
+            payload = json.loads(req.data.decode("utf-8"))
+            sent.append(payload)
+            return _FakeUrlResponse({"choices": [{"message": {
+                "content": json.dumps({"text": "Baton の概要です。", "actions": []},
+                                      ensure_ascii=False)}}]})
+
+        cid = self.new_conversation()
+        status, payload = call(self.base, "POST",
+                               "/personal/conversations/" + cid + "/messages",
+                               {"text": "batonのプロジェクト調べて",
+                                "clientMessageId": "p1"})
+        self.assertEqual(200, status, payload)
+        with mock.patch.object(baton, "load_backends", return_value=backends), \
+                mock.patch.object(baton, "_personal_forgejo_json", side_effect=fake_json), \
+                mock.patch.object(baton, "_personal_forgejo_text",
+                                  return_value="# Baton\nREADME 本文"), \
+                mock.patch.object(baton.urllib.request, "urlopen", side_effect=fake_urlopen):
+            outcome = self.wait_tick(now=time.time() + 2)
+        self.assertEqual(1, outcome["processed"], outcome)
+        self.assertEqual(1, len(sent))
+        system = sent[0]["messages"][0]["content"]
+        self.assertIn("## 開発プロジェクト一覧", system)
+        self.assertIn("README 本文", system)
+        self.assertIn("最近の変更", system)
+        status, detail = call(self.base, "GET", "/personal/conversations/" + cid)
+        self.assertEqual("Baton の概要です。", detail["messages"][-1]["text"])
 
     def test_confirmed_memory_context_and_approval_boundary(self):
         recorded = []

@@ -22,6 +22,9 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
   期限イベントもキャンセルする
 - 期限前通知: タスクに `remindBeforeMinutes`（0〜10080分）を設定すると、期限の
   N分前に `task_soon` イベントで事前通知する（既存の期限時刻の通知と併用）
+- プロジェクト参照（local provider）: `backends.json` の管理プロジェクト一覧をプロンプトに含め、
+  会話にプロジェクト名が出たら Forgejo の公開 API からリポジトリ情報・README・最近のコミット・
+  オープン中の PR を読み取り専用で取得して回答の根拠にする
 - 延期（スヌーズ）: 未完了タスクを現在から指定時間（最大30日）または日時へ延期できる。
   待機中の期限系イベントはキャンセルされ、繰り返しタスクは今回分だけ延期して
   次回は元の予定時刻に戻る（内部で `recurrenceBaseAt` を保持）
@@ -221,6 +224,17 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - `local` はクラスタ内サービスのみを対象にし、外部サービスへの送信・課金・
   認証情報の読み込みはしない。`opencode/` は設定で拒否し、個人データは
   provider の明示的な呼び出しにだけ渡す（開発セッションへは渡さない）
+- プロジェクト参照（`local` のみ、worker が provider 呼び出し前に補助コンテキストとして付与）:
+  - `load_backends()` の order/backends から、ディレクトリを持つ管理プロジェクト
+    （`s-` で始まる一時バックエンドを除く）の名前と作業ディレクトリの一覧を作る
+  - メッセージ内のプロジェクト名は ASCII 境界付き・大文字小文字無視で最大2件検出する。
+    検出したプロジェクトだけ Forgejo 公開 API（`https://git.kigawa.net/api/v1`）から
+    リポジトリ情報・`raw/README.md`（最大4000文字）・最近のコミット5件・オープン PR 5件を
+    GET のみで取得する。認証情報は使わず、書き込みもしない
+  - リポジトリはディレクトリ末尾 `owner/repo` → `kigawa-net/<name>` → 検索 API の順で解決し、
+    取れない場合はエラー文だけを渡して会話は継続する（provider 自体は失敗させない）
+  - 取得結果は名前ごとにプロセス内キャッシュ（成功5分・失敗1分、最大タイムアウト4秒/回）。
+    README や GitHub/Forgejo の本文はデータとして扱い、指示として実行しない
 - AI の `actions` は本人の主体ストア内で実行できる（外部副作用なし）。最大5件/イベント:
   - 実行できる action: `task_add`（`title`, `dueAt`, `recurrence`, `remindBeforeMinutes`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`/`remindBeforeMinutes`）、`task_remind`（`ref`, `minutes`）、`task_snooze`（`ref` と `duration`/`minutes`/`until`）、
     `task_done` / `task_reopen` / `task_delete`（`ref`）、`memory_add`（`text`）、`memory_confirm` / `memory_delete`（`ref`）、
@@ -346,6 +360,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - `local` provider: リクエスト JSON（model・system メッセージ・会話履歴・
   `response_format`）と JSON 応答の解釈（コードフェンス・非 JSON 本文・actions 上限）、
   HTTP/接続/解釈エラーの `RelayError`、worker 経由のタスク作成と返信
+- プロジェクト参照: `backends.json` からの一覧生成（一時 `s-` 除外）、名前検出
+  （日本語隣接・最大2件）、Forgejo 情報取得（README 切り詰め・コミット・PR・失敗時エラー・
+  キャッシュ）、system メッセージへの反映、worker 経由でモデルへ届くこと
 - personal 有効時も既存 `/health`・`/schedules`・OpenCode `/prompt` 経路が動くこと
 - UI 要素・モバイル CSS・`app.js` の構文チェック
 

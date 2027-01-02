@@ -1205,7 +1205,10 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
   「通知を全部既読にして」などの自然文を actions に変換して実行します。
   `local` provider はモデルに JSON（`text` と `actions`）で応答させ、
   同じ actions を実行します（`personal.model` は `local/production-llm`、
-  `personal.localUrl` で接続先を変更可）。
+  `personal.localUrl` で接続先を変更可）。また `backends.json` の管理プロジェクト一覧と、
+  会話で名前が出たプロジェクトの Forgejo 公開情報（README・最近のコミット・オープン PR。
+  読み取り専用・5分キャッシュ）をモデルに渡すので、「batonのプロジェクト調べて」
+  「kivraの解説」のような質問に答えられます。
   自律チェックが既定で有効（60分間隔、設定画面で変更可）で、停止中でなければ
   worker が自主的に起動し、期限間近・期限切れのタスクがあれば通知とチャット発言を
   行い、AI actions も実行できます
