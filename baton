@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.624"
+VERSION = "0.10.625"
 HOME = Path.home()
 
 
@@ -10263,6 +10263,235 @@ def coder_seed(short, settings=None, timeout=120):
     if not files:
         warnings.append("seed する config/state が見つかりません（空のまま起動します）")
     return warnings
+
+
+# ------------------------------------- 残った Coder workspace の片付け（v0.10.625）
+# セッション作成の失敗などで残った、誰も使っていない専用 workspace を見つける。
+# 既定は候補をログに出すだけ。baton.json の {"sessionPods": {"sweep":
+# {"delete": true}}} のときだけ消す（トークンに coder:workspaces.delete が要る）。
+#
+# Coder の last_used_at は使えない。baton 自身の定期確認（アプリプロキシ経由の
+# GET）でも更新され、放置中でも常に「今」になる（2027-01-02 実機）。代わりに
+# workspace の中で、動いているプロセスと残っているファイルを調べる。
+CODER_SWEEP_INTERVAL = 3600.0    # 秒
+CODER_SWEEP_MIN_AGE_H = 24.0     # 時間。作成と最後の起動からの経過
+CODER_SWEEP_OK = "BATON-SWEEP-CLEAN"
+# 消してよいと確かめられたときだけ最後に CODER_SWEEP_OK を出す。途中で失敗したり
+# 判断できないときは理由を出して終わる（= 残す）。無視ファイル（.env など）も
+# 作業とみなす。HOME 直下はテンプレートと IDE が作る既知の名前以外を作業とみなす。
+CODER_SWEEP_SCRIPT = r"""set -eu
+keep() { echo "$1"; exit 0; }
+home=${1:-/home/kigawa}
+proc=${2:-/proc}
+for c in git find sed tr; do
+  command -v "$c" >/dev/null 2>&1 || keep "$c がなく確認できません"
+done
+[ -d "$home" ] || keep "HOME がありません"
+opencode=" "
+for d in "$proc"/[0-9]*; do
+  [ "$(cat "$d/comm" 2>/dev/null || true)" = opencode ] && opencode="$opencode${d##*/} "
+done
+for d in "$proc"/[0-9]*; do
+  pid=${d##*/}
+  args=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null || true)
+  [ -n "$args" ] || continue
+  p=$pid
+  ours=
+  while [ -n "$p" ] && [ "$p" -gt 1 ]; do
+    if [ "$p" = "$$" ]; then ours=1; break; fi
+    case "$opencode" in *" $p "*) ours=1; break ;; esac
+    p=$(sed -n 's/^PPid:[[:space:]]*//p' "$proc/$p/status" 2>/dev/null || true)
+  done
+  [ -z "$ours" ] || continue
+  case "$args" in
+    "./coder agent "*|*"/coder agent "*) continue ;;
+  esac
+  # この確認を包む coder ssh のシェル（script 本文を引数に持つ）。
+  case "$args" in *BATON-SWEEP-CLEAN*) continue ;; esac
+  [ -d "$d" ] || continue
+  keep "使用中のプロセスがあります: $(cat "$d/comm" 2>/dev/null || true)"
+done
+for f in "$home"/* "$home"/.[!.]* "$home"/..?*; do
+  [ -e "$f" ] || [ -L "$f" ] || continue
+  case "${f##*/}" in
+    dev|lost+found|.bun|.cache|.config|.local|.npm|.gitconfig) ;;
+    .cursor-server|.vscode-server|.vscode-insiders-server|.vscodium-server|.windsurf-server) ;;
+    .bashrc|.bash_logout|.profile|.sudo_as_admin_successful) ;;
+    *) keep "HOME に作業ファイルがあります: ${f##*/}" ;;
+  esac
+done
+[ -e "$home/dev" ] || [ -L "$home/dev" ] || { echo BATON-SWEEP-CLEAN; exit 0; }
+[ -L "$home/dev" ] && keep "dev がリンクです"
+export GIT_OPTIONAL_LOCKS=0
+check_repo() {
+  s=$(git -C "$1" status --porcelain --ignored --untracked-files=all 2>&1) || keep "git で確認できません: $1"
+  [ -z "$s" ] || keep "コミットしていない変更があります: $1"
+  s=$(git -C "$1" stash list 2>&1) || keep "git で確認できません: $1"
+  [ -z "$s" ] || keep "stash があります: $1"
+  if git -C "$1" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    s=$(git -C "$1" rev-list -n 1 HEAD --branches --tags --not --remotes 2>&1) || keep "git で確認できません: $1"
+    [ -z "$s" ] || keep "push していないコミットがあります: $1"
+  fi
+}
+out=$(mktemp) || keep "一時ファイルを作れません"
+trap 'rm -f "$out"' EXIT
+find "$home/dev" -type d -exec test -e '{}/.git' \; -prune -o ! -type d -print >"$out" 2>&1 \
+  || keep "dev の中を確認できません"
+[ ! -s "$out" ] || keep "リポジトリの外にファイルがあります: $(head -n 1 "$out")"
+find "$home/dev" -type d -exec test -e '{}/.git' \; -print -prune >"$out" 2>&1 \
+  || keep "dev の中を確認できません"
+while IFS= read -r repo; do check_repo "$repo"; done <"$out"
+echo BATON-SWEEP-CLEAN
+"""
+_CODER_SWEEP_LAST = {}
+
+
+def coder_sweep_config():
+    """片付けの設定。delete は JSON の true のときだけ有効（既定は候補を出すだけ）。"""
+    try:
+        section = (load_config().get("sessionPods") or {}).get("sweep") or {}
+    except (RelayError, AttributeError):
+        section = {}
+    if not isinstance(section, dict):
+        section = {}
+    hours = section.get("minAgeHours")
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)):
+        hours = CODER_SWEEP_MIN_AGE_H
+    return {"enabled": section.get("enabled") is not False,
+            "delete": section.get("delete") is True,
+            "minAgeHours": max(1.0, float(hours))}
+
+
+def _coder_time(value):
+    """Coder の RFC3339 の時刻を epoch 秒へ。読めなければ None。"""
+    text = re.sub(r"(\.\d{1,6})\d*", r"\1", str(value or "")).replace("Z", "+00:00")
+    try:
+        parsed = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.timestamp() if parsed.tzinfo else None
+
+
+def coder_sweep_keep_reason(name, backend, workspaces, min_age_h, now=None):
+    """専用 workspace を残す理由。消してよいと確かめられたときだけ None。
+
+    1つでも確認できなければ残す。workspace の中を見るのは、安い確認を
+    すべて通ったものだけ。
+    """
+    now = time.time() if now is None else now
+    block = backend.get("coder")
+    if not isinstance(block, dict) or not backend.get("sessionPod"):
+        return "baton が自動で作ったものではありません"
+    if not re.fullmatch(re.escape(SESSION_POD_PREFIX) + r"[0-9a-f]{8}", str(name)):
+        return "自動で付けた名前ではありません"
+    if backend.get("sessionPod") is not True:
+        return "持ち主の会話が記録されています"
+    if backend.get("directories"):
+        return "プロジェクトに割り当てられています"
+    ws = workspaces.get(str(block.get("workspace") or ""))
+    if not ws:
+        return "Coder に workspace がありません"
+    if not block.get("workspaceId") or ws.get("id") != block["workspaceId"]:
+        return "作成時の記録と ID が一致しません"
+    for stamp in (ws.get("created_at"), coder_build(ws).get("created_at")):
+        at = _coder_time(stamp)
+        if at is None:
+            return "作成・起動の時刻を確認できません"
+        if now - at < min_age_h * 3600:
+            return f"作成または起動から {min_age_h:g} 時間たっていません"
+    if coder_workspace_state(ws) != "running":
+        return "停止中のため中を確認できません"
+    if name in session_backend_load().values():
+        return "会話が記録されています"
+    if terminal_sessions_open(name) or coldstart_inflight(name):
+        return "ターミナルか送信で使用中です"
+    try:
+        listed = _oc_request_to(backend_conn(backend), "GET", "/api/session?limit=1", None, 20)
+    except RelayError as error:
+        return f"会話の有無を確認できません: {error}"
+    rows = listed.get("data") if isinstance(listed, dict) else None
+    if not isinstance(rows, list):
+        return "会話の有無を確認できません"
+    if rows:
+        return "会話があります"
+    try:
+        out = _coder_ssh_run(name, CODER_SWEEP_SCRIPT, timeout=120)
+    except RelayError as error:
+        return f"workspace の中を確認できません: {error}"
+    lines = out.strip().splitlines()
+    if lines != [CODER_SWEEP_OK]:
+        return (lines[-1] if lines else "workspace の中を確認できません")[:200]
+    return None
+
+
+def coder_sweep_once(now=None):
+    """残った workspace を1巡調べる。[(名前, 結果, 理由)] を返す。"""
+    conf = coder_sweep_config()
+    if not conf["enabled"]:
+        return []
+    cfg = load_backends() or {}
+    names = [n for n, b in (cfg.get("backends") or {}).items()
+             if isinstance(b.get("coder"), dict) and b.get("sessionPod")]
+    if not names:
+        return []
+    results = []
+    workspaces = coder_workspaces(refresh=True)
+    for name in names:
+        backend = cfg["backends"][name]
+        reason = coder_sweep_keep_reason(name, backend, workspaces,
+                                         conf["minAgeHours"], now)
+        if reason:
+            results.append((name, "keep", reason))
+            continue
+        if not conf["delete"]:
+            results.append((name, "candidate", "消せます（削除は無効なので残します）"))
+            continue
+        # 調べている間に使われ始めていないか、登録と実物を読み直して確かめる。
+        # load_backends() は短時間キャッシュするので、保存先を直接読む。
+        raw = read_backends_raw()
+        value = _backends_value_of(raw) if isinstance(raw, dict) else None
+        fresh = ((value or {}).get("backends") or {}).get(name)
+        reason = ("登録が変わりました" if fresh is None or fresh != backend
+                  else coder_sweep_keep_reason(name, fresh, coder_workspaces(refresh=True),
+                                               conf["minAgeHours"], now))
+        if reason:
+            results.append((name, "keep", reason))
+            continue
+        try:
+            coder_workspace_delete(name)
+        except RelayError as error:
+            # 登録は残す（外すと、消えていない workspace を見失う）。
+            results.append((name, "failed", str(error)))
+            continue
+        try:
+            delete_backend_entry(name)
+        except RelayError as error:
+            results.append((name, "failed", f"workspace は消しましたが登録を外せません: {error}"))
+            continue
+        pods_invalidate()
+        results.append((name, "deleted", "消しました"))
+    return results
+
+
+def coder_sweep_log(results):
+    """前回から変わったものだけログに出す（毎時同じ行を出さない）。"""
+    for name, result, reason in results:
+        if _CODER_SWEEP_LAST.get(name) != (result, reason):
+            print(f"baton sweep: {name}: {result}: {reason}", file=sys.stderr)
+    _CODER_SWEEP_LAST.clear()
+    _CODER_SWEEP_LAST.update({n: (r, why) for n, r, why in results})
+
+
+def coder_sweep_loop():
+    time.sleep(300)
+    while True:
+        try:
+            # 二重に消さないよう、リーダーだけが調べる。
+            if become_leader():
+                coder_sweep_log(coder_sweep_once())
+        except Exception as error:  # noqa: BLE001 - 片付けの失敗で baton を落とさない
+            print(f"baton sweep: 失敗しました: {error}", file=sys.stderr)
+        time.sleep(CODER_SWEEP_INTERVAL)
 
 
 def clone_git_repo_remote(backend, directory, url, timeout=GIT_CLONE_TIMEOUT):
@@ -41947,6 +42176,7 @@ def main(argv):
     # 統計は重いので起動時に先行取得しておく（設定画面の初回表示を速くする）。
     threading.Thread(target=opencode_stats, daemon=True).start()
     threading.Thread(target=credential_sync_loop, daemon=True).start()
+    threading.Thread(target=coder_sweep_loop, daemon=True).start()
     threading.Thread(target=backend_warm_loop, daemon=True).start()
     # 使っていない pod backend を 0 に戻す（アクセス時に自動で起こす）。
     coldstart_config()

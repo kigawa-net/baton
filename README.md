@@ -1458,6 +1458,9 @@ backend と全く同じ経路を通ります。
 - ワークスペースは空で作り、最初のリクエストでディレクトリが無ければホストのリモートから clone します（プロジェクト pod と同じ経路）。**セッションごとに別の clone で作業する**ため、同じプロジェクトの別セッションのファイル変更は見えません（worktree のような使い方になります）
 - 使わなくなった専用 pod はコールドスタートが `replicas=0` に止め、アクセスで起こします（設定・アカウント・シークレット・git 識別情報の seed も通常の pod と同じ）
 - セッションを削除すると、そのセッション専用の pod は **Deployment/Service/PVC も一緒に削除**します（workspace の未コミット変更は失われます。UI は確認文で伝えます）。別のセッションが同じ pod を覚えている（明示的に接続先を指定して作った）ときは pod を残します。`baton.json` の `{"sessionPods": {"deletePvc": false}}` で PVC だけ残せます
+- **残った Coder workspace の片付け**（v0.10.625）: 作成の失敗などで残った専用 workspace を1時間ごとに調べ、`baton sweep:` でログに出します。**既定では消しません**。`{"sessionPods": {"sweep": {"delete": true}}}` で削除を有効にします（coder-token に `coder:workspaces.delete` が必要。無ければ失敗をログに出して残します）。`{"sweep": {"enabled": false}}` で調べること自体を止め、`minAgeHours`（既定 24）で待つ時間を変えられます
+  - 対象は次を**すべて**満たすものだけ。1つでも確認できなければ残します: baton が作った `s-<8桁>` で記録と workspace ID が一致する／会話が baton にも OpenCode にも無い／作成と最後の起動から 24 時間以上／ターミナル・IDE・SSH などのプロセスが無い／`dev` の git に未コミット・未追跡・無視ファイル・stash・未 push のコミットが無い／HOME と `dev` に他のファイルが無い
+  - `.config`・`.local`・`.cache` と IDE サーバーの中、`/tmp` は調べません。停止中の workspace は中を確認できないので残します
 - 無効化: `baton.json` の `{"sessionPods": {"enabled": false}}` または環境変数 `BATON_SESSION_PODS=0`。無効なら従来どおりプロジェクト割り当ての pod に作ります
 - API: `GET /backends` の各項目に `sessionPod`（専用 pod か）、全体設定に `sessionPods`（有効か）を返します。作成ダイアログやプロジェクト作成の接続先選択肢からは専用 pod を除きます（明示的に接続先を指定したときはその pod に作るので、専用 pod にはなりません）
 - baton を通らない削除（OpenCode 側で直接消す等）の後、専用 pod は誰にも使われず停止状態で残ることがあります（計算資源は使わない。設定の接続先から削除してください）

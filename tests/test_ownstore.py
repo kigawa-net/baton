@@ -218,7 +218,7 @@ class LeaderWiringTest(unittest.TestCase):
         # 二重送信・二重停止を防ぐため、裏方のうち「他 pod と重複するとまずい」
         # ものはリーダーだけが走らせる。
         for fn in ("scheduler_loop", "send_queue_loop", "coldstart_loop",
-                   "credential_sync_loop"):
+                   "credential_sync_loop", "coder_sweep_loop"):
             idx = self.SOURCE.index("def " + fn + "(")
             block = self.SOURCE[idx:idx + 900]
             self.assertIn("become_leader()", block, fn)
