@@ -2989,6 +2989,18 @@ CODER_CONFIG_DIR = (os.environ.get("BATON_CODER_CONFIG_DIR")
 CODER_BUILD_POLL_S = 3.0     # 秒。build の確認間隔
 CODER_BUILD_WAIT_S = 300.0   # 秒。build を待つ上限
 CODER_LIST_TTL_S = 5.0       # 秒。ワークスペース一覧の間引き
+CODER_AGENT_RETRY_S = 2.0    # 秒。agent 起動待ち・seed の再試行間隔
+CODER_PREPARE_WAIT_S = 90.0  # 秒。agent 起動〜OpenCode 応答待ちの上限
+CODER_OPENCODE_READY_SCRIPT = """set -eu
+i=0
+while [ "$i" -lt 30 ]; do
+  code=$(curl -sS -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:4096/api/info 2>/dev/null || true)
+  case "$code" in 200|401|403) exit 0 ;; esac
+  sleep 1
+  i=$((i+1))
+done
+exit 1
+"""
 _CODER_LIST_CACHE = {"at": 0.0, "value": None}
 
 
@@ -3336,6 +3348,37 @@ def coder_workspace_create(short, template=None, parameters=None, password=None,
     return created
 
 
+def _coder_prepare_workspace(short, settings=None, wait_s=CODER_PREPARE_WAIT_S):
+    """seed を流し、OpenCode が応答するまで待つ（agent 起動直後の 404 対策）。
+
+    Coder の build 完了は agent や startup_script の完了を待たない。直後に
+    セッション作成を投げると、agent 未起動・OpenCode 未 listen のため
+    Coder アプリプロキシの 404 HTML が返る（実機 2027-01-02）。coder ssh が
+    通るまで seed を再試行し、seed 後も OpenCode の /api/info が応答するまで待つ。
+    """
+    limit = (CODER_PREPARE_WAIT_S if wait_s is None
+             else min(float(CODER_PREPARE_WAIT_S), max(0.0, float(wait_s))))
+    deadline = time.time() + limit
+    while True:
+        try:
+            warnings = coder_seed(short, settings=settings)
+            break
+        except RelayError:
+            if time.time() >= deadline:
+                raise
+            time.sleep(CODER_AGENT_RETRY_S)
+    while True:
+        try:
+            _coder_ssh_run(short, CODER_OPENCODE_READY_SCRIPT,
+                           timeout=35, settings=settings)
+            return warnings
+        except RelayError as error:
+            if time.time() >= deadline:
+                raise RelayError(
+                    f"OpenCode の起動を確認できません: {error}", 503) from error
+            time.sleep(CODER_AGENT_RETRY_S)
+
+
 def coder_workspace_transition(short, transition, wait_s=CODER_BUILD_WAIT_S,
                                settings=None):
     """start / stop を投げ、完了を待つ。workspace を返す（停止時は停止後）。"""
@@ -3445,19 +3488,23 @@ def _coder_pod_rows(entries=None):
 
 
 def coder_cli_config(token=None, settings=None):
-    """coder ssh が読む設定ディレクトリを用意する（トークンを平文で置く）。"""
+    """coder ssh が読む設定ディレクトリを用意する（トークンを平文で置く）。
+
+    Coder CLI v2.40.3 は <CODER_CONFIG_DIR>/config.json ではなく、
+    `url` と `session` の別ファイルを読む（2027-01-02 実機確認）。
+    """
     s = settings or coder_settings()
     value = str(token or coder_token(s))
     if not value:
         raise RelayError("Coder のトークンがありません（ターミナルは使えません）。", 503)
     directory = Path(CODER_CONFIG_DIR)
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "config.json"
-    payload = {"url": str(s.get("url") or ""), "session": value}
-    tmp = path.with_name(path.name + f".tmp-{secrets.token_hex(4)}")
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    for name, content in (("url", str(s.get("url") or "")), ("session", value)):
+        path = directory / name
+        tmp = path.with_name(path.name + f".tmp-{secrets.token_hex(4)}")
+        tmp.write_text(content, encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
     return str(directory)
 
 
@@ -3547,7 +3594,8 @@ def pod_create_coder(short, template=None, parameters=None, wait_ready_s=CODER_B
         if warning:
             warnings.append(warning)
         try:
-            warnings.extend(coder_seed(short, settings=s))
+            warnings.extend(_coder_prepare_workspace(
+                short, settings=s, wait_s=wait_ready_s))
         except RelayError as error:
             warnings.append(f"seed に失敗しました（起動は続行します）: {error}")
     if wait_password_s and not Path(password_file).is_file():
@@ -6255,6 +6303,14 @@ def session_pod_create_for(cfg, directory):
         except RelayError:
             pass
         raise
+    if provider == "coder" and directory:
+        try:
+            if not ensure_pod_directory(short, directory):
+                print(f"baton: {short} に {directory} を用意できませんでした",
+                      file=sys.stderr)
+        except RelayError as error:
+            print(f"baton: {short} に {directory} を用意できません: {error}",
+                  file=sys.stderr)
     raw = read_backends_raw()
     value = _backends_value_of(raw) if isinstance(raw, dict) else None
     if not value or short not in value["backends"]:
@@ -10062,11 +10118,35 @@ fi
 mkdir -p /home/kigawa/.config /home/kigawa/.local/state
 ln -sfn /data/opencode/config /home/kigawa/.config/opencode
 ln -sfn /data/opencode/state /home/kigawa/.local/state/opencode
+test -d /data/opencode/config
+test -d /data/opencode/state
+test -L /home/kigawa/.config/opencode
+test -L /home/kigawa/.local/state/opencode
+"""
+
+CODER_SEED_AUTH_SCRIPT = """set -eu
+p=/data/opencode/opencode/auth.json
+if [ ! -s "$p" ]; then
+  mkdir -p /data/opencode/opencode
+  cat > "$p"
+  chmod 600 "$p"
+fi
+test -s "$p"
+"""
+
+# config/state/auth が全部入った後でだけ .seeded を立てる。.seeded が無いまま
+# 30 秒経過したテンプレートの起動スクリプトは fail closed（OpenCode を起動しない）。
+CODER_SEED_FINALIZE_SCRIPT = """set -eu
+test -d /data/opencode/config
+test -d /data/opencode/state
+test -L /home/kigawa/.config/opencode
+test -L /home/kigawa/.local/state/opencode
+if [ "${2:-}" = "require-auth" ]; then
+  test -s /data/opencode/opencode/auth.json
+fi
 touch /data/opencode/.seeded
-if command -v pgrep >/dev/null 2>&1 && pgrep -f "opencode serve --hostname 0.0.0.0 --port 4096" >/dev/null 2>&1; then
-  if [ -x /home/kigawa/.local/bin/start-opencode.sh ]; then
-    /home/kigawa/.local/bin/start-opencode.sh || true
-  fi
+if [ -x /home/kigawa/.local/bin/start-opencode.sh ]; then
+  /home/kigawa/.local/bin/start-opencode.sh
 fi
 """
 
@@ -10077,7 +10157,9 @@ def coder_seed(short, settings=None, timeout=120):
     k8s の pod_seed は seed pod を作るが、Coder では動いているワークスペースへ
     coder ssh で tar を流し込む。テンプレートは /data/opencode を永続化し、
     起動スクリプトが config/state を ~/.config/opencode・~/.local/state/opencode に
-    つなぐ。.seeded を置くと起動スクリプトが OpenCode を起動する。
+    つなぐ。config/state/auth が全部正常に入った後でだけ .seeded を置き、
+    テンプレートの起動スクリプトが OpenCode を起動する（途中で失敗したら
+    .seeded は立たず、OpenCode も起動しない）。
     """
     short = str(short or "")
     if not BACKEND_NAME_RE.match(short) or short == "main":
@@ -10094,13 +10176,12 @@ def coder_seed(short, settings=None, timeout=120):
     _coder_ssh_run(short, CODER_SEED_SCRIPT, [state_dir], timeout=timeout,
                    input_data=tar_data, settings=settings)
     if auth:
-        guard = (
-            "set -eu; p=" + POD_DATA_ROOT + "/opencode/auth.json; "
-            'if [ ! -s "$p" ]; then mkdir -p ' + POD_DATA_ROOT
-            + '/opencode; cat > "$p" && chmod 600 "$p"; fi'
-        )
-        _coder_ssh_run(short, guard, timeout=60, input_data=auth,
-                       settings=settings)
+        _coder_ssh_run(short, CODER_SEED_AUTH_SCRIPT, timeout=60,
+                       input_data=auth, settings=settings)
+    _coder_ssh_run(
+        short, CODER_SEED_FINALIZE_SCRIPT,
+        [state_dir, "require-auth" if auth else ""],
+        timeout=60, settings=settings)
     if not files:
         warnings.append("seed する config/state が見つかりません（空のまま起動します）")
     return warnings

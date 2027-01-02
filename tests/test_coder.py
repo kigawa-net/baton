@@ -275,9 +275,12 @@ class PodLifecycleTest(unittest.TestCase):
         ws = make_ws(name="kodel")
         with mock.patch.object(baton, "coder_workspace_create",
                                return_value=ws) as create, \
+                mock.patch.object(baton, "_coder_prepare_workspace",
+                                  return_value=[]) as prepare, \
                 mock.patch.object(baton, "pods_invalidate"):
             res = baton.pod_create("kodel", provider="coder")
         create.assert_called_once()
+        prepare.assert_called_once()
         self.assertEqual(res["provider"], "coder")
         self.assertEqual(res["url"],
                          "https://coder.example.com/@kigawa/kodel/apps/opencode")
@@ -285,6 +288,44 @@ class PodLifecycleTest(unittest.TestCase):
         self.assertEqual(entry["coder"]["workspace"], "kodel")
         self.assertTrue(entry["password_file"].endswith("/pods/kodel/opencode/pod.password"))
         self.assertEqual(baton.pod_provider("kodel"), "coder")
+
+    def test_prepare_workspace_retries_seed_until_ssh_ready(self):
+        seed = mock.Mock(side_effect=[
+            baton.RelayError("ssh not ready", 502), [],
+        ])
+        ssh = mock.Mock(return_value="")
+        with mock.patch.object(baton, "coder_seed", seed), \
+                mock.patch.object(baton, "_coder_ssh_run", ssh), \
+                mock.patch.object(baton.time, "sleep") as sleep:
+            warnings = baton._coder_prepare_workspace(
+                "s-abcdef12", wait_s=10)
+        self.assertEqual(warnings, [])
+        self.assertEqual(seed.call_count, 2)
+        self.assertEqual(ssh.call_count, 1)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_prepare_workspace_waits_for_opencode(self):
+        ssh = mock.Mock(side_effect=[
+            baton.RelayError("OpenCode 未起動", 502), "",
+        ])
+        with mock.patch.object(baton, "coder_seed", return_value=[]) as seed, \
+                mock.patch.object(baton, "_coder_ssh_run", ssh), \
+                mock.patch.object(baton.time, "sleep") as sleep:
+            warnings = baton._coder_prepare_workspace(
+                "s-abcdef12", wait_s=10)
+        self.assertEqual(warnings, [])
+        self.assertEqual(seed.call_count, 1)
+        self.assertEqual(ssh.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_prepare_workspace_zero_wait_tries_once(self):
+        with mock.patch.object(baton, "coder_seed",
+                               side_effect=baton.RelayError("failed", 502)) as seed, \
+                mock.patch.object(baton.time, "sleep") as sleep:
+            with self.assertRaises(baton.RelayError):
+                baton._coder_prepare_workspace("s-abcdef12", wait_s=0)
+        self.assertEqual(seed.call_count, 1)
+        sleep.assert_not_called()
 
     def test_pod_create_coder_without_template_setting_fails(self):
         with mock.patch.object(baton, "coder_settings",
@@ -858,6 +899,23 @@ class BackendConnTest(unittest.TestCase):
             baton._oc_request_to(conn, "GET", "/api/info", None, 5)
         self.assertEqual(seen["headers"]["Coder-session-token"], "tok-9")
         self.assertIn("Authorization", seen["headers"])
+
+
+class CliConfigTest(unittest.TestCase):
+    def test_writes_url_and_session_files_for_coder_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = pathlib.Path(d) / "coder-cli"
+            with mock.patch.object(baton, "CODER_CONFIG_DIR", str(cfg)):
+                result = baton.coder_cli_config(
+                    token="tok-min", settings={"url": "https://coder.example.com"})
+            self.assertEqual(result, str(cfg))
+            self.assertEqual((cfg / "url").read_text(encoding="utf-8"),
+                             "https://coder.example.com")
+            self.assertEqual((cfg / "session").read_text(encoding="utf-8"),
+                             "tok-min")
+            self.assertFalse((cfg / "config.json").exists())
+            self.assertEqual((cfg / "url").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((cfg / "session").stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":
