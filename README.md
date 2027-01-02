@@ -1190,7 +1190,10 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
   主体ごとに1つのチャット、タスク・期限リマインダー、確認済み記憶、通知、承認待ち、
   イベント状態、停止・再開を扱えます。チャットの `/help` でコマンド一覧を表示し、
   `/task add 牛乳 | 2030-01-01T09:00:00Z`、`/task done 1`、`/memory add 朝はコーヒー`、
-  `/approve 1`、`/notify read all`、`/pause`、`/resume` のようにチャットから全操作できます
+  `/approve 1`、`/notify read all`、`/pause`、`/resume` のようにチャットから全操作できます。
+  AI（provider の `actions`）もタスク・記憶・通知・承認・停止/再開を実行でき、
+  fake provider は「牛乳を買うタスクを追加して」「朝はコーヒーを記憶して」
+  「通知を全部既読にして」などの自然文を actions に変換して実行します
 - API: `/personal/status`, `/personal/conversations`, `/personal/tasks`,
   `/personal/memories`, `/personal/events`, `/personal/notifications`,
   `/personal/approvals`, `/personal/pause`, `/personal/resume`

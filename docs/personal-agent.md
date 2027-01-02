@@ -155,16 +155,30 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 ## 6. 権限・承認・モデル境界
 
 - provider adapter は `PersonalProvider.respond(request) -> {text, actions}`。
-  現在のレジストリは `fake` のみ（`FakePersonalProvider` は決定的に echo と
-  期限リマインダーを返すだけ）。実モデル接続用の adapter はこの PR では未実装・
-  未設定で、認証情報の読み込みや外部 HTTP 呼び出しは一切しない
+  現在のレジストリは `fake` のみ。`FakePersonalProvider` は通常発言を echo し、
+  期限リマインダーを返し、自然文の指示（例: 「牛乳を買うタスクを追加して」
+  「朝はコーヒーを記憶して」「通知を全部既読にして」）を actions に変換する。
+  実モデル接続用の adapter はこの PR では未実装・未設定で、認証情報の読み込みや
+  外部 HTTP 呼び出しは一切しない
 - 将来 adapter を追加するときはレジストリに登録し、既存のモデル許可リスト
   （`models.json` の allow/disabled）と `opencode/` 除外を検証する。個人データは
   その adapter の明示的な呼び出しにだけ渡す（開発セッションへは渡さない）
-- モデル出力の `actions` は無権限:
-  - `propose_task` は `approvals` に `pending` で記録するだけ。本人が
+- AI の `actions` は本人の主体ストア内で実行できる（外部副作用なし）。最大5件/イベント:
+  - 実行できる action: `task_add`（`title`, `dueAt`）、`task_update`（`ref` と `title`/`dueAt`）、
+    `task_done` / `task_reopen`（`ref`）、`memory_add`（`text`）、`memory_confirm`（`ref`）、
+    `notification_read` / `notification_unread`（`ref` または `all:true`）、
+    `approval_decide`（`ref`, `approve`）、`pause`、`resume`。
+    `ref` は一覧の番号・id・先頭一致・タスク/記憶は本文一致も可。別名として
+    `add_task` / `complete_task` / `update_task` / `add_memory` / `confirm_memory` /
+    `read_notification` / `decide_approval` なども受け付ける
+  - 実行結果は `event.result.actions` に `{type, ok, summary|error}` で残し、assistant の
+    返信文にも実行結果を追記する。実行回数上限は provider 呼び出し（イベント）単位で、
+    action 自体は追加のモデル呼び出しをしない
+  - `propose_task` は従来どおり `approvals` に `pending` で記録するだけで、本人が
     `POST /personal/approvals/{id}/decision {approve:true}` して初めてタスクを作る
-  - それ以外の action（例: `send_email`）は `denied` として記録し、承認不可
+    （AI が `approval_decide` で承認・却下することも可能）
+  - 未知の action（例: `send_email`）は実行せず `denied` として記録する。外部メール・
+    購入・インフラ操作・シェル実行などの権限は追加しない
   - 将来の外部メッセージ（Agent Relay / Muse / Dot）も同じキューにしか入れられない。
     `PersonalEventSource` はその取り込み境界の骨格で、MVP では未接続・別認証のまま
 
@@ -229,6 +243,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - チャットコマンドでタスク（追加・一覧・完了・再開・名前/期限変更）、記憶（提案・確認）、
   通知（既読・未読/全件）、承認（承認・却下）、イベント・状態、停止/再開を操作できること
   （コマンドは実行回数上限を消費せず、停止中の `/resume` も効く）
+- AI（provider）の `actions` でタスク・記憶・通知・承認・停止/再開が実行されること、
+  不正 action はエラー記録・未知 action は denied のままであること、fake provider が
+  自然文から actions を生成して実行すること
 - 期限タスク + fake clock: 期限前は通知なし、期限後1回だけ通知、再照合で重複なし、
   完了済みタスクは通知なし
 - 停止で queued/running がキャンセルされ worker が実行しない・再開後も旧イベントは

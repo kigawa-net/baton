@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.607"
+VERSION = "0.10.608"
 HOME = Path.home()
 
 
@@ -19197,6 +19197,26 @@ PERSONAL_WORKER_INTERVAL = 3.0
 PERSONAL_CONVERSATION_MESSAGES_MAX = 200
 PERSONAL_NOTIFICATIONS_MAX = 200
 PERSONAL_APPROVAL_ACTIONS = ("propose_task",)
+PERSONAL_AI_ACTION_ALIASES = {
+    "add_task": "task_add",
+    "create_task": "task_add",
+    "complete_task": "task_done",
+    "reopen_task": "task_reopen",
+    "update_task": "task_update",
+    "add_memory": "memory_add",
+    "create_memory": "memory_add",
+    "confirm_memory": "memory_confirm",
+    "read_notification": "notification_read",
+    "unread_notification": "notification_unread",
+    "mark_notification": "notification_mark",
+    "decide_approval": "approval_decide",
+    "approve_approval": "approval_approve",
+    "reject_approval": "approval_reject",
+    "pause_agent": "pause",
+    "agent_pause": "pause",
+    "resume_agent": "resume",
+    "agent_resume": "resume",
+}
 
 
 def normalize_personal_config(raw):
@@ -19607,9 +19627,84 @@ class FakePersonalProvider(PersonalProvider):
                 if isinstance(message, dict) and message.get("role") == "user":
                     user_text = str(message.get("text") or "")
                     break
+        natural_actions = _personal_fake_natural_actions(user_text)
+        if natural_actions:
+            return {"text": "", "actions": natural_actions}
         memories = request.get("memories") or []
         note = f"（確認済み記憶 {len(memories)} 件を参照）" if memories else ""
         return {"text": ("受信しました: " + user_text + note)[:limit], "actions": []}
+
+
+def _personal_fake_natural_actions(text):
+    """fake provider 用の自然文コマンド解釈。AI が返す actions の形へ寄せる。"""
+    line = str(text or "").strip()
+    if not line:
+        return None
+
+    def cleaned(value):
+        return str(value or "").strip().strip("「」\"\u201c\u201d")
+
+    match = re.match(r"^タスク(?:を)?追加(?:して)?[\s:：]+(.+)$", line)
+    if match:
+        title, due = _personal_split_pipe(cleaned(match.group(1)))
+        action = {"type": "task_add", "title": title}
+        if due:
+            action["dueAt"] = due
+        return [action]
+    match = re.match(r"^(.+?)(?:の)?タスクを追加(?:して)?$", line)
+    if match:
+        return [{"type": "task_add", "title": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)(?:の)?タスクを完了(?:に)?(?:して)?$", line)
+    if match:
+        return [{"type": "task_done", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)を完了(?:に)?(?:して)?$", line)
+    if match:
+        return [{"type": "task_done", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)(?:の)?タスクを(?:未完了|再開)(?:に)?(?:して)?$", line)
+    if match:
+        return [{"type": "task_reopen", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)(?:の)?タスク名を(.+?)に変更(?:して)?$", line)
+    if match:
+        return [{"type": "task_update", "ref": cleaned(match.group(1)),
+                 "title": cleaned(match.group(2))}]
+    match = re.match(r"^(.+?)(?:の)?タスクの期限を(.+?)に変更(?:して)?$", line)
+    if match:
+        return [{"type": "task_update", "ref": cleaned(match.group(1)),
+                 "dueAt": cleaned(match.group(2))}]
+    match = re.match(r"^記憶して[\s:：]*(.+)$", line)
+    if match:
+        return [{"type": "memory_add", "text": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)を(?:記憶|覚え)(?:して|て)$", line)
+    if match:
+        return [{"type": "memory_add", "text": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)を記憶に追加(?:して)?$", line)
+    if match:
+        return [{"type": "memory_add", "text": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)(?:の)?記憶を確認(?:して)?$", line)
+    if match:
+        return [{"type": "memory_confirm", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^通知を?(全部|すべて|all)既読(?:にして)?$", line, re.I)
+    if match:
+        return [{"type": "notification_read", "all": True}]
+    match = re.match(r"^通知を?既読(?:にして)?$", line)
+    if match:
+        return [{"type": "notification_read", "all": True}]
+    match = re.match(r"^(.+?)(?:の)?通知を既読(?:にして)?$", line)
+    if match:
+        return [{"type": "notification_read", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)を承認(?:して)?$", line)
+    if match:
+        return [{"type": "approval_decide", "ref": cleaned(match.group(1)),
+                 "approve": True}]
+    match = re.match(r"^(.+?)を(?:却下|拒否)(?:して)?$", line)
+    if match:
+        return [{"type": "approval_decide", "ref": cleaned(match.group(1)),
+                 "approve": False}]
+    if re.match(r"^(?:停止|一時停止)(?:して)?$", line):
+        return [{"type": "pause"}]
+    if re.match(r"^再開(?:して)?$", line):
+        return [{"type": "resume"}]
+    return None
 
 
 PERSONAL_PROVIDER_CLASSES = {
@@ -20307,9 +20402,9 @@ def _personal_parse_chat_command(text):
         return {"name": "help"}
     if line in ("ステータス", "状態"):
         return {"name": "status"}
-    if line in ("停止", "一時停止"):
+    if line in ("停止", "一時停止", "停止して", "一時停止して"):
         return {"name": "pause"}
-    if line == "再開":
+    if line in ("再開", "再開して"):
         return {"name": "resume"}
     if line in ("イベント一覧", "イベント"):
         return {"name": "events"}
@@ -20523,6 +20618,25 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
             reply = f"タスクを未完了に戻しました: {task.get('title')} id={task.get('id')}"
         task["updatedAt"] = stamp
         return reply
+    if name == "task_update":
+        ref = str(command.get("ref") or "").strip()
+        items = _personal_sorted_tasks(record)
+        task = _personal_command_resolve(items, ref, "タスク", title_key="title")
+        changed = []
+        if "title" in command:
+            title = str(command.get("title") or "").strip()
+            if not title or len(title) > 200:
+                raise RelayError("タスク名は 1〜200 文字で指定してください。")
+            task["title"] = title
+            changed.append("名前")
+        if command.get("hasDue"):
+            task["dueAt"] = _personal_command_due(command.get("dueAt"), ts)
+            changed.append("期限")
+        if not changed:
+            raise RelayError("変更する項目（title / dueAt）を指定してください。")
+        task["updatedAt"] = stamp
+        return (f"タスクを更新しました: {task.get('title')}"
+                f"（{task.get('dueAt') or '期限なし'}） id={task.get('id')}")
     if name in ("task_title", "task_due"):
         arg = str(command.get("arg") or "").strip()
         if not arg:
@@ -20571,7 +20685,7 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
                 f"{text} id={memory['id']}")
     if name == "memory_confirm":
         items = _personal_sorted_memories(record)
-        memory = _personal_command_resolve(items, command.get("ref"), "記憶")
+        memory = _personal_command_resolve(items, command.get("ref"), "記憶", title_key="text")
         memory["status"] = "confirmed"
         memory["confirmedAt"] = memory.get("confirmedAt") or stamp
         return f"記憶を確認しました: {memory.get('text')} id={memory.get('id')}"
@@ -20751,11 +20865,83 @@ def _personal_build_request(record, event, cfg):
     }
 
 
-def _personal_apply_actions(record, event, result, stamp):
+def _personal_ai_action_command(action):
+    """AI が出した action を、本人コマンドと同じ内部コマンドへ変換する。
+
+    対応しない種類は None を返す（呼び出し側で従来どおり denied 記録）。
+    """
+    kind = str(action.get("type") or "").strip()
+    canonical = PERSONAL_AI_ACTION_ALIASES.get(kind, kind)
+    ref = None
+    for key in ("ref", "id", "taskId", "memoryId", "notificationId", "approvalId",
+                "task", "memory", "notification", "approval"):
+        value = action.get(key)
+        if value is not None and str(value).strip():
+            ref = str(value).strip()
+            break
+    if canonical == "task_add":
+        title = action.get("title")
+        if title is None:
+            title = action.get("name")
+        due = action.get("dueAt", action.get("due", ""))
+        return {"name": "task_add", "title": str(title or "").strip(),
+                "due": "" if due is None else str(due)}
+    if canonical == "task_update":
+        command = {"name": "task_update", "ref": ref or ""}
+        if any(key in action for key in ("title", "newTitle", "name")):
+            value = action.get("newTitle", action.get("title", action.get("name")))
+            command["title"] = str(value or "").strip()
+        if "dueAt" in action or "due" in action:
+            command["dueAt"] = action.get("dueAt") if "dueAt" in action else action.get("due")
+            command["hasDue"] = True
+        return command
+    if canonical in ("task_done", "task_reopen"):
+        if not ref:
+            ref = str(action.get("title") or "").strip()
+        return {"name": canonical, "ref": ref or ""}
+    if canonical == "memory_add":
+        text = action.get("text")
+        if text is None:
+            text = action.get("memory", action.get("content", ""))
+        return {"name": "memory_add", "text": str(text or "").strip()}
+    if canonical == "memory_confirm":
+        if not ref:
+            ref = str(action.get("text") or "").strip()
+        return {"name": "memory_confirm", "ref": ref or ""}
+    if canonical in ("notification_read", "notification_unread", "notification_mark"):
+        if canonical == "notification_mark":
+            canonical = "notification_read" if action.get("read", True) else "notification_unread"
+        if not ref and action.get("all"):
+            ref = "all"
+        return {"name": "notify_read" if canonical == "notification_read" else "notify_unread",
+                "ref": ref or ""}
+    if canonical in ("approval_decide", "approval_approve", "approval_reject"):
+        if canonical == "approval_approve":
+            approve = True
+        elif canonical == "approval_reject":
+            approve = False
+        else:
+            approve = action.get("approve", action.get("decision"))
+            if isinstance(approve, str):
+                low = approve.strip().lower()
+                if low in ("true", "1", "yes", "approve", "approved", "承認", "承認する"):
+                    approve = True
+                elif low in ("false", "0", "no", "reject", "rejected", "却下", "拒否", "却下する"):
+                    approve = False
+            if not isinstance(approve, bool):
+                raise RelayError("approve は true / false で指定してください。")
+        return {"name": "approve" if approve else "reject", "ref": ref or ""}
+    if canonical in ("pause", "resume"):
+        return {"name": canonical}
+    return None
+
+
+def _personal_apply_actions(record, event, result, stamp, cfg=None, ts=None):
     actions = result.get("actions") if isinstance(result, dict) else None
     if not isinstance(actions, list):
         return []
-    created = []
+    ts = _personal_time_epoch(stamp) if ts is None else ts
+    outcomes = []
     existing_signatures = {
         (a.get("eventId"), str((a.get("action") or {}).get("type") or ""),
          str((a.get("action") or {}).get("title") or ""))
@@ -20786,25 +20972,48 @@ def _personal_apply_actions(record, event, result, stamp):
                 "createdAt": stamp,
                 "decidedAt": None,
             }
-        else:
-            kind = kind or "unknown"
-            signature = (event.get("id"), kind, "")
-            if signature in existing_signatures:
-                continue
-            approval = {
-                "id": _personal_new_id("pap_"),
-                "eventId": event.get("id"),
-                "conversationId": event.get("conversationId"),
-                "action": {"type": kind},
-                "status": "denied",
-                "reason": "未許可のアクション",
-                "createdAt": stamp,
-                "decidedAt": stamp,
-            }
+            record["approvals"][approval["id"]] = approval
+            existing_signatures.add(signature)
+            outcomes.append({"type": "propose_task", "ok": True, "status": "pending",
+                             "approvalId": approval["id"],
+                             "summary": "承認待ち: " + title})
+            continue
+        try:
+            command = _personal_ai_action_command(action)
+        except RelayError as error:
+            outcomes.append({"type": kind, "ok": False, "error": str(error),
+                             "summary": "エラー: " + str(error)})
+            continue
+        if command is not None:
+            try:
+                summary = _personal_execute_chat_command(record, cfg or {}, command, ts, stamp)
+            except RelayError as error:
+                outcomes.append({"type": kind, "ok": False, "error": str(error),
+                                 "summary": "エラー: " + str(error)})
+            else:
+                outcomes.append({"type": kind, "ok": True, "summary": summary})
+            continue
+        kind = kind or "unknown"
+        error_text = "未許可のアクション"
+        signature = (event.get("id"), kind, "")
+        if signature in existing_signatures:
+            continue
+        approval = {
+            "id": _personal_new_id("pap_"),
+            "eventId": event.get("id"),
+            "conversationId": event.get("conversationId"),
+            "action": {"type": kind},
+            "status": "denied",
+            "reason": "未許可のアクション",
+            "createdAt": stamp,
+            "decidedAt": stamp,
+        }
         record["approvals"][approval["id"]] = approval
         existing_signatures.add(signature)
-        created.append(approval)
-    return created
+        outcomes.append({"type": kind, "ok": False, "status": "denied",
+                         "approvalId": approval["id"], "error": error_text,
+                         "summary": "拒否: " + kind + "（" + error_text + "）"})
+    return outcomes
 
 
 def _personal_claim_next(cfg, ts, principal=None):
@@ -20947,6 +21156,20 @@ def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
         event["leaseUntil"] = None
         event["updatedAt"] = stamp
         event["error"] = None
+        action_outcomes = _personal_apply_actions(
+            record, event, result, stamp, cfg=cfg, ts=ts)
+        # pause action は実行中のこのイベントも一時的に cancelled にするため、完了状態へ戻す。
+        event["error"] = None
+        event["leaseId"] = None
+        event["leaseUntil"] = None
+        action_lines = [str(item.get("summary") or "").strip()
+                        for item in action_outcomes
+                        if isinstance(item, dict) and item.get("summary")]
+        reply_text = text
+        if action_lines:
+            action_text = "\n".join(action_lines)
+            reply_text = (text + "\n" + action_text) if text else action_text
+        reply_text = reply_text[:cfg["maxMessageChars"]]
         if event.get("type") == "message":
             conversation_id = event.get("conversationId")
             conversation = record["conversations"].get(conversation_id)
@@ -20954,19 +21177,21 @@ def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
                 for message in conversation.get("messages") or []:
                     if isinstance(message, dict) and message.get("eventId") == event.get("id"):
                         message["status"] = "done"
-                if text:
+                if reply_text:
                     conversation.setdefault("messages", []).append({
                         "id": _personal_new_id("pmsg_"),
                         "role": "assistant",
                         "kind": "message",
-                        "text": text,
+                        "text": reply_text,
                         "eventId": event.get("id"),
                         "status": "done",
                         "createdAt": stamp,
                     })
                     conversation["messages"] = conversation["messages"][-PERSONAL_CONVERSATION_MESSAGES_MAX:]
                 conversation["updatedAt"] = stamp
-            event["result"] = {"text": text}
+            event["result"] = {"text": reply_text}
+            if action_outcomes:
+                event["result"]["actions"] = action_outcomes
         elif event.get("type") == "task_due":
             task = record["tasks"].get(event.get("taskId"))
             if isinstance(task, dict) and task.get("status") == "open":
@@ -20988,9 +21213,12 @@ def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
                 event["result"] = {"text": text, "notificationId": notification_id}
             else:
                 event["result"] = {"text": text, "skipped": "タスクは完了済み"}
+            if action_outcomes:
+                event["result"]["actions"] = action_outcomes
         else:
-            event["result"] = {"text": text}
-        _personal_apply_actions(record, event, result, stamp)
+            event["result"] = {"text": reply_text}
+            if action_outcomes:
+                event["result"]["actions"] = action_outcomes
         event["status"] = "done"
         personal_store_save(store)
         return {"status": "done", "notificationId": notification_id}
