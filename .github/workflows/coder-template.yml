@@ -1,0 +1,80 @@
+# Baton 用 Coder テンプレートの確認と登録。
+#
+# 確認（terraform validate）は GitHub と Forgejo の両方で動く。登録は Forgejo だけで
+# 行う。両方で動かすと、遅れた方が古い版へ戻しうるため。登録用トークンを
+# 公開リポジトリ側（GitHub）に置かないためでもある。
+# Secret CODER_TEMPLATE_TOKEN が無い間は、登録せずに成功で終わる。
+name: coder-template
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'examples/coder/baton-workspace/**'
+      - 'scripts/push-coder-template.sh'
+      - '.github/workflows/coder-template.yml'
+  pull_request:
+    paths:
+      - 'examples/coder/baton-workspace/**'
+      - 'scripts/push-coder-template.sh'
+      - '.github/workflows/coder-template.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      # Coder サーバーに入っている版と揃える。
+      TERRAFORM_VERSION: 1.17.3
+      TERRAFORM_SHA256: c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          curl -fsSLo "$tmp/tf.zip" "https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}/terraform_${TERRAFORM_VERSION}_linux_amd64.zip"
+          echo "${TERRAFORM_SHA256}  $tmp/tf.zip" | sha256sum -c -
+          python3 -m zipfile -e "$tmp/tf.zip" "$tmp"
+          chmod +x "$tmp/terraform"
+          cp -r examples/coder/baton-workspace "$tmp/template"
+          "$tmp/terraform" -chdir="$tmp/template" init -backend=false -input=false
+          "$tmp/terraform" -chdir="$tmp/template" validate
+
+  register:
+    needs: validate
+    if: >-
+      github.server_url == 'https://git.kigawa.net' &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: coder-template
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install coder CLI
+        run: |
+          set -euo pipefail
+          # 版は baton イメージ（Dockerfile）と揃える。
+          version=$(sed -n 's/^ARG CODER_VERSION=v//p' Dockerfile)
+          base="https://github.com/coder/coder/releases/download/v${version}"
+          file="coder_${version}_linux_amd64.tar.gz"
+          tmp=$(mktemp -d)
+          cd "$tmp"
+          curl -fsSLO "$base/$file"
+          curl -fsSLO "$base/coder_${version}_checksums.txt"
+          grep "  ${file}\$" "coder_${version}_checksums.txt" | sha256sum -c -
+          tar -xzf "$file"
+          install -d "$HOME/bin"
+          install -m 755 "$(find . -maxdepth 2 -name coder -type f | head -n1)" "$HOME/bin/coder"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+      - name: Register
+        env:
+          CODER_URL: https://coder.kigawa.net
+          CODER_ORGANIZATION: coder
+          CODER_SESSION_TOKEN: ${{ secrets.CODER_TEMPLATE_TOKEN }}
+        run: scripts/push-coder-template.sh

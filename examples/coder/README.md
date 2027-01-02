@@ -36,6 +36,19 @@ idle 停止しません（`sessionPod` の Coder workspace はコールドスタ
 既存の `kubernetes` / `keruta` テンプレートの設定（default_ttl 24h・activity_bump 1h）と
 同じ値です。
 
+### 自動登録
+
+`baton-workspace/` の変更が main に入ると、`.github/workflows/coder-template.yml` が
+`terraform validate` のあとに登録します（手動の `coder login` は不要）。
+
+- 登録は Forgejo Actions だけで動く。GitHub では確認（validate）だけ
+- 有効な版と同じ内容なら何もしない。遅れて動いた古い CI は、新しい版を巻き戻さない
+- Forgejo の Secret `CODER_TEMPLATE_TOKEN` が無い間は、登録せずに成功で終わる
+- トークンは baton のものと分け、スコープは `coder:templates.author`・`user:read`・
+  `organization:read` の3つ（Coder v2.40.3 のローカル環境で確認）。
+  期限が切れると登録が失敗するので、作り直して Secret を更新する
+- 既存の workspace は自動では新しい版にならない。`coder templates edit` の設定も対象外
+
 ## 2. Baton の設定（本番適用は別途）
 
 `baton.json`（DB モードでは `baton` の config アセット）に `baton-coder.example.json` の
