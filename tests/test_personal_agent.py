@@ -986,7 +986,21 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn('id="cfg-personal-single"', SOURCE)
         self.assertIn("/personal/conversations", SOURCE)
         self.assertIn("Personal Agent（開発セッションとは別の全画面ビュー）", SOURCE)
-        self.assertIn("grid-template-columns:minmax(0,1fr); padding:10px", SOURCE)
+        # タスク・記憶・通知・承認・イベントはサイドパネル、チャットだけを主領域に置く
+        self.assertIn('id="personal-side"', SOURCE)
+        self.assertIn('id="personal-side-toggle"', SOURCE)
+        self.assertIn('personalToggleSide', SOURCE)
+        side_start = SOURCE.index('id="personal-side"')
+        main_start = SOURCE.index('class="personal-main personal-chatcol"')
+        for element_id in ("personal-task-title", "personal-memory-text",
+                           "personal-notifications", "personal-approvals",
+                           "personal-events"):
+            position = SOURCE.index('id="%s"' % element_id)
+            self.assertGreater(position, side_start, element_id)
+            self.assertLess(position, main_start, element_id)
+        self.assertGreater(SOURCE.index('id="personal-messages"'), main_start)
+        self.assertIn("grid-template-columns:minmax(260px,320px) minmax(0,1fr)", SOURCE)
+        self.assertIn(".personal-body.side-open .personal-side { display:grid; }", SOURCE)
 
     @unittest.skipUnless(shutil.which("node"), "node is required")
     def test_app_js_syntax(self):
