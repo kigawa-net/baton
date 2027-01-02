@@ -47,6 +47,7 @@ import tempfile
 import termios
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.602"
+VERSION = "0.10.603"
 HOME = Path.home()
 
 
@@ -8009,13 +8010,46 @@ def looks_like_auth_error(text, etype=""):
     return any(marker in lowered for marker in AUTH_TEXT_MARKERS)
 
 
-def note_auth_provider(provider_id, duration_ms=AVOID_AUTH_MS):
-    """プロバイダ全体を一定時間フォールバック候補から外す（認証エラー）。"""
+def note_auth_provider(provider_id, duration_ms=AVOID_AUTH_MS, observed_ms=None):
+    """プロバイダ全体を一定時間フォールバック候補から外す（認証エラー）。
+
+    observed_ms は失敗文面の観測時刻（epoch ms）。履歴走査（送信時の再スキャン
+    など）はメッセージの時刻を渡し、失効しにくいようにする:
+    - 観測時刻が古い（LIMIT_MESSAGE_STALE_MS より前）文面では記録しない
+      （プロバイダは回復している可能性がある）。
+    - 期限は観測時刻起点にする。同じ文面を何度読んでも期限が延びない。
+    live の失敗（observed_ms 無し）は常に記録する（起点は現在時刻）。
+
+    記録元（呼び出し元の関数名）も stderr に出す。stale な再記録の
+    出所特定に使う（v0.10.603）。
+    """
     if not provider_id:
         return
+    now_ms = int(time.time() * 1000)
+    observed = 0
+    if observed_ms:
+        try:
+            observed = int(observed_ms)
+        except (TypeError, ValueError):
+            observed = 0
+    if observed and now_ms - observed > LIMIT_MESSAGE_STALE_MS:
+        return  # 古い文面では今の回避状態を上書きしない
+    base = min(observed, now_ms) if observed else now_ms
+    until = base + duration_ms
     with AVOID_LOCK:
-        _auth_avoid_until[provider_id] = int(time.time() * 1000) + duration_ms
+        if _auth_avoid_until.get(provider_id, 0) >= until:
+            return  # より長い回避が既にある。短くしない。
+        _auth_avoid_until[provider_id] = until
     save_routing_state()
+    caller = "?"
+    for frame in reversed(traceback.extract_stack()):
+        if frame.name not in ("note_auth_provider", "note_auth_error"):
+            caller = frame.name
+            break
+    print(f"baton auth-avoid: provider={provider_id} "
+          f"until={datetime.datetime.fromtimestamp(until / 1000, tz=datetime.timezone.utc).strftime('%m-%d %H:%M:%SZ')} "
+          f"({duration_ms // 60000}min) observed={observed} from={caller}",
+          file=sys.stderr)
 
 
 def clear_auth_avoid(provider_id=None):
@@ -8053,7 +8087,8 @@ def note_auth_error(message, provider_id=None):
     if not looks_like_auth_error(text, str(err.get("type") or "")):
         return False
     model = message.get("model") if isinstance(message.get("model"), dict) else {}
-    note_auth_provider(model.get("providerID") or provider_id)
+    note_auth_provider(model.get("providerID") or provider_id,
+                       observed_ms=message_time(message))
     return True
 
 

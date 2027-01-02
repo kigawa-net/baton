@@ -110,6 +110,63 @@ class AuthDetectTest(unittest.TestCase):
         baton.note_auth_provider("")
         self.assertFalse(baton.has_auth_avoid())
 
+    def test_stale_observed_does_not_record(self):
+        # 古い失敗文面（履歴の再スキャン）では今の回避を記録しない。
+        stale = int(time.time() * 1000) - (baton.LIMIT_MESSAGE_STALE_MS + 60_000)
+        baton.note_auth_provider("opencode", observed_ms=stale)
+        self.assertFalse(baton.has_auth_avoid())
+        self.assertFalse(baton.is_avoided("opencode"))
+
+    def test_recent_observed_records_from_observed_time(self):
+        # 期限は観測時刻起点（now 起点にしない）。
+        observed = int(time.time() * 1000) - 60_000
+        baton.note_auth_provider("opencode", observed_ms=observed)
+        self.assertTrue(baton.is_avoided("opencode"))
+        self.assertLessEqual(baton._auth_avoid_until["opencode"],
+                             observed + baton.AVOID_AUTH_MS + 1000)
+
+    def test_rereading_same_text_does_not_extend(self):
+        observed = int(time.time() * 1000) - 60_000
+        baton.note_auth_provider("opencode", observed_ms=observed)
+        first = baton._auth_avoid_until["opencode"]
+        # 同じ失敗文面の再読（resend_after_auth の二重記録など）で
+        # 期限が延びない。
+        baton.note_auth_provider("opencode", observed_ms=observed)
+        self.assertEqual(baton._auth_avoid_until["opencode"], first)
+
+    def test_live_failure_always_records(self):
+        # observed_ms 無しの live の失敗は常に記録する。
+        baton.note_auth_provider("opencode")
+        self.assertTrue(baton.has_auth_avoid())
+
+    def test_note_auth_error_uses_message_time(self):
+        # 認証エラーのメッセージでも、古ければ記録しない（検知は True）。
+        stale = auth_message()
+        stale["time"] = {"created": int(time.time() * 1000)
+                         - (baton.LIMIT_MESSAGE_STALE_MS + 60_000)}
+        self.assertTrue(baton.note_auth_error(stale))
+        self.assertFalse(baton.has_auth_avoid())
+        # 新しいメッセージは記録する。
+        self.assertTrue(baton.note_auth_error(auth_message()))
+        self.assertTrue(baton.has_auth_avoid())
+
+    def test_record_log_names_caller(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            baton.note_auth_provider("opencode")
+        out = buf.getvalue()
+        self.assertIn("baton auth-avoid: provider=opencode", out)
+        # 呼び出し元はテストメソッド（note_auth_error は中継なので飛ばす）。
+        self.assertIn("from=test_record_log_names_caller", out)
+        # note_auth_error 経由でも、記録したときに呼び出し元が出る。
+        baton._auth_avoid_until = {}
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            baton.note_auth_error(auth_message())
+        self.assertIn("from=test_record_log_names_caller", buf.getvalue())
+
 
 class AuthFallbackTest(unittest.TestCase):
     """回避中のプロバイダのモデルは代替候補から外れる。"""
