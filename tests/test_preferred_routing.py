@@ -309,6 +309,34 @@ class SpreadRoutingTest(PreferredRoutingTest):
         baton._limit_state["providers"]["zai-coding-plan"] = int((NOW + 86400) * 1000)
         self.assertEqual(self.prompt()["modelSwitched"]["to"], GO)
 
+    def test_spread_renormalizes_weights_among_available_slots(self):
+        # 先頭プロバイダが上限のとき、残った枠で重みを再正規化する。
+        # 外した枠の重みを次の枠へ全部乗せると1社に集中して早く上限に当たる
+        # （2027-01-02 実測: alibaba 上限後に zai へ 86% 集中）。
+        self.settings([GLM, GO, MIMO], spread=True)
+        baton._limit_state["providers"]["zai-coding-plan"] = int((NOW + 86400) * 1000)
+        counts = {GO: 0, MIMO: 0}
+        total = 0
+        for i in range(600):
+            sid = f"ses_renorm_{i}"
+            self.sessions[sid] = LOCAL
+            out = self.prompt_session(sid)["modelSwitched"]
+            if out and out["to"] in counts:
+                counts[out["to"]] += 1
+                total += 1
+        self.assertEqual(total, 600)
+        # 残り2枠: 先頭の opencode-go 2/3、次の xiaomi 1/3。
+        self.assertAlmostEqual(counts[GO] / total, 2 / 3, delta=0.06)
+        self.assertAlmostEqual(counts[MIMO] / total, 1 / 3, delta=0.06)
+
+    def test_spread_returns_none_when_all_slots_unavailable(self):
+        self.settings([GLM, GO, MIMO], spread=True)
+        self.sessions["ses_1"] = LOCAL
+        for provider in ("zai-coding-plan", "opencode-go",
+                         "xiaomi-token-plan-sgp"):
+            baton._limit_state["providers"][provider] = int((NOW + 86400) * 1000)
+        self.assertIsNone(self.prompt()["modelSwitched"])
+
     def test_spread_dedupes_same_provider(self):
         # zai の glm-5.3 と glm-5.4 は同じ枠（1スロット）。zai のスロットは
         # glm-5.3 が使えるなら glm-5.3 が先に選ばれ、glm-5.4 は代替。
