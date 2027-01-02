@@ -3546,6 +3546,10 @@ def pod_create_coder(short, template=None, parameters=None, wait_ready_s=CODER_B
                                           session_pod=session_pod, workspace_id=(ws or {}).get("id"))
         if warning:
             warnings.append(warning)
+        try:
+            warnings.extend(coder_seed(short, settings=s))
+        except RelayError as error:
+            warnings.append(f"seed に失敗しました（起動は続行します）: {error}")
     if wait_password_s and not Path(password_file).is_file():
         warnings.append("パスワードファイルがありません（作成に失敗した可能性）")
     pods_invalidate()
@@ -9967,30 +9971,105 @@ def clone_git_repo_local(directory, url, timeout=GIT_CLONE_TIMEOUT):
     return str(target)
 
 
-def pod_shell_run(short, script, args=(), timeout=120):
-    """pod（k8s / Coder）の中で非対話に sh スクリプトを実行する。"""
+def _coder_ssh_run(short, script, args=(), timeout=120, input_data=None,
+                   settings=None):
+    """Coder ワークスペースで coder ssh により sh スクリプトを実行する（内部用）。"""
+    s = settings or coder_settings_for(coder_backend_block(short))
+    if not coder_configured(s):
+        raise RelayError("Coder の url / トークンがありません。", 503)
+    if not shutil.which(CODER_BIN):
+        raise RelayError(f"{CODER_BIN} がありません。", 503)
+    config_dir = coder_cli_config(settings=s)
     params = [str(a) for a in args]
+    argv = ["env", f"CODER_CONFIG_DIR={config_dir}", CODER_BIN, "ssh",
+            coder_workspace_name(short), "--", "/bin/sh", "-c", script, "sh"] + params
+    kwargs = {"capture_output": True, "timeout": timeout}
+    if input_data is not None:
+        kwargs["input"] = input_data
+    try:
+        proc = subprocess.run(argv, **kwargs)
+    except FileNotFoundError:
+        raise RelayError(f"{CODER_BIN} がありません。", 503)
+    except subprocess.SubprocessError as error:
+        raise RelayError(f"coder ssh を実行できません: {error}", 503)
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", "replace").strip()
+        raise RelayError(f"coder ssh 失敗: {err[-300:]}", 502)
+    return (proc.stdout or b"").decode("utf-8", "replace")
+
+
+def pod_shell_run(short, script, args=(), timeout=120, input_data=None):
+    """pod（k8s / Coder）の中で非対話に sh スクリプトを実行する。"""
     if pod_provider(short) == "coder":
-        s = coder_settings_for(coder_backend_block(short))
-        if not coder_configured(s):
-            raise RelayError("Coder の url / トークンがありません。", 503)
-        if not shutil.which(CODER_BIN):
-            raise RelayError(f"{CODER_BIN} がありません。", 503)
-        config_dir = coder_cli_config(settings=s)
-        argv = ["env", f"CODER_CONFIG_DIR={config_dir}", CODER_BIN, "ssh",
-                coder_workspace_name(short), "--", "/bin/sh", "-c", script, "sh"] + params
-        try:
-            proc = subprocess.run(argv, capture_output=True, timeout=timeout)
-        except FileNotFoundError:
-            raise RelayError(f"{CODER_BIN} がありません。", 503)
-        except subprocess.SubprocessError as error:
-            raise RelayError(f"coder ssh を実行できません: {error}", 503)
-        if proc.returncode != 0:
-            err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-            raise RelayError(f"coder ssh 失敗: {err[-300:]}", 502)
-        return (proc.stdout or b"").decode("utf-8", "replace")
-    return kubectl_run(["exec", "deploy/" + pod_full_of(short), "--",
-                        "sh", "-c", script, "sh"] + params, timeout=timeout)
+        return _coder_ssh_run(short, script, args, timeout=timeout,
+                              input_data=input_data)
+    params = [str(a) for a in args]
+    cmd = ["exec", "deploy/" + pod_full_of(short), "--",
+           "sh", "-c", script, "sh"] + params
+    if input_data is None:
+        return kubectl_run(cmd, timeout=timeout)
+    return kubectl_run(cmd, timeout=timeout, input_data=input_data)
+
+
+CODER_SEED_SCRIPT = """set -eu
+mkdir -p /data/opencode /data/opencode/config /data/opencode/state /data/opencode/opencode
+tar -x -C /data/opencode
+if [ -s "$1/gitconfig" ]; then
+  ln -sfn "$1/gitconfig" /home/kigawa/.gitconfig || true
+fi
+if [ -s "$1/git-projects.tsv" ]; then
+  while IFS='\t' read -r d n e; do
+    if [ -d "$d" ]; then
+      if [ -n "$n" ]; then git -C "$d" config user.name "$n" >/dev/null 2>&1 || true; fi
+      if [ -n "$e" ]; then git -C "$d" config user.email "$e" >/dev/null 2>&1 || true; fi
+    fi
+  done < "$1/git-projects.tsv"
+fi
+mkdir -p /home/kigawa/.config /home/kigawa/.local/state
+ln -sfn /data/opencode/config /home/kigawa/.config/opencode
+ln -sfn /data/opencode/state /home/kigawa/.local/state/opencode
+touch /data/opencode/.seeded
+if command -v pgrep >/dev/null 2>&1 && pgrep -f "opencode serve --hostname 0.0.0.0 --port 4096" >/dev/null 2>&1; then
+  if [ -x /home/kigawa/.local/bin/start-opencode.sh ]; then
+    /home/kigawa/.local/bin/start-opencode.sh || true
+  fi
+fi
+"""
+
+
+def coder_seed(short, settings=None, timeout=120):
+    """Coder ワークスペースの /data/opencode に config/state/share を seed する。
+
+    k8s の pod_seed は seed pod を作るが、Coder では動いているワークスペースへ
+    coder ssh で tar を流し込む。テンプレートは /data/opencode を永続化し、
+    起動スクリプトが config/state を ~/.config/opencode・~/.local/state/opencode に
+    つなぐ。.seeded を置くと起動スクリプトが OpenCode を起動する。
+    """
+    short = str(short or "")
+    if not BACKEND_NAME_RE.match(short) or short == "main":
+        raise RelayError(f"seed の対象外の pod です: {short}", 400)
+    warnings = []
+    try:
+        ensure_pod_git_seed(short)
+    except Exception as error:  # noqa: BLE001 - git 情報の更新失敗で seed は止めない
+        warnings.append(f"git 情報を更新できません: {error}")
+    files = seed_config_files() + seed_state_files(short)
+    tar_data = build_seed_tar(files)
+    auth = seed_auth_file()
+    state_dir = f"{POD_DATA_ROOT}/state/pods/{short}"
+    _coder_ssh_run(short, CODER_SEED_SCRIPT, [state_dir], timeout=timeout,
+                   input_data=tar_data, settings=settings)
+    if auth:
+        guard = (
+            "set -eu; p=" + POD_DATA_ROOT + "/opencode/auth.json; "
+            'if [ ! -s "$p" ]; then mkdir -p ' + POD_DATA_ROOT
+            + '/opencode; cat > "$p" && chmod 600 "$p"; fi'
+        )
+        _coder_ssh_run(short, guard, timeout=60, input_data=auth,
+                       settings=settings)
+    if not files:
+        warnings.append("seed する config/state が見つかりません（空のまま起動します）")
+    return warnings
 
 
 def clone_git_repo_remote(backend, directory, url, timeout=GIT_CLONE_TIMEOUT):
