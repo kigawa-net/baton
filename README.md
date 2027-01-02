@@ -1401,7 +1401,8 @@ backend と全く同じ経路を通ります。
   従来の待ちに合流します（build の途中は止めません）
 - ターミナルは `coder ssh`（`CODER_CONFIG_DIR` は
   `~/.config/baton/coder-cli` に baton が用意）を開きます。**`coder` CLI が
-  必要**で、無いときは 503 で分かりやすく失敗します
+  必要**で、無いときは 503 で分かりやすく失敗します。Dockerfile は Coder サーバーと
+  同じ版（`ARG CODER_VERSION=v2.40.3`）の `coder` CLI を同梱します
 - kubectl が無い環境でも Coder backend の一覧・起動・停止・削除は動きます
   （`GET /pods` は kubectl 失敗を黙って Coder 分だけ返します）
 - 削除: `DELETE /pods/{name}` はワークスペースを削除し、`backends.json` から外します
@@ -1533,3 +1534,9 @@ module "jetbrains" {
 
 [Coder Registry: JetBrains Toolbox](https://registry.coder.com/modules/jetbrains)。
 初期フォルダーを渡すには template を先に更新し、その後 Baton でパラメーター名を設定してください。
+
+Baton 用のテンプレート実体と設定例は `examples/coder/` にあります
+（`examples/coder/baton-workspace/main.tf`、`examples/coder/baton-coder.example.json`、
+手順は `examples/coder/README.md`）。テンプレートは OpenCode を 4096 番で起動して
+`opencode` アプリとして公開し、`project-directory` / `opencode-password` の
+rich parameter と JetBrains Toolbox module を備えます。

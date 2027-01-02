@@ -1,0 +1,13 @@
+{
+  "coder": {
+    "url": "https://coder.kigawa.net",
+    "user": "kigawa",
+    "template": "baton",
+    "app": "opencode",
+    "passwordParameter": "opencode-password",
+    "folderParameter": "project-directory"
+  },
+  "sessionPods": {
+    "provider": "coder"
+  }
+}
