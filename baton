@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.611"
+VERSION = "0.10.612"
 HOME = Path.home()
 
 
@@ -7786,6 +7786,28 @@ def _spread_start(session_id, count):
     return count - 1
 
 
+def _spread_order(session_id, preferred):
+    """spread 用の候補順。使える枠だけで重みを再正規化して巡回する。
+
+    制限中・回避中のプロバイダ枠は先に外す（2027-01-02）。外した枠の
+    重みを次の枠へそのまま回すと残った1社に集中して早く上限に当たる。
+    使える枠が無ければ None。
+    """
+    slots = _preferred_slots(list(preferred))
+    slots = [
+        slot for slot in slots
+        if any(model_selectable(key)
+               and not is_model_limited(*key.split("/", 1))
+               and not is_avoided(*key.split("/", 1))
+               for key in slot["models"])
+    ]
+    if not slots:
+        return None
+    start = _spread_start(session_id, len(slots))
+    rotated = slots[start:] + slots[:start]
+    return [key for slot in rotated for key in slot["models"]]
+
+
 def switch_if_preferred(session_id):
     """設定した優先モデルか、期限の近いサブスクへ送信ごとに寄せる。
 
@@ -7816,23 +7838,10 @@ def _switch_to_routing_preferred(session_id, preferred):
     """
     order = list(preferred)
     if routing_spread():
-        slots = _preferred_slots(order)
-        # 制限中・回避中で今の使えない枠は先に外し、残った枠で重みを
-        # 再正規化する（2027-01-02）。外した枠の重みを次の枠へそのまま
-        # 回すと、残ったプロバイダへ集中して早く上限に当たる（実測:
-        # alibaba 上限後に zai へ 86% 集中し、zai の週次枠を焼き切った）。
-        slots = [
-            slot for slot in slots
-            if any(model_selectable(key)
-                   and not is_model_limited(*key.split("/", 1))
-                   and not is_avoided(*key.split("/", 1))
-                   for key in slot["models"])
-        ]
-        if not slots:
+        rotated_order = _spread_order(session_id, order)
+        if rotated_order is None:
             return None
-        start = _spread_start(session_id, len(slots))
-        rotated = slots[start:] + slots[:start]
-        order = [key for slot in rotated for key in slot["models"]]
+        order = rotated_order
     with AUTO_RETURN_LOCK:
         entry = AUTO_RETURN.get(session_id)
     current = precheck_session_model(session_id).get("model") or {}
@@ -13236,7 +13245,14 @@ def fallback_model(exclude=None, exclude_provider=None, session_id=None):
         models = list_models().get("models") or []
     except RelayError:
         return None
-    preferred = {key: rank for rank, key in enumerate(routing_preferred())}
+    pref_list = routing_preferred()
+    if pref_list and session_id and routing_spread():
+        # 上限で逃がす最初の切り替えも session ごとの spread 順に従う
+        # （全員が先頭モデルへ集まって偏るのを防ぐ。2027-01-02）。
+        rotated_order = _spread_order(session_id, pref_list)
+        if rotated_order is not None:
+            pref_list = rotated_order
+    preferred = {key: rank for rank, key in enumerate(pref_list)}
     if preferred:
         models = sorted(models, key=lambda m: preferred.get(
             f"{m['providerID']}/{m['id']}", len(preferred)))

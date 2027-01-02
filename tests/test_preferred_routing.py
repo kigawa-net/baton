@@ -329,6 +329,33 @@ class SpreadRoutingTest(PreferredRoutingTest):
         self.assertAlmostEqual(counts[GO] / total, 2 / 3, delta=0.06)
         self.assertAlmostEqual(counts[MIMO] / total, 1 / 3, delta=0.06)
 
+    def test_limited_switch_distributes_by_spread_slots(self):
+        # 上限で逃がす最初の切り替え（switch_if_limited → fallback_model）も
+        # spread 順に従い、残った枠へ分散する。
+        self.settings([GLM, GO, MIMO], spread=True)
+        baton._limit_state["providers"]["zai-coding-plan"] = int((NOW + 86400) * 1000)
+        counts = {GO: 0, MIMO: 0}
+        total = 0
+        for i in range(600):
+            sid = f"ses_limspread_{i}"
+            self.sessions[sid] = GLM  # 上限中のモデルから逃がす
+            self.prompt_session(sid)
+            target = self.sessions[sid]
+            if target in counts:
+                counts[target] += 1
+                total += 1
+        self.assertEqual(total, 600)
+        self.assertAlmostEqual(counts[GO] / total, 2 / 3, delta=0.06)
+        self.assertAlmostEqual(counts[MIMO] / total, 1 / 3, delta=0.06)
+
+    def test_fallback_model_respects_spread_order(self):
+        self.settings([GLM, GO, MIMO], spread=True)
+        baton._limit_state["providers"]["zai-coding-plan"] = int((NOW + 86400) * 1000)
+        slot = baton._spread_start("ses_1", 2)
+        expected = GO if slot == 0 else MIMO
+        alt = baton.fallback_model(exclude=GLM, session_id="ses_1")
+        self.assertEqual(f"{alt['providerID']}/{alt['id']}", expected)
+
     def test_spread_returns_none_when_all_slots_unavailable(self):
         self.settings([GLM, GO, MIMO], spread=True)
         self.sessions["ses_1"] = LOCAL
