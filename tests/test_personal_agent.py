@@ -763,6 +763,185 @@ class PersonalFlowTest(PersonalApiTestBase):
         status, notes = call(self.base, "GET", "/personal/notifications")
         self.assertEqual([], notes["notifications"])
 
+    def test_remind_before_api_and_chat_commands(self):
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "no due", "remindBeforeMinutes": 30})
+        self.assertEqual(400, status, payload)
+        for bad in (-1, 10081, "x", True):
+            status, payload = call(self.base, "POST", "/personal/tasks",
+                                   {"title": "bad", "dueAt": "2030-01-01T10:00:00Z",
+                                    "remindBeforeMinutes": bad})
+            self.assertEqual(400, status, (bad, payload))
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "会議", "dueAt": "2030-01-01T10:00:00Z",
+                                "remindBeforeMinutes": 30})
+        self.assertEqual(200, status, payload)
+        task_id = payload["task"]["id"]
+        self.assertEqual(30, payload["task"]["remindBeforeMinutes"])
+        status, updated = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                               {"remindBeforeMinutes": 1440})
+        self.assertEqual(200, status, updated)
+        self.assertEqual(1440, updated["task"]["remindBeforeMinutes"])
+        status, missing = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                               {"dueAt": None})
+        self.assertEqual(400, status, missing)
+        status, cleared = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                               {"dueAt": None, "remindBeforeMinutes": 0})
+        self.assertEqual(200, status, cleared)
+        self.assertIsNone(cleared["task"]["dueAt"])
+        self.assertEqual(0, cleared["task"]["remindBeforeMinutes"])
+
+        cid = self.new_conversation()
+
+        def send(text):
+            status, payload = call(self.base, "POST",
+                                   "/personal/conversations/" + cid + "/messages",
+                                   {"text": text})
+            self.assertEqual(200, status, payload)
+            return payload["reply"]["text"]
+
+        self.assertIn("タスクを追加しました",
+                      send("/task add 会議 | 2030-01-01T10:00:00Z"))
+        self.assertIn("30分前に設定しました", send("/task remind 1 30"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(30, tasks["tasks"][0]["remindBeforeMinutes"])
+        self.assertIn("30分前通知", send("/tasks"))
+        self.assertIn("60分前に設定しました", send("期限前: 1 60"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(60, tasks["tasks"][0]["remindBeforeMinutes"])
+        self.assertIn("解除しました", send("/task remind 1 none"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(0, tasks["tasks"][0]["remindBeforeMinutes"])
+        self.assertIn("タスクを追加しました", send("/task add 期限なし | none"))
+        self.assertIn("エラー:", send("/task remind 期限なし 30"))
+
+    def test_task_soon_event_notification_and_reschedule_cancel(self):
+        due = "2030-01-01T10:00:00Z"
+        due_ts = baton._personal_time_epoch(due)
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "会議", "dueAt": due,
+                                "remindBeforeMinutes": 30})
+        self.assertEqual(200, status, payload)
+        task_id = payload["task"]["id"]
+        early = baton.personal_worker_tick(now=due_ts - 30 * 60 - 1)
+        self.assertEqual(0, early["dueCreated"], early)
+        self.assertEqual(0, early["processed"], early)
+        soon = baton.personal_worker_tick(now=due_ts - 30 * 60 + 1)
+        self.assertEqual(1, soon["dueCreated"], soon)
+        self.assertEqual(1, soon["processed"], soon)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        self.assertEqual("soon", notes["notifications"][0]["kind"])
+        self.assertIn("期限前リマインダー", notes["notifications"][0]["text"])
+        self.assertIn("会議", notes["notifications"][0]["text"])
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(due, tasks["tasks"][0]["dueAt"])
+        # 同じ期限で期限前通知を重複させず、期限時刻に task_due が来る
+        again = baton.personal_worker_tick(now=due_ts - 100)
+        self.assertEqual(0, again["dueCreated"], again)
+        self.assertEqual(0, again["processed"], again)
+        due_tick = baton.personal_worker_tick(now=due_ts + 1)
+        self.assertEqual(1, due_tick["dueCreated"], due_tick)
+        self.assertEqual(1, due_tick["processed"], due_tick)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual({"soon", "due"}, {n["kind"] for n in notes["notifications"]})
+        self.assertEqual(2, len(notes["notifications"]))
+        # 初回から期限を過ぎていた場合は期限前通知を作らず task_due だけ
+        overdue_due = "2030-02-01T10:00:00Z"
+        overdue_ts = baton._personal_time_epoch(overdue_due)
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "期限切れ", "dueAt": overdue_due,
+                                "remindBeforeMinutes": 30})
+        self.assertEqual(200, status, payload)
+        overdue = baton.personal_worker_tick(now=overdue_ts + 1)
+        self.assertEqual(1, overdue["dueCreated"], overdue)
+        self.assertEqual(1, overdue["processed"], overdue)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(3, len(notes["notifications"]))
+        self.assertEqual("due", notes["notifications"][0]["kind"])
+        # 期限を変更すると古い期限前イベントはキャンセルされ、新しい期限で再生成される
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "変更予定", "dueAt": "2031-01-01T10:00:00Z",
+                                "remindBeforeMinutes": 30})
+        status, payload2 = call(self.base, "POST", "/personal/tasks",
+                                {"title": "変更対象", "dueAt": "2031-01-01T10:00:00Z",
+                                 "remindBeforeMinutes": 30})
+        base_ts = baton._personal_time_epoch("2031-01-01T10:00:00Z")
+        first = baton.personal_worker_tick(now=base_ts - 30 * 60 + 1)
+        self.assertEqual(2, first["dueCreated"], first)
+        self.assertEqual(1, first["processed"], first)
+        status, events = call(self.base, "GET", "/personal/events")
+        queued = [e for e in events["events"] if e["type"] == "task_soon" and e["status"] == "queued"]
+        self.assertEqual(1, len(queued), events)
+        target_id = queued[0]["taskId"]
+        status, updated = call(self.base, "PATCH", "/personal/tasks/" + target_id,
+                               {"dueAt": "2031-01-02T10:00:00Z"})
+        self.assertEqual(200, status, updated)
+        status, events = call(self.base, "GET", "/personal/events")
+        statuses = {e["id"]: e["status"] for e in events["events"]}
+        self.assertEqual("cancelled", statuses[queued[0]["id"]])
+        follow = baton.personal_worker_tick(now=base_ts - 30 * 60 + 2)
+        self.assertEqual(0, follow["processed"], follow)
+
+    def test_remind_before_with_recurring_task(self):
+        due = "2030-01-01T09:00:00Z"
+        due_ts = baton._personal_time_epoch(due)
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "毎朝の会議", "dueAt": due,
+                                "recurrence": "daily", "remindBeforeMinutes": 15})
+        self.assertEqual(200, status, payload)
+        task_id = payload["task"]["id"]
+        soon = baton.personal_worker_tick(now=due_ts - 15 * 60 + 1)
+        self.assertEqual(1, soon["dueCreated"], soon)
+        self.assertEqual(1, soon["processed"], soon)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual(due, tasks["tasks"][0]["dueAt"])
+        due_tick = baton.personal_worker_tick(now=due_ts + 1)
+        self.assertEqual(1, due_tick["dueCreated"], due_tick)
+        self.assertEqual(1, due_tick["processed"], due_tick)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        next_due = "2030-01-02T09:00:00Z"
+        self.assertEqual(next_due, tasks["tasks"][0]["dueAt"])
+        next_ts = baton._personal_time_epoch(next_due)
+        next_soon = baton.personal_worker_tick(now=next_ts - 15 * 60 + 1)
+        self.assertEqual(1, next_soon["dueCreated"], next_soon)
+        self.assertEqual(1, next_soon["processed"], next_soon)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        kinds = sorted(n["kind"] for n in notes["notifications"])
+        self.assertEqual(["due", "soon", "soon"], kinds)
+
+    def test_ai_actions_set_remind_before(self):
+        cid = self.new_conversation()
+
+        class RemindProvider(baton.PersonalProvider):
+            def respond(self, request):
+                text = str((request.get("event") or {}).get("text") or "")
+                if text == "add-soon":
+                    return {"text": "", "actions": [
+                        {"type": "task_add", "title": "AI会議",
+                         "dueAt": "2030-01-01T10:00:00Z",
+                         "remindBeforeMinutes": 30}]}
+                if text == "update-soon":
+                    return {"text": "", "actions": [
+                        {"type": "task_update", "ref": "AI会議",
+                         "remindBefore": 45}]}
+                if text == "remind-only":
+                    return {"text": "", "actions": [
+                        {"type": "task_remind", "ref": "AI会議", "minutes": 15}]}
+                return {"text": "ok", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = RemindProvider
+        for index, (msg, expected) in enumerate((
+                ("add-soon", 30), ("update-soon", 45), ("remind-only", 15))):
+            status, queued = call(self.base, "POST",
+                                  "/personal/conversations/" + cid + "/messages",
+                                  {"text": msg, "clientMessageId": "rm-" + msg})
+            self.assertEqual(200, status, queued)
+            outcome = self.wait_tick(now=time.time() + 10 + index * 10)
+            self.assertEqual(1, outcome["processed"], outcome)
+            status, tasks = call(self.base, "GET", "/personal/tasks")
+            self.assertEqual(expected, tasks["tasks"][0]["remindBeforeMinutes"], msg)
+
     def test_pause_cancels_and_prevents_execution_until_new_message(self):
         cid = self.new_conversation()
         status, sent = call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
@@ -1469,9 +1648,11 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn('personalTaskDelete', SOURCE)
         self.assertIn('personalMemoryDelete', SOURCE)
         self.assertIn('personalNotificationDelete', SOURCE)
+        self.assertIn('id="personal-task-remind"', SOURCE)
         side_start = SOURCE.index('id="personal-side"')
         main_start = SOURCE.index('class="personal-main personal-chatcol"')
-        for element_id in ("personal-task-title", "personal-task-repeat", "personal-memory-text",
+        for element_id in ("personal-task-title", "personal-task-repeat", "personal-task-remind",
+                           "personal-memory-text",
                            "personal-notifications", "personal-approvals",
                            "personal-events"):
             position = SOURCE.index('id="%s"' % element_id)

@@ -1187,11 +1187,11 @@ Personal Agent で無効にできます（OIDC 利用時は `sub` ごとにデ�
 OIDC を使わない経路は `personal.singleUser` を明示したときだけ許可します）。
 
 - UI: サイドバーの「Personal」から独立した全画面ビューを開く（モバイル対応）。
-  主体ごとに1つのチャット、タスク・期限リマインダー（繰り返しは毎日・平日・毎週・毎月）、
-  確認済み記憶、通知、承認待ち、イベント状態、停止・再開を扱えます。タスク・記憶・通知は
+  主体ごとに1つのチャット、タスク・期限リマインダー（繰り返しは毎日・平日・毎週・毎月、
+  期限前に通知する期限前通知も設定可）、確認済み記憶、通知、承認待ち、イベント状態、停止・再開を扱えます。タスク・記憶・通知は
   削除でき、記憶は編集もできます。チャットの `/help` で
   コマンド一覧を表示し、`/task add 牛乳 | 2030-01-01T09:00:00Z`、
-  `/task add ゴミ出し | +1d | 毎日`、`/task repeat 1 毎週`、`/task delete 1`、`/task done 1`、
+  `/task add ゴミ出し | +1d | 毎日`、`/task repeat 1 毎週`、`/task remind 1 30`、`/task delete 1`、`/task done 1`、
   `/memory add 朝はコーヒー`、`/memory edit 1 朝は紅茶`、`/memory delete 1`、
   `/approve 1`、`/notify read all`、`/notify delete read`、`/pause`、`/resume` のように
   チャットから全操作できます。
