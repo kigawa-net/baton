@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.612"
+VERSION = "0.10.613"
 HOME = Path.home()
 
 
@@ -5888,6 +5888,33 @@ def pod_seed(short, image=None, timeout=90):
     tar_data = build_seed_tar(files)
     auth = seed_auth_file()
     name = pod_full_of(short) + "-seed"
+    # pods には patch 権限が無い（RBAC は get/list/watch/create/delete のみ）。
+    # seed pod が既に在ると apply は既存 pod への patch になり Forbidden で
+    # 失敗する。baton は 2 レプリカで同じ backend を同時に起こし得るので
+    # （2027-01-02 実測）、他の pod の seed が終わって消えるのを待ち、
+    # 残っていればクラッシュの残骸として消してから作り直す。残骸は RWO の
+    # data PVC を掴んだままにして起動も邪魔する。
+    existing = kubectl_get("pod", name)
+    if isinstance(existing, dict):
+        phase = str((existing.get("status") or {}).get("phase") or "")
+        if phase in ("Failed", "Succeeded"):
+            try:
+                kubectl_delete("pod", name)
+            except RelayError as error:
+                warnings.append(f"古い seed pod を消せません: {error}")
+            _wait_for(lambda: kubectl_get("pod", name) is None, 10, 1,
+                      "seed pod の削除")
+        else:
+            _wait_for(lambda: kubectl_get("pod", name) is None, 20, 1,
+                      "seed pod の終了待ち")
+        if kubectl_get("pod", name) is not None:
+            try:
+                kubectl_delete("pod", name)
+            except RelayError as error:
+                warnings.append(f"古い seed pod を消せません: {error}")
+            if not _wait_for(lambda: kubectl_get("pod", name) is None, 15, 1,
+                             "seed pod の削除"):
+                raise RelayError(f"古い seed pod {name} が消えませんでした", 503)
     applied = False
     try:
         kubectl_apply(_seed_pod_spec(short, image))

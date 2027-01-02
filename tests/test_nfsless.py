@@ -258,20 +258,32 @@ class PodSeedTest(unittest.TestCase):
         self.applied = []
         self.runs = []
         self.deleted = []
+        self.seed_pod = None  # 既存の seed pod（残骸・他 pod の seed 中）
 
         def fake_run(args, timeout=60, input_data=None):
             self.runs.append((list(args), input_data))
             return ""
 
+        def fake_apply(obj):
+            self.applied.append(obj)
+            self.seed_pod = {"status": {"phase": "Running"}}
+            return "ok"
+
+        def fake_delete(kind, name):
+            self.deleted.append((kind, name))
+            self.seed_pod = None
+            return "deleted"
+
+        def fake_get(kind, name):
+            if kind == "pod" and name.endswith("-seed"):
+                return self.seed_pod
+            return {"status": {"phase": "Running"}}
+
         self.patches = [
-            mock.patch.object(baton, "kubectl_apply",
-                              side_effect=lambda o: self.applied.append(o) or "ok"),
+            mock.patch.object(baton, "kubectl_apply", side_effect=fake_apply),
             mock.patch.object(baton, "kubectl_run", side_effect=fake_run),
-            mock.patch.object(baton, "kubectl_delete",
-                              side_effect=lambda kind, name:
-                              self.deleted.append((kind, name)) or "deleted"),
-            mock.patch.object(baton, "kubectl_get",
-                              return_value={"status": {"phase": "Running"}}),
+            mock.patch.object(baton, "kubectl_delete", side_effect=fake_delete),
+            mock.patch.object(baton, "kubectl_get", side_effect=fake_get),
             mock.patch.object(baton, "_wait_for", return_value=True),
             mock.patch.object(baton, "seed_config_files",
                               return_value=[("config/a.json", b"{}")]),
@@ -321,6 +333,57 @@ class PodSeedTest(unittest.TestCase):
     def test_rejects_main(self):
         with self.assertRaises(baton.RelayError):
             baton.pod_seed("main")
+        self.assertEqual(self.applied, [])
+
+    def test_stale_seed_pod_deleted_before_apply(self):
+        # 前回の残骸（Running のまま）があると apply が既存 pod への patch に
+        # なり Forbidden。先に消してから作り直す。
+        self.seed_pod = {"status": {"phase": "Running"}}
+        warnings = baton.pod_seed("docs", image="img:2")
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(self.applied), 1)
+        self.assertEqual(
+            self.deleted,
+            [("pod", "opencode-backend-docs-seed")] * 2)
+
+    def test_failed_seed_pod_cleaned_before_apply(self):
+        self.seed_pod = {"status": {"phase": "Failed"}}
+        warnings = baton.pod_seed("docs", image="img:2")
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(self.applied), 1)
+        self.assertEqual(
+            self.deleted,
+            [("pod", "opencode-backend-docs-seed")] * 2)
+
+    def test_waits_for_other_pods_seed_without_deleting_it(self):
+        # 別の baton pod が seed 中（消えるのを待って終わる）なら、その pod を
+        # 消さずに自分も seed する。
+        self.seed_pod = {"status": {"phase": "Running"}}
+
+        def fake_wait(cond, deadline, interval, what):
+            if what == "seed pod の終了待ち" and self.seed_pod is not None:
+                self.seed_pod = None  # 他の pod が seed を終えて消した
+            return True
+
+        with mock.patch.object(baton, "_wait_for", side_effect=fake_wait):
+            warnings = baton.pod_seed("docs", image="img:2")
+        self.assertEqual(warnings, [])
+        self.assertEqual(len(self.applied), 1)
+        # 自分の seed pod の後始末の1回だけ（他の pod の pod は消さない）。
+        self.assertEqual(self.deleted,
+                         [("pod", "opencode-backend-docs-seed")])
+
+    def test_unremovable_stale_seed_pod_raises(self):
+        # 古い seed pod が消せないままなら seed を諦めて 503。
+        self.seed_pod = {"status": {"phase": "Running"}}
+
+        def fake_wait(cond, deadline, interval, what):
+            return what == "seed pod の終了待ち"  # 削除待ちだけ失敗にする
+
+        with mock.patch.object(baton, "_wait_for", side_effect=fake_wait):
+            with self.assertRaises(baton.RelayError) as ctx:
+                baton.pod_seed("docs", image="img:2")
+        self.assertEqual(ctx.exception.status, 503)
         self.assertEqual(self.applied, [])
 
 
