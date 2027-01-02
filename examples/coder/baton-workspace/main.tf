@@ -89,7 +89,7 @@ data "coder_parameter" "workspace_disk_size" {
   display_name = "Workspace disk size"
   description  = "作業ツリー（/home/kigawa）の PVC サイズ (GiB)"
   type         = "number"
-  default      = "50"
+  default      = "20"
   icon         = "/emojis/1f4be.png"
   mutable      = false
   validation {
@@ -103,7 +103,7 @@ data "coder_parameter" "data_disk_size" {
   display_name = "Data disk size"
   description  = "OpenCode の data/state（/data/opencode）の PVC サイズ (GiB)"
   type         = "number"
-  default      = "5"
+  default      = "2"
   icon         = "/emojis/1f4be.png"
   mutable      = false
   validation {
@@ -162,11 +162,17 @@ resource "coder_agent" "main" {
       > /home/kigawa/.local/bin/start-opencode.sh
     chmod 755 /home/kigawa/.local/bin/start-opencode.sh
     i=0
-    while [ ! -e /data/opencode/.seeded ] && [ "$i" -lt 30 ]; do
+    while [ ! -e /data/opencode/.seeded ]; do
+      if [ "$i" -ge 30 ]; then
+        echo "OpenCode seed marker not found: /data/opencode/.seeded" >&2
+        exit 1
+      fi
       sleep 1
       i=$((i+1))
     done
-    /home/kigawa/.local/bin/start-opencode.sh
+    if ! command -v pgrep >/dev/null 2>&1 || ! pgrep -f "[o]pencode serve --hostname 0.0.0.0 --port 4096" >/dev/null 2>&1; then
+      /home/kigawa/.local/bin/start-opencode.sh
+    fi
   EOT
 }
 

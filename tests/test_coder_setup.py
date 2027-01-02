@@ -68,6 +68,19 @@ class CoderTemplateTest(unittest.TestCase):
         self.assertIn("ln -sfn /data/opencode/state /home/kigawa/.local/state/opencode", TEMPLATE)
         self.assertIn("/data/opencode/.seeded", TEMPLATE)
 
+    def test_pvc_defaults_are_small_for_multiple_workspaces(self):
+        workspace = _param_block("workspace_disk_size")
+        data = _param_block("data_disk_size")
+        self.assertIn('default      = "20"', workspace)
+        self.assertIn('default      = "2"', data)
+
+    def test_startup_fails_closed_without_seed(self):
+        self.assertIn('if [ "$i" -ge 30 ]; then', TEMPLATE)
+        self.assertIn("OpenCode seed marker not found", TEMPLATE)
+        self.assertIn("exit 1", TEMPLATE)
+        self.assertNotIn("&& [ \"$i\" -lt 30 ]", TEMPLATE)
+        self.assertIn('pgrep -f "[o]pencode serve', TEMPLATE)
+
     def test_config_example_loads_with_baton(self):
         with mock.patch.object(baton, "load_config", return_value=CONFIG), \
                 mock.patch.dict(baton.os.environ, {}, clear=True):
@@ -113,16 +126,37 @@ class CoderSeedTest(unittest.TestCase):
                 mock.patch.object(baton, "_coder_ssh_run", side_effect=fake_ssh):
             warnings = baton.coder_seed("s-abcdef12", settings={"url": "https://c"})
         self.assertEqual(warnings, [])
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(calls[0][0], "s-abcdef12")
         self.assertEqual(calls[0][2], ["/data/opencode/state/pods/s-abcdef12"])
         self.assertIn(b"config/opencode.json", calls[0][3])
-        self.assertIn("/data/opencode/.seeded", calls[0][1])
+        self.assertNotIn(".seeded", calls[0][1])
         self.assertIn(".gitconfig", calls[0][1])
         self.assertEqual(calls[0][4], {"url": "https://c"})
         self.assertEqual(calls[1][3], b'{"a":1}')
         self.assertIn("auth.json", calls[1][1])
         self.assertIn("chmod 600", calls[1][1])
+        self.assertIn("/data/opencode/.seeded", calls[2][1])
+        self.assertIn("start-opencode.sh", calls[2][1])
+        self.assertEqual(calls[2][2][1], "require-auth")
+        self.assertEqual(calls[2][4], {"url": "https://c"})
+
+    def test_seed_finalize_without_auth_does_not_require_auth_file(self):
+        calls = []
+
+        def fake_ssh(short, script, args=(), timeout=120, input_data=None, settings=None):
+            calls.append((short, script, list(args), input_data, settings))
+            return ""
+
+        with mock.patch.object(baton, "ensure_pod_git_seed"), \
+                mock.patch.object(baton, "seed_config_files", return_value=[]), \
+                mock.patch.object(baton, "seed_state_files", return_value=[]), \
+                mock.patch.object(baton, "seed_auth_file", return_value=None), \
+                mock.patch.object(baton, "_coder_ssh_run", side_effect=fake_ssh):
+            warnings = baton.coder_seed("s-abcdef12", settings={"url": "https://c"})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][2][1], "")
+        self.assertEqual(len(warnings), 1)
 
     def test_seed_rejects_main_and_bad_name(self):
         for name in ("main", "../x", ""):

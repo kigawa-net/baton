@@ -57,10 +57,13 @@ class CoderDefault(unittest.TestCase):
                 mock.patch.object(baton, "session_pod_name", return_value="s-abcd1234"), \
                 mock.patch.object(baton.shutil, "which", return_value=None), \
                 mock.patch.object(baton, "pod_create") as create, \
+                mock.patch.object(baton, "ensure_pod_directory",
+                                  return_value=True) as ensure_dir, \
                 mock.patch.object(baton, "read_backends_raw", return_value=raw):
             self.assertEqual(baton.session_pod_create_for(cfg, "/dev/a"), "s-abcd1234")
             self.assertEqual(create.call_args.kwargs["provider"], "coder")
             self.assertTrue(create.call_args.kwargs["session_pod"])
+            ensure_dir.assert_called_once_with("s-abcd1234", "/dev/a")
             self.assertIn("s-abcd1234", cfg["backends"])
 
     def test_dedicated_coder_workspace_not_deleted(self):
