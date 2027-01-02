@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.616"
+VERSION = "0.10.617"
 HOME = Path.home()
 
 
@@ -19429,9 +19429,18 @@ PERSONAL_AI_ACTION_ALIASES = {
     "add_memory": "memory_add",
     "create_memory": "memory_add",
     "confirm_memory": "memory_confirm",
+    "delete_memory": "memory_delete",
+    "remove_memory": "memory_delete",
+    "edit_memory": "memory_update",
+    "update_memory": "memory_update",
+    "delete_task": "task_delete",
+    "remove_task": "task_delete",
     "read_notification": "notification_read",
     "unread_notification": "notification_unread",
     "mark_notification": "notification_mark",
+    "delete_notification": "notification_delete",
+    "remove_notification": "notification_delete",
+    "dismiss_notification": "notification_delete",
     "decide_approval": "approval_decide",
     "approve_approval": "approval_approve",
     "reject_approval": "approval_reject",
@@ -19920,6 +19929,12 @@ def _personal_fake_natural_actions(text):
     match = re.match(r"^(.+?)(?:の)?タスクを(?:未完了|再開)(?:に)?(?:して)?$", line)
     if match:
         return [{"type": "task_reopen", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^タスク(?:を)?削除(?:して)?[\s:：]+(.+)$", line)
+    if match:
+        return [{"type": "task_delete", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)(?:の)?タスクを削除(?:して)?$", line)
+    if match:
+        return [{"type": "task_delete", "ref": cleaned(match.group(1))}]
     match = re.match(r"^(.+?)(?:の)?タスク名を(.+?)に変更(?:して)?$", line)
     if match:
         return [{"type": "task_update", "ref": cleaned(match.group(1)),
@@ -19940,6 +19955,28 @@ def _personal_fake_natural_actions(text):
     match = re.match(r"^(.+?)(?:の)?記憶を確認(?:して)?$", line)
     if match:
         return [{"type": "memory_confirm", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^記憶(?:を)?削除(?:して)?[\s:：]+(.+)$", line)
+    if match:
+        return [{"type": "memory_delete", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)(?:の)?記憶を削除(?:して)?$", line)
+    if match:
+        return [{"type": "memory_delete", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)(?:の)?記憶を(.+?)に変更(?:して)?$", line)
+    if match:
+        return [{"type": "memory_update", "ref": cleaned(match.group(1)),
+                 "text": cleaned(match.group(2))}]
+    match = re.match(r"^通知を?(全部|すべて|all|既読)削除(?:して)?$", line, re.I)
+    if match:
+        target = match.group(1).lower()
+        if target in ("全部", "すべて", "all"):
+            return [{"type": "notification_delete", "all": True}]
+        return [{"type": "notification_delete", "read": True}]
+    match = re.match(r"^通知を削除(?:して)?[\s:：]+(.+)$", line)
+    if match:
+        return [{"type": "notification_delete", "ref": cleaned(match.group(1))}]
+    match = re.match(r"^(.+?)(?:の)?通知を削除(?:して)?$", line)
+    if match:
+        return [{"type": "notification_delete", "ref": cleaned(match.group(1))}]
     match = re.match(r"^通知を?(全部|すべて|all)既読(?:にして)?$", line, re.I)
     if match:
         return [{"type": "notification_read", "all": True}]
@@ -20406,6 +20443,40 @@ def personal_update_task(principal, task_id, body, now=None):
         return {"task": _personal_task_view(task)}
 
 
+def _personal_cancel_task_events(record, task_id, stamp):
+    cancelled = 0
+    for event in (record.get("events") or {}).values():
+        if not isinstance(event, dict) or event.get("taskId") != task_id:
+            continue
+        if event.get("status") not in ("queued", "running"):
+            continue
+        event["status"] = "cancelled"
+        event["error"] = "タスクが削除されたためキャンセル"
+        event["leaseId"] = None
+        event["leaseUntil"] = None
+        event["updatedAt"] = stamp
+        cancelled += 1
+    return cancelled
+
+
+def personal_delete_task(principal, task_id, now=None):
+    if not isinstance(task_id, str) or not PERSONAL_ID_RE.match(task_id):
+        raise RelayError("task id の形式が不正です。", 400)
+    ts = _personal_epoch(now)
+    stamp = _personal_iso(ts)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        task = ((record or {}).get("tasks") or {}).get(task_id)
+        if not isinstance(task, dict):
+            raise RelayError("タスクが見つかりません。", 404)
+        del record["tasks"][task_id]
+        cancelled = _personal_cancel_task_events(record, task_id, stamp)
+        personal_store_save(store)
+    return {"deleted": True, "task": _personal_task_view(task),
+            "cancelledEvents": cancelled}
+
+
 def personal_create_memory(principal, body, now=None):
     body = body if isinstance(body, dict) else {}
     text = str(body.get("text") or "").strip()
@@ -20461,6 +20532,40 @@ def personal_confirm_memory(principal, memory_id, now=None):
         return {"memory": _personal_memory_view(memory)}
 
 
+def personal_update_memory(principal, memory_id, body, now=None):
+    if not isinstance(memory_id, str) or not PERSONAL_ID_RE.match(memory_id):
+        raise RelayError("memory id の形式が不正です。", 400)
+    body = body if isinstance(body, dict) else {}
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise RelayError("text を指定してください。", 400)
+    if len(text) > 1000:
+        raise RelayError("text が長すぎます（1000文字まで）。", 400)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        memory = ((record or {}).get("memories") or {}).get(memory_id)
+        if not isinstance(memory, dict):
+            raise RelayError("記憶が見つかりません。", 404)
+        memory["text"] = text
+        personal_store_save(store)
+        return {"memory": _personal_memory_view(memory)}
+
+
+def personal_delete_memory(principal, memory_id, now=None):
+    if not isinstance(memory_id, str) or not PERSONAL_ID_RE.match(memory_id):
+        raise RelayError("memory id の形式が不正です。", 400)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        memory = ((record or {}).get("memories") or {}).get(memory_id)
+        if not isinstance(memory, dict):
+            raise RelayError("記憶が見つかりません。", 404)
+        del record["memories"][memory_id]
+        personal_store_save(store)
+        return {"deleted": True, "memory": _personal_memory_view(memory)}
+
+
 def _personal_sorted_events(record):
     items = [e for e in (record or {}).get("events", {}).values() if isinstance(e, dict)]
     items.sort(key=lambda e: (str(e.get("createdAt") or ""), str(e.get("id") or "")), reverse=True)
@@ -20509,6 +20614,29 @@ def personal_mark_notification(principal, notification_id, body, now=None):
         target["read"] = read
         personal_store_save(store)
         return {"notification": _personal_notification_view(target)}
+
+
+def personal_delete_notification(principal, notification_id, now=None):
+    if not isinstance(notification_id, str) or not PERSONAL_ID_RE.match(notification_id):
+        raise RelayError("notification id の形式が不正です。", 400)
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        notifications = record.get("notifications") if record else None
+        if not isinstance(notifications, list):
+            notifications = []
+        target = None
+        remaining = []
+        for item in notifications:
+            if isinstance(item, dict) and item.get("id") == notification_id and target is None:
+                target = item
+                continue
+            remaining.append(item)
+        if target is None:
+            raise RelayError("通知が見つかりません。", 404)
+        record["notifications"] = remaining
+        personal_store_save(store)
+        return {"deleted": True, "notification": _personal_notification_view(target)}
 
 
 def _personal_sorted_approvals(record):
@@ -20641,12 +20769,16 @@ PERSONAL_CHAT_HELP = """Personal Agent のチャットコマンド:
 /task title <番号|id> <新しい名前> タスク名を変更
 /task due <番号|id> <期限|none> 期限を変更
 /task repeat <番号|id> <繰り返し|none> 繰り返しを変更（例: 毎日・毎週・毎月・平日）
+/task delete <番号|id|名前> タスクを削除
 /memories 記憶一覧
 /memory add <内容> 記憶を提案
 /memory confirm <番号|id> 記憶を確認
+/memory edit <番号|id> <新しい内容> 記憶を更新
+/memory delete <番号|id|内容> 記憶を削除
 /notifications 通知一覧
 /notify read <番号|id|all> 通知を既読
 /notify unread <番号|id|all> 通知を未読
+/notify delete <番号|id|all|read> 通知を削除（all=全部、read=既読のみ）
 /approvals 承認待ち一覧
 /approve <番号|id> 承認
 /reject <番号|id> 却下
@@ -20721,6 +20853,8 @@ def _personal_parse_chat_command(text):
                 return {"name": "task_repeat",
                         "ref": parts[0] if parts else "",
                         "recurrence": parts[1].strip() if len(parts) > 1 else ""}
+            if sub == "delete":
+                return {"name": "task_delete", "ref": rest}
             return {"name": "unknown", "raw": line}
         if cmd in ("memories", "memory", "mem"):
             if not arg or arg.lower() == "list":
@@ -20732,6 +20866,13 @@ def _personal_parse_chat_command(text):
                 return {"name": "memory_add", "text": rest}
             if sub == "confirm":
                 return {"name": "memory_confirm", "ref": rest}
+            if sub == "delete":
+                return {"name": "memory_delete", "ref": rest}
+            if sub == "edit":
+                parts = rest.split(None, 1)
+                return {"name": "memory_edit",
+                        "ref": parts[0] if parts else "",
+                        "text": parts[1].strip() if len(parts) > 1 else ""}
             return {"name": "memory_add", "text": arg}
         if cmd in ("notifications", "notification", "notify"):
             if not arg or arg.lower() == "list":
@@ -20743,6 +20884,8 @@ def _personal_parse_chat_command(text):
                 return {"name": "notify_read", "ref": rest}
             if sub == "unread":
                 return {"name": "notify_unread", "ref": rest}
+            if sub == "delete":
+                return {"name": "notify_delete", "ref": rest}
             return {"name": "unknown", "raw": line}
         if cmd == "approvals":
             return {"name": "approval_list"}
@@ -20794,12 +20937,27 @@ def _personal_parse_chat_command(text):
     arg = _personal_strip_jp_command(line, ("タスク再開", "タスク未完了"))
     if arg is not None:
         return {"name": "task_reopen", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("タスク削除",))
+    if arg is not None:
+        return {"name": "task_delete", "ref": arg}
     arg = _personal_strip_jp_command(line, ("記憶確認", "記憶を確認"))
     if arg is not None:
         return {"name": "memory_confirm", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("記憶削除",))
+    if arg is not None:
+        return {"name": "memory_delete", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("記憶変更", "記憶編集"))
+    if arg is not None:
+        parts = arg.split(None, 1)
+        return {"name": "memory_edit",
+                "ref": parts[0] if parts else "",
+                "text": parts[1].strip() if len(parts) > 1 else ""}
     arg = _personal_strip_jp_command(line, ("記憶追加", "記憶"))
     if arg is not None:
         return {"name": "memory_add", "text": arg}
+    arg = _personal_strip_jp_command(line, ("通知削除",))
+    if arg is not None:
+        return {"name": "notify_delete", "ref": arg}
     arg = _personal_strip_jp_command(line, ("通知既読", "既読"))
     if arg is not None:
         return {"name": "notify_read", "ref": arg}
@@ -21061,6 +21219,13 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         task["dueAt"] = new_due
         task["updatedAt"] = stamp
         return f"期限を変更しました: {task.get('title')}（{task.get('dueAt') or '期限なし'}）"
+    if name == "task_delete":
+        items = _personal_sorted_tasks(record)
+        task = _personal_command_resolve(items, command.get("ref"), "タスク", title_key="title")
+        del record["tasks"][task["id"]]
+        cancelled = _personal_cancel_task_events(record, task["id"], stamp)
+        extra = f"（待機イベント {cancelled} 件をキャンセル）" if cancelled else ""
+        return f"タスクを削除しました: {task.get('title')} id={task['id']}{extra}"
     if name == "memory_list":
         items = _personal_sorted_memories(record)
         if not items:
@@ -21093,6 +21258,22 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         memory["status"] = "confirmed"
         memory["confirmedAt"] = memory.get("confirmedAt") or stamp
         return f"記憶を確認しました: {memory.get('text')} id={memory.get('id')}"
+    if name == "memory_edit":
+        ref = str(command.get("ref") or "").strip()
+        text = str(command.get("text") or "").strip()
+        if not ref or not text:
+            raise RelayError("記憶の番号か id と新しい内容を指定してください。")
+        if len(text) > 1000:
+            raise RelayError("記憶の内容が長すぎます（1000文字まで）。")
+        items = _personal_sorted_memories(record)
+        memory = _personal_command_resolve(items, ref, "記憶", title_key="text")
+        memory["text"] = text
+        return f"記憶を更新しました: {text} id={memory.get('id')}"
+    if name == "memory_delete":
+        items = _personal_sorted_memories(record)
+        memory = _personal_command_resolve(items, command.get("ref"), "記憶", title_key="text")
+        del record["memories"][memory["id"]]
+        return f"記憶を削除しました: {memory.get('text')} id={memory['id']}"
     if name == "notification_list":
         items = _personal_sorted_notifications(record)
         if not items:
@@ -21120,6 +21301,26 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         target["read"] = read
         return (f"通知を{'既読' if read else '未読'}にしました: "
                 f"{target.get('text')} id={target.get('id')}")
+    if name == "notify_delete":
+        ref = str(command.get("ref") or "").strip()
+        if not ref:
+            raise RelayError("通知の番号か id、all（全部）、read（既読のみ）を指定してください。")
+        items = _personal_sorted_notifications(record)
+        lowered = ref.lower()
+        if lowered == "all":
+            count = len(items)
+            record["notifications"] = []
+            return f"すべての通知を削除しました（{count} 件）。"
+        if lowered in ("read", "既読"):
+            kept = [n for n in (record.get("notifications") or [])
+                    if not (isinstance(n, dict) and n.get("read"))]
+            count = len(record.get("notifications") or []) - len(kept)
+            record["notifications"] = kept
+            return f"既読の通知を削除しました（{count} 件）。"
+        target = _personal_command_resolve(items, ref, "通知")
+        record["notifications"] = [n for n in (record.get("notifications") or [])
+                                   if not (isinstance(n, dict) and n.get("id") == target.get("id"))]
+        return f"通知を削除しました: {target.get('text')} id={target.get('id')}"
     if name == "approval_list":
         items = _personal_sorted_approvals(record)
         if not items:
@@ -21364,6 +21565,19 @@ def _personal_ai_action_command(action):
         if not ref:
             ref = str(action.get("text") or "").strip()
         return {"name": "memory_confirm", "ref": ref or ""}
+    if canonical == "task_delete":
+        if not ref:
+            ref = str(action.get("title") or "").strip()
+        return {"name": "task_delete", "ref": ref or ""}
+    if canonical == "memory_delete":
+        if not ref:
+            ref = str(action.get("text") or "").strip()
+        return {"name": "memory_delete", "ref": ref or ""}
+    if canonical == "memory_update":
+        new_text = action.get("newText", action.get("text", action.get("memory", action.get("content", ""))))
+        old_ref = ref or str(action.get("oldText") or action.get("title") or "").strip()
+        return {"name": "memory_edit", "ref": old_ref,
+                "text": str(new_text or "").strip()}
     if canonical in ("notification_read", "notification_unread", "notification_mark"):
         if canonical == "notification_mark":
             canonical = "notification_read" if action.get("read", True) else "notification_unread"
@@ -21371,6 +21585,13 @@ def _personal_ai_action_command(action):
             ref = "all"
         return {"name": "notify_read" if canonical == "notification_read" else "notify_unread",
                 "ref": ref or ""}
+    if canonical == "notification_delete":
+        if not ref:
+            if action.get("all"):
+                ref = "all"
+            elif action.get("read"):
+                ref = "read"
+        return {"name": "notify_delete", "ref": ref or ""}
     if canonical in ("approval_decide", "approval_approve", "approval_reject"):
         if canonical == "approval_approve":
             approve = True
@@ -33300,11 +33521,12 @@ function personalRenderTasks(items) {
     const meta = (t.status === "done" ? "完了" : "未完了")
       + (t.dueAt ? " · 期限: " + personalFmt(t.dueAt) + repeatLabel : " · 期限なし");
     const card = personalCard(t.title || "", meta);
+    const row = personalEl("div", "personal-row");
     if (t.status !== "done") {
-      const row = personalEl("div", "personal-row");
       row.appendChild(personalButton("完了", () => personalTaskComplete(t.id)));
-      card.appendChild(row);
     }
+    row.appendChild(personalButton("削除", () => personalTaskDelete(t.id)));
+    card.appendChild(row);
     box.appendChild(card);
   }
 }
@@ -33320,11 +33542,12 @@ function personalRenderMemories(items) {
     const card = personalCard(m.text || "", confirmed
       ? "確認済み · " + personalFmt(m.confirmedAt || m.createdAt)
       : "未確認（モデルの参照対象外）");
+    const row = personalEl("div", "personal-row");
     if (!confirmed) {
-      const row = personalEl("div", "personal-row");
       row.appendChild(personalButton("確認する", () => personalMemoryConfirm(m.id)));
-      card.appendChild(row);
     }
+    row.appendChild(personalButton("削除", () => personalMemoryDelete(m.id)));
+    card.appendChild(row);
     box.appendChild(card);
   }
 }
@@ -33354,11 +33577,12 @@ function personalRenderNotifications(items) {
   }
   for (const n of items) {
     const card = personalCard(n.text || "", (n.read ? "既読" : "未読") + " · " + personalFmt(n.createdAt));
+    const row = personalEl("div", "personal-row");
     if (!n.read) {
-      const row = personalEl("div", "personal-row");
       row.appendChild(personalButton("既読にする", () => personalNotificationRead(n.id)));
-      card.appendChild(row);
     }
+    row.appendChild(personalButton("削除", () => personalNotificationDelete(n.id)));
+    card.appendChild(row);
     box.appendChild(card);
   }
 }
@@ -33524,6 +33748,12 @@ function personalTaskComplete(id) {
     personalSetStatus("タスクを完了にしました");
   });
 }
+function personalTaskDelete(id) {
+  return personalAction(async () => {
+    await api("/personal/tasks/" + encodeURIComponent(id), {method: "DELETE"});
+    personalSetStatus("タスクを削除しました");
+  });
+}
 async function personalAddMemory() {
   const text = ($("personal-memory-text").value || "").trim();
   if (!text) {
@@ -33543,10 +33773,22 @@ function personalMemoryConfirm(id) {
     personalSetStatus("記憶を確認しました");
   });
 }
+function personalMemoryDelete(id) {
+  return personalAction(async () => {
+    await api("/personal/memories/" + encodeURIComponent(id), {method: "DELETE"});
+    personalSetStatus("記憶を削除しました");
+  });
+}
 function personalNotificationRead(id) {
   return personalAction(async () => {
     await api("/personal/notifications/" + encodeURIComponent(id),
       {method: "PATCH", body: JSON.stringify({read: true})});
+  });
+}
+function personalNotificationDelete(id) {
+  return personalAction(async () => {
+    await api("/personal/notifications/" + encodeURIComponent(id), {method: "DELETE"});
+    personalSetStatus("通知を削除しました");
   });
 }
 function personalApprovalDecide(id, approve) {
@@ -39229,6 +39471,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_payload(200, personal_mark_notification(
                 self.personal_require_principal(), parts[2], self.read_body() or {}))
             return True
+        if len(parts) == 3 and parts[0] == "personal" \
+                and parts[1] == "memories":
+            self.send_payload(200, personal_update_memory(
+                self.personal_require_principal(), parts[2], self.read_body() or {}))
+            return True
         if len(parts) == 3 and parts[0] == "sessions" \
                 and parts[2] == "provider-policy":
             if self._session_id_of(parts, path) is None:
@@ -39274,6 +39521,18 @@ class Handler(BaseHTTPRequestHandler):
             payload = delete_backend_entry(parts[1])
             self.send_payload(200, {"ok": True, "backends": payload,
                                     "status": backends_status()})
+            return True
+        if len(parts) == 3 and parts[0] == "personal" and parts[1] == "tasks":
+            self.send_payload(200, personal_delete_task(
+                self.personal_require_principal(), parts[2]))
+            return True
+        if len(parts) == 3 and parts[0] == "personal" and parts[1] == "memories":
+            self.send_payload(200, personal_delete_memory(
+                self.personal_require_principal(), parts[2]))
+            return True
+        if len(parts) == 3 and parts[0] == "personal" and parts[1] == "notifications":
+            self.send_payload(200, personal_delete_notification(
+                self.personal_require_principal(), parts[2]))
             return True
         if len(parts) == 2 and parts[0] == "pods":
             keep = (query.get("keepPvc") or ["1"])[0] not in ("0", "false", "no")
