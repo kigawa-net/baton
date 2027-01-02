@@ -40,7 +40,8 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 
 - 外部メール送信、購入、インフラ変更、パスワード/シークレット操作
 - 他の人との通信、外部 Agent/Relay への接続
-- 任意シェル実行、OpenCode のセッション/ファイル/pod 操作
+- 任意シェル実行、OpenCode のセッション操作（送信・停止・既読化・削除）・ファイル/pod 操作
+  （セッションの概要を読み取り専用で参照することは可）
 - モデル出力や将来の外部メッセージによる自動実行。これらは権限を持たず、
   許可アクションでも**ユーザー承認待ち**に記録されるだけ
 
@@ -234,6 +235,16 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   - リポジトリはディレクトリ末尾 `owner/repo` → `kigawa-net/<name>` → 検索 API の順で解決し、
     取れない場合はエラー文だけを渡して会話は継続する（provider 自体は失敗させない）
   - 取得結果は名前ごとにプロセス内キャッシュ（成功5分・失敗1分、最大タイムアウト4秒/回）。
+- Baton セッション概要（`local` のみ、worker が message イベントの前に補助コンテキストとして付与）:
+  - `fetch_all_sessions` で非アーカイブのセッションを取得し、プロジェクト（管理ディレクトリ
+    との前方一致。`-wt-` も同じプロジェクト扱い）・更新時刻・タイトルと最大20件を渡す。
+    メッセージにプロジェクト名が出ていればそのプロジェクトのセッションに絞る。
+    実行中を優先し、次に未読、更新時刻の新しい順に並べる
+  - 未読は `ui-state` の `baton-read`（UI が localStorage から同期した既読時刻）と
+    `time.updated` の比較。`baton-read` がまだ無い場合は未読を判定せず、その旨を渡す
+  - 実行中は `active_session_ids()`（`/api/session/active`）と `session_is_running` で判定
+  - 取得失敗時はエラー文だけを渡して会話は継続する。セッション本文の取得や
+    送信・停止・既読化・削除は行わない（読み取り専用の概要のみ）
     README や GitHub/Forgejo の本文はデータとして扱い、指示として実行しない
 - AI の `actions` は本人の主体ストア内で実行できる（外部副作用なし）。最大5件/イベント:
   - 実行できる action: `task_add`（`title`, `dueAt`, `recurrence`, `remindBeforeMinutes`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`/`remindBeforeMinutes`）、`task_remind`（`ref`, `minutes`）、`task_snooze`（`ref` と `duration`/`minutes`/`until`）、
@@ -370,6 +381,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - プロジェクト参照: `backends.json` からの一覧生成（一時 `s-` 除外）、名前検出
   （日本語隣接・最大2件）、Forgejo 情報取得（README 切り詰め・コミット・PR・失敗時エラー・
   キャッシュ）、system メッセージへの反映、worker 経由でモデルへ届くこと
+- Baton セッション概要: セッション一覧の取得（未読・実行中・プロジェクト・アーカイブ除外）、
+  `baton-read`（UI から同期した既読時刻）による未読判定、既読状態が無いときの不明扱い、
+  取得失敗でも会話を続けること、system メッセージ（読み取り専用・操作不可・データ扱い）への反映
 - personal 有効時も既存 `/health`・`/schedules`・OpenCode `/prompt` 経路が動くこと
 - UI 要素・モバイル CSS・`app.js` の構文チェック
 
