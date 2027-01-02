@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.606"
+VERSION = "0.10.607"
 HOME = Path.home()
 
 
@@ -19508,11 +19508,12 @@ class FakePersonalProvider(PersonalProvider):
             due = str(task.get("dueAt") or "")
             text = "リマインダー: " + title + (("（期限 " + due + "）") if due else "")
             return {"text": text[:limit], "actions": []}
-        user_text = ""
-        for message in reversed(request.get("messages") or []):
-            if isinstance(message, dict) and message.get("role") == "user":
-                user_text = str(message.get("text") or "")
-                break
+        user_text = str(event.get("text") or "")
+        if not user_text:
+            for message in reversed(request.get("messages") or []):
+                if isinstance(message, dict) and message.get("role") == "user":
+                    user_text = str(message.get("text") or "")
+                    break
         memories = request.get("memories") or []
         note = f"（確認済み記憶 {len(memories)} 件を参照）" if memories else ""
         return {"text": ("受信しました: " + user_text + note)[:limit], "actions": []}
@@ -19606,11 +19607,74 @@ def personal_enqueue_message(principal, conversation_id, text, client_message_id
                 "message": _personal_message_view(message) if message else None,
                 "conversation": _personal_conversation_view(conversation),
             }
+        stamp = _personal_iso(ts)
+        command = _personal_parse_chat_command(text)
+        if command is not None:
+            # チャットコマンドは本人の明示操作として即時に実行する（モデルを介さない）。
+            # 通常メッセージのイベントキュー・実行上限には数えない。
+            try:
+                reply = _personal_execute_chat_command(record, cfg, command, ts, stamp)
+            except RelayError as error:
+                reply = "エラー: " + str(error)
+            reply = str(reply or "完了しました。")[:cfg["maxMessageChars"]]
+            event_id = _personal_new_id("pev_")
+            event = {
+                "id": event_id,
+                "type": "message",
+                "status": "done",
+                "conversationId": conversation_id,
+                "text": text,
+                "dedupeKey": dedupe_key,
+                "attempts": 0,
+                "maxAttempts": cfg["maxAttempts"],
+                "availableAt": stamp,
+                "createdAt": stamp,
+                "updatedAt": stamp,
+                "leaseId": None,
+                "leaseUntil": None,
+                "error": None,
+                "result": {"text": reply},
+            }
+            user_message = {
+                "id": _personal_new_id("pmsg_"),
+                "role": "user",
+                "kind": "message",
+                "text": text,
+                "eventId": event_id,
+                "clientMessageId": client,
+                "status": "done",
+                "createdAt": stamp,
+            }
+            assistant_message = {
+                "id": _personal_new_id("pmsg_"),
+                "role": "assistant",
+                "kind": "message",
+                "text": reply,
+                "eventId": event_id,
+                "status": "done",
+                "createdAt": stamp,
+            }
+            messages = conversation.get("messages")
+            if not isinstance(messages, list):
+                messages = []
+            messages.extend([user_message, assistant_message])
+            conversation["messages"] = messages[-PERSONAL_CONVERSATION_MESSAGES_MAX:]
+            if not conversation.get("title"):
+                conversation["title"] = text.splitlines()[0][:60]
+            conversation["updatedAt"] = stamp
+            record["events"][event_id] = event
+            personal_store_save(store)
+            return {
+                "duplicate": False,
+                "event": _personal_event_view(event),
+                "message": _personal_message_view(user_message),
+                "reply": _personal_message_view(assistant_message),
+                "conversation": _personal_conversation_view(conversation),
+            }
         if _personal_queue_count(record) >= cfg["maxQueuedEvents"]:
             raise RelayError(
                 f"イベントキューが上限（{cfg['maxQueuedEvents']}件）です。少し待ってから送ってください。",
                 429)
-        stamp = _personal_iso(ts)
         event_id = _personal_new_id("pev_")
         event = {
             "id": event_id,
@@ -19758,18 +19822,23 @@ def personal_create_task(principal, body, now=None):
     return {"task": _personal_task_view(task)}
 
 
-def personal_list_tasks(principal):
-    with PERSONAL_LOCK:
-        store = personal_store_load()
-        record = _personal_get_state(store, principal, create=False)
-        items = list((record or {}).get("tasks", {}).values())
+def _personal_sorted_tasks(record):
+    items = [t for t in (record or {}).get("tasks", {}).values() if isinstance(t, dict)]
     # 未完了を先に、期限の早い順、期限なしは後ろ。
     def key(task):
         done = 1 if task.get("status") == "done" else 0
         due = _personal_time_epoch(task.get("dueAt"))
         return (done, 0 if task.get("dueAt") else 1, due, str(task.get("createdAt") or ""))
     items.sort(key=key)
-    return {"tasks": [_personal_task_view(t) for t in items if isinstance(t, dict)]}
+    return items
+
+
+def personal_list_tasks(principal):
+    with PERSONAL_LOCK:
+        store = personal_store_load()
+        record = _personal_get_state(store, principal, create=False)
+        items = _personal_sorted_tasks(record)
+    return {"tasks": [_personal_task_view(t) for t in items]}
 
 
 def personal_update_task(principal, task_id, body, now=None):
@@ -19826,13 +19895,18 @@ def personal_create_memory(principal, body, now=None):
     return {"memory": _personal_memory_view(memory)}
 
 
+def _personal_sorted_memories(record):
+    items = [m for m in (record or {}).get("memories", {}).values() if isinstance(m, dict)]
+    items.sort(key=lambda m: (str(m.get("createdAt") or ""), str(m.get("id") or "")))
+    return items
+
+
 def personal_list_memories(principal):
     with PERSONAL_LOCK:
         store = personal_store_load()
         record = _personal_get_state(store, principal, create=False)
-        items = list((record or {}).get("memories", {}).values())
-    items.sort(key=lambda m: str(m.get("createdAt") or ""))
-    return {"memories": [_personal_memory_view(m) for m in items if isinstance(m, dict)]}
+        items = _personal_sorted_memories(record)
+    return {"memories": [_personal_memory_view(m) for m in items]}
 
 
 def personal_confirm_memory(principal, memory_id, now=None):
@@ -19852,22 +19926,32 @@ def personal_confirm_memory(principal, memory_id, now=None):
         return {"memory": _personal_memory_view(memory)}
 
 
+def _personal_sorted_events(record):
+    items = [e for e in (record or {}).get("events", {}).values() if isinstance(e, dict)]
+    items.sort(key=lambda e: (str(e.get("createdAt") or ""), str(e.get("id") or "")), reverse=True)
+    return items
+
+
 def personal_list_events(principal):
     with PERSONAL_LOCK:
         store = personal_store_load()
         record = _personal_get_state(store, principal, create=False)
-        items = list((record or {}).get("events", {}).values())
-    items.sort(key=lambda e: (str(e.get("createdAt") or ""), str(e.get("id") or "")), reverse=True)
-    return {"events": [_personal_event_view(e) for e in items[:100] if isinstance(e, dict)]}
+        items = _personal_sorted_events(record)
+    return {"events": [_personal_event_view(e) for e in items[:100]]}
+
+
+def _personal_sorted_notifications(record):
+    items = [n for n in (record or {}).get("notifications", []) if isinstance(n, dict)]
+    items.sort(key=lambda n: (str(n.get("createdAt") or ""), str(n.get("id") or "")), reverse=True)
+    return items
 
 
 def personal_list_notifications(principal):
     with PERSONAL_LOCK:
         store = personal_store_load()
         record = _personal_get_state(store, principal, create=False)
-        items = list((record or {}).get("notifications", []))
-    items.sort(key=lambda n: (str(n.get("createdAt") or ""), str(n.get("id") or "")), reverse=True)
-    return {"notifications": [_personal_notification_view(n) for n in items if isinstance(n, dict)]}
+        items = _personal_sorted_notifications(record)
+    return {"notifications": [_personal_notification_view(n) for n in items]}
 
 
 def personal_mark_notification(principal, notification_id, body, now=None):
@@ -19892,13 +19976,54 @@ def personal_mark_notification(principal, notification_id, body, now=None):
         return {"notification": _personal_notification_view(target)}
 
 
+def _personal_sorted_approvals(record):
+    items = [a for a in (record or {}).get("approvals", {}).values() if isinstance(a, dict)]
+    items.sort(key=lambda a: (str(a.get("createdAt") or ""), str(a.get("id") or "")), reverse=True)
+    return items
+
+
 def personal_list_approvals(principal):
     with PERSONAL_LOCK:
         store = personal_store_load()
         record = _personal_get_state(store, principal, create=False)
-        items = list((record or {}).get("approvals", {}).values())
-    items.sort(key=lambda a: (str(a.get("createdAt") or ""), str(a.get("id") or "")), reverse=True)
-    return {"approvals": [_personal_approval_view(a) for a in items if isinstance(a, dict)]}
+        items = _personal_sorted_approvals(record)
+    return {"approvals": [_personal_approval_view(a) for a in items]}
+
+
+def _personal_decide_approval_record(record, approval, approve, stamp):
+    if approval.get("status") != "pending":
+        raise RelayError("この承認待ちはすでに処理済みです。", 409)
+    action = approval.get("action") if isinstance(approval.get("action"), dict) else {}
+    kind = action.get("type")
+    if kind not in PERSONAL_APPROVAL_ACTIONS:
+        approval["status"] = "denied"
+        approval["reason"] = "未許可のアクション"
+        approval["decidedAt"] = stamp
+        raise RelayError("このアクションは許可されていません。", 403)
+    if not approve:
+        approval["status"] = "rejected"
+        approval["decidedAt"] = stamp
+        return {"approval": _personal_approval_view(approval)}
+    if kind == "propose_task":
+        title = str(action.get("title") or "").strip()[:200]
+        if not title:
+            raise RelayError("承認するタスクの title がありません。", 400)
+        task = {
+            "id": _personal_new_id("ptk_"),
+            "title": title,
+            "dueAt": action.get("dueAt") or None,
+            "status": "open",
+            "createdAt": stamp,
+            "updatedAt": stamp,
+            "completedAt": None,
+        }
+        record["tasks"][task["id"]] = task
+        approval["status"] = "approved"
+        approval["decidedAt"] = stamp
+        approval["createdTaskId"] = task["id"]
+        return {"approval": _personal_approval_view(approval),
+                "task": _personal_task_view(task)}
+    raise RelayError("このアクションは未対応です。", 403)
 
 
 def personal_decide_approval(principal, approval_id, body, now=None):
@@ -19916,42 +20041,37 @@ def personal_decide_approval(principal, approval_id, body, now=None):
         approval = ((record or {}).get("approvals") or {}).get(approval_id)
         if not isinstance(approval, dict):
             raise RelayError("承認待ちが見つかりません。", 404)
-        if approval.get("status") != "pending":
-            raise RelayError("この承認待ちはすでに処理済みです。", 409)
-        action = approval.get("action") if isinstance(approval.get("action"), dict) else {}
-        kind = action.get("type")
-        if kind not in PERSONAL_APPROVAL_ACTIONS:
-            approval["status"] = "denied"
-            approval["reason"] = "未許可のアクション"
-            approval["decidedAt"] = stamp
+        try:
+            result = _personal_decide_approval_record(record, approval, approve, stamp)
+        except RelayError:
+            # 未許可アクションは denied へ変えてから例外にする（既存挙動）。
             personal_store_save(store)
-            raise RelayError("このアクションは許可されていません。", 403)
-        if not approve:
-            approval["status"] = "rejected"
-            approval["decidedAt"] = stamp
-            personal_store_save(store)
-            return {"approval": _personal_approval_view(approval)}
-        if kind == "propose_task":
-            title = str(action.get("title") or "").strip()[:200]
-            if not title:
-                raise RelayError("承認するタスクの title がありません。", 400)
-            task = {
-                "id": _personal_new_id("ptk_"),
-                "title": title,
-                "dueAt": action.get("dueAt") or None,
-                "status": "open",
-                "createdAt": stamp,
-                "updatedAt": stamp,
-                "completedAt": None,
-            }
-            record["tasks"][task["id"]] = task
-            approval["status"] = "approved"
-            approval["decidedAt"] = stamp
-            approval["createdTaskId"] = task["id"]
-            personal_store_save(store)
-            return {"approval": _personal_approval_view(approval),
-                    "task": _personal_task_view(task)}
-        raise RelayError("このアクションは未対応です。", 403)
+            raise
+        personal_store_save(store)
+        return result
+
+
+def _personal_pause_record(record, stamp):
+    record["paused"] = True
+    record["pausedAt"] = stamp
+    cancelled = 0
+    for event in record["events"].values():
+        if not isinstance(event, dict):
+            continue
+        if event.get("status") in ("queued", "running"):
+            event["status"] = "cancelled"
+            event["error"] = "停止されたためキャンセル"
+            event["leaseId"] = None
+            event["leaseUntil"] = None
+            event["updatedAt"] = stamp
+            cancelled += 1
+    for conversation in record["conversations"].values():
+        if not isinstance(conversation, dict):
+            continue
+        for message in conversation.get("messages") or []:
+            if isinstance(message, dict) and message.get("status") == "queued":
+                message["status"] = "cancelled"
+    return cancelled
 
 
 def personal_pause(principal, now=None):
@@ -19960,25 +20080,7 @@ def personal_pause(principal, now=None):
     with PERSONAL_LOCK:
         store = personal_store_load()
         record = _personal_get_state(store, principal, create=True, now=ts)
-        record["paused"] = True
-        record["pausedAt"] = stamp
-        cancelled = 0
-        for event in record["events"].values():
-            if not isinstance(event, dict):
-                continue
-            if event.get("status") in ("queued", "running"):
-                event["status"] = "cancelled"
-                event["error"] = "停止されたためキャンセル"
-                event["leaseId"] = None
-                event["leaseUntil"] = None
-                event["updatedAt"] = stamp
-                cancelled += 1
-        for conversation in record["conversations"].values():
-            if not isinstance(conversation, dict):
-                continue
-            for message in conversation.get("messages") or []:
-                if isinstance(message, dict) and message.get("status") == "queued":
-                    message["status"] = "cancelled"
+        cancelled = _personal_pause_record(record, stamp)
         personal_store_save(store)
     return {"ok": True, "paused": True, "pausedAt": stamp, "cancelledEvents": cancelled}
 
@@ -19992,6 +20094,444 @@ def personal_resume(principal, now=None):
         record["pausedAt"] = None
         personal_store_save(store)
     return {"ok": True, "paused": False}
+
+
+PERSONAL_CHAT_HELP = """Personal Agent のチャットコマンド:
+/help コマンド一覧
+/status 状態（停止中か・件数）
+/tasks タスク一覧
+/task add <名前> [| <期限>] タスク追加（期限は ISO 8601・+2h・+30m・+1d・none）
+/task done <番号|id> タスクを完了
+/task reopen <番号|id> タスクを未完了に戻す
+/task title <番号|id> <新しい名前> タスク名を変更
+/task due <番号|id> <期限|none> 期限を変更
+/memories 記憶一覧
+/memory add <内容> 記憶を提案
+/memory confirm <番号|id> 記憶を確認
+/notifications 通知一覧
+/notify read <番号|id|all> 通知を既読
+/notify unread <番号|id|all> 通知を未読
+/approvals 承認待ち一覧
+/approve <番号|id> 承認
+/reject <番号|id> 却下
+/events 最近のイベント
+/pause 停止 / /resume 再開
+日本語でも操作可: ヘルプ / タスク一覧 / タスク追加: 名前 | 期限 / 完了: 1 / 記憶: 内容 / 記憶確認: 1 / 既読: all / 承認: 1 / 却下: 1 / 停止 / 再開"""
+
+
+def _personal_strip_jp_command(line, verbs):
+    for verb in verbs:
+        if line == verb:
+            return ""
+        if line.startswith(verb):
+            rest = line[len(verb):]
+            if rest[:1] in (" ", "\t", ":", "："):
+                return rest.lstrip(" \t:：").strip()
+    return None
+
+
+def _personal_split_pipe(text):
+    raw = str(text or "").strip()
+    match = re.match(r"^(.*?)\s*[|｜]\s*(.*)$", raw, re.S)
+    if match:
+        return match.group(1).strip(), match.group(2).strip()
+    return raw, ""
+
+
+def _personal_parse_chat_command(text):
+    """チャット文字列をコマンド辞書へ。通常の発言なら None。"""
+    line = str(text or "").strip()
+    if not line:
+        return None
+    if line.startswith("/"):
+        body = line[1:].strip()
+        if not body:
+            return {"name": "unknown", "raw": line}
+        parts = body.split(None, 1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd in ("help", "?"):
+            return {"name": "help"}
+        if cmd == "status":
+            return {"name": "status"}
+        if cmd == "pause":
+            return {"name": "pause"}
+        if cmd == "resume":
+            return {"name": "resume"}
+        if cmd == "events":
+            return {"name": "events"}
+        if cmd == "tasks":
+            return {"name": "task_list"} if not arg else {"name": "unknown", "raw": line}
+        if cmd == "task":
+            if not arg or arg.lower() == "list":
+                return {"name": "task_list"}
+            sub, _sep, rest = arg.partition(" ")
+            sub = sub.lower()
+            rest = rest.strip()
+            if sub == "add":
+                title, due = _personal_split_pipe(rest)
+                return {"name": "task_add", "title": title, "due": due}
+            if sub == "done":
+                return {"name": "task_done", "ref": rest}
+            if sub == "reopen":
+                return {"name": "task_reopen", "ref": rest}
+            if sub == "title":
+                return {"name": "task_title", "arg": rest}
+            if sub == "due":
+                return {"name": "task_due", "arg": rest}
+            return {"name": "unknown", "raw": line}
+        if cmd in ("memories", "memory", "mem"):
+            if not arg or arg.lower() == "list":
+                return {"name": "memory_list"}
+            sub, _sep, rest = arg.partition(" ")
+            sub = sub.lower()
+            rest = rest.strip()
+            if sub == "add":
+                return {"name": "memory_add", "text": rest}
+            if sub == "confirm":
+                return {"name": "memory_confirm", "ref": rest}
+            return {"name": "memory_add", "text": arg}
+        if cmd in ("notifications", "notification", "notify"):
+            if not arg or arg.lower() == "list":
+                return {"name": "notification_list"}
+            sub, _sep, rest = arg.partition(" ")
+            sub = sub.lower()
+            rest = rest.strip()
+            if sub == "read":
+                return {"name": "notify_read", "ref": rest}
+            if sub == "unread":
+                return {"name": "notify_unread", "ref": rest}
+            return {"name": "unknown", "raw": line}
+        if cmd == "approvals":
+            return {"name": "approval_list"}
+        if cmd == "approve":
+            return {"name": "approve", "ref": arg}
+        if cmd == "reject":
+            return {"name": "reject", "ref": arg}
+        return {"name": "unknown", "raw": line}
+
+    if line in ("ヘルプ", "使い方", "?"):
+        return {"name": "help"}
+    if line in ("ステータス", "状態"):
+        return {"name": "status"}
+    if line in ("停止", "一時停止"):
+        return {"name": "pause"}
+    if line == "再開":
+        return {"name": "resume"}
+    if line in ("イベント一覧", "イベント"):
+        return {"name": "events"}
+    if line in ("タスク一覧", "タスク"):
+        return {"name": "task_list"}
+    if line in ("記憶一覧",):
+        return {"name": "memory_list"}
+    if line in ("通知一覧", "通知"):
+        return {"name": "notification_list"}
+    if line in ("承認一覧",):
+        return {"name": "approval_list"}
+
+    arg = _personal_strip_jp_command(line, ("タスク名変更", "タスク名"))
+    if arg is not None:
+        return {"name": "task_title", "arg": arg}
+    arg = _personal_strip_jp_command(line, ("タスク期限",))
+    if arg is not None:
+        return {"name": "task_due", "arg": arg}
+    arg = _personal_strip_jp_command(line, ("タスク追加", "タスク"))
+    if arg is not None:
+        title, due = _personal_split_pipe(arg)
+        return {"name": "task_add", "title": title, "due": due}
+    arg = _personal_strip_jp_command(line, ("タスク完了", "完了"))
+    if arg is not None:
+        return {"name": "task_done", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("タスク再開", "タスク未完了"))
+    if arg is not None:
+        return {"name": "task_reopen", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("記憶確認", "記憶を確認"))
+    if arg is not None:
+        return {"name": "memory_confirm", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("記憶追加", "記憶"))
+    if arg is not None:
+        return {"name": "memory_add", "text": arg}
+    arg = _personal_strip_jp_command(line, ("通知既読", "既読"))
+    if arg is not None:
+        return {"name": "notify_read", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("通知未読", "未読"))
+    if arg is not None:
+        return {"name": "notify_unread", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("承認する", "承認"))
+    if arg is not None:
+        return {"name": "approve", "ref": arg}
+    arg = _personal_strip_jp_command(line, ("却下", "拒否"))
+    if arg is not None:
+        return {"name": "reject", "ref": arg}
+    return None
+
+
+def _personal_command_due(raw, ts):
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.lower() in ("none", "なし", "-", "解除"):
+        return None
+    match = re.match(r"^\+(\d+)\s*(m|h|d|分|時間|時|日)$", text.lower())
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2)
+        seconds = {"m": 60, "分": 60, "h": 3600, "時間": 3600, "時": 3600,
+                   "d": 86400, "日": 86400}[unit]
+        return _personal_iso(ts + amount * seconds)
+    return _personal_parse_time(text, "期限")
+
+
+def _personal_command_resolve(items, ref, label, title_key=None):
+    token = str(ref or "").strip()
+    if token.startswith("#"):
+        token = token[1:].strip()
+    if not token:
+        raise RelayError(f"{label}の番号か id を指定してください。")
+    if token.isdigit():
+        index = int(token)
+        if 1 <= index <= len(items):
+            return items[index - 1]
+        raise RelayError(f"{label} #{index} はありません。")
+    for item in items:
+        if str(item.get("id") or "") == token:
+            return item
+    matches = [item for item in items
+               if str(item.get("id") or "").startswith(token)]
+    if len(matches) == 1:
+        return matches[0]
+    if title_key:
+        lowered = token.casefold()
+        exact = [item for item in items
+                 if str(item.get(title_key) or "").strip().casefold() == lowered]
+        if len(exact) == 1:
+            return exact[0]
+        partial = [item for item in items
+                   if lowered in str(item.get(title_key) or "").casefold()]
+        if len(partial) == 1:
+            return partial[0]
+        if len(partial) > 1:
+            raise RelayError(f"{label}が複数見つかりました: {token}")
+    raise RelayError(f"{label}が見つかりません: {token}")
+
+
+def _personal_cmd_task_line(index, task):
+    status = "完了" if task.get("status") == "done" else "未完了"
+    due = task.get("dueAt") or "期限なし"
+    return (f"{index}. [{status}] {task.get('title') or ''}（{due}）"
+            f" id={task.get('id')}")
+
+
+def _personal_cmd_memory_line(index, memory):
+    status = "確認済み" if memory.get("status") == "confirmed" else "未確認"
+    return f"{index}. [{status}] {memory.get('text') or ''} id={memory.get('id')}"
+
+
+def _personal_cmd_notification_line(index, item):
+    read = "既読" if item.get("read") else "未読"
+    return (f"{index}. [{read}] {item.get('text') or ''}"
+            f"（{item.get('createdAt') or ''}） id={item.get('id')}")
+
+
+def _personal_cmd_approval_line(index, item):
+    action = item.get("action") if isinstance(item.get("action"), dict) else {}
+    kind = action.get("type") or "unknown"
+    title = action.get("title") or ""
+    detail = kind + ((": " + str(title)) if title else "")
+    reason = (" / " + str(item.get("reason"))) if item.get("reason") else ""
+    return (f"{index}. [{item.get('status') or 'pending'}] {detail}{reason}"
+            f" id={item.get('id')}")
+
+
+def _personal_execute_chat_command(record, cfg, command, ts, stamp):
+    """チャットコマンドを現在の主体状態へ適用して返信文を返す。"""
+    name = str(command.get("name") or "")
+    if name == "help":
+        return PERSONAL_CHAT_HELP
+    if name == "unknown":
+        return ("不明なコマンドです: " + str(command.get("raw") or "")[:80]
+                + "\n/help で一覧を表示します。")
+    if name == "status":
+        tasks = list((record.get("tasks") or {}).values())
+        events = list((record.get("events") or {}).values())
+        memories = list((record.get("memories") or {}).values())
+        approvals = list((record.get("approvals") or {}).values())
+        notifications = record.get("notifications") or []
+        state = "停止中（/resume で再開）" if record.get("paused") else "稼働中"
+        return (
+            f"状態: {state}\n"
+            f"タスク: 未完了 {sum(1 for t in tasks if isinstance(t, dict) and t.get('status') != 'done')} / "
+            f"完了 {sum(1 for t in tasks if isinstance(t, dict) and t.get('status') == 'done')}\n"
+            f"記憶: 確認済み {sum(1 for m in memories if isinstance(m, dict) and m.get('status') == 'confirmed')} / "
+            f"未確認 {sum(1 for m in memories if isinstance(m, dict) and m.get('status') != 'confirmed')}\n"
+            f"未読通知: {sum(1 for n in notifications if isinstance(n, dict) and not n.get('read'))}\n"
+            f"承認待ち: {sum(1 for a in approvals if isinstance(a, dict) and a.get('status') == 'pending')}\n"
+            f"イベント: queued {sum(1 for e in events if isinstance(e, dict) and e.get('status') == 'queued')} / "
+            f"running {sum(1 for e in events if isinstance(e, dict) and e.get('status') == 'running')}"
+        )
+    if name == "pause":
+        cancelled = _personal_pause_record(record, stamp)
+        return f"停止しました（待機中のイベント {cancelled} 件をキャンセル）。再開は /resume です。"
+    if name == "resume":
+        record["paused"] = False
+        record["pausedAt"] = None
+        return "再開しました。"
+    if name == "events":
+        items = _personal_sorted_events(record)
+        if not items:
+            return "イベントはありません。"
+        lines = [f"最近のイベント（{min(len(items), 10)}/{len(items)} 件）:"]
+        for event in items[:10]:
+            text = str(event.get("text") or "").replace("\n", " ")[:80]
+            err = (" / error=" + str(event.get("error"))) if event.get("error") else ""
+            lines.append(
+                f"- [{event.get('type')}/{event.get('status')}] {text}"
+                f"（attempts {event.get('attempts') or 0}/{event.get('maxAttempts') or 0}）{err}")
+        return "\n".join(lines)
+    if name == "task_list":
+        items = _personal_sorted_tasks(record)
+        if not items:
+            return "タスクはありません。"
+        lines = [f"タスク {len(items)} 件:"]
+        lines.extend(_personal_cmd_task_line(i, t)
+                     for i, t in enumerate(items[:30], 1))
+        if len(items) > 30:
+            lines.append(f"…ほか {len(items) - 30} 件")
+        return "\n".join(lines)
+    if name == "task_add":
+        title = str(command.get("title") or "").strip()
+        if not title:
+            raise RelayError("タスク名を指定してください。例: /task add 牛乳を買う | 2030-01-01T09:00:00Z")
+        if len(title) > 200:
+            raise RelayError("タスク名が長すぎます（200文字まで）。")
+        due_at = _personal_command_due(command.get("due"), ts)
+        task = {
+            "id": _personal_new_id("ptk_"),
+            "title": title,
+            "dueAt": due_at,
+            "status": "open",
+            "createdAt": stamp,
+            "updatedAt": stamp,
+            "completedAt": None,
+        }
+        record["tasks"][task["id"]] = task
+        due = task["dueAt"] or "期限なし"
+        return f"タスクを追加しました: {title}（{due}） id={task['id']}"
+    if name in ("task_done", "task_reopen"):
+        items = _personal_sorted_tasks(record)
+        task = _personal_command_resolve(items, command.get("ref"), "タスク", title_key="title")
+        if name == "task_done":
+            task["status"] = "done"
+            task["completedAt"] = stamp
+            reply = f"タスクを完了にしました: {task.get('title')} id={task.get('id')}"
+        else:
+            task["status"] = "open"
+            task["completedAt"] = None
+            reply = f"タスクを未完了に戻しました: {task.get('title')} id={task.get('id')}"
+        task["updatedAt"] = stamp
+        return reply
+    if name in ("task_title", "task_due"):
+        arg = str(command.get("arg") or "").strip()
+        if not arg:
+            raise RelayError("タスクの番号か id と変更内容を指定してください。")
+        parts = arg.split(None, 1)
+        ref = parts[0]
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        items = _personal_sorted_tasks(record)
+        task = _personal_command_resolve(items, ref, "タスク", title_key="title")
+        if name == "task_title":
+            if not rest or len(rest) > 200:
+                raise RelayError("新しいタスク名は 1〜200 文字で指定してください。")
+            task["title"] = rest
+            task["updatedAt"] = stamp
+            return f"タスク名を変更しました: {rest} id={task.get('id')}"
+        if not rest:
+            raise RelayError("期限を指定してください（none で解除）。")
+        task["dueAt"] = _personal_command_due(rest, ts)
+        task["updatedAt"] = stamp
+        return f"期限を変更しました: {task.get('title')}（{task.get('dueAt') or '期限なし'}）"
+    if name == "memory_list":
+        items = _personal_sorted_memories(record)
+        if not items:
+            return "記憶はありません。"
+        lines = [f"記憶 {len(items)} 件:"]
+        lines.extend(_personal_cmd_memory_line(i, m)
+                     for i, m in enumerate(items[:30], 1))
+        if len(items) > 30:
+            lines.append(f"…ほか {len(items) - 30} 件")
+        return "\n".join(lines)
+    if name == "memory_add":
+        text = str(command.get("text") or "").strip()
+        if not text:
+            raise RelayError("記憶の内容を指定してください。例: /memory add 朝はコーヒー")
+        if len(text) > 1000:
+            raise RelayError("記憶の内容が長すぎます（1000文字まで）。")
+        memory = {
+            "id": _personal_new_id("pmem_"),
+            "text": text,
+            "status": "proposed",
+            "createdAt": stamp,
+            "confirmedAt": None,
+        }
+        record["memories"][memory["id"]] = memory
+        return (f"記憶を提案しました（/memory confirm で確認すると参照対象になります）: "
+                f"{text} id={memory['id']}")
+    if name == "memory_confirm":
+        items = _personal_sorted_memories(record)
+        memory = _personal_command_resolve(items, command.get("ref"), "記憶")
+        memory["status"] = "confirmed"
+        memory["confirmedAt"] = memory.get("confirmedAt") or stamp
+        return f"記憶を確認しました: {memory.get('text')} id={memory.get('id')}"
+    if name == "notification_list":
+        items = _personal_sorted_notifications(record)
+        if not items:
+            return "通知はありません。"
+        lines = [f"通知 {len(items)} 件:"]
+        lines.extend(_personal_cmd_notification_line(i, n)
+                     for i, n in enumerate(items[:30], 1))
+        if len(items) > 30:
+            lines.append(f"…ほか {len(items) - 30} 件")
+        return "\n".join(lines)
+    if name in ("notify_read", "notify_unread"):
+        read = name == "notify_read"
+        ref = str(command.get("ref") or "").strip()
+        items = _personal_sorted_notifications(record)
+        if not ref:
+            raise RelayError("通知の番号か id、または all を指定してください。")
+        if ref.lower() == "all":
+            if not items:
+                return "通知はありません。"
+            for item in items:
+                item["read"] = read
+            return ("すべての通知を既読にしました。" if read
+                    else "すべての通知を未読にしました。")
+        target = _personal_command_resolve(items, ref, "通知")
+        target["read"] = read
+        return (f"通知を{'既読' if read else '未読'}にしました: "
+                f"{target.get('text')} id={target.get('id')}")
+    if name == "approval_list":
+        items = _personal_sorted_approvals(record)
+        if not items:
+            return "承認待ち・判断済みのアクションはありません。"
+        lines = [f"承認・判断済み {len(items)} 件:"]
+        lines.extend(_personal_cmd_approval_line(i, a)
+                     for i, a in enumerate(items[:30], 1))
+        if len(items) > 30:
+            lines.append(f"…ほか {len(items) - 30} 件")
+        return "\n".join(lines)
+    if name in ("approve", "reject"):
+        items = _personal_sorted_approvals(record)
+        approval = _personal_command_resolve(items, command.get("ref"), "承認待ち")
+        result = _personal_decide_approval_record(
+            record, approval, name == "approve", stamp)
+        if name == "reject":
+            return f"却下しました: id={approval.get('id')}"
+        task = result.get("task") if isinstance(result, dict) else None
+        if task:
+            return (f"承認しました: タスク「{task.get('title')}」を作成しました。"
+                    f" id={task.get('id')}")
+        return f"承認しました: id={approval.get('id')}"
+    raise RelayError("このコマンドは未対応です。")
 
 
 def _personal_generate_due_events(record, cfg, ts, principal):
@@ -23060,7 +23600,7 @@ INDEX_HTML = r"""<!doctype html>
       <h4>チャット</h4>
       <div id="personal-messages" class="personal-messages" aria-live="polite"></div>
       <div class="personal-row">
-        <textarea id="personal-input" placeholder="Personal Agent へメッセージ（Enter で送信、Shift+Enter で改行）"></textarea>
+        <textarea id="personal-input" placeholder="メッセージまたはコマンド（/help で操作一覧、Enter で送信、Shift+Enter で改行）"></textarea>
       </div>
       <div class="personal-row"><button id="personal-send" class="primary" type="button">送信</button></div>
       <h4>通知</h4>

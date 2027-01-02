@@ -1188,7 +1188,9 @@ OIDC を使わない経路は `personal.singleUser` を明示したときだけ�
 
 - UI: サイドバーの「Personal」から独立した全画面ビューを開く（モバイル対応）。
   主体ごとに1つのチャット、タスク・期限リマインダー、確認済み記憶、通知、承認待ち、
-  イベント状態、停止・再開を扱えます
+  イベント状態、停止・再開を扱えます。チャットの `/help` でコマンド一覧を表示し、
+  `/task add 牛乳 | 2030-01-01T09:00:00Z`、`/task done 1`、`/memory add 朝はコーヒー`、
+  `/approve 1`、`/notify read all`、`/pause`、`/resume` のようにチャットから全操作できます
 - API: `/personal/status`, `/personal/conversations`, `/personal/tasks`,
   `/personal/memories`, `/personal/events`, `/personal/notifications`,
   `/personal/approvals`, `/personal/pause`, `/personal/resume`

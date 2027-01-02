@@ -11,7 +11,8 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 
 - Baton UI の「Personal」ビュー（開発チャットとは別画面・モバイル対応）から、
   本人専用のチャット（主体ごとに1つ）、タスク・期限リマインダー、確認済み記憶、停止/再開、
-  承認待ち・通知・イベント状態を扱える
+  承認待ち・通知・イベント状態を扱える。タスク・記憶・通知・承認・停止/再開は
+  チャットのコマンドでも全て操作できる（`/help` で一覧）
 - 状態は本人の安定した主体ごとに永続化し、再起動・複数 pod でも引き継ぐ
 - 常駐は「イベントを受け取れるサービス」。無制限にモデルを連続起動しない。
   期限付きイベントキュー + bounded worker（同時実行1・1 tick 最大1件）
@@ -174,7 +175,7 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 | GET | `/personal/status` | 有効/停止状態、主体、provider/model、上限、件数。無効時は `{"enabled":false}` |
 | GET/POST | `/personal/conversations` | 唯一の会話の取得（無ければ空一覧） / 無ければ作成、あれば同じ会話を返す（何度呼んでも同じ） |
 | GET | `/personal/conversations/{id}` | 会話詳細（メッセージ一覧） |
-| POST | `/personal/conversations/{id}/messages` | `text`, `clientMessageId?` を送信し message イベントを積む（同一IDは重複排除） |
+| POST | `/personal/conversations/{id}/messages` | `text`, `clientMessageId?` を送信。通常発言は message イベントを積み、チャットコマンドはその場で実行して assistant 返信を会話へ追記（同一IDは重複排除） |
 | GET/POST | `/personal/tasks` | タスク一覧 / 作成（`title`, `dueAt?` ISO 8601） |
 | PATCH | `/personal/tasks/{id}` | `status` (`done`/`open`), `title`, `dueAt` |
 | GET/POST | `/personal/memories` | 記憶一覧 / 提案（未確認で作成） |
@@ -195,6 +196,13 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - 右列: 単一チャットのメッセージと送信欄（Enter送信・Shift+Enter改行）、停止/再開、
   通知（既読）、承認待ち（承認/却下）、イベント状態。チャット切り替え・新規チャット
   ボタンは置かない
+- チャット欄から `/help` でコマンド一覧を表示。タスク（add/list/done/reopen/title/due）、
+  記憶（add/list/confirm）、通知（list/read/unread/all）、承認（list/approve/reject）、
+  イベント・状態表示、停止/再開をコマンドで操作できる。`/task add 名前 | 期限` の期限は
+  ISO 8601・`+2h`・`+30m`・`+1d`・`none`。日本語エイリアス（`タスク追加: 名前 | 期限`、
+  `完了: 1`、`記憶: 内容`、`既読: all`、`承認: 1`、`却下: 1`、`停止`、`再開` など）も使える
+- チャットコマンドは本人の明示操作としてその場で実行し、モデル呼び出し・実行回数上限・
+  イベント待ち行列には数えない。通常の発言だけが provider と worker を通る
 - 3秒ごとに `/personal/*` を更新（画面を閉じている間・非表示タブでは止める）。
   モバイル幅では1列に積み、入力欄は16px・ボタンはタップ領域確保
 - 無効時は設定への案内だけを表示し、データ操作ボタンを出さない
@@ -218,6 +226,9 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - OIDC `sub` ごとのデータ隔離（他会話・他タスクは見えない/404）
 - API 経由の会話・メッセージ・`clientMessageId` 重複排除・fake provider 応答
 - 主体ごとに会話が1つであること、旧複数会話データの時系列統合と参照付け替え
+- チャットコマンドでタスク（追加・一覧・完了・再開・名前/期限変更）、記憶（提案・確認）、
+  通知（既読・未読/全件）、承認（承認・却下）、イベント・状態、停止/再開を操作できること
+  （コマンドは実行回数上限を消費せず、停止中の `/resume` も効く）
 - 期限タスク + fake clock: 期限前は通知なし、期限後1回だけ通知、再照合で重複なし、
   完了済みタスクは通知なし
 - 停止で queued/running がキャンセルされ worker が実行しない・再開後も旧イベントは
