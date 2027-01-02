@@ -1182,8 +1182,8 @@ baton は Gateway の `/usage` を30秒おきに取り込み、**トークン利
 ## Personal Agent（MVP）
 
 Baton 独自の常駐パーソナルエージェント（OpenCode の開発セッションとは独立）。
-既定は無効・外部連携なし・provider は `fake` のみです。設定画面「基本」の
-Personal Agent で有効にします（OIDC 利用時は `sub` ごとにデータを隔離し、
+既定は有効・外部連携なし・provider は `fake` のみです。設定画面「基本」の
+Personal Agent で無効にできます（OIDC 利用時は `sub` ごとにデータを隔離し、
 OIDC を使わない経路は `personal.singleUser` を明示したときだけ許可します）。
 
 - UI: サイドバーの「Personal」から独立した全画面ビューを開く（モバイル対応）。

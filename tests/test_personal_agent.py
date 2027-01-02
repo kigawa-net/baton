@@ -67,13 +67,15 @@ def call(base, method, path, body=None, headers=None):
 
 
 class PersonalConfigTest(unittest.TestCase):
-    def test_default_is_disabled_fake(self):
+    def test_default_is_enabled_fake(self):
         cfg = baton.normalize_personal_config(None)
-        self.assertFalse(cfg["enabled"])
+        self.assertTrue(cfg["enabled"])
         self.assertEqual(cfg["provider"], "fake")
         self.assertEqual(cfg["model"], "fake/personal-echo")
         self.assertEqual(cfg["singleUser"], "")
         self.assertEqual(cfg["maxQueuedEvents"], 50)
+        self.assertFalse(baton.normalize_personal_config(False)["enabled"])
+        self.assertFalse(baton.normalize_personal_config({"enabled": False})["enabled"])
 
     def test_rejects_unsafe_or_invalid(self):
         cases = [

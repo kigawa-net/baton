@@ -30,7 +30,7 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 ## 2. 設定と安全な初期状態
 
 `baton.json` の `personal`（設定画面「基本」→ Personal Agent からも保存可能）。
-未設定・空・`null` は **無効**。外部連携は常に off。
+未設定・空・`null` は **有効**（既定）。`enabled: false` または `personal: false` で無効。外部連携は常に off。
 
 ```json
 {
@@ -51,7 +51,7 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 
 | フィールド | 内容 |
 | --- | --- |
-| `enabled` | 既定 `false`。false のあいだは `/personal/status` が `enabled:false` を返し、他の API は 403 `personal_disabled` |
+| `enabled` | 既定 `true`。false のあいだは `/personal/status` が `enabled:false` を返し、他の API は 403 `personal_disabled` |
 | `provider` | MVP は `fake` のみ。それ以外は 400（実モデル adapter は未登録・未接続） |
 | `model` | 既定 `fake/personal-echo`。`opencode/` は既存ルーティング方針で除外するため 400。`provider=fake` のときは `fake/...` のみ |
 | `singleUser` | OIDC を使わない経路（静的トークン・ローカル）の明示的な単一ユーザーID。空なら主体を特定できない経路の個人機能は 403。OIDC ログイン時は使われず `sub` 単位で隔離する |
@@ -210,7 +210,7 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 
 `tests/test_personal_agent.py`:
 
-- 設定の既定 disabled / `opencode/` 拒否 / 未知 provider 拒否 / 上限検証
+- 設定の既定 enabled / 明示無効 / `opencode/` 拒否 / 未知 provider 拒否 / 上限検証
 - 無効時 403、主体未特定 403、静的トークンは `singleUser` 明示時のみ許可
 - OIDC `sub` ごとのデータ隔離（他会話・他タスクは見えない/404）
 - API 経由の会話・メッセージ・`clientMessageId` 重複排除・fake provider 応答

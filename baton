@@ -56,7 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
-VERSION = "0.10.603"
+VERSION = "0.10.604"
 HOME = Path.home()
 
 
@@ -19059,9 +19059,11 @@ PERSONAL_APPROVAL_ACTIONS = ("propose_task",)
 def normalize_personal_config(raw):
     """baton.json の personal 設定を検証して既定値込みで返す。
 
-    未設定・null・空は「無効」の安全な既定。provider はこの MVP では fake のみ。
+    未設定・null・空は「有効」の既定（provider は fake のみ）。personal: false は無効。
     """
-    if raw is None or raw is False or raw == {}:
+    if raw is False:
+        raw = {"enabled": False}
+    elif raw is None or raw == {}:
         raw = {}
     if not isinstance(raw, dict):
         raise RelayError("personal はオブジェクトか null で指定してください。", 400)
@@ -19069,7 +19071,7 @@ def normalize_personal_config(raw):
     if unknown:
         raise RelayError(
             "personal の不明なキーです: " + ", ".join(sorted(map(str, unknown))), 400)
-    enabled = raw.get("enabled", False)
+    enabled = raw.get("enabled", True)
     if not isinstance(enabled, bool):
         raise RelayError("personal.enabled は true / false で指定してください。", 400)
     provider = str(raw.get("provider") or "fake").strip().lower()
@@ -22637,7 +22639,7 @@ INDEX_HTML = r"""<!doctype html>
           <span id="cfg-oidc-status" class="muted"></span>
           <button id="cfg-oidc-logout" class="secondary" type="button" hidden>ログアウト</button>
         </div>
-        <h4>Personal Agent（Baton 独自の個人用エージェント。既定は無効）</h4>
+        <h4>Personal Agent（Baton 独自の個人用エージェント。既定は有効）</h4>
         <label class="check"><input id="cfg-personal-on" type="checkbox"> Personal Agent を有効にする</label>
         <label>単一ユーザーID（OIDC を使わない経路のみ。空なら主体を特定できない経路を拒否）</label>
         <input id="cfg-personal-single" placeholder="例: kigawa">
@@ -29203,7 +29205,7 @@ async function loadConfigBasic() {
     $("cfg-git-name").value = config.git_name || "";
     $("cfg-git-email").value = config.git_email || "";
     $("cfg-discord-client-id").value = config.discord_client_id || "";
-    cfgPersonalLoaded = Object.assign({}, config.personal || {});
+    cfgPersonalLoaded = Object.assign({enabled: true}, config.personal || {});
     $("cfg-personal-on").checked = !!cfgPersonalLoaded.enabled;
     $("cfg-personal-single").value = cfgPersonalLoaded.singleUser || "";
     cfgGitLoaded = {name: config.git_name || "", email: config.git_email || ""};
@@ -31873,7 +31875,7 @@ async function personalRefresh() {
     personalUI.status = status;
     if (!status.enabled) {
       $("personal-meta").textContent = "Personal Agent は無効です";
-      personalSetStatus("設定 → 基本 → Personal Agent を有効にすると使えます（既定は無効・外部連携なし）。");
+      personalSetStatus("設定 → 基本 → Personal Agent を有効にすると使えます（外部連携なし）。");
       $("personal-body").style.display = "none";
       $("personal-pause").disabled = true;
       return;
