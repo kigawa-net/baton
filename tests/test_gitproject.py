@@ -266,6 +266,38 @@ class CreateSessionRouteTest(unittest.TestCase):
         self.assertEqual(result["session"]["directory"], target)
         self.assertEqual(oc.call_args.args[2]["location"], {"directory": target})
 
+    def test_coder_dedicated_git_repo_skips_preclone_and_clones_once(self):
+        base = str(self.home / "dev")
+        os.makedirs(base, exist_ok=True)
+        url = "https://github.com/org/repo.git"
+        target = base + "/org/repo"
+        cfg = {"default": "misc", "order": ["misc"],
+               "backends": {"misc": {"name": "misc", "url": "http://misc"}}}
+        session = {"id": "ses_new5", "title": "t",
+                   "location": {"directory": target}}
+        with mock.patch.object(baton, "session_pods_enabled", return_value=True), \
+             mock.patch.object(baton, "session_pod_provider", return_value="coder"), \
+             mock.patch.object(baton, "load_backends", return_value=cfg), \
+             mock.patch.object(baton, "remote_clone_target", return_value=target), \
+             mock.patch.object(baton, "backend_for_new_session",
+                               return_value="s-abcd1234") as bnew, \
+             mock.patch.object(baton, "resolve_project_backend",
+                               return_value="s-abcd1234"), \
+             mock.patch.object(baton, "clone_project_repo",
+                               return_value=target) as clone, \
+             mock.patch.object(baton, "create_session",
+                               return_value=session) as create, \
+             mock.patch.object(baton, "session_pod_mark") as mark, \
+             mock.patch.object(baton, "assign_directory_backend") as assign:
+            result = self.handler(base).create_session_route({"gitRepo": url})
+        bnew.assert_called_once_with(cfg, target, prepare_directory=False)
+        clone.assert_called_once_with(target, url, "s-abcd1234")
+        self.assertEqual(create.call_args.kwargs["backend"], "s-abcd1234")
+        mark.assert_called_once_with("s-abcd1234", "ses_new5")
+        assign.assert_not_called()
+        self.assertEqual(result["directory"], target)
+        self.assertEqual(result["session"]["backend"], "s-abcd1234")
+
     def test_git_repo_with_backend_resolves_and_assigns(self):
         base = str(self.home / "dev")
         os.makedirs(base, exist_ok=True)
