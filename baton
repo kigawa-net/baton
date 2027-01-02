@@ -19289,6 +19289,20 @@ PERSONAL_WORKER_INTERVAL = 3.0
 PERSONAL_CONVERSATION_MESSAGES_MAX = 200
 PERSONAL_NOTIFICATIONS_MAX = 200
 PERSONAL_APPROVAL_ACTIONS = ("propose_task",)
+PERSONAL_RECURRENCE_LABELS = {
+    "none": "なし",
+    "daily": "毎日",
+    "weekdays": "平日",
+    "weekly": "毎週",
+    "monthly": "毎月",
+}
+PERSONAL_RECURRENCE_ALIASES = {
+    "none": "none", "no": "none", "なし": "none", "-": "none",
+    "daily": "daily", "day": "daily", "毎日": "daily",
+    "weekdays": "weekdays", "weekday": "weekdays", "平日": "weekdays",
+    "weekly": "weekly", "week": "weekly", "毎週": "weekly",
+    "monthly": "monthly", "month": "monthly", "毎月": "monthly",
+}
 PERSONAL_AI_ACTION_ALIASES = {
     "add_task": "task_add",
     "create_task": "task_add",
@@ -19631,6 +19645,7 @@ def _personal_task_view(task):
         "id": task.get("id"),
         "title": task.get("title") or "",
         "dueAt": task.get("dueAt"),
+        "recurrence": task.get("recurrence") or "none",
         "status": task.get("status") or "open",
         "createdAt": task.get("createdAt"),
         "updatedAt": task.get("updatedAt"),
@@ -19769,10 +19784,12 @@ def _personal_fake_natural_actions(text):
 
     match = re.match(r"^タスク(?:を)?追加(?:して)?[\s:：]+(.+)$", line)
     if match:
-        title, due = _personal_split_pipe(cleaned(match.group(1)))
+        title, due, recurrence = _personal_split_task_fields(cleaned(match.group(1)))
         action = {"type": "task_add", "title": title}
         if due:
             action["dueAt"] = due
+        if recurrence:
+            action["recurrence"] = recurrence
         return [action]
     match = re.match(r"^(.+?)(?:の)?タスクを追加(?:して)?$", line)
     if match:
@@ -20112,6 +20129,74 @@ def personal_get_conversation(principal, conversation_id):
         }
 
 
+def _personal_normalize_recurrence(value):
+    if value is None:
+        return "none"
+    if not isinstance(value, str):
+        raise RelayError(
+            "recurrence は none/daily/weekdays/weekly/monthly（または 毎日/平日/毎週/毎月）で指定してください。",
+            400)
+    raw = value.strip()
+    if not raw:
+        return "none"
+    canonical = PERSONAL_RECURRENCE_ALIASES.get(raw.lower())
+    if not canonical:
+        canonical = PERSONAL_RECURRENCE_ALIASES.get(raw)
+    if not canonical:
+        raise RelayError(
+            "recurrence は none/daily/weekdays/weekly/monthly（または 毎日/平日/毎週/毎月）で指定してください。",
+            400)
+    return canonical
+
+
+def _personal_next_recurrence_at(due_at, recurrence):
+    """繰り返し期限の次の occurrence を ISO UTC で返す。"""
+    moment = datetime.datetime.fromtimestamp(
+        _personal_time_epoch(due_at), tz=datetime.timezone.utc)
+    if recurrence == "daily":
+        nxt = moment + datetime.timedelta(days=1)
+    elif recurrence == "weekdays":
+        nxt = moment + datetime.timedelta(days=1)
+        while nxt.weekday() >= 5:
+            nxt += datetime.timedelta(days=1)
+    elif recurrence == "weekly":
+        nxt = moment + datetime.timedelta(days=7)
+    elif recurrence == "monthly":
+        year = moment.year + (1 if moment.month == 12 else 0)
+        month = 1 if moment.month == 12 else moment.month + 1
+        first = datetime.datetime(year, month, 1, moment.hour, moment.minute,
+                                  moment.second, tzinfo=datetime.timezone.utc)
+        last_day = (first.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) \
+            - datetime.timedelta(days=1)
+        nxt = first.replace(day=min(moment.day, last_day.day))
+    else:
+        return due_at
+    return nxt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _personal_advance_recurring_due(task, ts):
+    recurrence = task.get("recurrence") or "none"
+    due_at = task.get("dueAt")
+    if recurrence not in ("daily", "weekdays", "weekly", "monthly") or not due_at:
+        return None
+    next_due = _personal_next_recurrence_at(due_at, recurrence)
+    guard = 0
+    while _personal_time_epoch(next_due) <= ts and guard < 10000:
+        next_due = _personal_next_recurrence_at(next_due, recurrence)
+        guard += 1
+    task["dueAt"] = next_due
+    return next_due
+
+
+def _personal_split_task_fields(text):
+    parts = [part.strip() for part in
+             re.split(r"\s*[|｜]\s*", str(text or "").strip(), maxsplit=2)]
+    title = parts[0] if parts else ""
+    due = parts[1] if len(parts) > 1 else ""
+    recurrence = parts[2] if len(parts) > 2 else ""
+    return title, due, recurrence
+
+
 def personal_create_task(principal, body, now=None):
     body = body if isinstance(body, dict) else {}
     title = str(body.get("title") or "").strip()
@@ -20120,12 +20205,16 @@ def personal_create_task(principal, body, now=None):
     if len(title) > 200:
         raise RelayError("title が長すぎます（200文字まで）。", 400)
     due_at = _personal_parse_time(body.get("dueAt"), "dueAt")
+    recurrence = _personal_normalize_recurrence(body.get("recurrence"))
+    if recurrence != "none" and not due_at:
+        raise RelayError("繰り返しを指定するときは dueAt も指定してください。", 400)
     ts = _personal_epoch(now)
     stamp = _personal_iso(ts)
     task = {
         "id": _personal_new_id("ptk_"),
         "title": title,
         "dueAt": due_at,
+        "recurrence": recurrence,
         "status": "open",
         "createdAt": stamp,
         "updatedAt": stamp,
@@ -20170,19 +20259,31 @@ def personal_update_task(principal, task_id, body, now=None):
         task = ((record or {}).get("tasks") or {}).get(task_id)
         if not isinstance(task, dict):
             raise RelayError("タスクが見つかりません。", 404)
+        new_title = None
         if "title" in body:
-            title = str(body.get("title") or "").strip()
-            if not title or len(title) > 200:
+            new_title = str(body.get("title") or "").strip()
+            if not new_title or len(new_title) > 200:
                 raise RelayError("title は 1〜200 文字で指定してください。", 400)
-            task["title"] = title
-        if "dueAt" in body:
-            task["dueAt"] = _personal_parse_time(body.get("dueAt"), "dueAt")
+        new_due = _personal_parse_time(body.get("dueAt"), "dueAt") \
+            if "dueAt" in body else task.get("dueAt")
+        new_recurrence = _personal_normalize_recurrence(body.get("recurrence")) \
+            if "recurrence" in body else (task.get("recurrence") or "none")
+        if new_recurrence != "none" and not new_due:
+            raise RelayError("繰り返しを設定するときは dueAt も指定してください。", 400)
+        new_status = None
         if "status" in body:
-            status = str(body.get("status") or "").strip()
-            if status not in ("open", "done"):
+            new_status = str(body.get("status") or "").strip()
+            if new_status not in ("open", "done"):
                 raise RelayError('status は "open" か "done" にしてください。', 400)
-            task["status"] = status
-            task["completedAt"] = stamp if status == "done" else None
+        if new_title is not None:
+            task["title"] = new_title
+        if "dueAt" in body:
+            task["dueAt"] = new_due
+        if "recurrence" in body:
+            task["recurrence"] = new_recurrence
+        if new_status is not None:
+            task["status"] = new_status
+            task["completedAt"] = stamp if new_status == "done" else None
         task["updatedAt"] = stamp
         personal_store_save(store)
         return {"task": _personal_task_view(task)}
@@ -20417,11 +20518,12 @@ PERSONAL_CHAT_HELP = """Personal Agent のチャットコマンド:
 /help コマンド一覧
 /status 状態（停止中か・件数）
 /tasks タスク一覧
-/task add <名前> [| <期限>] タスク追加（期限は ISO 8601・+2h・+30m・+1d・none）
+/task add <名前> [| <期限> [| <繰り返し>]] タスク追加（期限は ISO 8601・+2h・+30m・+1d・none、繰り返しは daily/weekdays/weekly/monthly/毎日/平日/毎週/毎月）
 /task done <番号|id> タスクを完了
 /task reopen <番号|id> タスクを未完了に戻す
 /task title <番号|id> <新しい名前> タスク名を変更
 /task due <番号|id> <期限|none> 期限を変更
+/task repeat <番号|id> <繰り返し|none> 繰り返しを変更（例: 毎日・毎週・毎月・平日）
 /memories 記憶一覧
 /memory add <内容> 記憶を提案
 /memory confirm <番号|id> 記憶を確認
@@ -20486,8 +20588,9 @@ def _personal_parse_chat_command(text):
             sub = sub.lower()
             rest = rest.strip()
             if sub == "add":
-                title, due = _personal_split_pipe(rest)
-                return {"name": "task_add", "title": title, "due": due}
+                title, due, recurrence = _personal_split_task_fields(rest)
+                return {"name": "task_add", "title": title, "due": due,
+                        "recurrence": recurrence}
             if sub == "done":
                 return {"name": "task_done", "ref": rest}
             if sub == "reopen":
@@ -20496,6 +20599,11 @@ def _personal_parse_chat_command(text):
                 return {"name": "task_title", "arg": rest}
             if sub == "due":
                 return {"name": "task_due", "arg": rest}
+            if sub == "repeat":
+                parts = rest.split(None, 1)
+                return {"name": "task_repeat",
+                        "ref": parts[0] if parts else "",
+                        "recurrence": parts[1].strip() if len(parts) > 1 else ""}
             return {"name": "unknown", "raw": line}
         if cmd in ("memories", "memory", "mem"):
             if not arg or arg.lower() == "list":
@@ -20552,10 +20660,17 @@ def _personal_parse_chat_command(text):
     arg = _personal_strip_jp_command(line, ("タスク期限",))
     if arg is not None:
         return {"name": "task_due", "arg": arg}
+    arg = _personal_strip_jp_command(line, ("タスク繰り返し", "繰り返し"))
+    if arg is not None:
+        parts = arg.split(None, 1)
+        return {"name": "task_repeat",
+                "ref": parts[0] if parts else "",
+                "recurrence": parts[1].strip() if len(parts) > 1 else ""}
     arg = _personal_strip_jp_command(line, ("タスク追加", "タスク"))
     if arg is not None:
-        title, due = _personal_split_pipe(arg)
-        return {"name": "task_add", "title": title, "due": due}
+        title, due, recurrence = _personal_split_task_fields(arg)
+        return {"name": "task_add", "title": title, "due": due,
+                "recurrence": recurrence}
     arg = _personal_strip_jp_command(line, ("タスク完了", "完了"))
     if arg is not None:
         return {"name": "task_done", "ref": arg}
@@ -20635,6 +20750,9 @@ def _personal_command_resolve(items, ref, label, title_key=None):
 def _personal_cmd_task_line(index, task):
     status = "完了" if task.get("status") == "done" else "未完了"
     due = task.get("dueAt") or "期限なし"
+    recurrence = task.get("recurrence") or "none"
+    if recurrence != "none":
+        due += "、" + PERSONAL_RECURRENCE_LABELS.get(recurrence, recurrence)
     return (f"{index}. [{status}] {task.get('title') or ''}（{due}）"
             f" id={task.get('id')}")
 
@@ -20722,10 +20840,15 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         if len(title) > 200:
             raise RelayError("タスク名が長すぎます（200文字まで）。")
         due_at = _personal_command_due(command.get("due"), ts)
+        recurrence = _personal_normalize_recurrence(command.get("recurrence"))
+        if recurrence != "none" and not due_at:
+            raise RelayError(
+                "繰り返しタスクには期限を指定してください。例: /task add ゴミ出し | +1d | 毎日")
         task = {
             "id": _personal_new_id("ptk_"),
             "title": title,
             "dueAt": due_at,
+            "recurrence": recurrence,
             "status": "open",
             "createdAt": stamp,
             "updatedAt": stamp,
@@ -20733,6 +20856,8 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
         }
         record["tasks"][task["id"]] = task
         due = task["dueAt"] or "期限なし"
+        if recurrence != "none":
+            due += "、" + PERSONAL_RECURRENCE_LABELS.get(recurrence, recurrence)
         return f"タスクを追加しました: {title}（{due}） id={task['id']}"
     if name in ("task_done", "task_reopen"):
         items = _personal_sorted_tasks(record)
@@ -20758,14 +20883,44 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
                 raise RelayError("タスク名は 1〜200 文字で指定してください。")
             task["title"] = title
             changed.append("名前")
+        new_due = task.get("dueAt")
         if command.get("hasDue"):
-            task["dueAt"] = _personal_command_due(command.get("dueAt"), ts)
+            new_due = _personal_command_due(command.get("dueAt"), ts)
             changed.append("期限")
+        new_recurrence = task.get("recurrence") or "none"
+        if "recurrence" in command:
+            new_recurrence = _personal_normalize_recurrence(command.get("recurrence"))
+            changed.append("繰り返し")
+        if new_recurrence != "none" and not new_due:
+            raise RelayError("繰り返しを設定するときは期限も指定してください。")
         if not changed:
-            raise RelayError("変更する項目（title / dueAt）を指定してください。")
+            raise RelayError("変更する項目（title / dueAt / recurrence）を指定してください。")
+        if command.get("hasDue"):
+            task["dueAt"] = new_due
+        if "recurrence" in command:
+            task["recurrence"] = new_recurrence
         task["updatedAt"] = stamp
+        detail = task.get("dueAt") or "期限なし"
+        if new_recurrence != "none":
+            detail += "、" + PERSONAL_RECURRENCE_LABELS.get(new_recurrence, new_recurrence)
         return (f"タスクを更新しました: {task.get('title')}"
-                f"（{task.get('dueAt') or '期限なし'}） id={task.get('id')}")
+                f"（{detail}） id={task.get('id')}")
+    if name == "task_repeat":
+        ref = str(command.get("ref") or "").strip()
+        raw_recurrence = str(command.get("recurrence") or "").strip()
+        if not ref or not raw_recurrence:
+            raise RelayError("タスクの番号か id と繰り返し（daily/weekdays/weekly/monthly/毎日/平日/毎週/毎月/none）を指定してください。")
+        items = _personal_sorted_tasks(record)
+        task = _personal_command_resolve(items, ref, "タスク", title_key="title")
+        recurrence = _personal_normalize_recurrence(raw_recurrence)
+        if recurrence != "none" and not task.get("dueAt"):
+            raise RelayError("繰り返しを設定するには期限が必要です。先に /task due で期限を指定してください。")
+        task["recurrence"] = recurrence
+        task["updatedAt"] = stamp
+        if recurrence == "none":
+            return f"繰り返しを解除しました: {task.get('title')} id={task.get('id')}"
+        return (f"繰り返しを「{PERSONAL_RECURRENCE_LABELS.get(recurrence, recurrence)}」に設定しました: "
+                f"{task.get('title')} id={task.get('id')}")
     if name in ("task_title", "task_due"):
         arg = str(command.get("arg") or "").strip()
         if not arg:
@@ -20783,7 +20938,10 @@ def _personal_execute_chat_command(record, cfg, command, ts, stamp):
             return f"タスク名を変更しました: {rest} id={task.get('id')}"
         if not rest:
             raise RelayError("期限を指定してください（none で解除）。")
-        task["dueAt"] = _personal_command_due(rest, ts)
+        new_due = _personal_command_due(rest, ts)
+        if not new_due and (task.get("recurrence") or "none") != "none":
+            raise RelayError("繰り返し設定中の期限は解除できません。先に /task repeat <番号|id> none で解除してください。")
+        task["dueAt"] = new_due
         task["updatedAt"] = stamp
         return f"期限を変更しました: {task.get('title')}（{task.get('dueAt') or '期限なし'}）"
     if name == "memory_list":
@@ -21061,8 +21219,10 @@ def _personal_ai_action_command(action):
         if title is None:
             title = action.get("name")
         due = action.get("dueAt", action.get("due", ""))
+        recurrence = action.get("recurrence", action.get("repeat", ""))
         return {"name": "task_add", "title": str(title or "").strip(),
-                "due": "" if due is None else str(due)}
+                "due": "" if due is None else str(due),
+                "recurrence": "" if recurrence is None else str(recurrence)}
     if canonical == "task_update":
         command = {"name": "task_update", "ref": ref or ""}
         if any(key in action for key in ("title", "newTitle", "name")):
@@ -21071,6 +21231,8 @@ def _personal_ai_action_command(action):
         if "dueAt" in action or "due" in action:
             command["dueAt"] = action.get("dueAt") if "dueAt" in action else action.get("due")
             command["hasDue"] = True
+        if "recurrence" in action or "repeat" in action:
+            command["recurrence"] = action.get("recurrence", action.get("repeat"))
         return command
     if canonical in ("task_done", "task_reopen"):
         if not ref:
@@ -21432,6 +21594,11 @@ def _personal_finish_event(claim, cfg, result=None, error=None, ts=None):
                 event["result"] = {"text": text, "notificationId": notification_id}
             else:
                 event["result"] = {"text": text, "skipped": "タスクは完了済み"}
+            if isinstance(task, dict) and task.get("status") == "open":
+                next_due = _personal_advance_recurring_due(task, ts)
+                if next_due:
+                    task["updatedAt"] = stamp
+                    event["result"]["nextDueAt"] = next_due
             if action_outcomes:
                 event["result"]["actions"] = action_outcomes
         else:
@@ -23555,7 +23722,7 @@ INDEX_HTML = r"""<!doctype html>
   .personal-card .text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; }
   .personal-card button { width:auto; padding:3px 8px; font-size:12px; min-height:0; }
   .personal-row { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
-  .personal-row > input { flex:1 1 120px; min-width:0; }
+  .personal-row > input, .personal-row > select { flex:1 1 120px; min-width:0; }
   .personal-messages { border:1px solid var(--line); border-radius:6px; background:var(--panel); padding:8px; min-height:180px; max-height:none; flex:1; overflow:auto; display:grid; gap:6px; align-content:start; }
   .personal-msg { padding:6px 8px; border-radius:6px; white-space:pre-wrap; overflow-wrap:anywhere; max-width:100%; }
   .personal-msg.user { background:var(--input); }
@@ -24147,7 +24314,16 @@ INDEX_HTML = r"""<!doctype html>
         <input id="personal-task-title" placeholder="タスク">
         <input id="personal-task-due" type="datetime-local" title="期限（任意）">
       </div>
-      <div class="personal-row"><button id="personal-task-add" class="secondary" type="button">タスクを追加</button></div>
+      <div class="personal-row">
+        <select id="personal-task-repeat" title="繰り返し（期限を指定したときだけ有効）">
+          <option value="none">繰り返しなし</option>
+          <option value="daily">毎日</option>
+          <option value="weekdays">平日</option>
+          <option value="weekly">毎週</option>
+          <option value="monthly">毎月</option>
+        </select>
+        <button id="personal-task-add" class="secondary" type="button">タスクを追加</button>
+      </div>
       <div id="personal-tasks" class="personal-list"></div>
       <h4>記憶（確認後に参照）</h4>
       <div class="personal-row">
@@ -32982,6 +33158,12 @@ function personalButton(label, onclick, cls) {
   btn.onclick = onclick;
   return btn;
 }
+const personalRecurrenceLabels = {
+  daily: "毎日", weekdays: "平日", weekly: "毎週", monthly: "毎月",
+};
+function personalRecurrenceLabel(value) {
+  return personalRecurrenceLabels[value] || "";
+}
 function personalCard(text, meta, selected) {
   const card = personalEl("div", "personal-card" + (selected ? " selected" : ""));
   if (text) card.appendChild(personalEl("div", "text", text));
@@ -32996,8 +33178,10 @@ function personalRenderTasks(items) {
     return;
   }
   for (const t of items) {
+    const repeatLabel = t.recurrence && t.recurrence !== "none"
+      ? "（" + personalRecurrenceLabel(t.recurrence) + "）" : "";
     const meta = (t.status === "done" ? "完了" : "未完了")
-      + (t.dueAt ? " · 期限: " + personalFmt(t.dueAt) : " · 期限なし");
+      + (t.dueAt ? " · 期限: " + personalFmt(t.dueAt) + repeatLabel : " · 期限なし");
     const card = personalCard(t.title || "", meta);
     if (t.status !== "done") {
       const row = personalEl("div", "personal-row");
@@ -33194,6 +33378,7 @@ async function personalAddTask() {
     return;
   }
   const dueRaw = ($("personal-task-due").value || "").trim();
+  const recurrence = ($("personal-task-repeat").value || "none");
   let dueAt = "";
   if (dueRaw) {
     const parsed = new Date(dueRaw);
@@ -33203,10 +33388,15 @@ async function personalAddTask() {
     }
     dueAt = parsed.toISOString();
   }
+  if (recurrence !== "none" && !dueAt) {
+    personalSetStatus("繰り返しタスクには期限を指定してください", true);
+    return;
+  }
   await personalAction(async () => {
-    await api("/personal/tasks", {method: "POST", body: JSON.stringify({title, dueAt})});
+    await api("/personal/tasks", {method: "POST", body: JSON.stringify({title, dueAt, recurrence})});
     $("personal-task-title").value = "";
     $("personal-task-due").value = "";
+    $("personal-task-repeat").value = "none";
     personalSetStatus("タスクを追加しました");
   });
 }

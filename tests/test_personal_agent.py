@@ -407,6 +407,168 @@ class PersonalFlowTest(PersonalApiTestBase):
         status, notes = call(self.base, "GET", "/personal/notifications")
         self.assertEqual(1, len(notes["notifications"]))
 
+    def test_recurring_task_api_and_validation(self):
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "no due", "recurrence": "daily"})
+        self.assertEqual(400, status, payload)
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "bad", "dueAt": "2030-01-01T00:00:00Z",
+                                "recurrence": "hourly"})
+        self.assertEqual(400, status, payload)
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "weekly task", "dueAt": "2030-01-01T00:00:00Z",
+                                "recurrence": "weekly"})
+        self.assertEqual(200, status, payload)
+        task = payload["task"]
+        self.assertEqual("weekly", task["recurrence"])
+        task_id = task["id"]
+        status, payload = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                               {"recurrence": "bogus"})
+        self.assertEqual(400, status, payload)
+        status, payload = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                               {"dueAt": None})
+        self.assertEqual(400, status, payload)
+        status, payload = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                               {"recurrence": "none", "dueAt": None})
+        self.assertEqual(200, status, payload)
+        self.assertEqual("none", payload["task"]["recurrence"])
+        self.assertIsNone(payload["task"]["dueAt"])
+        status, payload = call(self.base, "PATCH", "/personal/tasks/" + task_id,
+                               {"dueAt": "2030-01-01T09:00:00Z", "recurrence": "毎日"})
+        self.assertEqual(200, status, payload)
+        self.assertEqual("daily", payload["task"]["recurrence"])
+
+    def test_recurrence_helpers_and_advance(self):
+        self.assertEqual("2030-01-02T09:00:00Z",
+                         baton._personal_next_recurrence_at("2030-01-01T09:00:00Z", "daily"))
+        # 2030-01-04 は金曜 → 平日の次は月曜
+        self.assertEqual("2030-01-07T09:00:00Z",
+                         baton._personal_next_recurrence_at("2030-01-04T09:00:00Z", "weekdays"))
+        self.assertEqual("2030-01-11T09:00:00Z",
+                         baton._personal_next_recurrence_at("2030-01-04T09:00:00Z", "weekly"))
+        # 月末は翌月の末日へ丸める
+        self.assertEqual("2030-02-28T09:00:00Z",
+                         baton._personal_next_recurrence_at("2030-01-31T09:00:00Z", "monthly"))
+        self.assertEqual("2030-04-30T09:00:00Z",
+                         baton._personal_next_recurrence_at("2030-03-31T09:00:00Z", "monthly"))
+        self.assertEqual("daily", baton._personal_normalize_recurrence("毎日"))
+        self.assertEqual("weekdays", baton._personal_normalize_recurrence("平日"))
+        self.assertEqual("none", baton._personal_normalize_recurrence("なし"))
+        task = {"dueAt": "2030-01-01T09:00:00Z", "recurrence": "daily"}
+        next_due = baton._personal_advance_recurring_due(
+            task, baton._personal_time_epoch("2030-01-03T12:00:00Z"))
+        # 遅延中は過去の occurrence をまとめて飛ばし、未来の次回へ進める
+        self.assertEqual("2030-01-04T09:00:00Z", next_due)
+        self.assertEqual(next_due, task["dueAt"])
+
+    def test_recurring_task_advances_due_and_notifies_each_occurrence(self):
+        due = "2030-01-01T08:00:00Z"
+        due_ts = baton._personal_time_epoch(due)
+        status, payload = call(self.base, "POST", "/personal/tasks",
+                               {"title": "毎朝の薬", "dueAt": due, "recurrence": "daily"})
+        self.assertEqual(200, status, payload)
+        task_id = payload["task"]["id"]
+        first = baton.personal_worker_tick(now=due_ts + 1)
+        self.assertEqual(1, first["dueCreated"], first)
+        self.assertEqual(1, first["processed"], first)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        task = next(t for t in tasks["tasks"] if t["id"] == task_id)
+        self.assertEqual("2030-01-02T08:00:00Z", task["dueAt"])
+        self.assertEqual("open", task["status"])
+        self.assertEqual("daily", task["recurrence"])
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(1, len(notes["notifications"]))
+        # 同じ時刻の再照合では次回分を先取りしない
+        again = baton.personal_worker_tick(now=due_ts + 2)
+        self.assertEqual(0, again["dueCreated"], again)
+        self.assertEqual(0, again["processed"], again)
+        # 翌日の期限で再通知し、さらに翌日へ進む
+        second = baton.personal_worker_tick(now=due_ts + 86400 + 1)
+        self.assertEqual(1, second["dueCreated"], second)
+        self.assertEqual(1, second["processed"], second)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(2, len(notes["notifications"]))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        task = next(t for t in tasks["tasks"] if t["id"] == task_id)
+        self.assertEqual("2030-01-03T08:00:00Z", task["dueAt"])
+        # 完了にすると繰り返し通知も止まる
+        call(self.base, "PATCH", "/personal/tasks/" + task_id, {"status": "done"})
+        third = baton.personal_worker_tick(now=due_ts + 2 * 86400 + 1)
+        self.assertEqual(0, third["dueCreated"], third)
+        status, notes = call(self.base, "GET", "/personal/notifications")
+        self.assertEqual(2, len(notes["notifications"]))
+
+    def test_recurring_task_chat_commands_and_fake_actions(self):
+        cid = self.new_conversation()
+
+        def send(text, client_message_id=None):
+            body = {"text": text}
+            if client_message_id is not None:
+                body["clientMessageId"] = client_message_id
+            status, payload = call(self.base, "POST",
+                                   "/personal/conversations/" + cid + "/messages", body)
+            self.assertEqual(200, status, payload)
+            return payload["reply"]["text"]
+
+        reply = send("/task add ゴミ出し | 2030-01-01T09:00:00Z | 毎日")
+        self.assertIn("毎日", reply)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual("daily", tasks["tasks"][0]["recurrence"])
+        self.assertIn("毎日", send("/tasks"))
+        self.assertIn("毎週", send("/task repeat 1 毎週"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual("weekly", tasks["tasks"][0]["recurrence"])
+        self.assertIn("エラー:", send("/task due 1 none"))
+        self.assertIn("解除", send("/task repeat 1 none"))
+        self.assertIn("期限を変更しました", send("/task due 1 none"))
+        self.assertIn("エラー:", send("/task repeat 1 毎日"))
+        self.assertIn("毎日", send("タスク追加: 薬 | 2030-01-02T09:00:00Z | 毎日"))
+        self.assertIn("平日", send("繰り返し: 薬 平日"))
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        by_title = {t["title"]: t for t in tasks["tasks"]}
+        self.assertEqual("weekdays", by_title["薬"]["recurrence"])
+        # fake provider の自然文 actions でも繰り返しを指定できる
+        status, queued = call(self.base, "POST",
+                              "/personal/conversations/" + cid + "/messages",
+                              {"text": "タスクを追加: 朝の散歩 | 2030-01-03T07:00:00Z | daily"})
+        self.assertEqual(200, status, queued)
+        outcome = self.wait_tick(now=time.time() + 5)
+        self.assertEqual(1, outcome["processed"], outcome)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        walk = next(t for t in tasks["tasks"] if t["title"] == "朝の散歩")
+        self.assertEqual("2030-01-03T07:00:00Z", walk["dueAt"])
+        self.assertEqual("daily", walk["recurrence"])
+
+    def test_ai_actions_can_set_and_clear_recurrence(self):
+        cid = self.new_conversation()
+
+        class RepeatProvider(baton.PersonalProvider):
+            def respond(self, request):
+                text = str((request.get("event") or {}).get("text") or "")
+                if text == "add-recurring":
+                    return {"text": "追加", "actions": [
+                        {"type": "task_add", "title": "AI反复",
+                         "dueAt": "2030-01-01T00:00:00Z", "recurrence": "monthly"}]}
+                if text == "clear-recurring":
+                    return {"text": "解除", "actions": [
+                        {"type": "task_update", "ref": "AI反复", "recurrence": "none"}]}
+                return {"text": "ok", "actions": []}
+
+        baton.PERSONAL_PROVIDER_CLASSES["fake"] = RepeatProvider
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "add-recurring", "clientMessageId": "rec1"})
+        first = self.wait_tick(now=time.time() + 10)
+        self.assertEqual(1, first["processed"], first)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual("monthly", tasks["tasks"][0]["recurrence"])
+        call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
+             {"text": "clear-recurring", "clientMessageId": "rec2"})
+        second = self.wait_tick(now=time.time() + 20)
+        self.assertEqual(1, second["processed"], second)
+        status, tasks = call(self.base, "GET", "/personal/tasks")
+        self.assertEqual("none", tasks["tasks"][0]["recurrence"])
+        self.assertEqual("2030-01-01T00:00:00Z", tasks["tasks"][0]["dueAt"])
+
     def test_pause_cancels_and_prevents_execution_until_new_message(self):
         cid = self.new_conversation()
         status, sent = call(self.base, "POST", "/personal/conversations/" + cid + "/messages",
@@ -1096,6 +1258,7 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertNotIn('id="personal-new-chat"', SOURCE)
         self.assertIn('personalEnsureConversation', SOURCE)
         self.assertIn('id="personal-task-title"', SOURCE)
+        self.assertIn('id="personal-task-repeat"', SOURCE)
         self.assertIn("/help で操作一覧", SOURCE)
         self.assertIn('id="personal-pause"', SOURCE)
         self.assertIn('id="personal-approvals"', SOURCE)
@@ -1111,7 +1274,7 @@ class PersonalFlowTest(PersonalApiTestBase):
         self.assertIn('personalToggleSide', SOURCE)
         side_start = SOURCE.index('id="personal-side"')
         main_start = SOURCE.index('class="personal-main personal-chatcol"')
-        for element_id in ("personal-task-title", "personal-memory-text",
+        for element_id in ("personal-task-title", "personal-task-repeat", "personal-memory-text",
                            "personal-notifications", "personal-approvals",
                            "personal-events"):
             position = SOURCE.index('id="%s"' % element_id)

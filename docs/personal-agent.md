@@ -16,6 +16,8 @@ Baton 独自の常駐パーソナルエージェント。OpenCode の開発セ�
 - 自律チェック（既定で有効・既定60分間隔）: 停止中でなければ一定間隔で worker が
   `autonomy` イベントを積み、provider（AI）が会話・タスク・記憶を見て自主的に発言・
   actions の実行を行う。発言が空なら静かに完了し、通知は作らない
+- 繰り返しタスク: 期限付きタスクに `recurrence`（毎日・平日・毎週・毎月）を設定すると、
+  期限通知のたびに期限を次回へ進めて繰り返し通知する。完了にすると止まる
 - 状態は本人の安定した主体ごとに永続化し、再起動・複数 pod でも引き継ぐ
 - 常駐は「イベントを受け取れるサービス」。無制限にモデルを連続起動しない。
   期限付きイベントキュー + bounded worker（同時実行1・1 tick 最大1件）
@@ -100,8 +102,9 @@ PrincipalState
   conversations: {pcn_...: {id, title, createdAt, updatedAt,
                              messages: [{id, role(user|assistant), kind, text,
                                          eventId?, clientMessageId?, status, createdAt}]}}
-  tasks:        {ptk_...: {id, title, dueAt(ISO UTC|null), status(open|done),
-                           createdAt, updatedAt, completedAt}}
+  tasks:        {ptk_...: {id, title, dueAt(ISO UTC|null),
+                           recurrence(none|daily|weekdays|weekly|monthly),
+                           status(open|done), createdAt, updatedAt, completedAt}}
   memories:     {pmem_...: {id, text, status(proposed|confirmed), createdAt, confirmedAt}}
   events:       {pev_...: {id, type(message|task_due|autonomy), status, conversationId?, taskId?,
                            text, dedupeKey?, attempts, maxAttempts, availableAt,
@@ -119,6 +122,10 @@ PrincipalState
 - 会話メッセージ上限 200 件、通知 200 件、イベント一覧は新しい順 100 件を返す
 - 予定/リマインダーは MVP では「期限付きタスク」として表現する。期限イベントは
   `task_due:<taskId>:<dueAt>` を `dedupeKey` にし、同じ期限で二重に作らない
+- 繰り返しタスクは `task_due` イベント処理時に `dueAt` を次の occurrence へ進める
+  （daily=+1日、weekdays=次の平日、weekly=+7日、monthly=翌月同日・月末は丸める）。
+  ワーカーが遅れて起動して過去の occurrence が複数経過していても、現在より未来の
+  次回までまとめて飛ばす。完了（done）にすると繰り返し通知は止まる
 - 自律チェックは `nextAutonomyAt` を過ぎたら `autonomy:<前回のnextAt>` を dedupeKey に
   1件だけ積み、次回を `now + interval` へ進める（停止中の遅延分をまとめて溜めない）
 - 記憶は `proposed` の間は provider へ渡さず、`POST /personal/memories/{id}/confirm`
@@ -150,7 +157,7 @@ running ──(lease 期限切れ・attempts >= max)──> failed
      前回の自律発言時刻・イベントだけ）
   5. 再ロックし、leaseId と running のままか（停止・別ワーカーで変わっていないか）を
      確認してから結果を反映。メッセージなら assistant を1件追記、task_due なら
-     通知を1件作成、autonomy は返信があれば assistant（kind=autonomy）と未読通知を作成し
+     通知を1件作成（繰り返しタスクは期限を次回へ進める）、autonomy は返信があれば assistant（kind=autonomy）と未読通知を作成し
      `lastAutonomyMessageAt` を更新（返信が空なら静かに完了）、actions は実行または
      承認待ち/拒否として記録
 - メッセージ重複排除: `clientMessageId` から `msg:<conversation>:<client>` を作り、
@@ -183,7 +190,7 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   （`models.json` の allow/disabled）と `opencode/` 除外を検証する。個人データは
   その adapter の明示的な呼び出しにだけ渡す（開発セッションへは渡さない）
 - AI の `actions` は本人の主体ストア内で実行できる（外部副作用なし）。最大5件/イベント:
-  - 実行できる action: `task_add`（`title`, `dueAt`）、`task_update`（`ref` と `title`/`dueAt`）、
+  - 実行できる action: `task_add`（`title`, `dueAt`, `recurrence`）、`task_update`（`ref` と `title`/`dueAt`/`recurrence`）、
     `task_done` / `task_reopen`（`ref`）、`memory_add`（`text`）、`memory_confirm`（`ref`）、
     `notification_read` / `notification_unread`（`ref` または `all:true`）、
     `approval_decide`（`ref`, `approve`）、`pause`、`resume`。
@@ -209,8 +216,8 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 | GET/POST | `/personal/conversations` | 唯一の会話の取得（無ければ空一覧） / 無ければ作成、あれば同じ会話を返す（何度呼んでも同じ） |
 | GET | `/personal/conversations/{id}` | 会話詳細（メッセージ一覧） |
 | POST | `/personal/conversations/{id}/messages` | `text`, `clientMessageId?` を送信。通常発言は message イベントを積み、チャットコマンドはその場で実行して assistant 返信を会話へ追記（同一IDは重複排除） |
-| GET/POST | `/personal/tasks` | タスク一覧 / 作成（`title`, `dueAt?` ISO 8601） |
-| PATCH | `/personal/tasks/{id}` | `status` (`done`/`open`), `title`, `dueAt` |
+| GET/POST | `/personal/tasks` | タスク一覧 / 作成（`title`, `dueAt?` ISO 8601, `recurrence?` none/daily/weekdays/weekly/monthly または 毎日/平日/毎週/毎月） |
+| PATCH | `/personal/tasks/{id}` | `status` (`done`/`open`), `title`, `dueAt`, `recurrence`（繰り返しには `dueAt` が必要） |
 | GET/POST | `/personal/memories` | 記憶一覧 / 提案（未確認で作成） |
 | POST | `/personal/memories/{id}/confirm` | 記憶を確認（以後 provider の参照対象） |
 | GET | `/personal/events` | イベントキュー状態（attempts/error/result 含む） |
@@ -225,14 +232,16 @@ running ──(lease 期限切れ・attempts >= max)──> failed
 - サイドバーの「Personal」ボタン（スマホの一覧画面にも表示）と、チャットの
   `︙` メニューから開く**独立した全画面ビュー**（`#personal-view`）。開発チャットや
   セッション一覧と同じ画面には混ぜない
-- サイドパネル（`#personal-side`、デスクトップは左側）: タスク作成（タイトル・期限）と完了、
+- サイドパネル（`#personal-side`、デスクトップは左側）: タスク作成（タイトル・期限・繰り返し）と完了、
   記憶の提案と確認、通知（既読）、承認待ち（承認/却下）、イベント状態をまとめる
 - 主領域（チャット）: 単一チャットのメッセージと送信欄（Enter送信・Shift+Enter改行）、
   停止/再開はヘッダー。チャット切り替え・新規チャットボタンは置かない
-- チャット欄から `/help` でコマンド一覧を表示。タスク（add/list/done/reopen/title/due）、
+- チャット欄から `/help` でコマンド一覧を表示。タスク（add/list/done/reopen/title/due/repeat）、
   記憶（add/list/confirm）、通知（list/read/unread/all）、承認（list/approve/reject）、
   イベント・状態表示、停止/再開をコマンドで操作できる。`/task add 名前 | 期限` の期限は
-  ISO 8601・`+2h`・`+30m`・`+1d`・`none`。日本語エイリアス（`タスク追加: 名前 | 期限`、
+  ISO 8601・`+2h`・`+30m`・`+1d`・`none`。`/task add 名前 | 期限 | 繰り返し` と
+  `/task repeat <番号|id> <繰り返し|none>` で繰り返しを指定。日本語エイリアス（`タスク追加: 名前 | 期限 | 繰り返し`、
+  `繰り返し: 1 毎日`、
   `完了: 1`、`記憶: 内容`、`既読: all`、`承認: 1`、`却下: 1`、`停止`、`再開` など）も使える
 - チャットコマンドは本人の明示操作としてその場で実行し、モデル呼び出し・実行回数上限・
   イベント待ち行列には数えない。通常の発言だけが provider と worker を通る
@@ -272,6 +281,10 @@ running ──(lease 期限切れ・attempts >= max)──> failed
   停止中は生成しないこと、自律イベントから AI actions（記憶追加など）が実行されること
 - 期限タスク + fake clock: 期限前は通知なし、期限後1回だけ通知、再照合で重複なし、
   完了済みタスクは通知なし
+- 繰り返しタスク: 作成・変更の検証（繰り返しには期限が必要・未知の値は 400）、
+  期限通知ごとに次回へ期限が進み再通知されること、遅延時は未来の次回まで飛ばすこと、
+  平日は週末を飛ばし月次は月末を丸めること、完了で止まること、チャットコマンド
+  （`/task add ... | 毎日`・`/task repeat`・`繰り返し:`）と AI actions の `recurrence`
 - 停止で queued/running がキャンセルされ worker が実行しない・再開後も旧イベントは
   実行しない・新規メッセージは実行する・provider 実行中の停止で結果を破棄
 - 永続化（サーバー再起動相当）と stale lease 復旧 / 再試行上限
