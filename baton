@@ -7268,6 +7268,9 @@ LIMIT_MONTHLY_LADDER_MS = (1 * 3600 * 1000, 6 * 3600 * 1000, 24 * 3600 * 1000)
 LIMIT_MONTHLY_GUESS_MS = LIMIT_MONTHLY_LADDER_MS[0]
 LIMIT_MONTHLY_MARKERS = ("monthly", "extra usage")
 LIMIT_STRIKE_WINDOW_MS = 24 * 3600 * 1000  # これ以内の再発は同じ制限とみなす
+# 月次上限の再発は 24時間の最終段階まで延びるため、次の再発確認（約24時間後）が
+# わずかな遅れで窓の外に出て 1時間へ戻らないよう、月次だけ長い窓を使う。
+LIMIT_MONTHLY_STRIKE_WINDOW_MS = 7 * 24 * 3600 * 1000
 LIMIT_STRIKE_SAME_MS = 5 * 60 * 1000  # これ以内の再記録は同じ1回の失敗
 LIMIT_RESET_RE = re.compile(
     r"resets? at (\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)", re.IGNORECASE)
@@ -8040,9 +8043,13 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
             strikes = _limit_state.setdefault("strikes", {})
             previous = strikes.get(provider_id) or {}
             previous_at = int(previous.get("at") or 0)
+            monthly = any(marker in str(text or "").lower()
+                          for marker in LIMIT_MONTHLY_MARKERS)
+            strike_window = (LIMIT_MONTHLY_STRIKE_WINDOW_MS if monthly
+                             else LIMIT_STRIKE_WINDOW_MS)
             if not explicit:
                 delta = base - previous_at
-                if delta <= 0 or delta > LIMIT_STRIKE_WINDOW_MS:
+                if delta <= 0 or delta > strike_window:
                     count = 0  # 初回か、窓の外での再発
                 elif delta <= LIMIT_STRIKE_SAME_MS:
                     # 同じ出来事の再記録（live の失敗と直後の履歴走査など）。
@@ -8055,7 +8062,8 @@ def note_limit_text(text, provider_id, model_id=None, etype="", observed_ms=None
                 _limit_state["providers"][provider_id] = until
                 if not explicit:
                     # 実際に避ける期間を延ばせたときだけ再発として数える。
-                    strikes[provider_id] = {"n": count + 1, "at": base}
+                    strikes[provider_id] = {"n": count + 1, "at": base,
+                                            "monthly": monthly}
                     # 推測の既定値で止めた記録。解除時刻が読めなかった文面の
                     # 診断用（phantom limit の出所特定）。通常は稀。
                     print(f"baton limit: providers[{provider_id}] until default "
@@ -13556,6 +13564,10 @@ def maybe_return_model(session_id):
         if dropped:
             save_routing_state()
         return None  # 許可リストから外れた／無効化された
+    if is_avoided(provider_id, model_id or None):
+        # ブロック・利用不可・認証エラーで一時回避中のモデルへは戻さない。
+        # 記録は消さず、回避が解けたら次回の送信で戻す。
+        return None
     if policy.get("mode") == "auto" and _current_managed(current_key):
         preferred = routing_preferred()
         if preferred:
@@ -13799,9 +13811,13 @@ def load_routing_state():
                 count = value.get("n")
                 if not isinstance(at, (int, float)) or not isinstance(count, (int, float)):
                     continue
-                if now_ms - int(at) > LIMIT_STRIKE_WINDOW_MS:
+                monthly = bool(value.get("monthly"))
+                window = (LIMIT_MONTHLY_STRIKE_WINDOW_MS if monthly
+                          else LIMIT_STRIKE_WINDOW_MS)
+                if now_ms - int(at) > window:
                     continue  # 古い「再発」は数えない
-                strikes[key] = {"n": int(count), "at": int(at)}
+                strikes[key] = {"n": int(count), "at": int(at),
+                                "monthly": monthly}
             cache = data.get("limits_cache") or {}
             if isinstance(cache.get("limits"), dict):
                 _limit_cache["at"] = float(cache.get("at") or 0)
