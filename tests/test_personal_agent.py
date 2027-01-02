@@ -76,6 +76,7 @@ class PersonalConfigTest(unittest.TestCase):
         self.assertEqual(cfg["maxQueuedEvents"], 50)
         self.assertFalse(baton.normalize_personal_config(False)["enabled"])
         self.assertFalse(baton.normalize_personal_config({"enabled": False})["enabled"])
+        self.assertFalse(baton.sanitize_config({"personal": False})["personal"]["enabled"])
 
     def test_rejects_unsafe_or_invalid(self):
         cases = [
